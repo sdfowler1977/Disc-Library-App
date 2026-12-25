@@ -24,7 +24,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, Track as FragTrack};
 use crate::media_pipeline::{
@@ -1214,6 +1214,104 @@ pub struct ContainerMediaSink {
     last_bgra: Option<Vec<u8>>,
 }
 
+fn reject_symlink_ancestors(path: &Path) -> R<()> {
+    if let Some(parent) = path.parent() {
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if ancestor.components().count() == 1
+                && matches!(ancestor.components().next(), Some(Component::Prefix(_)))
+            {
+                break;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "The output {} must not traverse a symbolic link ({})",
+                            path.display(),
+                            ancestor.display()
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "The output parent {} is not a directory",
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Cannot inspect output ancestor {}: {e}",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_new_output_path(path: &Path) -> R<()> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "The output {} must not contain parent directory traversal (..)",
+            path.display()
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(format!("The output {} must name a file", path.display()));
+    }
+    reject_symlink_ancestors(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "The output {} must not be a symbolic link",
+            path.display()
+        )),
+        Ok(_) => Err(format!(
+            "The output {} already exists; refusing to overwrite",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect output {}: {e}", path.display())),
+    }
+}
+
+fn open_exclusive_new_file(path: &Path) -> R<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        opts.custom_flags(0o100000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+    }
+    opts.open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "The output {} already exists; refusing to overwrite",
+            path.display()
+        ),
+        _ => format!("{}: {e}", path.display()),
+    })
+}
+
 impl ContainerMediaSink {
     pub fn create(path: &Path, options: ContainerEncodeOptions) -> R<Self> {
         if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
@@ -1222,11 +1320,13 @@ impl ContainerMediaSink {
         if options.fps.0 == 0 || options.fps.1 == 0 || options.video_bitrate_kbps == 0 {
             return Err("Invalid frame rate or video bitrate".into());
         }
+        validate_safe_new_output_path(path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
+        reject_symlink_ancestors(path)?;
 
         let rounded_fps = ((u64::from(options.fps.0) + u64::from(options.fps.1) / 2)
             / u64::from(options.fps.1.max(1)))
@@ -1469,6 +1569,35 @@ impl ContainerMediaSink {
         output_rate: u32,
         audio_channels: usize,
     ) -> R<MuxBackend> {
+        validate_safe_new_output_path(path)?;
+        let file = open_exclusive_new_file(path)?;
+        let result = Self::open_backend_with_file(
+            path,
+            file,
+            options,
+            rounded_fps,
+            video_coder,
+            audio_coder,
+            output_rate,
+            audio_channels,
+        );
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_backend_with_file(
+        path: &Path,
+        file: File,
+        options: &ContainerEncodeOptions,
+        rounded_fps: u32,
+        video_coder: &VideoCoder,
+        audio_coder: Option<&AudioCoder>,
+        output_rate: u32,
+        audio_channels: usize,
+    ) -> R<MuxBackend> {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
@@ -1484,8 +1613,9 @@ impl ContainerMediaSink {
                     && options.field_order == "progressive"
                     && !matches!(options.transfer_characteristics, 16 | 18) =>
             {
-                let mut writer = Mp4Writer::create(
+                let mut writer = Mp4Writer::create_with_file(
                     path,
+                    file,
                     options.width as u32,
                     options.height as u32,
                     rounded_fps,
@@ -1519,7 +1649,7 @@ impl ContainerMediaSink {
             RecordingContainer::Mp4 => {
                 // Standard MP4 carrying HEVC (`hvc1`) or FLAC (`fLaC`): write ISO BMFF `isom` via QuickTime/ISO writer.
                 Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
-                    path,
+                    file,
                     false,
                     options,
                     v_fourcc,
@@ -1592,7 +1722,7 @@ impl ContainerMediaSink {
                         AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => {}
                     }
                 }
-                let recorder = crash_safe_mp4::Recorder::create(path, &tracks)?;
+                let recorder = crash_safe_mp4::Recorder::create_with_file(path, file, &tracks)?;
                 debug_assert!(recorder.track_count() >= 1);
                 Ok(MuxBackend::CrashSafeMp4 {
                     recorder,
@@ -1602,7 +1732,7 @@ impl ContainerMediaSink {
             }
             RecordingContainer::Matroska | RecordingContainer::WebM => {
                 Ok(MuxBackend::Matroska(MatroskaWriter::create(
-                    path,
+                    file,
                     options,
                     v_fourcc,
                     &v_config,
@@ -1612,7 +1742,7 @@ impl ContainerMediaSink {
                 )?))
             }
             RecordingContainer::QuickTime => Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
-                path,
+                file,
                 true,
                 options,
                 v_fourcc,
@@ -1622,14 +1752,14 @@ impl ContainerMediaSink {
                 audio_channels as u16,
             )?)),
             RecordingContainer::MpegTs => Ok(MuxBackend::MpegTs(MpegTsWriter::create(
-                path,
+                file,
                 video_coder,
                 audio_coder,
                 output_rate,
                 audio_channels as u16,
             )?)),
             RecordingContainer::Flv => Ok(MuxBackend::Flv(FlvWriter::create(
-                path,
+                file,
                 options,
                 &v_config,
                 audio_coder,
@@ -2559,7 +2689,7 @@ struct QuickTimeWriter {
 impl QuickTimeWriter {
     #[allow(clippy::too_many_arguments)]
     fn create(
-        path: &Path,
+        mut file: File,
         quicktime_brand: bool,
         options: &ContainerEncodeOptions,
         v_fourcc: [u8; 4],
@@ -2568,7 +2698,6 @@ impl QuickTimeWriter {
         audio_rate: u32,
         audio_channels: u16,
     ) -> R<Self> {
-        let mut file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let ftyp = if quicktime_brand {
             let mut body = Vec::with_capacity(12);
             body.extend_from_slice(b"qt  ");
@@ -3092,7 +3221,7 @@ struct MatroskaWriter {
 
 impl MatroskaWriter {
     fn create(
-        path: &Path,
+        mut file: File,
         options: &ContainerEncodeOptions,
         v_fourcc: [u8; 4],
         v_config: &[u8],
@@ -3100,13 +3229,6 @@ impl MatroskaWriter {
         audio_rate: u32,
         audio_channels: u16,
     ) -> R<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
 
         // 1. EBML Header (0x1A45DFA3)
         let mut ebml_body = Vec::new();
@@ -3428,13 +3550,12 @@ struct MpegTsWriter {
 
 impl MpegTsWriter {
     fn create(
-        path: &Path,
+        file: File,
         video_coder: &VideoCoder,
         audio_coder: Option<&AudioCoder>,
         audio_rate: u32,
         audio_channels: u16,
     ) -> R<Self> {
-        let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
@@ -3751,20 +3872,13 @@ struct FlvWriter {
 
 impl FlvWriter {
     fn create(
-        path: &Path,
+        mut file: File,
         options: &ContainerEncodeOptions,
         avcc: &[u8],
         audio_coder: Option<&AudioCoder>,
         audio_rate: u32,
         audio_channels: u16,
     ) -> R<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
 
         let has_audio = audio_coder.is_some();
         let flags: u8 = 0x01 | if has_audio { 0x04 } else { 0x00 };
@@ -4050,6 +4164,106 @@ mod tests {
         let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
         assert!(partial.fragments >= 1, "killed Hybrid MP4 must retain durable fragments");
         assert!(partial.tracks[0].samples >= 6, "killed Hybrid MP4 must retain flushed frames");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_media_sink_refuses_overwrite_traversal_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-container-safety-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let sentinel = b"DO_NOT_OVERWRITE_SENTINEL";
+        for container in RecordingContainer::ALL {
+            let ext = container.extension();
+            // 1. Existing file must not be overwritten.
+            let existing = sub.join(format!("existing_{}.{ext}", container.key()));
+            std::fs::write(&existing, sentinel).unwrap();
+            let opts = ContainerEncodeOptions::basic_default(
+                container,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            let err = ContainerMediaSink::create(&existing, opts.clone())
+                .err()
+                .unwrap_or_else(|| panic!("expected overwrite refusal for {container:?}"));
+            assert!(
+                err.contains("exists") || err.contains("overwrite"),
+                "{container:?} overwrite error was {err:?}"
+            );
+            assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+
+            // 2. Parent-directory traversal (`..`) must be refused.
+            let trav = sub
+                .join("..")
+                .join("sub")
+                .join(format!("trav_{}.{ext}", container.key()));
+            let trav_real = sub.join(format!("trav_{}.{ext}", container.key()));
+            let err = ContainerMediaSink::create(&trav, opts.clone())
+                .err()
+                .unwrap_or_else(|| panic!("expected traversal refusal for {container:?}"));
+            assert!(err.contains(".."), "{container:?} traversal error was {err:?}");
+            assert!(!trav_real.exists());
+
+            // 3. Symlink target, dangling symlink, and symlinked ancestor must be refused.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let victim = sub.join(format!("victim_{}.txt", container.key()));
+                std::fs::write(&victim, sentinel).unwrap();
+                let sym = sub.join(format!("sym_{}.{ext}", container.key()));
+                symlink(&victim, &sym).unwrap();
+                let err = ContainerMediaSink::create(&sym, opts.clone())
+                    .err()
+                    .unwrap_or_else(|| panic!("expected symlink refusal for {container:?}"));
+                assert!(
+                    err.contains("symbolic link") || err.contains("exists"),
+                    "{container:?} symlink error was {err:?}"
+                );
+                assert_eq!(std::fs::read(&victim).unwrap(), sentinel);
+
+                let dangling_target = sub.join(format!("dangling_victim_{}.txt", container.key()));
+                let dangling = sub.join(format!("dangling_{}.{ext}", container.key()));
+                symlink(&dangling_target, &dangling).unwrap();
+                assert!(
+                    ContainerMediaSink::create(&dangling, opts.clone()).is_err(),
+                    "expected dangling symlink refusal for {container:?}"
+                );
+                assert!(!dangling_target.exists());
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim_dir = dir.join("victim_dir");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let sym_dir = sub.join("sym_dir");
+            symlink(&victim_dir, &sym_dir).unwrap();
+            let escaped = sym_dir.join("nested").join("out.mp4");
+            let opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                800,
+                None,
+            );
+            assert!(ContainerMediaSink::create(&escaped, opts).is_err());
+            assert!(!victim_dir.join("nested").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4920,17 +4920,62 @@ impl Desktop {
                     "tile_height": {"type": "integer"}
                 });
             } else if name == "restore_presets" {
+                let preset_ids: Vec<&'static str> = crate::restore_presets::CATALOG
+                    .iter()
+                    .map(|preset| preset.id)
+                    .collect();
+                let containers = crate::restore_presets::containers();
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "action": {"type": "string"},
-                    "id": {"type": "string"},
-                    "preset": {"type": "string"},
-                    "source": {"type": "string"},
-                    "output": {"type": "string"},
-                    "target_height": {"type": "integer", "minimum": 0},
-                    "container": {"type": "string"},
-                    "default_preset": {"type": "string"},
+                    "input": {
+                        "type": ["object", "string"],
+                        "maxLength": crate::restore_presets::MAX_INPUT_LEN
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "show", "plan", "apply", "status"],
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_ACTION_LEN
+                    },
+                    "id": {
+                        "type": "string",
+                        "enum": preset_ids,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": preset_ids,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PATH_LEN
+                    },
+                    "output": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PATH_LEN
+                    },
+                    "target_height": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                    },
+                    "container": {
+                        "type": "string",
+                        "enum": containers,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_CONTAINER_LEN
+                    },
+                    "default_preset": {
+                        "type": "string",
+                        "enum": preset_ids,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
                     "ai_refine": {"type": "boolean"}
                 });
             } else {

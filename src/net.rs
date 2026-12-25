@@ -341,17 +341,26 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             return Err("Use either input or direct operation arguments".into());
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
-        let ok = match d["type"].as_str() {
-            Some("string") => v
-                .as_str()
-                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-            Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
-                } else {
-                    v.is_i64() || v.is_u64()
-                }
+        let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+        let string_ok = |s: &str| {
+            s.len() >= min_len
+                && max_len.is_none_or(|limit| s.len() <= limit)
+                && !s.chars().any(char::is_control)
+        };
+        let integer_ok = || {
+            let min = d.get("minimum").and_then(V::as_i64);
+            let max = d.get("maximum").and_then(V::as_i64);
+            if min.is_some() || max.is_some() {
+                v.as_i64()
+                    .is_some_and(|n| min.is_none_or(|lo| n >= lo) && max.is_none_or(|hi| n <= hi))
+                    || (min.is_none_or(|lo| lo <= 0) && max.is_none() && v.is_u64())
+            } else {
+                v.is_i64() || v.is_u64()
             }
+        };
+        let ok = match d["type"].as_str() {
+            Some("string") => v.as_str().is_some_and(string_ok),
+            Some("integer") => integer_ok(),
             Some("number") => {
                 if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
                     v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
@@ -362,16 +371,18 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
-            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-                Some("number") => v.is_number(),
-                Some("integer") => v.is_i64() || v.is_u64(),
-                Some("boolean") => v.is_boolean(),
-                Some("array") => v.is_array(),
-                Some("object") => v.is_object(),
-                Some("null") => v.is_null(),
-                _ => false,
-            })),
+            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| {
+                types.iter().any(|kind| match kind.as_str() {
+                    Some("string") => v.as_str().is_some_and(string_ok),
+                    Some("number") => v.is_number(),
+                    Some("integer") => integer_ok(),
+                    Some("boolean") => v.is_boolean(),
+                    Some("array") => v.is_array(),
+                    Some("object") => v.is_object(),
+                    Some("null") => v.is_null(),
+                    _ => false,
+                })
+            }),
             _ => false,
         };
         if !ok

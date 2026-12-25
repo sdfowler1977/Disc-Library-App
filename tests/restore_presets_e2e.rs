@@ -495,15 +495,40 @@ fn cli_and_serve_agree_on_list_show_plan_and_status() {
         "the restore_presets schema rejects unknown fields"
     );
     let expected_schema = json!({
-        "input": {"type": ["object", "string"]},
-        "action": {"type": "string"},
-        "id": {"type": "string"},
-        "preset": {"type": "string"},
-        "source": {"type": "string"},
-        "output": {"type": "string"},
-        "target_height": {"type": "integer", "minimum": 0},
-        "container": {"type": "string"},
-        "default_preset": {"type": "string"},
+        "input": {"type": ["object", "string"], "maxLength": 16384},
+        "action": {
+            "type": "string",
+            "enum": ["list", "show", "plan", "apply", "status"],
+            "minLength": 1,
+            "maxLength": 32
+        },
+        "id": {
+            "type": "string",
+            "enum": PRESET_IDS,
+            "minLength": 1,
+            "maxLength": 64
+        },
+        "preset": {
+            "type": "string",
+            "enum": PRESET_IDS,
+            "minLength": 1,
+            "maxLength": 64
+        },
+        "source": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "output": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "target_height": {"type": "integer", "minimum": 0, "maximum": 4320},
+        "container": {
+            "type": "string",
+            "enum": CONTAINER_KEYS,
+            "minLength": 1,
+            "maxLength": 32
+        },
+        "default_preset": {
+            "type": "string",
+            "enum": PRESET_IDS,
+            "minLength": 1,
+            "maxLength": 64
+        },
         "ai_refine": {"type": "boolean"}
     });
     assert_eq!(
@@ -1087,10 +1112,6 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
     // request with the reason, on the command line and over the wire alike.
     let refusals: Vec<(String, Value)> = vec![
         (
-            "Unknown restore presets action bogus; the operation answers list, show, plan, apply and status".to_owned(),
-            json!({"action": "bogus"}),
-        ),
-        (
             "Unknown restore_presets field \"source\"".to_owned(),
             json!({"action": "list", "source": "x"}),
         ),
@@ -1100,7 +1121,7 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
         ),
         (
             "Unknown restore_presets field \"id\"".to_owned(),
-            json!({"action": "status", "id": "x"}),
+            json!({"action": "status", "id": "film-grain"}),
         ),
         (
             "The show action names the preset with id or preset".to_owned(),
@@ -1115,14 +1136,6 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
             json!({"action": "apply", "id": "film-grain", "source": source.to_str().unwrap()}),
         ),
         (
-            "The catalog has no preset nope".to_owned(),
-            json!({"action": "show", "id": "nope"}),
-        ),
-        (
-            "The catalog has no preset nope".to_owned(),
-            json!({"action": "apply", "id": "nope", "source": source.to_str().unwrap(), "output": data.join("r.mp4").to_str().unwrap()}),
-        ),
-        (
             "is not a file".to_owned(),
             json!({"action": "plan", "id": "film-grain", "source": data.join("missing.mp4").to_str().unwrap()}),
         ),
@@ -1133,10 +1146,6 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
         (
             "The output name carries no container the apply action knows".to_owned(),
             json!({"action": "apply", "id": "film-grain", "source": source.to_str().unwrap(), "output": data.join("noext").to_str().unwrap()}),
-        ),
-        (
-            "is not one the apply action writes".to_owned(),
-            json!({"action": "apply", "id": "film-grain", "source": source.to_str().unwrap(), "output": data.join("avi.avi").to_str().unwrap(), "container": "avi"}),
         ),
         (
             "Cannot read the source".to_owned(),
@@ -1156,13 +1165,32 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
         );
     }
 
-    // The wire surface validates the declared input schema before the
-    // operation sees the request, so a field of the wrong type - or one the
-    // schema does not declare at all - is refused by the wire with its own
-    // words, while the command line hands the raw JSON to the operation and
-    // hears the operation's reason. Both surfaces refuse; each names the door
-    // that refused.
+    // The wire surface validates the declared input schema (types, enums,
+    // bounds, and unknown fields) before the operation sees the request, so
+    // direct MCP calls are refused by the wire with its own words, while CLI
+    // and wrapped `{"input": ...}` calls reach the operation and hear the
+    // operation's reason. Every door refuses and names why.
     let wrong_types: Vec<(Value, String, String)> = vec![
+        (
+            json!({"action": "bogus"}),
+            "Unknown restore presets action bogus; the operation answers list, show, plan, apply and status".to_owned(),
+            "Invalid action".to_owned(),
+        ),
+        (
+            json!({"action": "show", "id": "nope"}),
+            "The catalog has no preset nope".to_owned(),
+            "Invalid id".to_owned(),
+        ),
+        (
+            json!({"action": "apply", "id": "nope", "source": source.to_str().unwrap(), "output": data.join("r.mp4").to_str().unwrap()}),
+            "The catalog has no preset nope".to_owned(),
+            "Invalid id".to_owned(),
+        ),
+        (
+            json!({"action": "apply", "id": "film-grain", "source": source.to_str().unwrap(), "output": data.join("avi.avi").to_str().unwrap(), "container": "avi"}),
+            "is not one the apply action writes".to_owned(),
+            "Invalid container".to_owned(),
+        ),
         (
             json!({"action": "plan", "id": "film-grain", "source": source.to_str().unwrap(), "target_height": -1}),
             "The target_height field is not a whole number".to_owned(),
@@ -1522,4 +1550,466 @@ fn operation_defaults_validation_matches_across_cli_mcp_and_dotted_settings_set(
     assert_eq!(presets_cli["classes"].as_array().unwrap().len(), 6);
     let auto_cli = cli_ok(&data, &["--presets", "--auto", "720", "480"]);
     assert_eq!(auto_cli["id"], json!("dvd-480-to-1080"));
+}
+
+#[test]
+fn path_traversal_overwrite_and_symlink_clobber_are_refused() {
+    let scratch = Scratch::new("path-safety");
+    let data = scratch.data();
+    let media_dir = data.join("media");
+    let safety_dir = data.join("safety");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&safety_dir).unwrap();
+
+    let source = source_clip(&media_dir);
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // Probe 1 (TRAV_SRC): parent directory traversal in `source` must be refused on plan and apply.
+    let trav_src = safety_dir
+        .join("..")
+        .join("media")
+        .join(source.file_name().unwrap());
+    let trav_src_plan = json!({
+        "action": "plan",
+        "id": "film-grain",
+        "source": trav_src.to_str().unwrap(),
+    });
+    let cli_err = cli_fails(&data, &["--restore-presets", &trav_src_plan.to_string()]);
+    assert!(
+        cli_err.contains(".."),
+        "CLI must refuse source path traversal: {cli_err:?}"
+    );
+    let mcp_err = server.fails("restore_presets", trav_src_plan.clone());
+    assert!(
+        mcp_err.contains(".."),
+        "MCP must refuse source path traversal: {mcp_err:?}"
+    );
+    let wrapped_err = server.fails("restore_presets", json!({"input": trav_src_plan}));
+    assert!(
+        wrapped_err.contains(".."),
+        "wrapped MCP must refuse source path traversal: {wrapped_err:?}"
+    );
+
+    let trav_src_out = safety_dir.join("from_trav_src.mp4");
+    let trav_src_apply = json!({
+        "action": "apply",
+        "id": "film-grain",
+        "source": trav_src.to_str().unwrap(),
+        "output": trav_src_out.to_str().unwrap(),
+    });
+    let _ = cli_fails(&data, &["--restore-presets", &trav_src_apply.to_string()]);
+    let _ = server.fails("restore_presets", trav_src_apply);
+    assert!(
+        !trav_src_out.exists(),
+        "refused traversal source apply must write nothing"
+    );
+
+    // Probe 2 (TRAV_OUT): parent directory traversal in `output` must be refused on apply.
+    let trav_out = safety_dir.join("..").join("safety").join("trav_out.mp4");
+    let trav_out_real = safety_dir.join("trav_out.mp4");
+    let trav_out_req = json!({
+        "action": "apply",
+        "id": "film-grain",
+        "source": source.to_str().unwrap(),
+        "output": trav_out.to_str().unwrap(),
+    });
+    let cli_err = cli_fails(&data, &["--restore-presets", &trav_out_req.to_string()]);
+    assert!(
+        cli_err.contains(".."),
+        "CLI must refuse output path traversal: {cli_err:?}"
+    );
+    let mcp_err = server.fails("restore_presets", trav_out_req.clone());
+    assert!(
+        mcp_err.contains(".."),
+        "MCP must refuse output path traversal: {mcp_err:?}"
+    );
+    let wrapped_err = server.fails("restore_presets", json!({"input": trav_out_req}));
+    assert!(
+        wrapped_err.contains(".."),
+        "wrapped MCP must refuse output path traversal: {wrapped_err:?}"
+    );
+    assert!(
+        !trav_out_real.exists(),
+        "refused traversal output must not be created"
+    );
+
+    // Probe 3 (OVERWRITE): existing output files must never be silently overwritten,
+    // whether named with an extension or derived from `container`, across containers.
+    let existing_sentinel = b"ORIGINAL_EXISTING_FILE_SENTINEL";
+    for (name, container) in [
+        ("existing.mp4", "mp4"),
+        ("existing_hybrid.mp4", "hybrid_mp4"),
+        ("existing.mkv", "mkv"),
+        ("existing.webm", "webm"),
+    ] {
+        let existing = safety_dir.join(name);
+        fs::write(&existing, existing_sentinel).unwrap();
+        let req = json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": existing.to_str().unwrap(),
+            "container": container,
+        });
+        let cli_err = cli_fails(&data, &["--restore-presets", &req.to_string()]);
+        assert!(
+            cli_err.contains("exists") || cli_err.contains("overwrite"),
+            "CLI must refuse overwriting {name}: {cli_err:?}"
+        );
+        let mcp_err = server.fails("restore_presets", req);
+        assert!(
+            mcp_err.contains("exists") || mcp_err.contains("overwrite"),
+            "MCP must refuse overwriting {name}: {mcp_err:?}"
+        );
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            existing_sentinel,
+            "existing file {name} sentinel must remain intact"
+        );
+    }
+
+    // Extensionless output whose resolved path (`existing_noext.mp4`) already exists.
+    let existing_noext_target = safety_dir.join("existing_noext.mp4");
+    fs::write(&existing_noext_target, existing_sentinel).unwrap();
+    let noext_req = json!({
+        "action": "apply",
+        "id": "film-grain",
+        "source": source.to_str().unwrap(),
+        "output": safety_dir.join("existing_noext").to_str().unwrap(),
+        "container": "mp4",
+    });
+    let cli_err = cli_fails(&data, &["--restore-presets", &noext_req.to_string()]);
+    assert!(
+        cli_err.contains("exists") || cli_err.contains("overwrite"),
+        "CLI must refuse overwriting resolved extensionless output: {cli_err:?}"
+    );
+    let _ = server.fails("restore_presets", noext_req);
+    assert_eq!(
+        fs::read(&existing_noext_target).unwrap(),
+        existing_sentinel,
+        "resolved extensionless target sentinel must remain intact"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Probe 4 (SYM_SRC): symlinked source file and symlinked source ancestor directory.
+        let sym_src = safety_dir.join("sym_src.mp4");
+        symlink(&source, &sym_src).unwrap();
+        let sym_src_plan = json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": sym_src.to_str().unwrap(),
+        });
+        let cli_err = cli_fails(&data, &["--restore-presets", &sym_src_plan.to_string()]);
+        assert!(
+            cli_err.contains("symbolic link"),
+            "CLI must refuse symlinked source in plan: {cli_err:?}"
+        );
+        let mcp_err = server.fails("restore_presets", sym_src_plan);
+        assert!(
+            mcp_err.contains("symbolic link"),
+            "MCP must refuse symlinked source in plan: {mcp_err:?}"
+        );
+
+        let sym_src_out = safety_dir.join("from_sym_src.mp4");
+        let sym_src_apply = json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": sym_src.to_str().unwrap(),
+            "output": sym_src_out.to_str().unwrap(),
+        });
+        let _ = cli_fails(&data, &["--restore-presets", &sym_src_apply.to_string()]);
+        let _ = server.fails("restore_presets", sym_src_apply);
+        assert!(!sym_src_out.exists(), "refused symlinked source apply must write nothing");
+
+        let sym_media_dir = safety_dir.join("sym_media_dir");
+        symlink(&media_dir, &sym_media_dir).unwrap();
+        let sym_ancestor_src = sym_media_dir.join(source.file_name().unwrap());
+        let sym_ancestor_plan = json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": sym_ancestor_src.to_str().unwrap(),
+        });
+        let cli_err = cli_fails(&data, &["--restore-presets", &sym_ancestor_plan.to_string()]);
+        assert!(
+            cli_err.contains("symbolic link"),
+            "CLI must refuse source via symlinked ancestor dir: {cli_err:?}"
+        );
+
+        // Probe 5 (SYM_OUT): symlinked output file, dangling symlink output,
+        // resolved extensionless symlink output, and symlinked output ancestor dir.
+        let victim_sentinel = b"VICTIM_SENTINEL_DO_NOT_CLOBBER";
+        let victim = safety_dir.join("victim.txt");
+        fs::write(&victim, victim_sentinel).unwrap();
+
+        for (link_name, container) in [
+            ("sym_out.mp4", "mp4"),
+            ("sym_out_hybrid.mp4", "hybrid_mp4"),
+            ("sym_out.mkv", "mkv"),
+            ("sym_out.webm", "webm"),
+        ] {
+            let sym_out = safety_dir.join(link_name);
+            symlink(&victim, &sym_out).unwrap();
+            let req = json!({
+                "action": "apply",
+                "id": "film-grain",
+                "source": source.to_str().unwrap(),
+                "output": sym_out.to_str().unwrap(),
+                "container": container,
+            });
+            let cli_err = cli_fails(&data, &["--restore-presets", &req.to_string()]);
+            assert!(
+                cli_err.contains("symbolic link"),
+                "CLI must refuse symlinked output {link_name}: {cli_err:?}"
+            );
+            let mcp_err = server.fails("restore_presets", req);
+            assert!(
+                mcp_err.contains("symbolic link"),
+                "MCP must refuse symlinked output {link_name}: {mcp_err:?}"
+            );
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                victim_sentinel,
+                "victim.txt must not be clobbered through {link_name}"
+            );
+        }
+
+        // Dangling symlink output must not create its target.
+        let dangling_target = safety_dir.join("dangling_victim.txt");
+        let dangling_link = safety_dir.join("dangling_out.mp4");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let dangling_req = json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": dangling_link.to_str().unwrap(),
+        });
+        let cli_err = cli_fails(&data, &["--restore-presets", &dangling_req.to_string()]);
+        assert!(
+            cli_err.contains("symbolic link"),
+            "CLI must refuse dangling symlink output: {cli_err:?}"
+        );
+        let _ = server.fails("restore_presets", dangling_req);
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        // Extensionless output resolving onto a symlink.
+        let sym_noext_link = safety_dir.join("sym_noext.mp4");
+        symlink(&victim, &sym_noext_link).unwrap();
+        let sym_noext_req = json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": safety_dir.join("sym_noext").to_str().unwrap(),
+            "container": "mp4",
+        });
+        let cli_err = cli_fails(&data, &["--restore-presets", &sym_noext_req.to_string()]);
+        assert!(
+            cli_err.contains("symbolic link"),
+            "CLI must refuse resolved extensionless symlink output: {cli_err:?}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), victim_sentinel);
+
+        // Symlinked ancestor directory for output (both direct and nested non-existent subdir).
+        let victim_dir = safety_dir.join("victim_dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let sym_out_dir = safety_dir.join("sym_out_dir");
+        symlink(&victim_dir, &sym_out_dir).unwrap();
+
+        for rel in ["escape.mp4", "nested/escape.mp4"] {
+            let escaped = sym_out_dir.join(rel);
+            let req = json!({
+                "action": "apply",
+                "id": "film-grain",
+                "source": source.to_str().unwrap(),
+                "output": escaped.to_str().unwrap(),
+            });
+            let cli_err = cli_fails(&data, &["--restore-presets", &req.to_string()]);
+            assert!(
+                cli_err.contains("symbolic link"),
+                "CLI must refuse output through symlinked ancestor ({rel}): {cli_err:?}"
+            );
+            let mcp_err = server.fails("restore_presets", req);
+            assert!(
+                mcp_err.contains("symbolic link"),
+                "MCP must refuse output through symlinked ancestor ({rel}): {mcp_err:?}"
+            );
+            assert!(
+                !victim_dir.join(rel).exists(),
+                "victim_dir/{rel} must not be created through symlinked ancestor"
+            );
+        }
+        assert!(
+            !victim_dir.join("nested").exists(),
+            "symlinked ancestor must not allow nested directory creation"
+        );
+    }
+}
+
+#[test]
+fn mcp_schema_bounds_reject_out_of_range_and_oversized_inputs() {
+    let scratch = Scratch::new("mcp-schema-bounds");
+    let data = scratch.data();
+    let source = source_clip(&data);
+    seed_settings(&data);
+    let server = Server::start(&data);
+    let tools = server.handshake()["tools"]
+        .as_array()
+        .expect("tools/list answers")
+        .clone();
+
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "restore_presets")
+        .expect("restore_presets tool listed");
+    assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
+
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(
+        props["action"]["enum"],
+        json!(["list", "show", "plan", "apply", "status"])
+    );
+    assert_eq!(props["container"]["enum"], json!(CONTAINER_KEYS));
+    assert_eq!(props["id"]["enum"], json!(PRESET_IDS));
+    assert_eq!(props["preset"]["enum"], json!(PRESET_IDS));
+    assert_eq!(props["default_preset"]["enum"], json!(PRESET_IDS));
+    assert_eq!(props["target_height"]["minimum"], json!(0));
+    assert_eq!(props["target_height"]["maximum"], json!(4320));
+
+    for field in [
+        "source",
+        "output",
+        "id",
+        "preset",
+        "default_preset",
+        "action",
+        "container",
+    ] {
+        let max_len = props[field]["maxLength"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("missing maxLength on restore_presets.{field}"));
+        assert!(
+            max_len > 0,
+            "restore_presets.{field}.maxLength must be positive"
+        );
+    }
+
+    // Wire schema enforcement on out-of-range target_height, bad enums, and oversized strings.
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "target_height": 4321,
+        }),
+    );
+    assert!(
+        err.contains("Invalid target_height"),
+        "MCP must enforce target_height maximum 4320: {err:?}"
+    );
+
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "target_height": 99999,
+        }),
+    );
+    assert!(
+        err.contains("Invalid target_height"),
+        "MCP must enforce target_height maximum: {err:?}"
+    );
+
+    let err = server.fails("restore_presets", json!({"action": "bogus"}));
+    assert!(err.contains("Invalid action"), "{err:?}");
+
+    let err = server.fails(
+        "restore_presets",
+        json!({"action": "show", "id": "nope"}),
+    );
+    assert!(err.contains("Invalid id"), "{err:?}");
+
+    let err = server.fails(
+        "restore_presets",
+        json!({"action": "show", "preset": "nope"}),
+    );
+    assert!(err.contains("Invalid preset"), "{err:?}");
+
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "plan",
+            "source": source.to_str().unwrap(),
+            "default_preset": "nope",
+        }),
+    );
+    assert!(err.contains("Invalid default_preset"), "{err:?}");
+
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": data.join("bad_c.avi").to_str().unwrap(),
+            "container": "avi",
+        }),
+    );
+    assert!(err.contains("Invalid container"), "{err:?}");
+
+    let max_source = props["source"]["maxLength"].as_u64().unwrap() as usize;
+    let oversized_source = format!("/tmp/{}.mp4", "a".repeat(max_source));
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": oversized_source,
+        }),
+    );
+    assert!(
+        err.contains("Invalid source"),
+        "MCP must enforce source maxLength: {err:?}"
+    );
+    let cli_err = cli_fails(
+        &data,
+        &[
+            "--restore-presets",
+            &json!({
+                "action": "plan",
+                "id": "film-grain",
+                "source": oversized_source,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        cli_err.contains("exceeds"),
+        "CLI must also enforce source maxLength: {cli_err:?}"
+    );
+
+    let max_output = props["output"]["maxLength"].as_u64().unwrap() as usize;
+    let oversized_output = format!("/tmp/{}.mp4", "b".repeat(max_output));
+    let err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": oversized_output,
+        }),
+    );
+    assert!(
+        err.contains("Invalid output"),
+        "MCP must enforce output maxLength: {err:?}"
+    );
 }

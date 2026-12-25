@@ -32,7 +32,7 @@ use crate::media_pipeline::deinterlace::{Deinterlacer, OutputMode, Parity};
 use crate::media_pipeline::types::MemoryPolicy;
 use crate::media_pipeline::{PictureState, prepare};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The smallest side a source may have for a plan to be built.
 pub const MIN_DIM: u32 = 16;
@@ -42,6 +42,16 @@ pub const MAX_DIM: u32 = 8192;
 pub const MAX_SOURCE_HEIGHT: u32 = 4320;
 /// The largest output height this catalog drives, 8K UHD.
 pub const MAX_TARGET_HEIGHT: u32 = 4320;
+/// Maximum byte length for `source` and `output` path fields.
+pub const MAX_PATH_LEN: usize = 4096;
+/// Maximum byte length for the `action` field.
+pub const MAX_ACTION_LEN: usize = 32;
+/// Maximum byte length for preset identifier fields (`id`, `preset`, `default_preset`).
+pub const MAX_PRESET_ID_LEN: usize = 64;
+/// Maximum byte length for the `container` field.
+pub const MAX_CONTAINER_LEN: usize = 32;
+/// Maximum byte length for a serialized JSON string passed in the `input` envelope.
+pub const MAX_INPUT_LEN: usize = 16384;
 
 /// Every recipe value an advisor may propose, with the range it is clamped
 /// to before the recipe uses it.
@@ -1169,6 +1179,11 @@ pub fn catalog_json() -> Value {
 /// be read is reported, because a broken configuration is a fault the caller
 /// should hear about.
 pub fn operation(action: &str, fields: &Value, config: &Path) -> R<Value> {
+    if action.len() > MAX_ACTION_LEN {
+        return Err(format!(
+            "The action field exceeds {MAX_ACTION_LEN} bytes"
+        ));
+    }
     match action {
         "list" => Ok(catalog_json()),
         "show" => show_operation(fields, &Registry::read(config)?),
@@ -1549,6 +1564,11 @@ fn resolve_container_and_output(
             if text.is_empty() {
                 return Err("The container field is empty".into());
             }
+            if text.len() > MAX_CONTAINER_LEN {
+                return Err(format!(
+                    "The container field exceeds {MAX_CONTAINER_LEN} bytes"
+                ));
+            }
             Some(text)
         }
     };
@@ -1588,6 +1608,12 @@ it with one of {}",
     if output.extension().is_none() {
         final_output.set_extension(container.extension());
     }
+    if final_output.as_os_str().len() > MAX_PATH_LEN {
+        return Err(format!(
+            "The output path exceeds {MAX_PATH_LEN} bytes"
+        ));
+    }
+    validate_new_output_path(&final_output)?;
     Ok((container, final_output))
 }
 
@@ -1598,12 +1624,18 @@ it with one of {}",
 fn resolve_preset_and_target(fields: &Value) -> R<(&'static Preset, Option<u32>)> {
     let default = match fields.get("default_preset") {
         None => None,
-        Some(value) => Some(
-            value
+        Some(value) => {
+            let text = value
                 .as_str()
                 .ok_or("The default_preset field must be a preset name")?
-                .trim(),
-        ),
+                .trim();
+            if text.len() > MAX_PRESET_ID_LEN {
+                return Err(format!(
+                    "The default_preset field exceeds {MAX_PRESET_ID_LEN} bytes"
+                ));
+            }
+            Some(text)
+        }
     };
     let preset = match preset_id_field(fields)? {
         Some(id) => by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?,
@@ -1638,6 +1670,11 @@ fn preset_id_field(fields: &Value) -> R<Option<&str>> {
             if text.is_empty() {
                 return Err(format!("The {name} field is empty"));
             }
+            if text.len() > MAX_PRESET_ID_LEN {
+                return Err(format!(
+                    "The {name} field exceeds {MAX_PRESET_ID_LEN} bytes"
+                ));
+            }
             if found.is_none() {
                 found = Some(text);
             }
@@ -1646,7 +1683,99 @@ fn preset_id_field(fields: &Value) -> R<Option<&str>> {
     Ok(found)
 }
 
-/// A path field the request must name, and that must be a file on disk.
+/// Reject empty, oversized, control-character, or `..`-traversing path strings.
+fn reject_unsafe_path_syntax(path: &Path, text: &str, name: &str) -> R<()> {
+    if text.is_empty() {
+        return Err(format!("The {name} field is empty"));
+    }
+    if text.len() > MAX_PATH_LEN {
+        return Err(format!("The {name} field exceeds {MAX_PATH_LEN} bytes"));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "The {name} field must not contain control characters"
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "The {name} {} must not contain parent directory traversal (..)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse any existing ancestor directory that is a symbolic link or not a directory.
+fn reject_symlink_ancestors(path: &Path, name: &str) -> R<()> {
+    if let Some(parent) = path.parent() {
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if ancestor.components().count() == 1
+                && matches!(ancestor.components().next(), Some(Component::Prefix(_)))
+            {
+                break;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "The {name} {} must not traverse a symbolic link ({})",
+                            path.display(),
+                            ancestor.display()
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "The {name} parent {} is not a directory",
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Cannot inspect {name} ancestor {}: {e}",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that an output path does not traverse `..`, does not pass through
+/// a symlinked ancestor, is not a symbolic link (even dangling), and does not
+/// already exist on disk.
+fn validate_new_output_path(path: &Path) -> R<()> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "The output {} must not contain parent directory traversal (..)",
+            path.display()
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(format!("The output {} must name a file", path.display()));
+    }
+    reject_symlink_ancestors(path, "output")?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "The output {} must not be a symbolic link",
+            path.display()
+        )),
+        Ok(_) => Err(format!(
+            "The output {} already exists; refusing to overwrite",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect output {}: {e}", path.display())),
+    }
+}
+
+/// A path field the request must name, and that must be a regular, non-symlink
+/// file on disk without `..` traversal or symlinked ancestors.
 fn required_path(fields: &Value, name: &str) -> R<PathBuf> {
     let value = fields
         .get(name)
@@ -1655,18 +1784,28 @@ fn required_path(fields: &Value, name: &str) -> R<PathBuf> {
         .as_str()
         .ok_or_else(|| format!("The {name} field must be a path"))?
         .trim();
-    if text.is_empty() {
-        return Err(format!("The {name} field is empty"));
-    }
     let path = PathBuf::from(text);
-    if !path.is_file() {
+    reject_unsafe_path_syntax(&path, text, name)?;
+    reject_symlink_ancestors(&path, name)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("The {name} {} is not a file", path.display()),
+        _ => format!("Cannot inspect {name} {}: {e}", path.display()),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "The {name} {} must not be a symbolic link",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
         return Err(format!("The {name} {} is not a file", path.display()));
     }
     Ok(path)
 }
 
-/// The output path the request must name. The file itself does not exist
-/// yet; the writer creates it.
+/// The output path the request must name. The file itself must not exist yet,
+/// must not be a symbolic link, and must not traverse `..` or symlinked
+/// parent directories.
 fn output_path(fields: &Value) -> R<PathBuf> {
     let value = fields
         .get("output")
@@ -1675,10 +1814,10 @@ fn output_path(fields: &Value) -> R<PathBuf> {
         .as_str()
         .ok_or_else(|| "The output field must be a path".to_owned())?
         .trim();
-    if text.is_empty() {
-        return Err("The output field is empty".into());
-    }
-    Ok(PathBuf::from(text))
+    let path = PathBuf::from(text);
+    reject_unsafe_path_syntax(&path, text, "output")?;
+    validate_new_output_path(&path)?;
+    Ok(path)
 }
 
 /// A whole number field the request may name. Zero is reported as it stands,

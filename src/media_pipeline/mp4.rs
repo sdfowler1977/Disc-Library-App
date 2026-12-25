@@ -160,6 +160,8 @@ const VIDEO_SAMPLE_DELTA: u32 = 1000;
 /// order the samples arrive.
 pub struct Mp4Writer {
     target: PathBuf,
+    output_file: Option<File>,
+    exclusive_scratch: bool,
     scratches: Vec<PathBuf>,
     video_scratch: PathBuf,
     video_file: Option<BufWriter<File>>,
@@ -190,15 +192,51 @@ impl Mp4Writer {
         tags: &MediaTags,
         chapters: &[MarkerSpan],
     ) -> R<Self> {
+        Self::create_inner(target, None, false, width, height, fps, tags, chapters)
+    }
+
+    /// Start a new MP4 file using an already exclusively-opened output file
+    /// descriptor so finalization writes directly into it without reopening
+    /// `target` by path (preventing TOCTOU overwrites and symlink clobbers).
+    pub fn create_with_file(
+        target: &Path,
+        output_file: File,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+    ) -> R<Self> {
+        Self::create_inner(
+            target,
+            Some(output_file),
+            true,
+            width,
+            height,
+            fps,
+            tags,
+            chapters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_inner(
+        target: &Path,
+        output_file: Option<File>,
+        exclusive_scratch: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+    ) -> R<Self> {
         let video_scratch = scratch_path(target, "video");
-        let scratch_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&video_scratch)
+        let scratch_file = open_scratch_file(&video_scratch, exclusive_scratch)
             .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
         Ok(Self {
             target: target.to_path_buf(),
+            output_file,
+            exclusive_scratch,
             scratches: vec![video_scratch.clone()],
             video_scratch,
             video_file: Some(BufWriter::new(scratch_file)),
@@ -244,11 +282,7 @@ impl Mp4Writer {
     pub fn add_audio(&mut self, spec: AudioTrackSpec) -> usize {
         let index = self.audio.len();
         let scratch = scratch_path(&self.target, &format!("audio{index}"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&scratch)
+        let file = open_scratch_file(&scratch, self.exclusive_scratch)
             .map_err(|e| format!("Cannot open the scratch file: {e}"));
         match file {
             Ok(file) => {
@@ -387,11 +421,7 @@ impl Mp4Writer {
     pub fn add_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
         let index = self.subtitles.len();
         let scratch = scratch_path(&self.target, &format!("sub{index}"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&scratch)
+        let file = open_scratch_file(&scratch, self.exclusive_scratch)
             .map_err(|e| format!("Cannot open the subtitle scratch file: {e}"));
         match file {
             Ok(file) => {
@@ -566,12 +596,15 @@ impl Mp4Writer {
             return Err("The movie header changed size between passes".into());
         }
 
-        let final_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&self.target)
-            .map_err(|e| format!("Cannot create the output file: {e}"))?;
+        let final_file = match self.output_file.take() {
+            Some(file) => file,
+            None => OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&self.target)
+                .map_err(|e| format!("Cannot create the output file: {e}"))?,
+        };
         let mut out = BufWriter::new(final_file);
         out.write_all(&ftyp)
             .map_err(|e| format!("Cannot write the file header: {e}"))?;
@@ -1227,7 +1260,41 @@ impl Drop for Mp4Writer {
         for scratch in &self.scratches {
             let _ = std::fs::remove_file(scratch);
         }
+        if self.output_file.take().is_some() {
+            let _ = std::fs::remove_file(&self.target);
+        }
     }
+}
+
+fn open_scratch_file(path: &Path, exclusive: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if exclusive {
+        opts.write(true).create_new(true);
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            opts.custom_flags(0o400000);
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            opts.custom_flags(0o100000);
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x0100);
+        }
+    } else {
+        opts.write(true).create(true).truncate(true);
+    }
+    opts.open(path)
 }
 
 fn scratch_path(target: &Path, part: &str) -> PathBuf {
@@ -3172,6 +3239,50 @@ mod tests {
         assert_eq!(read_mp4_title(&trailing).unwrap().as_deref(), Some("Iron Man 2"));
         assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_writer_create_with_file_writes_directly_without_reopening_target() {
+        let dir = crate::media_pipeline::scratch_dir("mp4-exclusive", "direct");
+        let target = dir.join("exclusive.mp4");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .unwrap();
+        let (w, h) = (32, 32);
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 25, 400);
+        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let (sample, _) = enc.encode_yuv420p(
+            &topo,
+            &vec![128u8; w * h],
+            &vec![128u8; (w / 2) * (h / 2)],
+            &vec![128u8; (w / 2) * (h / 2)],
+            0,
+            true,
+        );
+        let mut writer = Mp4Writer::create_with_file(
+            &target,
+            file,
+            w as u32,
+            h as u32,
+            25,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("create_with_file");
+        writer.set_video_config(enc.avcc_record());
+        writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            crate::media_pipeline::analysis::count_decoded_frames(&target).unwrap(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
