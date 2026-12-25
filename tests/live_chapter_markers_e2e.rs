@@ -635,6 +635,11 @@ fn a_hotkey_profile_stroke_adds_a_marker_and_splits_the_recording() {
         json!("From a key"),
         "the stroke did not drop the marker: {pressed}"
     );
+    assert_eq!(
+        pressed["results"][0]["marker"]["source"],
+        json!("hotkey"),
+        "hotkey/macro trigger must attribute marker source as hotkey: {pressed}"
+    );
 
     let split = server.ok(
         "hotkey_macros",
@@ -648,6 +653,11 @@ fn a_hotkey_profile_stroke_adds_a_marker_and_splits_the_recording() {
         json!(1),
         "the recording does not hold the marker the stroke dropped: {listed}"
     );
+    assert_eq!(
+        listed["markers"][0]["source"],
+        json!("hotkey"),
+        "list_markers must retain source=hotkey: {listed}"
+    );
 
     std::thread::sleep(Duration::from_millis(1100));
     let receipt = server.ok("capture_stop", json!({}));
@@ -655,6 +665,15 @@ fn a_hotkey_profile_stroke_adds_a_marker_and_splits_the_recording() {
         receipt["output"]
             .as_str()
             .expect("the stop receipt carries no output"),
+    );
+    let journal_path = output.with_file_name(format!(
+        "{}.markers.json",
+        output.file_stem().unwrap().to_str().unwrap()
+    ));
+    let journal_text = fs::read_to_string(&journal_path).expect("journal written");
+    assert!(
+        journal_text.contains("\"source\":\"hotkey\""),
+        "journal did not record source=hotkey: {journal_text}"
     );
     let chapters = chapters_of(&output);
     assert!(
@@ -1503,5 +1522,180 @@ fn offline_embed_refuses_empty_markers_without_orphan_and_refuses_same_resolved_
     assert!(
         !ok2,
         "resolved same-path embed via `.` must be refused: {stdout2}{stderr2}"
+    );
+}
+
+/// P1-1 regression: pausing via `recording_pause` freezes `live_chapter_markers`
+/// `timeline_ms`, refuses duplicate paused timestamps, excludes the paused span
+/// from post-resume markers, and pausing via `live_chapter_markers` pauses
+/// `PauseController` (`recording_pause` + `studio_status`) in exact agreement.
+#[test]
+fn recording_pause_and_live_chapter_markers_stay_in_sync_end_to_end() {
+    let scratch = Scratch::new("p1-1-pause-sync");
+    let server = LiveServer::start(scratch.path());
+
+    server.ok("capture_start", json!({"name": "pause-sync-e2e"}));
+    std::thread::sleep(Duration::from_millis(450));
+
+    // 1. Pause via `recording_pause` and verify `live_chapter_markers` pauses immediately.
+    let rec_paused = server.ok("recording_pause", json!({"action": "pause"}));
+    assert_eq!(rec_paused["state"], json!("paused"));
+    assert_eq!(rec_paused["paused"], json!(true));
+    assert_eq!(rec_paused["pause_count"], json!(1));
+
+    let lcm_paused = server.ok("live_chapter_markers", json!({"action": "status"}));
+    assert_eq!(
+        lcm_paused["paused"],
+        json!(true),
+        "live_chapter_markers did not pause when recording_pause paused: {lcm_paused}"
+    );
+    let frozen_ms = lcm_paused["timeline_ms"].as_u64().unwrap();
+
+    // First marker while paused succeeds; duplicate at same frozen timestamp is refused.
+    let m1 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "DuringRecPause"}),
+    );
+    assert_eq!(m1["marker"]["at_ms"].as_u64().unwrap(), frozen_ms);
+    let dup_err = server.refused(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "DupDuringRecPause"}),
+    );
+    assert!(
+        dup_err.contains("while paused"),
+        "expected paused duplicate refusal, got: {dup_err}"
+    );
+
+    // Sleep 1200ms while paused: timeline_ms must stay frozen and paused_ms must grow.
+    std::thread::sleep(Duration::from_millis(1200));
+    let lcm_still_paused = server.ok("live_chapter_markers", json!({"action": "status"}));
+    assert_eq!(lcm_still_paused["paused"], json!(true));
+    assert_eq!(
+        lcm_still_paused["timeline_ms"].as_u64().unwrap(),
+        frozen_ms,
+        "timeline_ms drifted while paused via recording_pause: {lcm_still_paused}"
+    );
+    assert!(
+        lcm_still_paused["paused_ms"].as_u64().unwrap() >= 1100,
+        "paused_ms did not accumulate while paused via recording_pause: {lcm_still_paused}"
+    );
+
+    // 2. Resume via `recording_pause` and verify post-resume marker excludes the 1.2s pause.
+    let rec_resumed = server.ok("recording_pause", json!({"action": "resume"}));
+    assert_eq!(rec_resumed["state"], json!("recording"));
+    assert_eq!(rec_resumed["paused"], json!(false));
+
+    std::thread::sleep(Duration::from_millis(80));
+    let m2 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "AfterRecPause"}),
+    );
+    let after_ms = m2["marker"]["at_ms"].as_u64().unwrap();
+    assert!(
+        after_ms > frozen_ms && after_ms < frozen_ms + 700,
+        "post-resume marker at {after_ms}ms failed to exclude 1200ms pause (frozen={frozen_ms}ms)"
+    );
+
+    // 3. Reverse direction: pause via `live_chapter_markers` -> `recording_pause` & `studio_status` agree.
+    let lcm_p2 = server.ok("live_chapter_markers", json!({"action": "pause"}));
+    assert_eq!(lcm_p2["action"], json!("pause"));
+    let rec_status = server.ok("recording_pause", json!({"action": "status"}));
+    assert_eq!(
+        rec_status["paused"],
+        json!(true),
+        "recording_pause did not pause when live_chapter_markers paused: {rec_status}"
+    );
+    assert_eq!(rec_status["state"], json!("paused"));
+    assert_eq!(rec_status["pause_count"], json!(2));
+    let studio_st = server.ok("studio_status", json!({}));
+    assert_eq!(studio_st["capture"]["paused"], json!(true));
+    assert_eq!(studio_st["capture"]["state"], json!("paused"));
+
+    // 4. Resume via `recording_pause` -> `live_chapter_markers` resumes cleanly.
+    std::thread::sleep(Duration::from_millis(200));
+    let rec_r2 = server.ok("recording_pause", json!({"action": "resume"}));
+    assert_eq!(rec_r2["paused"], json!(false));
+    let lcm_r2 = server.ok("live_chapter_markers", json!({"action": "status"}));
+    assert_eq!(lcm_r2["paused"], json!(false));
+    assert!(
+        lcm_r2["paused_ms"].as_u64().unwrap() >= 1300,
+        "paused_ms missing second pause span: {lcm_r2}"
+    );
+
+    std::thread::sleep(Duration::from_millis(400));
+    let receipt = server.ok("capture_stop", json!({}));
+    let output = PathBuf::from(receipt["output"].as_str().unwrap());
+    assert_ffmpeg_decodes_cleanly(&output);
+    let chapters = chapters_of(&output);
+    let labels: Vec<&str> = chapters.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(labels, vec!["DuringRecPause", "AfterRecPause"]);
+    let duration_ms = receipt["duration_ms"].as_u64().unwrap();
+    assert!(
+        chapters[1].0 <= duration_ms + 100,
+        "chapter AfterRecPause ({}ms) landed past recorded duration ({}ms)",
+        chapters[1].0,
+        duration_ms
+    );
+
+    let idle = server.ok("live_chapter_markers", json!({"action": "status"}));
+    assert_eq!(idle["recording"], json!(false));
+}
+
+/// P2-2 regression: a macro `add_chapter_marker` step attributes `source: "hotkey"`
+/// in live responses and the crash-safe journal.
+#[test]
+fn macro_add_chapter_marker_attributes_hotkey_source() {
+    let scratch = Scratch::new("p2-2-macro-hk");
+    let profile = scratch.path().join("macro-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string_pretty(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [],
+            "macros": [
+                {
+                    "name": "drop-mark",
+                    "steps": [
+                        {"delay_ms": 0, "operation": {"kind": "add_chapter_marker", "label": "From a macro"}}
+                    ]
+                }
+            ],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = LiveServer::start(scratch.path());
+    server.ok(
+        "hotkey_profile_load",
+        json!({"path": profile.to_str().unwrap()}),
+    );
+    server.ok("capture_start", json!({"name": "macro-hk-run"}));
+    std::thread::sleep(Duration::from_millis(450));
+
+    let ran = server.ok("macro_run", json!({"name": "drop-mark"}));
+    assert_eq!(ran["actions_run"], json!(1), "{ran}");
+    assert_eq!(
+        ran["results"][0]["marker"]["label"],
+        json!("From a macro"),
+        "{ran}"
+    );
+    assert_eq!(
+        ran["results"][0]["marker"]["source"],
+        json!("hotkey"),
+        "macro add_chapter_marker must attribute source=hotkey: {ran}"
+    );
+
+    std::thread::sleep(Duration::from_millis(350));
+    let receipt = server.ok("capture_stop", json!({}));
+    let output = PathBuf::from(receipt["output"].as_str().unwrap());
+    let journal_path = output.with_file_name(format!(
+        "{}.markers.json",
+        output.file_stem().unwrap().to_str().unwrap()
+    ));
+    let journal_text = fs::read_to_string(&journal_path).expect("journal written");
+    assert!(
+        journal_text.contains("\"source\":\"hotkey\""),
+        "macro marker missing source=hotkey in journal: {journal_text}"
     );
 }

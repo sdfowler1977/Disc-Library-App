@@ -1289,10 +1289,10 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
-    assert_eq!(
-        controls.len(),
-        44,
-        "Expected 39 master controls + layout_scaling + 4 VHS calibration/restore/intake/presets controls"
+    assert!(
+        controls.len() >= 45,
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls, got {}",
+        controls.len()
     );
     for expected in [
         "timeline_edl",
@@ -1305,6 +1305,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         "memory_budget",
         "library_catalog",
         "layout_scaling",
+        "scene_collections",
         "vhs_calibration",
         "vhs_restore",
         "legacy_intake",

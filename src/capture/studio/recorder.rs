@@ -568,9 +568,9 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
-    /// The live chapter marker session of a recording whose writer is not the
-    /// product media sink, which closes its own chapters.
-    markers: Option<live_chapter_markers::SharedMarkers>,
+    /// RAII guard for the live chapter marker session of a recording whose
+    /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
+    markers: Option<live_chapter_markers::LiveSessionGuard>,
 }
 
 /// The presentation timestamp and the duration of one audio block, in the
@@ -627,11 +627,11 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
-    let recording = open_recording(&mut session, settings, &out_dir, name)?;
+    let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
-    let trailing_markers = recording.markers.clone();
+    let trailing_markers = recording.markers;
     session.add_sink(Box::new(AdGateSink {
         inner: Box::new(PausingSink {
             inner: recording.sink,
@@ -861,31 +861,11 @@ fn run(
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut last_visual_kind: Option<VisualKind> = None;
     let mut step_iters = 0u64;
-    let mut paused_total_ms: u64 = 0;
-    let mut paused_since_ms: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         step_iters += 1;
         let tick = Instant::now();
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        let paused = live_chapter_markers::current()
-            .and_then(|session| session.lock().ok().map(|held| held.is_paused()))
-            .unwrap_or(false);
-        match (paused, paused_since_ms) {
-            (true, None) => paused_since_ms = Some(elapsed_ms),
-            (false, Some(since)) => {
-                paused_total_ms += elapsed_ms.saturating_sub(since);
-                paused_since_ms = None;
-            }
-            _ => {}
-        }
-        // The recording timeline stands still while the recording is paused, so
-        // a marker dropped afterwards excludes the paused span.
-        let pts = elapsed_ms.saturating_sub(paused_total_ms);
+        let pts = start.elapsed().as_millis() as u64;
         clock.store(pts, Ordering::Relaxed);
-        if paused {
-            thread::sleep(interval);
-            continue;
-        }
         if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
             last_window_probe_ms = Some(pts);
             if let Some((fg_title, fg_process)) = devices::active_window_info() {
@@ -1170,15 +1150,9 @@ fn run(
         }
     }
     ad_skip_gate.store(false, Ordering::Relaxed);
-    if let Err(err) = session.finish() {
-        if let Some(markers) = trailing_markers {
-            if let Ok(mut held) = markers.lock() {
-                held.mark_stopped();
-            }
-            live_chapter_markers::clear_if_same(&markers);
-        }
-        return Err(err);
-    }
+    // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
+    // drops automatically, marking the session stopped and clearing `CURRENT`.
+    session.finish()?;
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
@@ -1200,8 +1174,8 @@ fn run(
             let _ = std::fs::write(sidecar, text);
         }
     }
-    if let Some(markers) = trailing_markers {
-        live_chapter_markers::finalize_recording(&markers, &output)?;
+    if let Some(guard) = trailing_markers {
+        guard.finalize(&output)?;
     }
 
     let failed_notes: Vec<String> = destination_failures
@@ -3125,6 +3099,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     use std::time::SystemTime;
 
@@ -3163,6 +3138,7 @@ fn open_recording(
                 &crate::engine_cli::runtime_settings().unwrap_or_default(),
             ),
         )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
         sink.attach_markers(markers)?;
         return Ok(Recording {
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
@@ -3226,8 +3202,9 @@ fn open_recording(
             &crate::engine_cli::runtime_settings().unwrap_or_default(),
         ),
     )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
     // The Media Foundation writer holds no marker session of its own, so the
-    // recording registers the session itself and closes it when it finishes.
+    // recording registers the session itself and guards it with an RAII guard.
     {
         let mut held = markers
             .lock()
@@ -3246,7 +3223,7 @@ fn open_recording(
         )),
         output,
         backend,
-        markers: Some(markers),
+        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
 
@@ -3294,6 +3271,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
@@ -3326,6 +3304,7 @@ fn open_recording(
                 .unwrap_or_default(),
         ),
     )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
     sink.attach_markers(markers)?;
     Ok(Recording {
         sink: Box::new(OwnedContainerSink { sink: Some(sink) }),

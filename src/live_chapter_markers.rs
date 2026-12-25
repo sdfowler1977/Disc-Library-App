@@ -14,12 +14,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
 use crate::interchange_atoms::{self, Chapter};
+use crate::recording_pause::{PauseAction, PauseController, PauseObserver, PauseState};
 use crate::settings_registry::SettingsRegistry;
 
 type R<T> = Result<T, String>;
@@ -57,6 +58,8 @@ pub struct LiveSettings {
     /// How the recording output splits, which decides whether a manual split
     /// is available at all.
     pub split_mode: String,
+    /// Whether recording pause is permitted by `recording.pause_enabled`.
+    pub pause_enabled: bool,
 }
 
 impl Default for LiveSettings {
@@ -66,6 +69,7 @@ impl Default for LiveSettings {
             default_label: String::new(),
             embed_on_stop: true,
             split_mode: "none".to_owned(),
+            pause_enabled: true,
         }
     }
 }
@@ -90,6 +94,9 @@ impl LiveSettings {
             split_mode: registry
                 .get_text("output.split_mode")
                 .unwrap_or_else(|_| "none".to_owned()),
+            pause_enabled: registry
+                .get_bool("recording.pause_enabled")
+                .unwrap_or(true),
         }
     }
 
@@ -652,6 +659,11 @@ pub struct LiveMarkerSession {
     split: Arc<AtomicBool>,
     paused: bool,
     pauses: Vec<PausedSpan>,
+    /// Optional weak reference to the active recording's [`PauseController`].
+    /// Lock ordering invariant: never lock `PauseController` while holding
+    /// `LiveMarkerSession`'s mutex; always upgrade/clone the `Arc`, release
+    /// `LiveMarkerSession`, and then call `recording_pause::perform_action`.
+    pause_controller: Option<Weak<Mutex<PauseController>>>,
     markers: Vec<Marker>,
     next_id: u64,
     segments: Vec<Segment>,
@@ -674,6 +686,7 @@ impl LiveMarkerSession {
             split: Arc::new(AtomicBool::new(false)),
             paused: false,
             pauses: Vec::new(),
+            pause_controller: None,
             markers: Vec::new(),
             next_id: 1,
             segments: Vec::new(),
@@ -693,11 +706,17 @@ impl LiveMarkerSession {
             split: Arc::new(AtomicBool::new(false)),
             paused: false,
             pauses: Vec::new(),
+            pause_controller: None,
             markers: Vec::new(),
             next_id: 1,
             segments: Vec::new(),
             settings,
         }))
+    }
+
+    /// Upgrade the linked [`PauseController`], if one is attached and still live.
+    pub fn pause_controller(&self) -> Option<Arc<Mutex<PauseController>>> {
+        self.pause_controller.as_ref().and_then(Weak::upgrade)
     }
 
     /// The recording this session describes.
@@ -860,15 +879,18 @@ impl LiveMarkerSession {
             return Err("A chapter marker label is empty".to_owned());
         }
         interchange_atoms::validate_chapter_label(text)?;
-        let held = self
+        let position = self
             .markers
-            .iter_mut()
-            .find(|marker| marker.id == id)
+            .iter()
+            .position(|marker| marker.id == id)
             .ok_or_else(|| format!("The recording carries no marker {id}"))?;
-        held.label = text.to_owned();
-        let updated = held.clone();
-        self.rewrite_journal()?;
-        Ok(updated)
+        let previous = self.markers[position].label.clone();
+        self.markers[position].label = text.to_owned();
+        if let Err(err) = self.rewrite_journal() {
+            self.markers[position].label = previous;
+            return Err(err);
+        }
+        Ok(self.markers[position].clone())
     }
 
     /// Remove a marker.
@@ -880,7 +902,10 @@ impl LiveMarkerSession {
             .position(|marker| marker.id == id)
             .ok_or_else(|| format!("The recording carries no marker {id}"))?;
         let removed = self.markers.remove(position);
-        self.rewrite_journal()?;
+        if let Err(err) = self.rewrite_journal() {
+            self.markers.insert(position, removed);
+            return Err(err);
+        }
         Ok(removed)
     }
 
@@ -932,14 +957,14 @@ impl LiveMarkerSession {
             return Err("The recording is already paused".to_owned());
         }
         let at_ms = self.wall_elapsed_ms();
+        if let Some(journal) = &self.journal {
+            journal.append_pause(at_ms)?;
+        }
         self.paused = true;
         self.pauses.push(PausedSpan {
             start_ms: at_ms,
             end_ms: None,
         });
-        if let Some(journal) = &self.journal {
-            journal.append_pause(at_ms)?;
-        }
         Ok(())
     }
 
@@ -950,16 +975,59 @@ impl LiveMarkerSession {
             return Err("The recording is not paused".to_owned());
         }
         let at_ms = self.wall_elapsed_ms();
+        if let Some(journal) = &self.journal {
+            journal.append_resume(at_ms)?;
+        }
         self.paused = false;
         if let Some(span) = self.pauses.last_mut() {
             if span.end_ms.is_none() {
                 span.end_ms = Some(at_ms);
             }
         }
-        if let Some(journal) = &self.journal {
-            journal.append_resume(at_ms)?;
-        }
         Ok(())
+    }
+
+    /// Idempotently mirror a pause-state transition from the linked
+    /// [`PauseController`] so the marker clock and journal stay locked to the
+    /// recorded media timeline regardless of which control surface triggered
+    /// pause or resume.
+    pub fn sync_pause_state(&mut self, state: PauseState) -> R<()> {
+        if !self.recording {
+            return Ok(());
+        }
+        match state {
+            PauseState::Paused => {
+                if self.paused {
+                    return Ok(());
+                }
+                let at_ms = self.wall_elapsed_ms();
+                self.paused = true;
+                self.pauses.push(PausedSpan {
+                    start_ms: at_ms,
+                    end_ms: None,
+                });
+                if let Some(journal) = &self.journal {
+                    journal.append_pause(at_ms)?;
+                }
+                Ok(())
+            }
+            PauseState::Recording => {
+                if !self.paused {
+                    return Ok(());
+                }
+                let at_ms = self.wall_elapsed_ms();
+                self.paused = false;
+                if let Some(span) = self.pauses.last_mut() {
+                    if span.end_ms.is_none() {
+                        span.end_ms = Some(at_ms);
+                    }
+                }
+                if let Some(journal) = &self.journal {
+                    journal.append_resume(at_ms)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Whether the recording is paused.
@@ -1127,6 +1195,94 @@ pub fn clear_if_same(session: &SharedMarkers) {
         {
             *held = None;
         }
+    }
+}
+
+/// Bind a live marker session to the recording's [`PauseController`] so pause
+/// and resume transitions initiated from either `recording_pause` or
+/// `live_chapter_markers` keep both timelines, states, and journals in sync.
+pub fn attach_pause_controller(
+    session: &SharedMarkers,
+    controller: &Arc<Mutex<PauseController>>,
+) {
+    let weak_session = Arc::downgrade(session);
+    let observer: PauseObserver = Arc::new(move |state| {
+        let Some(live) = weak_session.upgrade() else {
+            return false;
+        };
+        let keep = match live.lock() {
+            Ok(mut held) => {
+                if !held.recording() {
+                    false
+                } else {
+                    let _ = held.sync_pause_state(state);
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        keep
+    });
+    // Strict lock hierarchy: acquire PauseController first, release it, then
+    // acquire LiveMarkerSession.
+    let initial_state = {
+        let Ok(mut guard) = controller.lock() else {
+            return;
+        };
+        guard.add_observer(observer);
+        if guard.is_paused() {
+            Some(PauseState::Paused)
+        } else {
+            None
+        }
+    };
+    if let Ok(mut held) = session.lock() {
+        held.pause_controller = Some(Arc::downgrade(controller));
+        if let Some(state) = initial_state {
+            let _ = held.sync_pause_state(state);
+        }
+    }
+}
+
+/// RAII guard for a live marker session whose media writer does not own its
+/// own [`Drop`] cleanup (such as Windows Media Foundation capture sinks).
+///
+/// Dropping the guard before [`Self::finalize`] consumes it — for example on an
+/// early `?` error return — marks the session stopped, leaves its unfinished
+/// journal on disk for recovery, and clears the process-global active slot when
+/// this session is still registered.
+pub struct LiveSessionGuard {
+    session: Option<SharedMarkers>,
+}
+
+impl LiveSessionGuard {
+    pub fn new(session: SharedMarkers) -> Self {
+        Self {
+            session: Some(session),
+        }
+    }
+
+    /// Embed chapters, finalize the journal, clear `CURRENT`, and disarm the guard.
+    pub fn finalize(mut self, output: &Path) -> R<usize> {
+        match self.session.take() {
+            Some(session) => finalize_recording(&session, output),
+            None => Ok(0),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(session) = self.session.take() {
+            if let Ok(mut held) = session.lock() {
+                held.mark_stopped();
+            }
+            clear_if_same(&session);
+        }
+    }
+}
+
+impl Drop for LiveSessionGuard {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -2808,6 +2964,21 @@ pub fn embed_in_place(path: &Path, chapters: &[Chapter]) -> R<usize> {
             return Err(err);
         }
     }
+    match read_chapters(&temporary) {
+        Ok(read) if read == chapters => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!(
+                "{} does not read back the {} chapters it was written with",
+                path.display(),
+                chapters.len()
+            ));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(err);
+        }
+    }
     if let Err(err) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
         return Err(format!("{}: {err}", path.display()));
@@ -3185,15 +3356,47 @@ pub fn live_action(session: &SharedMarkers, action: &str, object: &Map<String, V
         }
         "pause" => {
             check_fields(object, &["action"], &["action"])?;
-            let mut held = session.lock().map_err(|_| "The marker session is busy")?;
-            held.pause()?;
-            Ok(json!({ "action": "pause", "paused_ms": held.paused_ms() }))
+            let (controller, pause_enabled) = {
+                let held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.require_recording()?;
+                (held.pause_controller(), held.settings().pause_enabled)
+            };
+            if let Some(controller) = controller {
+                crate::recording_pause::perform_action(
+                    &controller,
+                    PauseAction::Pause,
+                    pause_enabled,
+                )?;
+                let mut held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.sync_pause_state(PauseState::Paused)?;
+                Ok(json!({ "action": "pause", "paused_ms": held.paused_ms() }))
+            } else {
+                let mut held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.pause()?;
+                Ok(json!({ "action": "pause", "paused_ms": held.paused_ms() }))
+            }
         }
         "resume" => {
             check_fields(object, &["action"], &["action"])?;
-            let mut held = session.lock().map_err(|_| "The marker session is busy")?;
-            held.resume()?;
-            Ok(json!({ "action": "resume", "paused_ms": held.paused_ms() }))
+            let (controller, pause_enabled) = {
+                let held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.require_recording()?;
+                (held.pause_controller(), held.settings().pause_enabled)
+            };
+            if let Some(controller) = controller {
+                crate::recording_pause::perform_action(
+                    &controller,
+                    PauseAction::Resume,
+                    pause_enabled,
+                )?;
+                let mut held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.sync_pause_state(PauseState::Recording)?;
+                Ok(json!({ "action": "resume", "paused_ms": held.paused_ms() }))
+            } else {
+                let mut held = session.lock().map_err(|_| "The marker session is busy")?;
+                held.resume()?;
+                Ok(json!({ "action": "resume", "paused_ms": held.paused_ms() }))
+            }
         }
         "status" => {
             check_fields(object, &["action"], &["action"])?;
@@ -3275,6 +3478,7 @@ mod tests {
             split: Arc::new(AtomicBool::new(false)),
             paused: false,
             pauses: Vec::new(),
+            pause_controller: None,
             markers: vec![
                 Marker {
                     id: 1,
@@ -3311,6 +3515,7 @@ mod tests {
             split: Arc::new(AtomicBool::new(false)),
             paused: false,
             pauses: Vec::new(),
+            pause_controller: None,
             markers: vec![
                 Marker { id: 1, at_ms: 100, label: "Seg0".into(), source: MarkerSource::Rpc, metadata: None },
                 Marker { id: 2, at_ms: 500, label: "AtSplit".into(), source: MarkerSource::Rpc, metadata: None },
@@ -3382,6 +3587,151 @@ mod tests {
             !session.lock().unwrap().recording(),
             "session must be marked stopped after failed finalize_recording"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_session_guard_clears_current_and_preserves_journal_on_early_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-guard-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("mf-early-err.mp4");
+        let session = LiveMarkerSession::start(media.clone(), LiveSettings::default()).unwrap();
+        register(session.clone());
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+
+        let err: R<()> = (|| {
+            let _guard = LiveSessionGuard::new(session.clone());
+            session
+                .lock()
+                .unwrap()
+                .add_marker(Some("BeforeError"), None, MarkerSource::Button)?;
+            Err("simulated Media Foundation write error".to_owned())
+        })();
+        assert!(err.is_err());
+        assert!(
+            current().is_none(),
+            "LiveSessionGuard drop must clear global CURRENT on early error return"
+        );
+        assert!(
+            !session.lock().unwrap().recording(),
+            "LiveSessionGuard drop must mark session stopped"
+        );
+        let held = MarkerJournal::open_path(&journal_path).unwrap().read().unwrap();
+        assert!(!held.finalized, "aborted session must leave journal unfinished for recovery");
+        assert_eq!(held.markers.len(), 1);
+        assert_eq!(held.markers[0].label, "BeforeError");
+        assert_eq!(held.markers[0].source, MarkerSource::Button);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_controller_and_marker_session_stay_synchronized_bidirectionally() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-pause-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("sync-rec.mp4");
+        let controller = Arc::new(Mutex::new(PauseController::new()));
+        let session = LiveMarkerSession::start(media, LiveSettings::default()).unwrap();
+        attach_pause_controller(&session, &controller);
+
+        // 1. Pause via recording_pause -> LiveMarkerSession pauses and freezes clock.
+        std::thread::sleep(Duration::from_millis(40));
+        let p1 = crate::recording_pause::perform_action(&controller, PauseAction::Pause, true)
+            .expect("recording_pause pause succeeds");
+        assert_eq!(p1.state, PauseState::Paused);
+        assert!(
+            session.lock().unwrap().is_paused(),
+            "LiveMarkerSession must immediately pause when PauseController pauses"
+        );
+        let m1 = session
+            .lock()
+            .unwrap()
+            .add_marker(Some("AtPause"), None, MarkerSource::Rpc)
+            .expect("first paused marker succeeds");
+        let dup_err = session
+            .lock()
+            .unwrap()
+            .add_marker(Some("DupAtPause"), None, MarkerSource::Rpc)
+            .expect_err("second marker at same frozen paused timestamp must be refused");
+        assert!(dup_err.contains("while paused"), "unexpected dup error: {dup_err}");
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            session.lock().unwrap().now_ms(),
+            m1.at_ms,
+            "marker timeline must remain frozen while PauseController is paused"
+        );
+        assert!(
+            session.lock().unwrap().paused_ms() >= 100,
+            "marker paused_ms must accumulate during recording_pause pause"
+        );
+
+        // 2. Resume via live_chapter_markers -> PauseController resumes with keyframe pending.
+        let res = operation(&json!({"action": "resume"}), Some(session.clone()))
+            .expect("live_chapter_markers resume succeeds");
+        assert_eq!(res["action"], json!("resume"));
+        assert!(!controller.lock().unwrap().is_paused());
+        assert!(
+            controller.lock().unwrap().take_resume_keyframe(),
+            "resuming via live_chapter_markers must request a resume keyframe on PauseController"
+        );
+        assert!(!session.lock().unwrap().is_paused());
+
+        // 3. Pause via live_chapter_markers -> PauseController pauses (and honors pause_enabled=false).
+        {
+            let mut held = session.lock().unwrap();
+            let mut s = held.settings().clone();
+            s.pause_enabled = false;
+            held.set_settings(s);
+        }
+        let disabled_err = operation(&json!({"action": "pause"}), Some(session.clone()))
+            .expect_err("pause_enabled=false must refuse live_chapter_markers pause");
+        assert!(disabled_err.contains("recording.pause_enabled"), "{disabled_err}");
+        {
+            let mut held = session.lock().unwrap();
+            let mut s = held.settings().clone();
+            s.pause_enabled = true;
+            held.set_settings(s);
+        }
+        let p2 = operation(&json!({"action": "pause"}), Some(session.clone()))
+            .expect("live_chapter_markers pause succeeds");
+        assert_eq!(p2["action"], json!("pause"));
+        assert!(
+            controller.lock().unwrap().is_paused(),
+            "PauseController must immediately pause when live_chapter_markers pauses"
+        );
+        assert_eq!(controller.lock().unwrap().status().pause_count, 2);
+
+        // 4. Resume via recording_pause -> LiveMarkerSession resumes.
+        let r2 = crate::recording_pause::perform_action(&controller, PauseAction::Resume, true)
+            .expect("recording_pause resume succeeds");
+        assert_eq!(r2.state, PauseState::Recording);
+        assert!(!session.lock().unwrap().is_paused());
+
+        // 5. Late attach when PauseController is already paused catches up immediately.
+        let pre_paused = Arc::new(Mutex::new(PauseController::new()));
+        crate::recording_pause::perform_action(&pre_paused, PauseAction::Pause, true).unwrap();
+        let late_session =
+            LiveMarkerSession::start(dir.join("late.mp4"), LiveSettings::default()).unwrap();
+        attach_pause_controller(&late_session, &pre_paused);
+        assert!(
+            late_session.lock().unwrap().is_paused(),
+            "late attach to already-paused PauseController must sync paused state immediately"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

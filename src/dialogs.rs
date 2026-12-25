@@ -418,26 +418,72 @@ impl App {
             false,
             SOFT,
         );
+        let is_duplicate = j.phase == "Duplicate";
+        let existing_dup_mp4 = if is_duplicate && !self.cfg.dest.trim().is_empty() {
+            crate::queue::find_existing_copy(std::path::Path::new(&self.cfg.dest), &j.name)
+                .ok()
+                .flatten()
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                })
+        } else {
+            None
+        };
         if !j.note.is_empty() {
-            self.btn(c, x, t + 341, 134, 36, "copy", "Copy details", 0)
+            self.btn(c, x, t + 341, if is_duplicate { 118 } else { 124 }, 36, "copy", "Copy details", 0)
         }
         if can {
-            self.btn(c, x + 144, t + 341, 126, 36, "archive", "Archive job", 0);
-            self.btn(c, x + 280, t + 341, 108, 36, "remove_job", "Remove", 0);
+            let ax = if is_duplicate { x + 126 } else { x + 134 };
+            let aw = if is_duplicate { 110 } else { 126 };
+            self.btn(c, ax, t + 341, aw, 36, "archive", "Archive job", 0);
+            self.btn(c, ax + aw + 8, t + 341, if is_duplicate { 92 } else { 108 }, 36, "remove_job", "Remove", 0);
+            if is_duplicate && existing_dup_mp4.is_some() {
+                self.btn(c, ax + aw + 108, t + 341, 134, 36, "duplicate_resync", "Resync existing", 2);
+            }
         } else if !j.active() {
             if !j.id.starts_with("folder:") {
-                self.btn(c, x + 144, t + 341, 134, 36, "remove_job", "Remove entry", 0);
+                self.btn(c, x + 132, t + 341, 108, 36, "remove_job", "Remove entry", 0);
             }
             if j.phase == "Saved" && j.saved.is_file() {
-                let dx = if j.id.starts_with("folder:") { x + 144 } else { x + 288 };
-                self.btn(c, dx, t + 341, 134, 36, "delete_saved_file", "Delete file", 4);
-                self.btn(c, dx + 144, t + 341, 122, 36, "convert_job", "Convert…", 2);
+                let is_mp4 = j
+                    .saved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                if j.id.starts_with("folder:") {
+                    self.btn(c, x + 132, t + 341, 116, 36, "delete_saved_file", "Delete file", 4);
+                    self.btn(c, x + 256, t + 341, 110, 36, "convert_job", "Convert…", 2);
+                    if is_mp4 {
+                        self.btn(c, x + 374, t + 341, 110, 36, "resync_saved_file", "Resync…", 2);
+                    }
+                } else {
+                    self.btn(c, x + 248, t + 341, 98, 36, "delete_saved_file", "Delete file", 4);
+                    self.btn(c, x + 354, t + 341, 98, 36, "convert_job", "Convert…", 2);
+                    if is_mp4 {
+                        self.btn(c, x + 460, t + 341, 104, 36, "resync_saved_file", "Resync…", 2);
+                    }
+                }
             }
         }
-        if self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
+        if !is_duplicate && self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
             self.btn(c,x+398,t+341,158,36,"job_menu","DVD menu",2);
         }
-        if can && j.can_repair() {
+        if is_duplicate {
+            self.btn(c, x, t + 383, 164, 36, "duplicate_replace", "Replace original", 4);
+            self.btn(c, x + 174, t + 383, 166, 36, "duplicate_side_by_side", "Save side-by-side", 2);
+            c.txt(
+                x + 350,
+                t + 393,
+                s - 350,
+                "Swaps only after full verify",
+                13,
+                false,
+                MUTED,
+            );
+        } else if can && j.can_repair() {
             self.btn(c,x,t+383,165,36,"donor","Match DVD folder",2);
             self.btn(c,x+174,t+383,162,36,"scene_search","Copy search link",0);
             c.txt(x+350,t+393,s-350,"Title and estimated chapter",13,false,MUTED);
@@ -502,6 +548,8 @@ impl App {
             ("close","Done")
         } else if j.phase == "Review" {
             ("retry", "Convert")
+        } else if j.phase == "Duplicate" && clean(&self.title) == j.name {
+            ("duplicate_side_by_side", "Save both")
         } else {
             ("retry", "Retry")
         };
@@ -588,6 +636,7 @@ impl App {
     /// Carries the persisted capture selection from unified `studio.json` into
     /// the picker: the picker shows what the product really runs with.
     pub(crate) fn load_cap_selection(&mut self) {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
         let registry = match crate::capture_select::load_registry() {
             Ok(registry) => registry,
             Err(e) => {
@@ -598,7 +647,7 @@ impl App {
                 return;
             }
         };
-        self.studio_settings = registry.clone();
+        self.apply_loaded_studio_settings(registry.clone(), stamp);
         self.refresh_settings_validation();
         let (source, _) =
             crate::capture_select::capture_setting(&registry, crate::capture_select::SOURCE_KEY);
@@ -1711,11 +1760,10 @@ impl App {
             "destination" => self.open(self.cfg.dest.clone().into())?,
             "settings_page" => {
                 self.cap_editing.clear();
-                if self.settings_editing.is_none() {
-                    if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                        self.studio_settings = reg;
-                        self.refresh_settings_validation();
-                    }
+                if self.settings_editing.is_none()
+                    && self.reload_studio_settings_from_disk().is_ok()
+                {
+                    self.refresh_settings_validation();
                 }
                 self.page = Page::Settings;
             }
@@ -2214,8 +2262,16 @@ impl App {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
             }
             "capture_pause_toggle" => {
-                if let Some(cap) = &self.capture {
-                    let controller = cap.pause_controller();
+                let active_controller = self
+                    .capture
+                    .as_ref()
+                    .map(|cap| (cap.pause_controller(), Some(cap.frames())))
+                    .or_else(|| {
+                        crate::recording_pause::active_controller()
+                            .ok()
+                            .map(|controller| (controller, None))
+                    });
+                if let Some((controller, frames)) = active_controller {
                     let pause_enabled = crate::engine_cli::runtime_settings()
                         .ok()
                         .and_then(|settings| settings.get_bool("recording.pause_enabled").ok())
@@ -2227,11 +2283,20 @@ impl App {
                     ) {
                         Ok(status) => {
                             if status.state == crate::recording_pause::PauseState::Paused {
-                                self.status = format!(
-                                    "Recording paused at {} ({} frames captured).",
-                                    crate::recording_pause::format_clock(status.recorded_duration),
-                                    cap.frames()
-                                );
+                                self.status = match frames {
+                                    Some(count) => format!(
+                                        "Recording paused at {} ({count} frames captured).",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                    None => format!(
+                                        "Recording paused at {}.",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                };
                             } else {
                                 self.status = format!(
                                     "Recording resumed after {} paused ({} recorded).",
@@ -2901,6 +2966,66 @@ impl App {
             }
             "earlier" => self.jobs[ii].pick = self.jobs[ii].pick.saturating_sub(1),
             "later" => self.jobs[ii].pick += 1,
+            "resync_saved_file" => {
+                let p = self.jobs[ii].saved.clone();
+                if p.is_file() {
+                    self.open_audio_resync(Some(p));
+                }
+            }
+            "duplicate_resync" => {
+                let title = clean(&self.title);
+                let name = if title.is_empty() {
+                    self.jobs[ii].name.clone()
+                } else {
+                    title
+                };
+                if let Ok(Some(existing)) =
+                    crate::queue::find_existing_copy(std::path::Path::new(&self.cfg.dest), &name)
+                {
+                    if existing.is_file() {
+                        self.open_audio_resync(Some(existing));
+                    } else {
+                        return Err("Existing item is a folder; open Library → Audio Resync and pick the MP4 inside.".into());
+                    }
+                } else {
+                    return Err("Existing movie file was not found in your movie folder.".into());
+                }
+            }
+            "duplicate_replace" | "duplicate_side_by_side" => {
+                if self.cfg != self.edit {
+                    return Err("Apply your settings before retrying".into());
+                }
+                let title = clean(&self.title);
+                if title.is_empty() {
+                    return Err("Enter a valid movie name".into());
+                }
+                let mode = if key == "duplicate_replace" {
+                    crate::queue::DuplicateResolution::ReplaceExisting
+                } else {
+                    crate::queue::DuplicateResolution::SaveSideBySide
+                };
+                let j = &mut self.jobs[ii];
+                if !j.active() && j.phase != "Saved" {
+                    j.name = title;
+                    j.duplicate_resolution = mode;
+                    j.manual = Arc::new(AtomicBool::new(false));
+                    remember(&j.label, &j.name);
+                    j.stop = Arc::new(AtomicBool::new(false));
+                    j.paused = Arc::new(AtomicBool::new(false));
+                    j.phase = "Scanning".into();
+                    j.note = if mode == crate::queue::DuplicateResolution::ReplaceExisting {
+                        "Ripping verified replacement (original stays safe until verified)".into()
+                    } else {
+                        "Saving side-by-side copy alongside existing movie".into()
+                    };
+                    j.trigger = "retry";
+                    j.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
+                    self.mcp.update(&self.jobs);
+                    self.close();
+                    self.tab = 0;
+                    self.offset = 0;
+                }
+            }
             "retry" => {
                 if self.cfg != self.edit {
                     return Err("Apply your settings before retrying".into());

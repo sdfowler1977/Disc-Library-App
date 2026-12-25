@@ -1593,6 +1593,41 @@ impl Studio {
         StudioGuard(self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
+    /// Reload the studio scene set from its persisted file after a scene
+    /// collection switch, import or rename wrote it.
+    fn reload_scenes_from_disk(&self) -> R<()> {
+        let set = crate::screen_capture::studio::scene::SceneSet::load()?;
+        let mut st = self.lock();
+        st.scenes = set;
+        Ok(())
+    }
+
+    /// Synchronize live studio capture/encoder settings from persisted
+    /// `studio.json` limits (for example after applying a profile or switching
+    /// to a scene collection with an active profile).
+    fn sync_studio_settings(&self) -> R<()> {
+        let mut st = self.lock();
+        let limits = st.limits.clone();
+        crate::screen_capture::settings::apply_studio(&mut st.settings, &limits)?;
+        if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
+            limits.get_with_origin("output.video_encoder")
+        {
+            if matches!(
+                origin,
+                crate::settings_registry::Origin::UserOverride
+                    | crate::settings_registry::Origin::Profile
+                    | crate::settings_registry::Origin::CliOrServeSession
+            ) {
+                st.profile.codec = if v.eq_ignore_ascii_case("auto") {
+                    "h264".to_owned()
+                } else {
+                    v
+                };
+            }
+        }
+        Ok(())
+    }
+
     fn log(&self, st: &mut StudioState, kind: &str, detail: &str) -> StudioEvent {
         let event = StudioEvent {
             seq: st.next_seq,
@@ -2049,7 +2084,14 @@ impl Studio {
                 .active_scene()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            let out_dir = home().join("captures");
+            let out_dir = st
+                .limits
+                .get_text("output.directory")
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join("captures"));
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
             settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
@@ -2248,9 +2290,14 @@ impl Studio {
     }
 
     /// Drop a chapter marker on the recording running in this process.
-    fn add_chapter_marker(&self, label: Option<&str>) -> R<V> {
+    fn add_chapter_marker(
+        &self,
+        label: Option<&str>,
+        source: crate::live_chapter_markers::MarkerSource,
+    ) -> R<V> {
         let mut input = serde_json::Map::new();
         input.insert("action".into(), json!("add_marker"));
+        input.insert("source".into(), json!(source.as_str()));
         if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
             input.insert("label".into(), json!(label));
         }
@@ -3275,7 +3322,10 @@ impl Studio {
             }
             Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
             Operation::AddChapterMarker { label } => {
-                self.add_chapter_marker(Some(label.as_str()))
+                self.add_chapter_marker(
+                    Some(label.as_str()),
+                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                )
             }
             Operation::SplitRecording => self.split_recording(),
         }
@@ -3555,7 +3605,10 @@ impl Studio {
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
-                                "add_chapter_marker" => self.add_chapter_marker(None)?,
+                                "add_chapter_marker" => self.add_chapter_marker(
+                                    None,
+                                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                                )?,
                                 "split_recording" => self.split_recording()?,
                                 _ => continue,
                             };
@@ -4458,6 +4511,11 @@ impl State {
             .unwrap_or_default();
         (scenes, st.scenes.active, layers)
     }
+    pub(crate) fn studio_reload_scenes(&self) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.sync_studio_settings()?;
+        self.shared.studio.reload_scenes_from_disk()
+    }
     pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.scene_switch(target)
@@ -4572,7 +4630,9 @@ impl State {
     /// Drop a chapter marker on the recording running in this process.
     pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.add_chapter_marker(label)
+        self.shared
+            .studio
+            .add_chapter_marker(label, crate::live_chapter_markers::MarkerSource::Button)
     }
     /// Split the recording running in this process at the current position.
     pub(crate) fn studio_split_recording(&self) -> R<V> {
@@ -5109,6 +5169,54 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "scene_collections" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "create",
+                            "show",
+                            "export",
+                            "import",
+                            "duplicate",
+                            "rename",
+                            "delete",
+                            "switch",
+                            "detect_missing",
+                            "relink",
+                            "profiles_list",
+                            "profiles_create",
+                            "profiles_duplicate",
+                            "profiles_rename",
+                            "profiles_delete",
+                            "profiles_export",
+                            "profiles_import",
+                            "profiles_apply"
+                        ]
+                    },
+                    "directory": {"type": "string", "minLength": 1},
+                    "collection": {"type": "string", "minLength": 1},
+                    "name": {"type": "string", "minLength": 1},
+                    "new_name": {"type": "string", "minLength": 1},
+                    "profile": {"type": "string", "minLength": 1},
+                    "path": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": ["studio_json", "interchange_json"]},
+                    "search_folder": {"type": "string", "minLength": 1},
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow replacing an existing file, collection, or profile on export, import, profiles_export, or profiles_import (default false)"
+                    },
+                    "dry_run": {"type": "boolean"},
+                    "active_collection": {"type": "string", "minLength": 1},
+                    "active_profile": {"type": "string", "minLength": 1},
+                    "export_format": {"type": "string", "enum": ["studio_json", "interchange_json"]},
+                    "relink_search_folder": {"type": "string", "minLength": 1},
+                    "replacements": {"type": "object"}
+                });
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
@@ -5291,6 +5399,7 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "live_chapter_markers"
+                    | "scene_collections"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5308,6 +5417,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "live_chapter_markers"
+                            | "scene_collections"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());
@@ -5357,6 +5467,27 @@ impl App for Desktop {
                 let refreshed_cfg = Config::load();
                 *self.cfg.lock().unwrap() = Some(refreshed_cfg.clone());
                 *self.changed.lock().unwrap() = Some(refreshed_cfg);
+                return Ok(result);
+            }
+            if k == "scene_collections" {
+                self.studio.refresh_settings()?;
+                let result = crate::engine_cli::operation(k, &input)?;
+                if matches!(
+                    result["action"].as_str().unwrap_or_default(),
+                    "switch"
+                        | "create"
+                        | "import"
+                        | "delete"
+                        | "rename"
+                        | "relink"
+                        | "profiles_apply"
+                        | "profiles_rename"
+                        | "profiles_delete"
+                ) {
+                    self.studio.refresh_settings()?;
+                    self.studio.sync_studio_settings()?;
+                    let _ = self.studio.reload_scenes_from_disk();
+                }
                 return Ok(result);
             }
             let out = crate::engine_cli::operation(k, &input)?;
@@ -7291,5 +7422,49 @@ audio_mute track=1 mute=false
         );
 
         let _ = studio.capture_stop();
+    }
+
+    #[test]
+    fn builtin_chapter_marker_hotkey_attributes_hotkey_source() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("builtin-chapter-hotkey-source");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "recording.chapter_marker_hotkey=Ctrl+Alt+M".to_owned(),
+        ])
+        .unwrap();
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let dummy_rec = data.path.join("builtin-hk.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session);
+
+        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+M").unwrap();
+        let key_event = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke,
+        };
+        let res = studio
+            .dispatch_key_event(&key_event, &json!({"focused": true}))
+            .unwrap();
+        crate::live_chapter_markers::clear();
+
+        assert_eq!(res["matched"], json!(true), "{res}");
+        assert_eq!(res["builtin_action"], json!("add_chapter_marker"), "{res}");
+        assert_eq!(
+            res["results"][0]["marker"]["source"],
+            json!("hotkey"),
+            "builtin chapter marker hotkey must attribute source=hotkey: {res}"
+        );
+        let journal_text = fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"hotkey\""),
+            "journal must record source=hotkey: {journal_text}"
+        );
     }
 }
