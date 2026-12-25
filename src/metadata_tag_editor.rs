@@ -21,7 +21,8 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, FileTimes, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 type R<T> = Result<T, String>;
@@ -218,6 +219,7 @@ fn detect(path: &Path) -> R<(Container, Vec<u8>)> {
                     "The {file_name} file is neither an ID3-tagged nor an MPEG audio file"
                 ));
             }
+            validate_mpeg_audio(&bytes, &file_name)?;
         }
         Container::Mp4 | Container::M4a | Container::Mov => {
             if let Some(other) = sniff_container(&bytes) {
@@ -280,9 +282,9 @@ fn describe_sniffed(
     match other {
         Container::Wav => format!("The {file_name} file does not carry RIFF/WAVE bytes"),
         Container::Flac => format!("The {file_name} file does not start with the fLaC marker"),
-        Container::Mp3 => format!(
-            "The {file_name} file is neither an ID3-tagged nor an MPEG audio file"
-        ),
+        Container::Mp3 => {
+            format!("The {file_name} file is neither an ID3-tagged nor an MPEG audio file")
+        }
         Container::Mkv | Container::Webm => {
             let doc_type = read_ebml_doctype(bytes).unwrap_or_else(|_| "matroska".to_owned());
             format!(
@@ -345,6 +347,7 @@ struct Options {
     sidecar_format: String,
     preserve_timestamps: bool,
     auto_export_nfo: bool,
+    overwrite: bool,
     language: String,
 }
 
@@ -367,15 +370,25 @@ fn parse_options(input: &Value) -> R<Options> {
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err("The auto_export_nfo field must be true or false".into()),
     };
+    let overwrite = match input.get("overwrite") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("The overwrite field must be true or false".into()),
+    };
+    // A null or blank language removes the language tag; the option only
+    // carries the language a newly written comment frame starts from.
     let language = match input.get("language") {
         None => "eng".to_owned(),
+        Some(Value::String(text)) if text.trim().is_empty() => "eng".to_owned(),
         Some(Value::String(text)) => normalize_language(text)?,
+        Some(Value::Null) => "eng".to_owned(),
         Some(_) => return Err("The language field must be three letters of text".into()),
     };
     Ok(Options {
         sidecar_format,
         preserve_timestamps,
         auto_export_nfo,
+        overwrite,
         language,
     })
 }
@@ -406,6 +419,7 @@ fn reject_unknown_fields(input: &Value) -> R<()> {
                 | "sidecar_format"
                 | "preserve_timestamps"
                 | "auto_export_nfo"
+                | "overwrite"
                 | "language"
         ) || TAGS.contains(&key.as_str());
         if !known {
@@ -448,8 +462,7 @@ fn parse_tag_value(tag: &str, value: &Value) -> R<TagChange> {
                 return Ok(TagChange::Set(normalize_language(trimmed)?));
             }
             if matches!(tag, "track" | "season" | "episode") {
-                let number = parse_tag_number(tag, trimmed)?;
-                return Ok(TagChange::Set(number.to_string()));
+                return Ok(TagChange::Set(parse_tag_number(tag, trimmed)?));
             }
             Ok(TagChange::Set(trimmed.to_owned()))
         }
@@ -468,18 +481,87 @@ fn parse_tag_value(tag: &str, value: &Value) -> R<TagChange> {
     }
 }
 
-fn parse_tag_number(tag: &str, text: &str) -> R<u32> {
-    let head = text.split('/').next().unwrap_or(text).trim();
-    head.parse::<u32>()
-        .map_err(|_| format!("The {tag} tag {text:?} must be a whole number"))
+/// A number tag names a count and may name the total beside it, as a track of
+/// "2/5" does. The count is always checked; the total is only kept where the
+/// container can carry it.
+fn parse_tag_number(tag: &str, text: &str) -> R<String> {
+    let mut parts = text.split('/');
+    let head = parts.next().unwrap_or(text).trim();
+    let count = head
+        .parse::<u32>()
+        .map_err(|_| format!("The {tag} tag {text:?} must be a whole number"))?;
+    let Some(tail) = parts.next() else {
+        return Ok(count.to_string());
+    };
+    let tail = tail.trim();
+    let total = tail.parse::<u32>().map_err(|_| {
+        format!("The {tag} tag {text:?} must name a whole number and a whole total")
+    })?;
+    if parts.next().is_some() {
+        return Err(format!(
+            "The {tag} tag {text:?} must name a whole number and a whole total"
+        ));
+    }
+    Ok(format!("{count}/{total}"))
+}
+
+/// The count a container stores for a number tag: the total beside a track
+/// number is kept only where the container has a place for it.
+fn tag_number(value: &str) -> &str {
+    value.split('/').next().unwrap_or(value).trim()
 }
 
 fn require_path(input: &Value, key: &str) -> R<PathBuf> {
     match input.get(key) {
-        Some(Value::String(text)) if !text.trim().is_empty() => Ok(PathBuf::from(text)),
+        Some(Value::String(text)) if !text.trim().is_empty() => checked_path(text, key),
         Some(Value::String(_)) => Err(format!("The {key} path is blank")),
         Some(_) => Err(format!("The {key} field must be a path")),
         None => Err(format!("Provide a {key}")),
+    }
+}
+
+/// Build a path the caller named and refuse one that walks out of the folder
+/// it names or whose last link points at nothing: a dangling symbolic link is
+/// never followed.
+fn checked_path(text: &str, key: &str) -> R<PathBuf> {
+    let path = PathBuf::from(text);
+    for component in path.components() {
+        if component == Component::ParentDir {
+            return Err(format!(
+                "The {key} path {} walks out of the folder it names",
+                path.display()
+            ));
+        }
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::metadata(&path).is_err() {
+                return Err(format!(
+                    "The {key} path {} is a symbolic link with no target",
+                    path.display()
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    }
+    Ok(path)
+}
+
+/// Check that a path the caller named may be written: it must not already hold
+/// a file unless the request asks for the replacement.
+fn refuse_existing(path: &Path, key: &str, overwrite: bool) -> R<()> {
+    if overwrite {
+        return Ok(());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(format!(
+            "The {key} path {} already exists; pass overwrite to replace it",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
 
@@ -502,7 +584,7 @@ fn parse_sources(input: &Value, action: &str) -> R<Vec<PathBuf>> {
                 if text.trim().is_empty() {
                     return Err("A sources entry is blank".into());
                 }
-                out.push(PathBuf::from(text));
+                out.push(checked_path(text, "sources")?);
             }
             Ok(out)
         }
@@ -519,11 +601,11 @@ fn resolve_output(
     match output {
         None => Ok(source.to_path_buf()),
         Some(Value::String(text)) if !text.trim().is_empty() => {
-            let path = PathBuf::from(text);
+            let path = checked_path(text, "output")?;
             if path.is_dir() {
-                let stem = source.file_stem().ok_or_else(|| {
-                    format!("The source {} has no file name", source.display())
-                })?;
+                let stem = source
+                    .file_stem()
+                    .ok_or_else(|| format!("The source {} has no file name", source.display()))?;
                 let ext = source
                     .extension()
                     .unwrap_or_else(|| OsStr::new(container.name()));
@@ -537,7 +619,10 @@ fn resolve_output(
                 return Err("Provide a folder output for multiple sources".into());
             }
             let ext = path.extension().and_then(OsStr::to_str).ok_or_else(|| {
-                format!("The output path {} has no container extension", path.display())
+                format!(
+                    "The output path {} has no container extension",
+                    path.display()
+                )
             })?;
             let target = Container::from_extension(ext).ok_or_else(|| {
                 format!(
@@ -597,15 +682,13 @@ pub fn operation(input: &Value) -> R<Value> {
                         "tag_count": tags.len(),
                     }))
                 })();
-                results.push(
-                    outcome.map_err(|e| {
-                        if batch > 1 {
-                            format!("Source {}: {e}", index + 1)
-                        } else {
-                            e
-                        }
-                    })?,
-                );
+                results.push(outcome.map_err(|e| {
+                    if batch > 1 {
+                        format!("Source {}: {e}", index + 1)
+                    } else {
+                        e
+                    }
+                })?);
             }
         }
         "write" => {
@@ -614,7 +697,9 @@ pub fn operation(input: &Value) -> R<Value> {
                     let (container, bytes) = detect(source)?;
                     reject_unsupported(container, &changes)?;
                     let target = resolve_output(source, container, output, batch)?;
+                    refuse_existing_output(source, &target, &options)?;
                     let written = apply_tags(container, &bytes, &changes, &options)?;
+                    verify_written(container, &written, &changes)?;
                     write_output(source, &target, &written, &options)?;
                     let final_tags = read_tags(container, &written)?;
                     let mut result = json!({
@@ -633,15 +718,13 @@ pub fn operation(input: &Value) -> R<Value> {
                     }
                     Ok(result)
                 })();
-                results.push(
-                    outcome.map_err(|e| {
-                        if batch > 1 {
-                            format!("Source {}: {e}", index + 1)
-                        } else {
-                            e
-                        }
-                    })?,
-                );
+                results.push(outcome.map_err(|e| {
+                    if batch > 1 {
+                        format!("Source {}: {e}", index + 1)
+                    } else {
+                        e
+                    }
+                })?);
             }
         }
         "strip" => {
@@ -650,7 +733,9 @@ pub fn operation(input: &Value) -> R<Value> {
                     let (container, bytes) = detect(source)?;
                     let present = read_tags(container, &bytes)?;
                     let target = resolve_output(source, container, output, batch)?;
+                    refuse_existing_output(source, &target, &options)?;
                     let stripped = strip_tags(container, &bytes)?;
+                    verify_stripped(container, &stripped, &present)?;
                     write_output(source, &target, &stripped, &options)?;
                     let mut result = json!({
                         "operation": "metadata_tag_editor",
@@ -667,15 +752,13 @@ pub fn operation(input: &Value) -> R<Value> {
                     }
                     Ok(result)
                 })();
-                results.push(
-                    outcome.map_err(|e| {
-                        if batch > 1 {
-                            format!("Source {}: {e}", index + 1)
-                        } else {
-                            e
-                        }
-                    })?,
-                );
+                results.push(outcome.map_err(|e| {
+                    if batch > 1 {
+                        format!("Source {}: {e}", index + 1)
+                    } else {
+                        e
+                    }
+                })?);
             }
         }
         "export_sidecar" => {
@@ -684,6 +767,7 @@ pub fn operation(input: &Value) -> R<Value> {
             let sidecar = require_path(input, "sidecar")?;
             let tags = read_tags(container, &bytes)?;
             let (target, format) = resolve_sidecar_target(&sidecar, &options)?;
+            refuse_existing(&target, "sidecar", options.overwrite)?;
             write_sidecar(&target, &format, &tags)?;
             results.push(json!({
                 "operation": "metadata_tag_editor",
@@ -707,7 +791,9 @@ pub fn operation(input: &Value) -> R<Value> {
             }
             reject_unsupported(container, &imported)?;
             let target = resolve_output(source, container, output, 1)?;
+            refuse_existing_output(source, &target, &options)?;
             let written = apply_tags(container, &bytes, &imported, &options)?;
+            verify_written(container, &written, &imported)?;
             write_output(source, &target, &written, &options)?;
             let final_tags = read_tags(container, &written)?;
             let mut result = json!({
@@ -755,6 +841,84 @@ fn reject_unsupported(container: Container, changes: &TagChanges) -> R<()> {
     Ok(())
 }
 
+/// Refuse to replace a file the request did not name as its source unless the
+/// request asks for the replacement.
+fn refuse_existing_output(source: &Path, target: &Path, options: &Options) -> R<()> {
+    if target == source {
+        return Ok(());
+    }
+    refuse_existing(target, "output", options.overwrite)
+}
+
+/// Read the bytes that are about to be written back and confirm they carry
+/// the tags the request asked for, so a file is never replaced by bytes this
+/// editor cannot read again.
+fn verify_written(container: Container, written: &[u8], changes: &TagChanges) -> R<()> {
+    let tags = read_tags(container, written).map_err(|error| {
+        format!(
+            "The written {} file cannot be read back: {error}",
+            container.name()
+        )
+    })?;
+    for (tag, change) in changes {
+        match change {
+            TagChange::Set(value) => {
+                let expected = stored_tag_value(container, tag, value);
+                let actual = tags.get(tag).map(String::as_str).unwrap_or("");
+                if !tag_reads_back(&expected, actual) {
+                    return Err(format!(
+                        "The written {} file reads the {tag} tag as {actual:?} instead of {expected:?}",
+                        container.name()
+                    ));
+                }
+            }
+            TagChange::Remove => {
+                if tags.contains_key(tag) {
+                    return Err(format!(
+                        "The written {} file still carries the {tag} tag",
+                        container.name()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Confirm that a stripped file carries none of the tags it carried.
+fn verify_stripped(container: Container, stripped: &[u8], present: &TagMap) -> R<()> {
+    let tags = read_tags(container, stripped).map_err(|error| {
+        format!(
+            "The stripped {} file cannot be read back: {error}",
+            container.name()
+        )
+    })?;
+    for tag in present.keys() {
+        if tags.contains_key(tag) {
+            return Err(format!(
+                "The stripped {} file still carries the {tag} tag",
+                container.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A tag value that names a total reads back with the total the container kept
+/// beside it.
+fn tag_reads_back(expected: &str, actual: &str) -> bool {
+    actual == expected || actual.starts_with(&format!("{expected}/"))
+}
+
+/// The value a container stores for a tag: the MP4 family keeps the total
+/// beside a track number, the other containers keep the number alone.
+fn stored_tag_value(container: Container, tag: &str, value: &str) -> String {
+    if container.family() == "mp4" && tag == "track" {
+        return value.to_owned();
+    }
+    tag_number(value).to_owned()
+}
+
 fn tags_json(tags: &TagMap) -> Value {
     let mut object = Map::new();
     for (key, value) in tags {
@@ -793,17 +957,77 @@ fn write_output(source: &Path, target: &Path, bytes: &[u8], options: &Options) -
     } else {
         None
     };
-    fs::write(target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+    write_bytes_atomically(target, bytes)?;
     if let Some(times) = &times {
         apply_times(target, times)?;
     }
     Ok(())
 }
 
+/// Write bytes through a temporary file in the target's own folder and a
+/// rename, so a reader never sees a half-written file, a failed write leaves
+/// the original in place, and no temporary file is left behind.
+fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> R<()> {
+    let folder = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| format!("The output path {} has no file name", target.display()))?;
+    let mut counter = 0u32;
+    let temporary = loop {
+        let candidate = folder.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                break candidate;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter += 1;
+                if counter > 4096 {
+                    return Err(format!(
+                        "{}: no temporary file name is free",
+                        target.display()
+                    ));
+                }
+            }
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+        }
+    };
+    let outcome = (|| -> R<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&temporary)
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        drop(file);
+        fs::rename(&temporary, target).map_err(|e| format!("{}: {e}", target.display()))?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    outcome
+}
+
 fn capture_times(path: &Path) -> R<(SystemTime, SystemTime)> {
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let accessed = meta.accessed().map_err(|e| format!("{}: {e}", path.display()))?;
-    let modified = meta.modified().map_err(|e| format!("{}: {e}", path.display()))?;
+    let accessed = meta
+        .accessed()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((accessed, modified))
 }
 
@@ -812,10 +1036,9 @@ fn apply_times(path: &Path, times: &(SystemTime, SystemTime)) -> R<()> {
         .write(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let stamped = FileTimes::new()
-        .set_accessed(times.0)
-        .set_modified(times.1);
-    file.set_times(stamped).map_err(|e| format!("{}: {e}", path.display()))?;
+    let stamped = FileTimes::new().set_accessed(times.0).set_modified(times.1);
+    file.set_times(stamped)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -910,9 +1133,12 @@ fn parse_wave_chunks(bytes: &[u8]) -> R<Vec<WaveChunk>> {
     let mut pos = 12;
     while pos + 8 <= bytes.len() {
         let id = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-        let size =
-            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-                as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let pad = size % 2;
         if pos + 8 + size + pad > bytes.len() {
             return Err(format!(
@@ -949,9 +1175,12 @@ fn parse_info_subs(bytes: &[u8], lo: usize, hi: usize) -> R<Vec<InfoSub>> {
     let mut pos = lo;
     while pos + 8 <= hi {
         let id = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-        let size =
-            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-                as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let pad = size % 2;
         if pos + 8 + size + pad > hi {
             return Err("The INFO list does not fit its chunks".into());
@@ -993,13 +1222,21 @@ fn encode_info_value(value: &str) -> Vec<u8> {
 fn info_chunk(subs: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"LIST");
-    let inner: usize = 4 + subs.iter().map(|(_, payload)| 8 + payload.len()).sum::<usize>();
+    // A RIFF sub-chunk of an odd size is followed by a pad byte, and the pad
+    // byte counts towards the size of the list that holds it.
+    let inner: usize = 4 + subs
+        .iter()
+        .map(|(_, payload)| 8 + payload.len() + payload.len() % 2)
+        .sum::<usize>();
     out.extend_from_slice(&(inner as u32).to_le_bytes());
     out.extend_from_slice(b"INFO");
     for (id, payload) in subs {
         out.extend_from_slice(id);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
+        if payload.len() % 2 != 0 {
+            out.push(0);
+        }
     }
     out
 }
@@ -1041,7 +1278,9 @@ fn write_wav(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
                         emitted.push(tag);
                     }
                     Some(TagChange::Remove) => {}
-                    None => subs.push((sub.id, bytes[sub.payload..sub.payload + sub.size].to_vec())),
+                    None => {
+                        subs.push((sub.id, bytes[sub.payload..sub.payload + sub.size].to_vec()))
+                    }
                 },
                 None => subs.push((sub.id, bytes[sub.payload..sub.payload + sub.size].to_vec())),
             }
@@ -1084,7 +1323,8 @@ fn write_wav(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(12 + body.len());
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    // The size of the RIFF chunk counts every byte that follows it.
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
 }
@@ -1103,7 +1343,8 @@ fn strip_wav(bytes: &[u8]) -> R<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(12 + body.len());
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    // The size of the RIFF chunk counts every byte that follows it.
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
 }
@@ -1130,10 +1371,14 @@ fn flac_atom(tag: &str) -> &'static str {
 /// The canonical tag a FLAC VORBIS_COMMENT atom carries, or None for keys this
 /// editor does not map. This is the reverse of flac_atom, so an atom such as
 /// TRACKNUMBER resolves to its canonical "track" tag instead of being dropped.
+/// DESCRIPTION is the atom the Vorbis Comment standard and the common
+/// encoders use for the comment, so it resolves to the "comment" tag too.
 fn flac_canonical(atom: &str) -> Option<&'static str> {
     let upper = atom.to_ascii_uppercase();
-    TAGS
-        .iter()
+    if upper == "DESCRIPTION" {
+        return Some("comment");
+    }
+    TAGS.iter()
         .find(|tag| {
             let mapped = flac_atom(tag);
             !mapped.is_empty() && mapped == upper
@@ -1187,21 +1432,30 @@ fn parse_vc(payload: &[u8]) -> R<(Vec<u8>, Vec<(String, String)>)> {
     if payload.len() < 8 {
         return Err("The VORBIS_COMMENT block is truncated".into());
     }
-    let vlen =
-        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let vlen = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     if 4 + vlen + 4 > payload.len() {
         return Err("The VORBIS_COMMENT vendor string does not fit".into());
     }
     let vendor = payload[4..4 + vlen].to_vec();
     let mut pos = 4 + vlen;
-    let count = u32::from_le_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]]) as usize;
+    let count = u32::from_le_bytes([
+        payload[pos],
+        payload[pos + 1],
+        payload[pos + 2],
+        payload[pos + 3],
+    ]) as usize;
     pos += 4;
     let mut entries = Vec::new();
     for _ in 0..count {
         if pos + 4 > payload.len() {
             return Err("The VORBIS_COMMENT comment count does not fit".into());
         }
-        let len = u32::from_le_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]]) as usize;
+        let len = u32::from_le_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
         pos += 4;
         if pos + len > payload.len() {
             return Err("A VORBIS_COMMENT entry does not fit".into());
@@ -1467,6 +1721,129 @@ struct Mp3Image {
     id3v1: Option<Vec<u8>>,
 }
 
+/// The bit rates an MPEG audio frame header may name, in kilobits per second.
+fn mpeg_bitrates(version: u8, layer: u8) -> [u32; 16] {
+    match (version, layer) {
+        (3, 3) => [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+        ],
+        (3, 2) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+        ],
+        (3, _) => [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ],
+        (_, 3) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+        ],
+        _ => [
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ],
+    }
+}
+
+/// The sample rates an MPEG audio frame header may name, in hertz.
+fn mpeg_sample_rates(version: u8) -> [u32; 3] {
+    match version {
+        3 => [44100, 48000, 32000],
+        2 => [22050, 24000, 16000],
+        _ => [11025, 12000, 8000],
+    }
+}
+
+/// The parts of an MPEG audio frame header this editor checks: the frame
+/// sync, the version, the layer, the bit rate and the sample rate.
+struct MpegFrame {
+    version: u8,
+    layer: u8,
+    sample_rate: u32,
+    length: usize,
+}
+
+fn mpeg_frame_header(bytes: &[u8], pos: usize) -> R<MpegFrame> {
+    if pos + 4 > bytes.len() {
+        return Err("the frame header is truncated".into());
+    }
+    let header = &bytes[pos..pos + 4];
+    if header[0] != 0xFF || header[1] & 0xE0 != 0xE0 {
+        return Err("the frame header carries no frame sync".into());
+    }
+    let version = (header[1] >> 3) & 0x03;
+    if version == 1 {
+        return Err("the frame header names a reserved version".into());
+    }
+    let layer = (header[1] >> 1) & 0x03;
+    if layer == 0 {
+        return Err("the frame header names a reserved layer".into());
+    }
+    let bitrate_index = (header[2] >> 4) & 0x0F;
+    if bitrate_index == 0 || bitrate_index == 15 {
+        return Err("the frame header names a free or invalid bit rate".into());
+    }
+    let rate_index = (header[2] >> 2) & 0x03;
+    if rate_index == 3 {
+        return Err("the frame header names a reserved sample rate".into());
+    }
+    let bitrate = mpeg_bitrates(version, layer)[bitrate_index as usize];
+    let sample_rate = mpeg_sample_rates(version)[rate_index as usize];
+    let padding = u32::from((header[2] >> 1) & 0x01);
+    // The frame length follows the samples a frame carries: 384 for Layer I,
+    // 1152 for Layer II, and 1152 for Layer III of MPEG-1 but 576 for the
+    // half-rate versions.
+    let length = match layer {
+        3 => (12 * bitrate * 1000 / sample_rate) * 4 + padding,
+        2 => 144 * bitrate * 1000 / sample_rate + padding,
+        _ => {
+            if version == 3 {
+                144 * bitrate * 1000 / sample_rate + padding
+            } else {
+                72 * bitrate * 1000 / sample_rate + padding
+            }
+        }
+    };
+    Ok(MpegFrame {
+        version,
+        layer,
+        sample_rate,
+        length: length as usize,
+    })
+}
+
+/// Confirm that the audio behind an ID3 tag is a run of MPEG frames, so a file
+/// that only claims to be an MP3 is refused before a byte of it is touched.
+fn validate_mpeg_audio(bytes: &[u8], file_name: &str) -> R<()> {
+    let image = parse_mp3(bytes)
+        .map_err(|error| format!("The {file_name} file carries no MPEG audio: {error}"))?;
+    let audio_end = bytes.len() - if image.id3v1.is_some() { 128 } else { 0 };
+    let mut pos = image.tag_end;
+    if pos >= audio_end {
+        return Err(format!(
+            "The {file_name} file carries no MPEG audio behind its tag"
+        ));
+    }
+    let first = mpeg_frame_header(bytes, pos)
+        .map_err(|error| format!("The {file_name} file carries no MPEG audio: {error}"))?;
+    while pos < audio_end {
+        let frame = mpeg_frame_header(bytes, pos)
+            .map_err(|error| format!("The {file_name} file carries no MPEG audio: {error}"))?;
+        if frame.version != first.version
+            || frame.layer != first.layer
+            || frame.sample_rate != first.sample_rate
+        {
+            return Err(format!(
+                "The {file_name} file carries an MPEG frame that does not follow the first one"
+            ));
+        }
+        if pos + frame.length > audio_end {
+            return Err(format!(
+                "The {file_name} file ends inside an MPEG audio frame"
+            ));
+        }
+        pos += frame.length;
+    }
+    Ok(())
+}
+
 fn parse_mp3(bytes: &[u8]) -> R<Mp3Image> {
     let mut frames = Vec::new();
     let mut tag_end = 0usize;
@@ -1551,9 +1928,12 @@ fn parse_id3_frames(region: &[u8], version: u8) -> R<Vec<Id3Frame>> {
         } else if version == 4 {
             synchsafe_size(&region[pos + 4..pos + 8])
         } else {
-            let plain =
-                u32::from_be_bytes([region[pos + 4], region[pos + 5], region[pos + 6], region[pos + 7]])
-                    as usize;
+            let plain = u32::from_be_bytes([
+                region[pos + 4],
+                region[pos + 5],
+                region[pos + 6],
+                region[pos + 7],
+            ]) as usize;
             if pos + header + plain <= region.len() {
                 plain
             } else {
@@ -1591,8 +1971,7 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
         if (0xD800..0xDC00).contains(&unit) && index + 3 < bytes.len() {
             let low = u16::from_le_bytes([bytes[index + 2], bytes[index + 3]]);
             if (0xDC00..0xE000).contains(&low) {
-                let combined =
-                    0x10000 | ((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00);
+                let combined = 0x10000 | ((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00);
                 if let Some(ch) = char::from_u32(combined) {
                     out.push(ch);
                     index += 4;
@@ -1616,8 +1995,7 @@ fn decode_utf16_be(bytes: &[u8]) -> String {
         if (0xD800..0xDC00).contains(&unit) && index + 3 < bytes.len() {
             let low = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]);
             if (0xDC00..0xE000).contains(&low) {
-                let combined =
-                    0x10000 | ((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00);
+                let combined = 0x10000 | ((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00);
                 if let Some(ch) = char::from_u32(combined) {
                     out.push(ch);
                     index += 4;
@@ -1643,19 +2021,10 @@ fn decode_utf16(bytes: &[u8]) -> String {
     }
 }
 
-fn decode_id3_text(enc: u8, bytes: &[u8], version: u8) -> String {
+fn decode_id3_text(enc: u8, bytes: &[u8], _version: u8) -> String {
     let decoded = match enc {
         0 => decode_latin1(bytes),
-        1 => {
-            if version >= 4 {
-                match String::from_utf8(bytes.to_vec()) {
-                    Ok(text) => text,
-                    Err(_) => decode_latin1(bytes),
-                }
-            } else {
-                decode_utf16(bytes)
-            }
-        }
+        1 => decode_utf16(bytes),
         2 => decode_utf16_be(bytes),
         3 => match String::from_utf8(bytes.to_vec()) {
             Ok(text) => text,
@@ -1671,14 +2040,18 @@ fn decode_comm(payload: &[u8], version: u8) -> String {
         if payload.len() < 3 {
             return String::new();
         }
-        return decode_latin1(&payload[3..]).trim_end_matches('\0').to_owned();
+        return decode_latin1(&payload[3..])
+            .trim_end_matches('\0')
+            .to_owned();
     }
     if payload.len() < 5 {
         return String::new();
     }
     let enc = payload[0];
     let rest = &payload[4..];
-    let term_len = if enc == 2 || enc == 3 { 2 } else { 1 };
+    // The description is closed by a terminator as wide as the text it
+    // precedes: two bytes for the UTF-16 encodings and one byte otherwise.
+    let term_len = if enc == 1 || enc == 2 { 2 } else { 1 };
     let mut desc_end = None;
     let mut index = 0;
     while index + term_len <= rest.len() {
@@ -1736,10 +2109,23 @@ fn read_mp3_tags(bytes: &[u8]) -> R<TagMap> {
     Ok(tags)
 }
 
+/// The text an ID3 frame stores: the language frame carries the language of
+/// the comment and a track frame carries its count alone.
+fn id3_frame_value(tag: &str, value: &str, language: &str) -> String {
+    if tag == "language" {
+        return language.to_owned();
+    }
+    if tag == "track" {
+        return tag_number(value).to_owned();
+    }
+    value.to_owned()
+}
+
 fn build_frame(tag: &str, value: &str, language: &str) -> Vec<u8> {
     let id = id3_atom(tag);
     let mut payload = Vec::with_capacity(4 + value.len());
-    payload.push(1u8);
+    // The text of an ID3v2.4 frame is written as UTF-8.
+    payload.push(3u8);
     if tag == "comment" {
         payload.extend_from_slice(language.as_bytes());
         payload.push(0);
@@ -1770,8 +2156,11 @@ fn write_mp3(bytes: &[u8], changes: &TagChanges, language_default: &str) -> R<Ve
     for frame in &image.frames {
         match id3_tag(&frame.id, image.version) {
             Some("language") if frame.payload.len() >= 4 => {
-                existing_language =
-                    Some(decode_id3_text(frame.payload[0], &frame.payload[1..], image.version));
+                existing_language = Some(decode_id3_text(
+                    frame.payload[0],
+                    &frame.payload[1..],
+                    image.version,
+                ));
                 break;
             }
             Some("comment") if frame.payload.len() >= 4 => {
@@ -1796,11 +2185,7 @@ fn write_mp3(bytes: &[u8], changes: &TagChanges, language_default: &str) -> R<Ve
         match id3_tag(&frame.id, image.version) {
             Some(tag) => match changes.get(tag) {
                 Some(TagChange::Set(value)) => {
-                    let frame_value = if tag == "language" {
-                        language.clone()
-                    } else {
-                        value.clone()
-                    };
+                    let frame_value = id3_frame_value(tag, value, &language);
                     out_frames.push(build_frame(tag, &frame_value, &language));
                     emitted.push(tag);
                 }
@@ -1822,11 +2207,7 @@ fn write_mp3(bytes: &[u8], changes: &TagChanges, language_default: &str) -> R<Ve
     for tag in ID3_ORDER {
         if let Some(TagChange::Set(value)) = changes.get(tag) {
             if !emitted.contains(&tag) {
-                let frame_value = if tag == "language" {
-                    language.clone()
-                } else {
-                    value.clone()
-                };
+                let frame_value = id3_frame_value(tag, value, &language);
                 out_frames.push(build_frame(tag, &frame_value, &language));
             }
         }
@@ -1980,11 +2361,130 @@ fn mp4_text_item(ty: &[u8; 4], text: &str) -> Vec<u8> {
     box_wrap(ty, &full_box(b"data", 0, 1, &body))
 }
 
+/// A number item carries a big-endian integer of the type 21.
+fn mp4_number_item(ty: &[u8; 4], value: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    body.extend_from_slice(&value.to_be_bytes());
+    box_wrap(ty, &full_box(b"data", 0, 21, &body))
+}
+
+/// A trkn item carries a four-byte locale, two reserved bytes, the track
+/// number, the total and two more reserved bytes.
 fn mp4_trkn_item(track: u16, total: u16) -> Vec<u8> {
-    let mut body = Vec::with_capacity(4);
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    body.extend_from_slice(&[0, 0]);
     body.extend_from_slice(&track.to_be_bytes());
     body.extend_from_slice(&total.to_be_bytes());
+    body.extend_from_slice(&[0, 0]);
     box_wrap(b"trkn", &full_box(b"data", 0, 0, &body))
+}
+
+/// The QuickTime form of a tag: the atom holds the length of the text and the
+/// text itself. The QuickTime writer marks an eight-bit text with a csound
+/// style marker, which some writers place in front of the length and some
+/// place behind it.
+fn mp4_quicktime_item(ty: &[u8; 4], text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut body = Vec::with_capacity(4 + bytes.len());
+    body.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(&[0x55, 0xC4]);
+    body.extend_from_slice(bytes);
+    box_wrap(ty, &body)
+}
+
+/// The text a QuickTime tag atom carries.
+fn mp4_quicktime_value(payload: &[u8]) -> Option<String> {
+    if payload.len() < 2 {
+        return None;
+    }
+    const MARKER: [u8; 2] = [0x55, 0xC4];
+    let (length, body) = if payload.starts_with(&MARKER) {
+        let size = payload.get(2..4)?;
+        let length = u16::from_be_bytes([size[0], size[1]]) as usize;
+        (length, payload.get(4..)?)
+    } else if payload.get(2..4) == Some(MARKER.as_slice()) {
+        let length = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        (length, payload.get(4..)?)
+    } else {
+        let length = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        (length, payload.get(2..)?)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    // A wide text holds one character for every two bytes.
+    let text = if length > 0 && body.len() >= length * 2 {
+        decode_utf16_be(&body[..length * 2])
+    } else {
+        String::from_utf8_lossy(&body[..length.min(body.len())]).into_owned()
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    Some(text.trim_end_matches('\0').to_owned())
+}
+
+/// The data type of an ilst data box and the bytes of its value. The common
+/// writers put the type first and the locale next; the writers that follow
+/// the full box form put a version and flags first, the type second and the
+/// locale third.
+fn mp4_data_value(payload: &[u8]) -> (u32, &[u8]) {
+    let word = |index: usize| -> u32 {
+        match payload.get(index..index + 4) {
+            Some(slice) => u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]),
+            None => 0,
+        }
+    };
+    let known = |value: u32| {
+        matches!(
+            value,
+            0 | 1 | 2 | 13 | 14 | 21 | 22 | 65 | 66 | 67 | 74 | 75 | 76 | 77
+        )
+    };
+    let first = word(0);
+    let second = word(4);
+    if first == 0 && second != 0 && known(second) {
+        return (second, payload.get(12..).unwrap_or(&[]));
+    }
+    if known(first) {
+        return (first, payload.get(8..).unwrap_or(&[]));
+    }
+    (first, payload.get(8..).unwrap_or(&[]))
+}
+
+/// The track number and the total a trkn item carries.
+fn mp4_trkn_fields(payload: &[u8]) -> Option<(u16, u16)> {
+    for offset in [8usize, 12] {
+        let Some(value) = payload.get(offset..) else {
+            continue;
+        };
+        if value.len() < 8 {
+            continue;
+        }
+        let track = u16::from_be_bytes([value[2], value[3]]);
+        let total = u16::from_be_bytes([value[4], value[5]]);
+        if track != 0 || total != 0 {
+            return Some((track, total));
+        }
+    }
+    None
+}
+
+/// The number a number item carries.
+fn mp4_integer_value(value: &[u8]) -> Option<String> {
+    if value.is_empty() || value.len() > 4 {
+        return None;
+    }
+    let mut number = 0i64;
+    for byte in value {
+        number = (number << 8) | i64::from(*byte);
+    }
+    let bits = 8 * value.len();
+    let sign = 1i64 << (bits - 1);
+    if number & sign != 0 {
+        number -= 1i64 << bits;
+    }
+    Some(number.to_string())
 }
 
 fn mp4_item_value(ty: &[u8; 4], item: &[u8]) -> Option<String> {
@@ -2004,26 +2504,29 @@ fn mp4_item_value(ty: &[u8; 4], item: &[u8]) -> Option<String> {
         return None;
     }
     let payload = &item[data.start + data.header..data.end];
-    if payload.len() < 4 {
+    if ty == b"trkn" {
+        let (track, total) = mp4_trkn_fields(payload)?;
+        return Some(if total > 0 {
+            format!("{track}/{total}")
+        } else {
+            track.to_string()
+        });
+    }
+    let (kind, value) = mp4_data_value(payload);
+    if kind == 21 {
+        return mp4_integer_value(value);
+    }
+    if value.is_empty() {
         return None;
     }
-    let mut rest = &payload[4..];
-    if rest.len() >= 4 && rest[0] == 0 && rest[1] == 0 && rest[2] == 0 && rest[3] == 0 {
-        rest = &rest[4..];
-    }
-    if ty == b"trkn" {
-        if rest.len() < 2 {
-            return None;
-        }
-        let track = u16::from_be_bytes([rest[0], rest[1]]);
-        return Some(track.to_string());
-    }
-    Some(String::from_utf8_lossy(rest).into_owned())
+    Some(
+        String::from_utf8_lossy(value)
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
 }
 
-/// The total-tracks field of a trkn item. Real files carry either a compact
-/// `[track][total]` payload or an 8-byte padded variant with the total at a
-/// different offset; a zero direct candidate selects the shifted one.
+/// The total-tracks field of a trkn item.
 fn mp4_trkn_total(item: &[u8]) -> u16 {
     let Ok(outer_spans) = parse_mp4_boxes(item, 0, item.len()) else {
         return 0;
@@ -2041,24 +2544,7 @@ fn mp4_trkn_total(item: &[u8]) -> u16 {
         return 0;
     }
     let payload = &item[data.start + data.header..data.end];
-    if payload.len() < 8 {
-        return 0;
-    }
-    let mut rest = &payload[4..];
-    if rest.len() >= 8 && rest[0] == 0 && rest[1] == 0 && rest[2] == 0 && rest[3] == 0 {
-        rest = &rest[4..];
-    }
-    if rest.len() < 4 {
-        return 0;
-    }
-    let direct = u16::from_be_bytes([rest[2], rest[3]]);
-    if rest.len() >= 6 && direct == 0 {
-        let shifted = u16::from_be_bytes([rest[4], rest[5]]);
-        if shifted != 0 {
-            return shifted;
-        }
-    }
-    direct
+    mp4_trkn_fields(payload).map_or(0, |(_, total)| total)
 }
 
 fn read_mp4_tags(bytes: &[u8]) -> R<TagMap> {
@@ -2068,40 +2554,120 @@ fn read_mp4_tags(bytes: &[u8]) -> R<TagMap> {
         .find(|span| span.ty == *b"moov")
         .ok_or_else(|| "The MP4 file has no moov box".to_owned())?;
     let mut tags = TagMap::new();
-    let Some((ilst, _)) = find_ilst(bytes, moov) else {
-        return Ok(tags);
-    };
-    let Ok(items) = parse_mp4_boxes(bytes, ilst.start + ilst.header, ilst.end) else {
-        return Ok(tags);
-    };
-    for item in items {
-        let raw = &bytes[item.start..item.end];
-        if let Some(tag) = mp4_tag(&item.ty) {
-            if !tags.contains_key(tag) {
-                if let Some(value) = mp4_item_value(&item.ty, raw) {
-                    if !value.is_empty() {
-                        tags.insert(tag.to_owned(), value);
+    if let Some((ilst, _)) = find_ilst(bytes, moov) {
+        if let Ok(items) = parse_mp4_boxes(bytes, ilst.start + ilst.header, ilst.end) {
+            for item in items {
+                let raw = &bytes[item.start..item.end];
+                if let Some(tag) = mp4_tag(&item.ty) {
+                    if !tags.contains_key(tag) {
+                        if let Some(value) = mp4_item_value(&item.ty, raw) {
+                            if !value.is_empty() {
+                                tags.insert(tag.to_owned(), value);
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    // A QuickTime file carries its tags straight in the user data box.
+    for (tag, value) in mp4_quicktime_tags(bytes, moov) {
+        tags.entry(tag.to_owned()).or_insert(value);
+    }
     Ok(tags)
 }
 
+/// The tag atoms a QuickTime file carries straight in the user data box of its
+/// moov box.
+fn mp4_quicktime_spans(bytes: &[u8], moov: &Mp4Span) -> Vec<Mp4Span> {
+    let mut out = Vec::new();
+    let Ok(moov_children) = parse_mp4_boxes(bytes, moov.start + moov.header, moov.end) else {
+        return out;
+    };
+    let Some(udta) = moov_children.iter().find(|span| span.ty == *b"udta") else {
+        return out;
+    };
+    let Ok(udta_children) = parse_mp4_boxes(bytes, udta.start + udta.header, udta.end) else {
+        return out;
+    };
+    for span in &udta_children {
+        if mp4_tag(&span.ty).is_some() {
+            out.push(Mp4Span {
+                ty: span.ty,
+                start: span.start,
+                end: span.end,
+                header: span.header,
+            });
+        }
+    }
+    out
+}
+
+/// The tags a QuickTime file carries straight in the user data box of its moov
+/// box.
+fn mp4_quicktime_tags(bytes: &[u8], moov: &Mp4Span) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for span in mp4_quicktime_spans(bytes, moov) {
+        let Some(tag) = mp4_tag(&span.ty) else {
+            continue;
+        };
+        let payload = &bytes[span.start + span.header..span.end];
+        if let Some(value) = mp4_quicktime_value(payload) {
+            if !value.is_empty() {
+                out.push((tag, value));
+            }
+        }
+    }
+    out
+}
+
+/// The track number and the total a track tag names.
+fn parse_mp4_track(value: &str) -> R<(u16, Option<u16>)> {
+    let mut parts = value.split('/');
+    let count = parts.next().unwrap_or(value).trim();
+    let count = count
+        .parse::<u32>()
+        .map_err(|_| format!("The track tag {value:?} must be a whole number"))?;
+    if count > u16::MAX as u32 {
+        return Err(format!(
+            "The track tag {count} exceeds the MP4 track range of 65535"
+        ));
+    }
+    let total = match parts.next() {
+        None => None,
+        Some(text) => {
+            let text = text.trim();
+            let total = text.parse::<u32>().map_err(|_| {
+                format!("The track tag {value:?} must name a whole number and a whole total")
+            })?;
+            if total > u16::MAX as u32 {
+                return Err(format!(
+                    "The track tag {total} exceeds the MP4 track range of 65535"
+                ));
+            }
+            Some(total as u16)
+        }
+    };
+    Ok((count as u16, total))
+}
+
 fn build_mp4_item(tag: &str, value: &str, trkn_total: u16) -> R<Vec<u8>> {
-    let atom = mp4_atom(tag)
-        .ok_or_else(|| format!("The MP4 container has no atom for the {tag} tag"))?;
+    let atom =
+        mp4_atom(tag).ok_or_else(|| format!("The MP4 container has no atom for the {tag} tag"))?;
     if tag == "track" {
-        let track = value
+        let (track, total) = parse_mp4_track(value)?;
+        return Ok(mp4_trkn_item(track, total.unwrap_or(trkn_total)));
+    }
+    if matches!(tag, "season" | "episode") {
+        let number = tag_number(value)
             .parse::<u32>()
-            .map_err(|_| format!("The track tag {value:?} must be a whole number"))?;
-        if track > u16::MAX as u32 {
+            .map_err(|_| format!("The {tag} tag {value:?} must be a whole number"))?;
+        if number > i32::MAX as u32 {
             return Err(format!(
-                "The track tag {track} exceeds the MP4 track range of 65535"
+                "The {tag} tag {number} exceeds the MP4 number range of 2147483647"
             ));
         }
-        return Ok(mp4_trkn_item(track as u16, trkn_total));
+        return Ok(mp4_number_item(&atom, number));
     }
     Ok(mp4_text_item(&atom, value))
 }
@@ -2163,52 +2729,70 @@ fn rebuild_meta_payload(bytes: &[u8], meta: &Mp4Span, items: &[Vec<u8>]) -> Opti
     }
 }
 
-fn rebuild_udta_payload(bytes: &[u8], udta_children: &[Mp4Span], items: &[Vec<u8>]) -> Vec<u8> {
+/// The carriers a rebuilt user data box writes: the items of an item list and
+/// the tag atoms a QuickTime file keeps beside them.
+struct Mp4Carriers {
+    ilst: Vec<Vec<u8>>,
+    quicktime: Vec<Vec<u8>>,
+}
+
+fn rebuild_udta_payload(
+    bytes: &[u8],
+    udta_children: &[Mp4Span],
+    carriers: &Mp4Carriers,
+) -> Vec<u8> {
     let mut body = Vec::new();
-    let meta = udta_children.iter().find(|span| span.ty == *b"meta");
-    let direct_ilst = udta_children.iter().find(|span| span.ty == *b"ilst");
-    let mut handled = false;
+    let mut found_carrier = false;
     for span in udta_children {
-        if let Some(meta) = meta {
-            if span.start == meta.start {
-                if let Some(meta_box) = rebuild_meta_payload(bytes, meta, items) {
-                    body.extend_from_slice(&meta_box);
-                }
-                handled = true;
-                continue;
+        if span.ty == *b"meta" {
+            if let Some(meta_box) = rebuild_meta_payload(bytes, span, &carriers.ilst) {
+                body.extend_from_slice(&meta_box);
             }
-        } else if let Some(ilst) = direct_ilst {
-            if span.start == ilst.start {
-                if !items.is_empty() {
-                    body.extend_from_slice(&box_wrap(b"ilst", &concat_items(items)));
-                }
-                handled = true;
-                continue;
+            found_carrier = true;
+            continue;
+        }
+        if span.ty == *b"ilst" {
+            if !carriers.ilst.is_empty() {
+                body.extend_from_slice(&box_wrap(b"ilst", &concat_items(&carriers.ilst)));
             }
+            found_carrier = true;
+            continue;
+        }
+        if mp4_tag(&span.ty).is_some() {
+            // A QuickTime tag atom is replaced by the tags the request carries.
+            continue;
         }
         body.extend_from_slice(&bytes[span.start..span.end]);
     }
-    if !handled && !items.is_empty() {
-        body.extend_from_slice(&build_meta_box(items));
+    if !found_carrier && !carriers.ilst.is_empty() {
+        body.extend_from_slice(&build_meta_box(&carriers.ilst));
+    }
+    if !carriers.quicktime.is_empty() {
+        body.extend_from_slice(&concat_items(&carriers.quicktime));
     }
     body
 }
 
-fn rebuild_moov(bytes: &[u8], moov: &Mp4Span, items: &[Vec<u8>]) -> R<Vec<u8>> {
+fn rebuild_moov(bytes: &[u8], moov: &Mp4Span, carriers: &Mp4Carriers) -> R<Vec<u8>> {
     let moov_children = parse_mp4_boxes(bytes, moov.start + moov.header, moov.end)?;
     let udta_index = moov_children.iter().position(|span| span.ty == *b"udta");
     let new_udta: Option<Vec<u8>> = match udta_index {
         None => {
-            if items.is_empty() {
+            if carriers.ilst.is_empty() && carriers.quicktime.is_empty() {
                 None
             } else {
-                Some(build_meta_box(items))
+                let mut body = Vec::new();
+                if !carriers.ilst.is_empty() {
+                    body.extend_from_slice(&build_meta_box(&carriers.ilst));
+                }
+                body.extend_from_slice(&concat_items(&carriers.quicktime));
+                Some(body)
             }
         }
         Some(index) => {
             let udta = &moov_children[index];
             let udta_children = parse_mp4_boxes(bytes, udta.start + udta.header, udta.end)?;
-            Some(rebuild_udta_payload(bytes, &udta_children, items))
+            Some(rebuild_udta_payload(bytes, &udta_children, carriers))
         }
     };
     let mut out = Vec::new();
@@ -2242,6 +2826,7 @@ fn write_mp4(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
     let moov_end_old = moov.end;
     let mut existing: Vec<(Vec<u8>, Option<String>)> = Vec::new();
     let mut trkn_total: u16 = 0;
+    let has_ilst = find_ilst(bytes, moov).is_some();
     if let Some((ilst, _)) = find_ilst(bytes, moov) {
         let items = parse_mp4_boxes(bytes, ilst.start + ilst.header, ilst.end)?;
         for item in items {
@@ -2267,6 +2852,28 @@ fn write_mp4(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
             None => merged.push(raw.clone()),
         }
     }
+    // A QuickTime file keeps its tags straight in the user data box.
+    let mut quicktime: Vec<Vec<u8>> = Vec::new();
+    for span in mp4_quicktime_spans(bytes, moov) {
+        let tag = mp4_tag(&span.ty).unwrap_or_default();
+        let raw = &bytes[span.start..span.end];
+        if has_ilst {
+            // The item list carries the tags; a QuickTime atom is only kept
+            // while the request leaves its tag alone.
+            if !changes.contains_key(tag) {
+                quicktime.push(raw.to_vec());
+            }
+            continue;
+        }
+        match changes.get(tag) {
+            Some(TagChange::Set(value)) => {
+                quicktime.push(mp4_quicktime_item(&span.ty, value));
+                emitted.push(tag);
+            }
+            Some(TagChange::Remove) => {}
+            None => quicktime.push(raw.to_vec()),
+        }
+    }
     for tag in TAGS {
         if let Some(TagChange::Set(value)) = changes.get(tag) {
             if !emitted.contains(&tag) {
@@ -2274,7 +2881,11 @@ fn write_mp4(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
             }
         }
     }
-    let new_moov = rebuild_moov(bytes, moov, &merged)?;
+    let carriers = Mp4Carriers {
+        ilst: merged,
+        quicktime,
+    };
+    let new_moov = rebuild_moov(bytes, moov, &carriers)?;
     let delta = new_moov.len() as i64 - (moov.end - moov.start) as i64;
     let mut moov_out = new_moov;
     fix_mp4_offsets(&mut moov_out, moov_end_old, delta)?;
@@ -2294,8 +2905,7 @@ fn find_ilst(bytes: &[u8], moov: &Mp4Span) -> Option<(Mp4Span, usize)> {
     let udta = moov_children.iter().find(|span| span.ty == *b"udta")?;
     let udta_children = parse_mp4_boxes(bytes, udta.start + udta.header, udta.end).ok()?;
     if let Some(meta) = udta_children.iter().find(|span| span.ty == *b"meta") {
-        let meta_children =
-            parse_mp4_boxes(bytes, meta.start + meta.header + 4, meta.end).ok()?;
+        let meta_children = parse_mp4_boxes(bytes, meta.start + meta.header + 4, meta.end).ok()?;
         let ilst = meta_children.iter().find(|span| span.ty == *b"ilst")?;
         Some((
             Mp4Span {
@@ -2327,7 +2937,11 @@ fn strip_mp4(bytes: &[u8]) -> R<Vec<u8>> {
         .find(|span| span.ty == *b"moov")
         .ok_or_else(|| "The MP4 file has no moov box".to_owned())?;
     let moov_end_old = moov.end;
-    let new_moov = rebuild_moov(bytes, moov, &[])?;
+    let carriers = Mp4Carriers {
+        ilst: Vec::new(),
+        quicktime: Vec::new(),
+    };
+    let new_moov = rebuild_moov(bytes, moov, &carriers)?;
     let delta = new_moov.len() as i64 - (moov.end - moov.start) as i64;
     let mut moov_out = new_moov;
     fix_mp4_offsets(&mut moov_out, moov_end_old, delta)?;
@@ -2346,7 +2960,10 @@ fn fix_mp4_offsets(moov: &mut Vec<u8>, moov_end_old: usize, delta: i64) -> R<()>
     if delta == 0 {
         return Ok(());
     }
-    let moov_header = if moov.len() >= 16 && moov[4..8] == *b"moov" && u32::from_be_bytes([moov[0], moov[1], moov[2], moov[3]]) == 1 {
+    let moov_header = if moov.len() >= 16
+        && moov[4..8] == *b"moov"
+        && u32::from_be_bytes([moov[0], moov[1], moov[2], moov[3]]) == 1
+    {
         16
     } else {
         8
@@ -2361,12 +2978,7 @@ fn fix_mp4_offsets(moov: &mut Vec<u8>, moov_end_old: usize, delta: i64) -> R<()>
     Ok(())
 }
 
-fn fix_trak(
-    moov: &mut Vec<u8>,
-    span: &Mp4Span,
-    moov_end_old: usize,
-    delta: i64,
-) -> R<()> {
+fn fix_trak(moov: &mut Vec<u8>, span: &Mp4Span, moov_end_old: usize, delta: i64) -> R<()> {
     let children = parse_mp4_boxes(moov, span.start + span.header, span.end)?;
     for child in &children {
         if child.ty != *b"mdia" {
@@ -2377,7 +2989,8 @@ fn fix_trak(
             if grandchild.ty != *b"minf" {
                 continue;
             }
-            let deeper = parse_mp4_boxes(moov, grandchild.start + grandchild.header, grandchild.end)?;
+            let deeper =
+                parse_mp4_boxes(moov, grandchild.start + grandchild.header, grandchild.end)?;
             for leaf in &deeper {
                 if leaf.ty != *b"stbl" {
                     continue;
@@ -2394,24 +3007,29 @@ fn fix_trak(
     Ok(())
 }
 
-fn patch_offset_box(
-    moov: &mut Vec<u8>,
-    span: &Mp4Span,
-    moov_end_old: usize,
-    delta: i64,
-) -> R<()> {
+fn patch_offset_box(moov: &mut Vec<u8>, span: &Mp4Span, moov_end_old: usize, delta: i64) -> R<()> {
     let entry_size = if span.ty == *b"stco" { 4 } else { 8 };
     let start = span.start + span.header;
     let len = span.end - start;
     let mut count_pos = None;
     if len >= 8 {
-        let count = u32::from_be_bytes([moov[start + 4], moov[start + 5], moov[start + 6], moov[start + 7]]) as usize;
+        let count = u32::from_be_bytes([
+            moov[start + 4],
+            moov[start + 5],
+            moov[start + 6],
+            moov[start + 7],
+        ]) as usize;
         if 8 + count * entry_size == len {
             count_pos = Some(start + 4);
         }
     }
     if count_pos.is_none() && len >= 4 {
-        let count = u32::from_be_bytes([moov[start], moov[start + 1], moov[start + 2], moov[start + 3]]) as usize;
+        let count = u32::from_be_bytes([
+            moov[start],
+            moov[start + 1],
+            moov[start + 2],
+            moov[start + 3],
+        ]) as usize;
         if 4 + count * entry_size == len {
             count_pos = Some(start);
         }
@@ -2467,14 +3085,23 @@ const EBML_ID: u32 = 0x1A45_DFA3;
 const SEGMENT_ID: u32 = 0x1853_8067;
 const DOCTYPE_ID: u32 = 0x4282;
 const TAGS_ID: u32 = 0x1254_C367;
+const INFO_ID: u32 = 0x1549_A966;
+/// The title the segment information holds.
+const TITLE_ID: u32 = 0x7BA9;
 const TAG_ID: u32 = 0x73C4;
+/// The tag element the current writers use.
+const TAG_ID_MODERN: u32 = 0x7373;
 const TARGET_TYPE_VALUE_ID: u32 = 0x63CA;
+/// The target type the current writers use.
+const TARGET_TYPE_VALUE_MODERN_ID: u32 = 0x68CA;
 const SIMPLE_TAG_ID: u32 = 0x67C8;
 const TAG_NAME_ID: u32 = 0x45A3;
 const TAG_STRING_ID: u32 = 0x4487;
 const SEEK_HEAD_ID: u32 = 0x114D_9B74;
 const SEEK_ID: u32 = 0x4DBB;
 const SEEK_POSITION_ID: u32 = 0x53AC;
+/// The element a seek names, so a seek of a removed element can go.
+const SEEK_TARGET_ID: u32 = 0x53AB;
 const CUES_ID: u32 = 0x1C53_BB6B;
 const CUE_POINT_ID: u32 = 0x00BB;
 const CUE_TRACK_POSITIONS_ID: u32 = 0x00B7;
@@ -2500,6 +3127,29 @@ fn ebml_id_len(first: u8) -> usize {
     }
 }
 
+/// The width of a size integer follows the place of its marker bit, and it
+/// may reach eight bytes: a writer that cannot name a length in four bytes
+/// reaches for a longer form.
+fn ebml_size_len(first: u8) -> usize {
+    if first & 0x80 != 0 {
+        1
+    } else if first & 0x40 != 0 {
+        2
+    } else if first & 0x20 != 0 {
+        3
+    } else if first & 0x10 != 0 {
+        4
+    } else if first & 0x08 != 0 {
+        5
+    } else if first & 0x04 != 0 {
+        6
+    } else if first & 0x02 != 0 {
+        7
+    } else {
+        8
+    }
+}
+
 fn parse_ebml_elem(bytes: &[u8], pos: usize, hi: usize) -> R<Ebml> {
     if pos >= hi {
         return Err("The EBML element does not fit".into());
@@ -2513,18 +3163,26 @@ fn parse_ebml_elem(bytes: &[u8], pos: usize, hi: usize) -> R<Ebml> {
         id = (id << 8) | bytes[pos + index] as u32;
     }
     let size_pos = pos + id_len;
-    let size_len = ebml_id_len(bytes[size_pos]);
+    let size_len = ebml_size_len(bytes[size_pos]);
     if size_pos + size_len > hi {
         return Err("The EBML element size is truncated".into());
     }
-    let mask = (1u64 << (7 * size_len)) - 1;
+    // The size of an EBML element is a variable length integer: the first
+    // byte holds the marker of its width and the value follows in the bits
+    // that are left.
+    let mask = (1u64 << (8 - size_len)) - 1;
     let mut size: u64 = (bytes[size_pos] as u64) & mask;
     for index in 1..size_len {
         size = (size << 8) | bytes[size_pos + index] as u64;
     }
     let data_start = size_pos + size_len;
-    let unknown = size == mask;
-    let data_end = if unknown { hi } else { data_start + size as usize };
+    // A writer that does not know the length yet fills every value bit.
+    let unknown = size == (1u64 << (7 * size_len)) - 1;
+    let data_end = if unknown {
+        hi
+    } else {
+        data_start + size as usize
+    };
     if data_end > hi {
         return Err("The EBML element does not fit its parent".into());
     }
@@ -2604,6 +3262,15 @@ fn ebml_reemit(bytes: &[u8], elem: &Ebml) -> Vec<u8> {
     out
 }
 
+/// Copy an element as it stands, header and body, so that an element that
+/// did not change keeps its length. A writer that names a length in a
+/// wider form than it needs would otherwise move every element behind it.
+fn ebml_reemit_verbatim(bytes: &[u8], elem: &Ebml) -> Vec<u8> {
+    let mut out = Vec::with_capacity(elem.data_end - elem.start);
+    out.extend_from_slice(&bytes[elem.start..elem.data_end]);
+    out
+}
+
 fn read_ebml_doctype(bytes: &[u8]) -> R<String> {
     let header = parse_ebml_elem(bytes, 0, bytes.len())?;
     if header.id != EBML_ID {
@@ -2612,7 +3279,9 @@ fn read_ebml_doctype(bytes: &[u8]) -> R<String> {
     let children = walk_ebml(bytes, header.data_start, header.data_end)?;
     for child in children {
         if child.id == DOCTYPE_ID {
-            return Ok(String::from_utf8_lossy(&bytes[child.data_start..child.data_end]).into_owned());
+            return Ok(
+                String::from_utf8_lossy(&bytes[child.data_start..child.data_end]).into_owned(),
+            );
         }
     }
     Err("The EBML header carries no DocType".into())
@@ -2659,8 +3328,27 @@ struct MkvLayout {
     header_end: usize,
     segment: Ebml,
     tags: Option<Ebml>,
+    /// The segment information box, which may hold the title on its own.
+    info: Option<Ebml>,
+    info_title: Option<String>,
     target_type: Option<u64>,
+    /// The tag element the file writes, so a rewrite keeps the shape.
+    tag_id: u32,
+    /// The element that carries the target type, so a rewrite keeps it too.
+    target_type_id: u32,
     entries: Vec<(String, String)>,
+}
+
+/// The title the segment information box holds.
+fn mkv_info_title(bytes: &[u8], info: &Ebml) -> Option<String> {
+    let children = walk_ebml(bytes, info.data_start, info.data_end).ok()?;
+    let title = children.iter().find(|elem| elem.id == TITLE_ID)?;
+    let text = String::from_utf8(bytes[title.data_start..title.data_end].to_vec()).ok()?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 fn parse_mkv(bytes: &[u8]) -> R<MkvLayout> {
@@ -2675,46 +3363,84 @@ fn parse_mkv(bytes: &[u8]) -> R<MkvLayout> {
         .cloned()
         .ok_or_else(|| "The file carries no Segment element".to_owned())?;
     let segment_children = walk_ebml(bytes, segment.data_start, segment.data_end)?;
-    let tags = segment_children.iter().find(|elem| elem.id == TAGS_ID).cloned();
-    let (target_type, entries) = match &tags {
-        None => (None, Vec::new()),
+    let tags = segment_children
+        .iter()
+        .find(|elem| elem.id == TAGS_ID)
+        .cloned();
+    let info = segment_children
+        .iter()
+        .find(|elem| elem.id == INFO_ID)
+        .cloned();
+    let info_title = info.as_ref().and_then(|info| mkv_info_title(bytes, info));
+    let (target_type, target_type_id, tag_id, entries) = match &tags {
+        None => (None, TARGET_TYPE_VALUE_MODERN_ID, TAG_ID_MODERN, Vec::new()),
         Some(tags) => {
             let tag_children = walk_ebml(bytes, tags.data_start, tags.data_end)?;
-            let first = tag_children.iter().find(|elem| elem.id == TAG_ID);
-            match first {
-                None => (None, Vec::new()),
-                Some(first) => {
-                    let inner = walk_ebml(bytes, first.data_start, first.data_end)?;
-                    let target = inner
+            let mut target_type: Option<u64> = None;
+            let mut target_type_id = TARGET_TYPE_VALUE_MODERN_ID;
+            let mut tag_id = TAG_ID_MODERN;
+            let mut entries: Vec<(String, String)> = Vec::new();
+            // A file may hold more than one tag element; each of them carries
+            // its own simple tags.
+            for first in tag_children
+                .iter()
+                .filter(|elem| elem.id == TAG_ID || elem.id == TAG_ID_MODERN)
+            {
+                if tag_id == TAG_ID_MODERN && first.id == TAG_ID {
+                    tag_id = TAG_ID;
+                }
+                let inner = walk_ebml(bytes, first.data_start, first.data_end)?;
+                if target_type.is_none() {
+                    if let Some(elem) = inner
                         .iter()
-                        .find(|elem| elem.id == TARGET_TYPE_VALUE_ID)
-                        .and_then(|elem| read_ebml_uint(bytes, elem));
-                    let mut entries = Vec::new();
-                    for simple in inner.iter().filter(|elem| elem.id == SIMPLE_TAG_ID) {
-                        let fields =
-                            walk_ebml(bytes, simple.data_start, simple.data_end).unwrap_or_default();
-                        let name = fields
-                            .iter()
-                            .find(|elem| elem.id == TAG_NAME_ID)
-                            .and_then(|elem| String::from_utf8(bytes[elem.data_start..elem.data_end].to_vec()).ok());
-                        let value = fields
-                            .iter()
-                            .find(|elem| elem.id == TAG_STRING_ID)
-                            .and_then(|elem| String::from_utf8(bytes[elem.data_start..elem.data_end].to_vec()).ok());
-                        if let (Some(name), Some(value)) = (name, value) {
-                            entries.push((name, value));
+                        .find(|elem| elem.id == TARGET_TYPE_VALUE_MODERN_ID)
+                    {
+                        target_type = read_ebml_uint(bytes, elem);
+                        target_type_id = TARGET_TYPE_VALUE_MODERN_ID;
+                    } else if let Some(elem) =
+                        inner.iter().find(|elem| elem.id == TARGET_TYPE_VALUE_ID)
+                    {
+                        // The older writers name the target type with this
+                        // element and hold a small number in it.
+                        let value = read_ebml_uint(bytes, elem);
+                        if elem.data_end - elem.data_start <= 2 {
+                            target_type = value;
+                            target_type_id = TARGET_TYPE_VALUE_ID;
                         }
                     }
-                    (target, entries)
+                }
+                for simple in inner.iter().filter(|elem| elem.id == SIMPLE_TAG_ID) {
+                    let fields =
+                        walk_ebml(bytes, simple.data_start, simple.data_end).unwrap_or_default();
+                    let name = fields
+                        .iter()
+                        .find(|elem| elem.id == TAG_NAME_ID)
+                        .and_then(|elem| {
+                            String::from_utf8(bytes[elem.data_start..elem.data_end].to_vec()).ok()
+                        });
+                    let value = fields
+                        .iter()
+                        .find(|elem| elem.id == TAG_STRING_ID)
+                        .and_then(|elem| {
+                            String::from_utf8(bytes[elem.data_start..elem.data_end].to_vec()).ok()
+                        });
+                    if let (Some(name), Some(value)) = (name, value) {
+                        entries.push((name, value));
+                    }
                 }
             }
+            (target_type, target_type_id, tag_id, entries)
         }
     };
     Ok(MkvLayout {
         header_end: header.data_end,
         segment,
         tags,
+        info,
+        info_title,
         target_type,
+        tag_id,
+        target_type_id,
         entries,
     })
 }
@@ -2729,22 +3455,30 @@ fn read_mkv_tags(bytes: &[u8]) -> R<TagMap> {
             }
         }
     }
+    // The segment information may hold the title on its own.
+    if let Some(title) = &layout.info_title {
+        if !tags.contains_key("title") {
+            tags.insert("title".to_owned(), title.clone());
+        }
+    }
     Ok(tags)
 }
 
-fn build_tag(target_type: u64, merged: &[(String, String)]) -> Vec<u8> {
+fn build_tag(
+    tag_id: u32,
+    target_type_id: u32,
+    target_type: u64,
+    merged: &[(String, String)],
+) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&ebml_elem(
-        TARGET_TYPE_VALUE_ID,
-        &uint_bytes(target_type),
-    ));
+    body.extend_from_slice(&ebml_elem(target_type_id, &uint_bytes(target_type)));
     for (name, value) in merged {
         let mut simple = Vec::new();
         simple.extend_from_slice(&ebml_elem(TAG_NAME_ID, name.as_bytes()));
         simple.extend_from_slice(&ebml_elem(TAG_STRING_ID, value.as_bytes()));
         body.extend_from_slice(&ebml_elem(SIMPLE_TAG_ID, &simple));
     }
-    ebml_elem(TAG_ID, &body)
+    ebml_elem(tag_id, &body)
 }
 
 fn rebuild_tags(
@@ -2760,15 +3494,29 @@ fn rebuild_tags(
     let mut body = Vec::new();
     let mut first_done = false;
     for child in &tag_children {
-        if child.id == TAG_ID && !first_done {
-            body.extend_from_slice(&build_tag(target_type, merged));
+        if (child.id == TAG_ID || child.id == TAG_ID_MODERN) && !first_done {
+            body.extend_from_slice(&build_tag(
+                layout.tag_id,
+                layout.target_type_id,
+                target_type,
+                merged,
+            ));
             first_done = true;
+            continue;
+        }
+        if child.id == TAG_ID || child.id == TAG_ID_MODERN {
+            // The entries of the other tag elements are merged into the first.
             continue;
         }
         body.extend_from_slice(&ebml_reemit(bytes, child));
     }
     if !first_done && !merged.is_empty() {
-        body.extend_from_slice(&build_tag(target_type, merged));
+        body.extend_from_slice(&build_tag(
+            layout.tag_id,
+            layout.target_type_id,
+            target_type,
+            merged,
+        ));
     }
     if body.is_empty() {
         None
@@ -2777,39 +3525,99 @@ fn rebuild_tags(
     }
 }
 
-fn shift_position(old: u64, delta: i64, tags_rel: usize) -> u64 {
-    if (old as usize) >= tags_rel {
-        let shifted = old as i64 + delta;
-        if shifted >= 0 {
-            shifted as u64
-        } else {
-            0
+/// The place of the children of a segment, and where they land after the
+/// segment is rewritten.
+///
+/// A Matroska file holds positions that name the place of an element inside
+/// the segment: the seek head names the elements a reader may jump to and
+/// the cue index names the clusters. Those positions are counted from the
+/// first byte of the segment data, so an element that grows moves every
+/// element that stands behind it.
+struct MkvPositions {
+    /// The place of every child of the segment, as the file holds it now.
+    old: Vec<u64>,
+    /// The place of every child of the segment, as the rewritten file holds
+    /// it.
+    new: Vec<u64>,
+}
+
+impl MkvPositions {
+    /// The place a position the file holds moves to.
+    fn apply(&self, position: u64) -> u64 {
+        let mut result = position;
+        for index in 0..self.old.len() {
+            if self.old[index] > position {
+                break;
+            }
+            result = self.new[index] + (position - self.old[index]);
         }
-    } else {
-        old
+        result
     }
 }
 
-fn rebuild_seekhead(bytes: &[u8], head: &Ebml, delta: i64, tags_rel: usize) -> Vec<u8> {
+/// The places the children of a segment land, given the length each of them
+/// takes in the rewritten segment.
+fn mkv_positions(old: &[u64], lengths: &[usize]) -> MkvPositions {
+    let mut new = Vec::with_capacity(old.len());
+    let mut running = 0u64;
+    for length in lengths {
+        new.push(running);
+        running += *length as u64;
+    }
+    MkvPositions {
+        old: old.to_vec(),
+        new,
+    }
+}
+
+/// What a child of the segment becomes in the rewritten segment.
+enum MkvChild {
+    /// The element is written as it stands.
+    Keep,
+    /// The element is replaced by other bytes, or dropped.
+    Replace(Option<Vec<u8>>),
+    /// The element holds positions and is rebuilt.
+    SeekHead,
+    /// The element holds positions and is rebuilt.
+    Cues,
+}
+
+fn rebuild_seekhead(bytes: &[u8], head: &Ebml, positions: &MkvPositions, live: &[u32]) -> Vec<u8> {
     let seeks = walk_ebml(bytes, head.data_start, head.data_end).unwrap_or_default();
     let mut body = Vec::new();
     for seek in &seeks {
         if seek.id != SEEK_ID {
-            body.extend_from_slice(&ebml_reemit(bytes, seek));
+            body.extend_from_slice(&ebml_reemit_verbatim(bytes, seek));
             continue;
         }
         let fields = walk_ebml(bytes, seek.data_start, seek.data_end).unwrap_or_default();
+        // The seek names the element it points at, so a seek of an element
+        // the file no longer holds is dropped.
+        let target = fields
+            .iter()
+            .find(|field| field.id == SEEK_TARGET_ID)
+            .and_then(|field| {
+                let data = &bytes[field.data_start..field.data_end];
+                if data.len() == 4 {
+                    Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
+                } else {
+                    None
+                }
+            });
+        if target.is_some_and(|target| !live.contains(&target)) {
+            continue;
+        }
         let mut seek_body = Vec::new();
         for field in &fields {
             if field.id == SEEK_POSITION_ID {
                 if let Some(old) = read_ebml_uint(bytes, field) {
-                    let shifted = shift_position(old, delta, tags_rel);
+                    let shifted = positions.apply(old);
                     seek_body.extend_from_slice(&ebml_elem(SEEK_POSITION_ID, &uint_bytes(shifted)));
                 } else {
-                    seek_body.extend_from_slice(&ebml_reemit(bytes, field));
+                    seek_body.extend_from_slice(&ebml_reemit_verbatim(bytes, field));
                 }
             } else {
-                seek_body.extend_from_slice(&ebml_reemit(bytes, field));
+                seek_body.extend_from_slice(&ebml_reemit_verbatim(bytes, field));
             }
         }
         body.extend_from_slice(&ebml_elem(SEEK_ID, &seek_body));
@@ -2817,37 +3625,38 @@ fn rebuild_seekhead(bytes: &[u8], head: &Ebml, delta: i64, tags_rel: usize) -> V
     ebml_elem(SEEK_HEAD_ID, &body)
 }
 
-fn rebuild_cues(bytes: &[u8], cues: &Ebml, delta: i64, tags_rel: usize) -> Vec<u8> {
+fn rebuild_cues(bytes: &[u8], cues: &Ebml, positions: &MkvPositions) -> Vec<u8> {
     let points = walk_ebml(bytes, cues.data_start, cues.data_end).unwrap_or_default();
     let mut body = Vec::new();
     for point in &points {
         if point.id != CUE_POINT_ID {
-            body.extend_from_slice(&ebml_reemit(bytes, point));
+            body.extend_from_slice(&ebml_reemit_verbatim(bytes, point));
             continue;
         }
         let fields = walk_ebml(bytes, point.data_start, point.data_end).unwrap_or_default();
         let mut point_body = Vec::new();
         for field in &fields {
             if field.id == CUE_TRACK_POSITIONS_ID {
-                let inner =
-                    walk_ebml(bytes, field.data_start, field.data_end).unwrap_or_default();
+                let inner = walk_ebml(bytes, field.data_start, field.data_end).unwrap_or_default();
                 let mut inner_body = Vec::new();
                 for sub in &inner {
                     if sub.id == CUE_CLUSTER_POSITION_ID {
                         if let Some(old) = read_ebml_uint(bytes, sub) {
-                            let shifted = shift_position(old, delta, tags_rel);
-                            inner_body
-                                .extend_from_slice(&ebml_elem(CUE_CLUSTER_POSITION_ID, &uint_bytes(shifted)));
+                            let shifted = positions.apply(old);
+                            inner_body.extend_from_slice(&ebml_elem(
+                                CUE_CLUSTER_POSITION_ID,
+                                &uint_bytes(shifted),
+                            ));
                         } else {
-                            inner_body.extend_from_slice(&ebml_reemit(bytes, sub));
+                            inner_body.extend_from_slice(&ebml_reemit_verbatim(bytes, sub));
                         }
                     } else {
-                        inner_body.extend_from_slice(&ebml_reemit(bytes, sub));
+                        inner_body.extend_from_slice(&ebml_reemit_verbatim(bytes, sub));
                     }
                 }
                 point_body.extend_from_slice(&ebml_elem(CUE_TRACK_POSITIONS_ID, &inner_body));
             } else {
-                point_body.extend_from_slice(&ebml_reemit(bytes, field));
+                point_body.extend_from_slice(&ebml_reemit_verbatim(bytes, field));
             }
         }
         body.extend_from_slice(&ebml_elem(CUE_POINT_ID, &point_body));
@@ -2855,31 +3664,136 @@ fn rebuild_cues(bytes: &[u8], cues: &Ebml, delta: i64, tags_rel: usize) -> Vec<u
     ebml_elem(CUES_ID, &body)
 }
 
-fn emit_mkv(bytes: &[u8], layout: &MkvLayout, new_tags: Option<&[u8]>) -> R<Vec<u8>> {
-    let segment_children = walk_ebml(bytes, layout.segment.data_start, layout.segment.data_end)?;
-    let old_tags_len = layout.tags.as_ref().map_or(0, |tags| tags.data_end - tags.start);
-    let new_tags_len = new_tags.map_or(0, |tags| tags.len());
-    let delta = new_tags_len as i64 - old_tags_len as i64;
-    let tags_rel = layout
-        .tags
-        .as_ref()
-        .map_or(usize::MAX, |tags| tags.start - layout.segment.data_start);
+/// Rebuild the segment information box with the title the request carries.
+fn rebuild_info(bytes: &[u8], info: &Ebml, title: Option<&str>) -> Option<Vec<u8>> {
+    let children = walk_ebml(bytes, info.data_start, info.data_end).ok()?;
     let mut body = Vec::new();
-    for child in &segment_children {
-        if layout.tags.as_ref().is_some_and(|tags| child.start == tags.start) {
-            if let Some(new_tags) = new_tags {
-                body.extend_from_slice(new_tags);
+    let mut found = false;
+    for child in &children {
+        if child.id == TITLE_ID {
+            found = true;
+            if let Some(title) = title {
+                body.extend_from_slice(&ebml_elem(TITLE_ID, title.as_bytes()));
             }
             continue;
         }
-        if child.id == SEEK_HEAD_ID {
-            body.extend_from_slice(&rebuild_seekhead(bytes, child, delta, tags_rel));
-        } else if child.id == CUES_ID {
-            body.extend_from_slice(&rebuild_cues(bytes, child, delta, tags_rel));
-        } else {
-            body.extend_from_slice(&ebml_reemit(bytes, child));
+        body.extend_from_slice(&ebml_reemit(bytes, child));
+    }
+    if !found {
+        if let Some(title) = title {
+            body.extend_from_slice(&ebml_elem(TITLE_ID, title.as_bytes()));
         }
     }
+    if body.is_empty() {
+        None
+    } else {
+        Some(ebml_elem(INFO_ID, &body))
+    }
+}
+
+fn emit_mkv(
+    bytes: &[u8],
+    layout: &MkvLayout,
+    new_tags: Option<&[u8]>,
+    new_info: Option<&[u8]>,
+) -> R<Vec<u8>> {
+    let segment_start = layout.segment.data_start;
+    let children = walk_ebml(bytes, segment_start, layout.segment.data_end)?;
+    // What each child of the segment becomes.
+    let plans: Vec<MkvChild> = children
+        .iter()
+        .map(|child| {
+            if layout
+                .tags
+                .as_ref()
+                .is_some_and(|tags| tags.start == child.start)
+            {
+                MkvChild::Replace(new_tags.map(<[u8]>::to_vec))
+            } else if layout
+                .info
+                .as_ref()
+                .is_some_and(|info| info.start == child.start)
+            {
+                MkvChild::Replace(new_info.map(<[u8]>::to_vec))
+            } else if child.id == SEEK_HEAD_ID {
+                MkvChild::SeekHead
+            } else if child.id == CUES_ID {
+                MkvChild::Cues
+            } else {
+                MkvChild::Keep
+            }
+        })
+        .collect();
+    // The place of every child, counted from the first byte of the segment
+    // data, as the file holds it now.
+    let old: Vec<u64> = children
+        .iter()
+        .map(|child| (child.start - segment_start) as u64)
+        .collect();
+    // The elements the rewritten file still holds, so a seek that names a
+    // removed element can go.
+    let live: Vec<u32> = children
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !matches!(plans[*index], MkvChild::Replace(None)))
+        .map(|(_, child)| child.id)
+        .collect();
+    // The length every child takes in the rewritten segment. The two
+    // elements that carry positions depend on the place of the others, and
+    // the place of the others depends on the length of the two, so the
+    // rounds settle the two against each other.
+    let mut lengths: Vec<usize> = children
+        .iter()
+        .enumerate()
+        .map(|(index, child)| match &plans[index] {
+            MkvChild::Keep => child.data_end - child.start,
+            MkvChild::Replace(Some(body)) => body.len(),
+            MkvChild::Replace(None) => 0,
+            MkvChild::SeekHead | MkvChild::Cues => child.data_end - child.start,
+        })
+        .collect();
+    for _ in 0..8 {
+        let positions = mkv_positions(&old, &lengths);
+        let mut settled = true;
+        for (index, plan) in plans.iter().enumerate() {
+            let length = match plan {
+                MkvChild::SeekHead => {
+                    rebuild_seekhead(bytes, &children[index], &positions, &live).len()
+                }
+                MkvChild::Cues => rebuild_cues(bytes, &children[index], &positions).len(),
+                _ => lengths[index],
+            };
+            if length != lengths[index] {
+                lengths[index] = length;
+                settled = false;
+            }
+        }
+        if settled {
+            break;
+        }
+    }
+    let positions = mkv_positions(&old, &lengths);
+    let mut body = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        match plan {
+            MkvChild::Keep => {
+                body.extend_from_slice(&ebml_reemit_verbatim(bytes, &children[index]))
+            }
+            MkvChild::Replace(Some(replacement)) => body.extend_from_slice(&replacement),
+            MkvChild::Replace(None) => {}
+            MkvChild::SeekHead => body.extend_from_slice(&rebuild_seekhead(
+                bytes,
+                &children[index],
+                &positions,
+                &live,
+            )),
+            MkvChild::Cues => {
+                body.extend_from_slice(&rebuild_cues(bytes, &children[index], &positions))
+            }
+        }
+    }
+    // A file that carried no tag element gains one at the end of the
+    // segment, which moves nothing that stands before it.
     if layout.tags.is_none() {
         if let Some(new_tags) = new_tags {
             body.extend_from_slice(new_tags);
@@ -2892,6 +3806,10 @@ fn emit_mkv(bytes: &[u8], layout: &MkvLayout, new_tags: Option<&[u8]>) -> R<Vec<
     let mut file = Vec::with_capacity(layout.header_end + segment.len());
     file.extend_from_slice(&bytes[0..layout.header_end]);
     file.extend_from_slice(&segment);
+    // Whatever the file holds after the segment keeps its place.
+    if layout.segment.data_end < bytes.len() {
+        file.extend_from_slice(&bytes[layout.segment.data_end..]);
+    }
     Ok(file)
 }
 
@@ -2919,7 +3837,9 @@ fn write_mkv(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
     }
     for tag in TAGS {
         if let Some(TagChange::Set(value)) = changes.get(tag) {
-            if !emitted.contains(&tag) {
+            // The title lives in the segment information when the file keeps
+            // it there, so it is not written a second time.
+            if !emitted.contains(&tag) && !(tag == "title" && layout.info_title.is_some()) {
                 let stored = if tag == "language" {
                     normalize_language(value)?
                 } else {
@@ -2935,15 +3855,32 @@ fn write_mkv(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
     } else {
         None
     };
-    emit_mkv(bytes, &layout, new_tags.as_deref())
+    // The segment information holds the title when the file keeps it there.
+    let new_info = match (&layout.info, layout.info_title.as_ref()) {
+        (Some(info), _) => {
+            let title = match changes.get("title") {
+                Some(TagChange::Set(value)) => Some(value.clone()),
+                Some(TagChange::Remove) => None,
+                None => layout.info_title.clone(),
+            };
+            rebuild_info(bytes, info, title.as_deref())
+        }
+        _ => None,
+    };
+    emit_mkv(bytes, &layout, new_tags.as_deref(), new_info.as_deref())
 }
 
 fn strip_mkv(bytes: &[u8]) -> R<Vec<u8>> {
     let layout = parse_mkv(bytes)?;
-    if layout.tags.is_none() {
+    if layout.tags.is_none() && layout.info_title.is_none() {
         return Ok(bytes.to_vec());
     }
-    emit_mkv(bytes, &layout, None)
+    // The title in the segment information goes with the tags.
+    let new_info = match &layout.info {
+        Some(info) => rebuild_info(bytes, info, None),
+        None => None,
+    };
+    emit_mkv(bytes, &layout, None, new_info.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -2980,10 +3917,7 @@ fn escape_xml(value: &str) -> String {
 fn export_nfo(tags: &TagMap) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n");
     for (key, value) in tags {
-        out.push_str(&format!(
-            "  <{key}>{}</{key}>\n",
-            escape_xml(value)
-        ));
+        out.push_str(&format!("  <{key}>{}</{key}>\n", escape_xml(value)));
     }
     out.push_str("</metadata>\n");
     out
@@ -3091,12 +4025,16 @@ fn import_json(text: &str) -> R<TagMap> {
 fn import_nfo(text: &str) -> R<TagMap> {
     let mut rest = text.trim_start();
     if rest.starts_with("<?") {
-        let end = rest.find("?>").ok_or("The sidecar XML declaration is unterminated")?;
+        let end = rest
+            .find("?>")
+            .ok_or("The sidecar XML declaration is unterminated")?;
         rest = rest[end + 2..].trim_start();
     }
     loop {
         if rest.starts_with("<!--") {
-            let end = rest.find("-->").ok_or("The sidecar comment is unterminated")?;
+            let end = rest
+                .find("-->")
+                .ok_or("The sidecar comment is unterminated")?;
             rest = rest[end + 3..].trim_start();
             continue;
         }
@@ -3113,14 +4051,18 @@ fn import_nfo(text: &str) -> R<TagMap> {
     let mut tags = TagMap::new();
     while !rest.is_empty() {
         if rest.starts_with("<!--") {
-            let end = rest.find("-->").ok_or("The sidecar comment is unterminated")?;
+            let end = rest
+                .find("-->")
+                .ok_or("The sidecar comment is unterminated")?;
             rest = rest[end + 3..].trim_start();
             continue;
         }
         if !rest.starts_with('<') {
             return Err("The sidecar carries stray text between its elements".into());
         }
-        let close = rest.find('>').ok_or("The sidecar element is unterminated")?;
+        let close = rest
+            .find('>')
+            .ok_or("The sidecar element is unterminated")?;
         let head = &rest[1..close];
         if head.starts_with('/') {
             return Err("The sidecar carries an unexpected closing element".into());

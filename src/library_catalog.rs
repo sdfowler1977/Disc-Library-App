@@ -1638,10 +1638,11 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
     let mut catalog = Catalog::open(&dir)?;
     let report = catalog.scan(&root, &config.scan)?;
     let mut digests = 0;
-    let digest_content = input
-        .get("digest")
-        .and_then(Value::as_bool)
-        .unwrap_or(config.digest_content);
+    let digest_content = match input.get("digest") {
+        None | Some(Value::Null) => config.digest_content,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("The catalog digest field must be true or false.".into()),
+    };
     if digest_content {
         digests = catalog.digest_missing()?;
     }

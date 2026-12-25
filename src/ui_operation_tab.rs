@@ -1323,6 +1323,90 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Render the metadata tag editor result as labelled lines so the tab never
+/// shows the raw JSON object the operation returns.
+fn format_metadata_tag_editor_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let results = response["results"].as_array().filter(|items| !items.is_empty());
+    match results {
+        Some(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    lines.push(String::new());
+                }
+                push_metadata_tag_editor_result(&mut lines, item, Some(index + 1));
+            }
+        }
+        None => push_metadata_tag_editor_result(&mut lines, response, None),
+    }
+    lines
+}
+
+fn push_metadata_tag_editor_result(
+    lines: &mut Vec<String>,
+    result: &OperationValue,
+    position: Option<usize>,
+) {
+    let action = result["action"].as_str().unwrap_or("inspect");
+    let heading = match position {
+        Some(index) => format!("Result {index}: {action}"),
+        None => format!("Metadata tags: {action}"),
+    };
+    push_wrapped(lines, heading);
+    if let Some(container) = result["container"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("Container: {container}"));
+    }
+    if let Some(source) = result["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("Source: {source}"));
+    }
+    if let Some(output) = result["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("Output: {output}"));
+    }
+    if let Some(sidecar) = result["sidecar"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("Sidecar: {sidecar}"));
+    }
+    if let Some(format) = result["format"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("Sidecar format: {format}"));
+    }
+    if let Some(nfo) = result["nfo"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("NFO: {nfo}"));
+    }
+    if let Some(count) = result["tag_count"].as_u64() {
+        push_wrapped(lines, format!("Tags: {count}"));
+    }
+    if let Some(applied) = result["applied"].as_object().filter(|m| !m.is_empty()) {
+        push_wrapped(lines, format!("Applied: {} tag(s)", applied.len()));
+        for (tag, value) in applied {
+            push_wrapped(lines, format!("  {tag}: {}", tag_value_text(value)));
+        }
+    }
+    if let Some(removed) = result["removed"].as_array().filter(|m| !m.is_empty()) {
+        let names = removed
+            .iter()
+            .filter_map(|item| item.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_wrapped(lines, format!("Removed: {names}"));
+    }
+    if let Some(tags) = result["tags"].as_object().filter(|m| !m.is_empty()) {
+        push_wrapped(lines, format!("Tags: {} present", tags.len()));
+        for (tag, value) in tags {
+            push_wrapped(lines, format!("  {tag}: {}", tag_value_text(value)));
+        }
+    }
+    if let Some(bytes) = result["output_bytes"].as_u64() {
+        push_wrapped(lines, format!("Output size: {}", format_byte_count(bytes)));
+    }
+}
+
+fn tag_value_text(value: &OperationValue) -> String {
+    match value {
+        OperationValue::String(text) => text.clone(),
+        OperationValue::Null => "(empty)".to_owned(),
+        other => other.to_string(),
+    }
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1390,6 +1474,12 @@ fn operation_result_lines(
             let lines = format_codec_widgets_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Rows"));
+            }
+        }
+        if kind == "metadata_tag_editor" {
+            let lines = format_metadata_tag_editor_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
             }
         }
         if resp
@@ -4943,5 +5033,68 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn metadata_tag_editor_result_shows_labelled_lines() {
+        let response = serde_json::json!({
+            "operation": "metadata_tag_editor",
+            "action": "write",
+            "container": "wav",
+            "source": "/tmp/song.wav",
+            "output": "/tmp/song-tagged.wav",
+            "applied": {"title": "New Title", "artist": "New Artist"},
+            "removed": ["comment"],
+            "output_bytes": 4096
+        });
+        let lines = format_metadata_tag_editor_lines(&response);
+        assert!(!lines.is_empty(), "the result shows lines");
+        for line in &lines {
+            assert!(
+                !line.trim_start().starts_with('{'),
+                "the result shows no raw JSON: {line}"
+            );
+        }
+        let joined = lines.join("\n");
+        assert!(joined.contains("Metadata tags: write"), "{joined}");
+        assert!(joined.contains("Container: wav"), "{joined}");
+        assert!(joined.contains("Source: /tmp/song.wav"), "{joined}");
+        assert!(joined.contains("Output: /tmp/song-tagged.wav"), "{joined}");
+        assert!(joined.contains("Applied: 2 tag(s)"), "{joined}");
+        assert!(joined.contains("title: New Title"), "{joined}");
+        assert!(joined.contains("artist: New Artist"), "{joined}");
+        assert!(joined.contains("Removed: comment"), "{joined}");
+        assert!(joined.contains("Output size: 4.0 KiB (4096 bytes)"), "{joined}");
+
+        // The inspect answer names every tag it carries.
+        let response = serde_json::json!({
+            "operation": "metadata_tag_editor",
+            "action": "inspect",
+            "container": "mp3",
+            "source": "/tmp/song.mp3",
+            "tags": {"title": "Old Title"},
+            "tag_count": 1
+        });
+        let lines = format_metadata_tag_editor_lines(&response);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Metadata tags: inspect"), "{joined}");
+        assert!(joined.contains("Tags: 1"), "{joined}");
+        assert!(joined.contains("title: Old Title"), "{joined}");
+
+        // The batch answer names every file it touched.
+        let response = serde_json::json!({
+            "operation": "metadata_tag_editor",
+            "action": "inspect",
+            "results": [
+                {"action": "inspect", "container": "wav", "source": "/tmp/a.wav", "tags": {}, "tag_count": 0},
+                {"action": "inspect", "container": "mp3", "source": "/tmp/b.mp3", "tags": {}, "tag_count": 0}
+            ]
+        });
+        let lines = format_metadata_tag_editor_lines(&response);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Result 1: inspect"), "{joined}");
+        assert!(joined.contains("Result 2: inspect"), "{joined}");
+        assert!(joined.contains("Container: wav"), "{joined}");
+        assert!(joined.contains("Container: mp3"), "{joined}");
     }
 }

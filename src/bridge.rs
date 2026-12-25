@@ -4896,8 +4896,61 @@ impl Desktop {
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
-                    "directory": {"type": "string"}
+                    "directory": {"type": "string"},
+                    "digest": {"type": "boolean"}
                 });
+            } else if name == "metadata_tag_editor" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut properties = serde_json::Map::new();
+                properties.insert("input".into(), json!({"type": ["object", "string"]}));
+                properties.insert(
+                    "action".into(),
+                    json!({
+                        "type": "string",
+                        "enum": ["inspect", "write", "strip", "export_sidecar", "import_sidecar"]
+                    }),
+                );
+                properties.insert("source".into(), json!({"type": "string"}));
+                properties.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": ["string", "object"]}}),
+                );
+                properties.insert("output".into(), json!({"type": "string"}));
+                properties.insert("sidecar".into(), json!({"type": "string"}));
+                let mut tag_properties = serde_json::Map::new();
+                for tag in [
+                    "title",
+                    "artist",
+                    "album",
+                    "date",
+                    "genre",
+                    "comment",
+                    "track",
+                    "show",
+                    "season",
+                    "episode",
+                    "copyright",
+                    "language",
+                ] {
+                    properties.insert(tag.to_owned(), json!({"type": ["string", "null"]}));
+                    tag_properties.insert(tag.to_owned(), json!({"type": ["string", "null"]}));
+                }
+                properties.insert(
+                    "tags".into(),
+                    json!({
+                        "type": "object",
+                        "properties": tag_properties,
+                        "additionalProperties": false
+                    }),
+                );
+                properties.insert(
+                    "sidecar_format".into(),
+                    json!({"type": "string", "enum": ["json", "nfo"]}),
+                );
+                properties.insert("preserve_timestamps".into(), json!({"type": "boolean"}));
+                properties.insert("auto_export_nfo".into(), json!({"type": "boolean"}));
+                properties.insert("overwrite".into(), json!({"type": "boolean"}));
+                entry["inputSchema"]["properties"] = V::Object(properties);
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

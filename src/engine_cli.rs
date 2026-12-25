@@ -1283,6 +1283,13 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
+            if action == "scan" {
+                if let Some(digest) = fields.get("digest") {
+                    if !digest.is_boolean() {
+                        return Err("The catalog digest field must be true or false.".into());
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -4694,11 +4701,35 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
                 }
             }
         }
+        // Every tag default is text, or a null that removes the tag.
+        for field in [
+            "title",
+            "artist",
+            "album",
+            "date",
+            "genre",
+            "comment",
+            "track",
+            "show",
+            "season",
+            "episode",
+            "copyright",
+        ] {
+            if let Some(value) = values.get(field) {
+                match value {
+                    Value::String(_) | Value::Null => {}
+                    _ => {
+                        return Err(format!("The {field} default must be text."));
+                    }
+                }
+            }
+        }
         if let Some(language) = values.get("language") {
             match language {
                 Value::String(text)
                     if text.trim().len() == 3
                         && text.trim().bytes().all(|byte| byte.is_ascii_alphabetic()) => {}
+                Value::Null => {}
                 _ => {
                     return Err("The language default must be three letters.".into());
                 }

@@ -178,26 +178,43 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             let mut parts = field.split(':');
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
+            // A schema the tool declares itself is kept; the widget only fills
+            // in the fields the tool leaves open.
             match key {
-                "text_file" => props["text"] = json!({"type":"string"}),
-                "template_file" => props["template"] = json!({"type":"object"}),
-                "bindings_file" => props["bindings"] = json!({"type":"object"}),
-                "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
-                "shortcut" | "scene" | "preset" => continue,
-                _ => props[key] = match kind {
-                    "uint" => json!({"type":"integer","minimum":0}),
-                    "int" => json!({"type":"integer"}),
-                    "float" => json!({"type":"number"}),
-                    "bool" => json!({"type":"boolean"}),
-                    "secret" => json!({"type":"string","writeOnly":true}),
-                    "list" => json!({"type":"array","items":{"type":"object"}}),
-                    "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
-                    _ => json!({"type":"string"}),
-                },
-            }
+                "text_file" => set_default_property(props, "text", json!({"type":"string"})),
+                "template_file" => set_default_property(props, "template", json!({"type":"object"})),
+                "bindings_file" => set_default_property(props, "bindings", json!({"type":"object"})),
+                "ignore_suffixes" => set_default_property(
+                    props,
+                    key,
+                    json!({"type":"array","items":{"type":"string"}})
+                ),
+                "shortcut" | "scene" | "preset" => {}
+                _ => {
+                    let schema = match kind {
+                        "uint" => json!({"type":"integer","minimum":0}),
+                        "int" => json!({"type":"integer"}),
+                        "float" => json!({"type":"number"}),
+                        "bool" => json!({"type":"boolean"}),
+                        "secret" => json!({"type":"string","writeOnly":true}),
+                        "list" => json!({"type":"array","items":{"type":"object"}}),
+                        "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
+                        _ => json!({"type":"string"}),
+                    };
+                    set_default_property(props, key, schema)
+                }
+            };
         }
     }
     t
+}
+
+/// Keep a schema the tool declared itself; the widget only fills in the
+/// fields the tool leaves open.
+fn set_default_property(props: &mut V, key: &str, schema: V) {
+    if props.get(key).is_none() {
+        props[key] = schema;
+    }
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
     let dir = root.join("uploads").join(uid(id)?);
