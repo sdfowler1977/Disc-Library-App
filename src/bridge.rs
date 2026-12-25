@@ -1530,6 +1530,16 @@ impl Studio {
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        // A recording that is already running picks up the marker settings the
+        // operator just changed, so a persisted choice takes effect without
+        // stopping the recording.
+        if let Some(session) = crate::live_chapter_markers::current() {
+            if let Ok(mut held) = session.lock() {
+                held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
+                    &limits,
+                ));
+            }
+        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -2277,6 +2287,32 @@ impl Studio {
                 Err(err)
             }
         }
+    }
+
+    /// Drop a chapter marker on the recording running in this process.
+    fn add_chapter_marker(
+        &self,
+        label: Option<&str>,
+        source: crate::live_chapter_markers::MarkerSource,
+    ) -> R<V> {
+        let mut input = serde_json::Map::new();
+        input.insert("action".into(), json!("add_marker"));
+        input.insert("source".into(), json!(source.as_str()));
+        if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+            input.insert("label".into(), json!(label));
+        }
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &V::Object(input).to_string(),
+        )
+    }
+
+    /// Split the recording running in this process at the current position.
+    fn split_recording(&self) -> R<V> {
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &json!({"action": "split_now"}).to_string(),
+        )
     }
 
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
@@ -3285,6 +3321,13 @@ impl Studio {
                 }
             }
             Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
+            Operation::AddChapterMarker { label } => {
+                self.add_chapter_marker(
+                    Some(label.as_str()),
+                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                )
+            }
+            Operation::SplitRecording => self.split_recording(),
         }
     }
 
@@ -3484,7 +3527,7 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let builtin = [
+            let mut builtin: Vec<(&str, String)> = [
                 ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
                 ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
                 ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
@@ -3495,7 +3538,18 @@ impl Studio {
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
                 ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
                 ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ];
+            ]
+            .to_vec();
+            // The two live recording operations bind the settings the marker
+            // module names, so the stroke a user edits and the operation the
+            // stroke runs cannot drift apart.
+            builtin.extend(
+                crate::live_chapter_markers::HOTKEY_SETTING_KEYS
+                    .iter()
+                    .map(|(operation, key)| {
+                        (*operation, st.limits.get_text(key).unwrap_or_default())
+                    }),
+            );
             (
                 enabled,
                 focus_policy,
@@ -3551,6 +3605,11 @@ impl Studio {
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
+                                "add_chapter_marker" => self.add_chapter_marker(
+                                    None,
+                                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                                )?,
+                                "split_recording" => self.split_recording()?,
                                 _ => continue,
                             };
                             return Ok(json!({
@@ -4568,6 +4627,39 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
     }
+    /// Drop a chapter marker on the recording running in this process.
+    pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .add_chapter_marker(label, crate::live_chapter_markers::MarkerSource::Button)
+    }
+    /// Split the recording running in this process at the current position.
+    pub(crate) fn studio_split_recording(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.split_recording()
+    }
+    /// The markers the recording running in this process carries, so the
+    /// Controls dock can show the count while it runs.
+    pub(crate) fn studio_chapter_marker_count(&self) -> usize {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return 0;
+        };
+        let Ok(held) = session.lock() else {
+            return 0;
+        };
+        held.status()["marker_count"].as_u64().unwrap_or(0) as usize
+    }
+    /// Whether the recording running in this process is paused.
+    pub(crate) fn studio_recording_paused(&self) -> bool {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return false;
+        };
+        let Ok(held) = session.lock() else {
+            return false;
+        };
+        held.is_paused()
+    }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
@@ -5004,6 +5096,10 @@ impl Desktop {
                 let text = json!({"type": "string"});
                 let hz = json!({"type": ["number", "boolean", "null"]});
                 let slope = json!({"type": ["integer", "string", "null"], "enum": [12, 24, 48, "12", "24", "48", null]});
+                let band_channel = json!({
+                    "type": "string",
+                    "enum": ["stereo", "linked", "all", "mid", "m", "side", "s", "left", "l", "right", "r"]
+                });
                 let band = json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -5023,8 +5119,84 @@ impl Desktop {
                         },
                         "frequency_hz": number,
                         "gain_db": number,
-                        "q": number
+                        "q": number,
+                        "channel": band_channel
                     }
+                });
+                let dynamic_eq_band = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "frequency_hz": number,
+                        "q": number,
+                        "threshold_db": number,
+                        "ratio": number,
+                        "range_db": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "channel": band_channel
+                    }
+                });
+                let dynamic_eq = json!({
+                    "type": ["array", "null"],
+                    "items": dynamic_eq_band
+                });
+                let transient_shaper = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "attack_db": number,
+                        "sustain_db": number,
+                        "attack_ms": number,
+                        "release_ms": number
+                    }
+                });
+                let aux_fx = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "kind": {"type": "string", "enum": ["reverb", "room", "hall", "delay", "echo"]},
+                        "decay_seconds": number,
+                        "damping": number,
+                        "pre_delay_ms": number,
+                        "delay_ms": number,
+                        "right_delay_ms": number,
+                        "feedback": number,
+                        "wet": number
+                    }
+                });
+                let vca_group = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": text,
+                        "gain_db": number,
+                        "mute": boolean
+                    }
+                });
+                let automation_point = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "time_seconds": number,
+                        "value": number
+                    }
+                });
+                let automation_lane = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "target": {"type": "string", "enum": ["gain_db", "gain", "pan", "stereo_width", "width", "send_level_db", "send"]},
+                        "bus": {"type": "integer"},
+                        "curve": {"type": "string", "enum": ["linear", "hold", "step", "smooth", "smooth_step", "smoothstep", "ease"]},
+                        "points": {"type": "array", "items": automation_point}
+                    }
+                });
+                let automation = json!({
+                    "type": ["array", "null"],
+                    "items": automation_lane
                 });
                 let eq = json!({
                     "type": ["object", "array", "null"],
@@ -5127,12 +5299,29 @@ impl Desktop {
                     "type": ["array", "string"],
                     "items": route
                 });
+                let multiband = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "low_crossover_hz": number,
+                        "high_crossover_hz": number,
+                        "low": compressor,
+                        "mid": compressor,
+                        "high": compressor
+                    }
+                });
                 let track = json!({
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "source": text,
                         "name": text,
+                        "input_trim_db": number,
+                        "polarity_invert": boolean,
+                        "stereo_width": number,
+                        "mid_side": boolean,
+                        "vca_group": {"type": ["integer", "null"]},
                         "gain_db": number,
                         "pan": number,
                         "mute": boolean,
@@ -5143,6 +5332,7 @@ impl Desktop {
                         "preset": {"type": "string", "enum": preset_names},
                         "eq": eq,
                         "eq_bands": {"type": "array", "items": band},
+                        "dynamic_eq": dynamic_eq,
                         "eq_high_pass_hz": hz,
                         "eq_high_pass_slope": slope,
                         "eq_low_pass_hz": hz,
@@ -5152,12 +5342,15 @@ impl Desktop {
                         "low_pass_hz": hz,
                         "low_pass_slope": slope,
                         "gate": gate,
+                        "transient_shaper": transient_shaper,
+                        "multiband": multiband,
                         "compressor": compressor,
                         "sidechain": sidechain,
                         "de_esser": de_esser,
                         "routes": routes_field,
                         "bus": {"type": "integer"},
-                        "bus_level_db": number
+                        "bus_level_db": number,
+                        "automation": automation
                     }
                 });
                 let bus = json!({
@@ -5165,13 +5358,23 @@ impl Desktop {
                     "additionalProperties": false,
                     "properties": {
                         "name": text,
-                        "destination": {"type": "string", "enum": ["output", "program", "main", "master", "monitor", "cue"]},
+                        "destination": {"type": "string", "enum": ["output", "program", "main", "master", "monitor", "cue", "submix", "group", "aux", "fx", "return"]},
                         "channels": {"type": "integer"},
+                        "input_trim_db": number,
+                        "polarity_invert": boolean,
+                        "stereo_width": number,
+                        "mid_side": boolean,
                         "gain_db": number,
                         "mute": boolean,
                         "eq": eq,
+                        "dynamic_eq": dynamic_eq,
+                        "transient_shaper": transient_shaper,
+                        "multiband": multiband,
                         "compressor": compressor,
-                        "limiter": limiter
+                        "limiter": limiter,
+                        "aux_fx": aux_fx,
+                        "routes": routes_field,
+                        "automation": automation
                     }
                 });
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -5184,6 +5387,12 @@ impl Desktop {
                 props.insert("media".into(), boolean.clone());
                 props.insert("bitrate_kbps".into(), json!({"type": "integer"}));
                 props.insert("name".into(), text.clone());
+                props.insert("input_trim_db".into(), number.clone());
+                props.insert("polarity_invert".into(), boolean.clone());
+                props.insert("stereo_width".into(), number.clone());
+                props.insert("mid_side".into(), boolean.clone());
+                props.insert("vca_group".into(), json!({"type": ["integer", "null"]}));
+                props.insert("vca_groups".into(), json!({"type": ["array", "null"], "items": vca_group}));
                 props.insert("gain_db".into(), number.clone());
                 props.insert("pan".into(), number.clone());
                 props.insert("mute".into(), boolean.clone());
@@ -5194,6 +5403,7 @@ impl Desktop {
                 props.insert("preset".into(), json!({"type": "string", "enum": preset_names}));
                 props.insert("eq".into(), eq.clone());
                 props.insert("eq_bands".into(), json!({"type": "array", "items": band}));
+                props.insert("dynamic_eq".into(), dynamic_eq);
                 props.insert("eq_high_pass_hz".into(), hz.clone());
                 props.insert("eq_high_pass_slope".into(), slope.clone());
                 props.insert("eq_low_pass_hz".into(), hz.clone());
@@ -5203,6 +5413,8 @@ impl Desktop {
                 props.insert("low_pass_hz".into(), hz.clone());
                 props.insert("low_pass_slope".into(), slope);
                 props.insert("gate".into(), gate);
+                props.insert("transient_shaper".into(), transient_shaper);
+                props.insert("multiband".into(), multiband);
                 props.insert("compressor".into(), compressor);
                 props.insert("sidechain".into(), sidechain);
                 props.insert("de_esser".into(), de_esser);
@@ -5213,6 +5425,7 @@ impl Desktop {
                 props.insert("routes".into(), routes_field);
                 props.insert("bus".into(), json!({"type": "integer"}));
                 props.insert("bus_level_db".into(), number.clone());
+                props.insert("automation".into(), automation);
                 props.insert("resource_mode".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
                 props.insert("resource_policy".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
                 props.insert("yolo".into(), boolean);
@@ -5493,6 +5706,129 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == crate::live_chapter_markers::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "add_marker", "list_markers", "rename_marker", "remove_marker",
+                        "split_now", "pause", "resume", "status", "embed_chapters", "recover"
+                    ]},
+                    "label": {"type": "string"},
+                    "id": {"type": "integer", "minimum": 0},
+                    "metadata": {"type": "object"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "markers": {"type": "array", "items": {"type": "object"}},
+                    "journal": {"type": "string"},
+                    "finalize": {"type": "boolean"}
+                });
+            } else if name == "audio_loudness" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "dialogue": {"type": "boolean"},
+                    "limit": {"type": "boolean"},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "lookahead_ms": {"type": "number", "minimum": 0.0, "maximum": 250.0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "audio_mastering" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limit": {"type": "boolean"},
+                    "cleanup": {"type": "boolean"},
+                    "arrangement": {"type": "string", "enum": ["source", "mono", "stereo", "surround_five", "surround_seven"]},
+                    "low_frequency": {"type": "string", "enum": ["drop", "to_surround", "to_front"]},
+                    "rumble_cutoff_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
+                    "hum_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
+                    "presence_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 20000.0},
+                    "presence_gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                    "click_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "gate_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "gate_ratio": {"type": "number", "minimum": 1.0, "maximum": 100.0},
+                    "gate_attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "gate_release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "audio_route" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["sources", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string", "minLength": 1},
+                                "track": {"type": "integer", "minimum": 0},
+                                "bus": {"type": "integer", "minimum": 0},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "pan": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                                "mute": {"type": "boolean"}
+                            },
+                            "required": ["source"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "buses": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1},
+                                "channels": {"type": "integer", "minimum": 1, "maximum": 8},
+                                "destination": {"type": "string", "enum": ["output", "monitor"]},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "mute": {"type": "boolean"}
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "stem_format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "stems_dir": {"type": "string", "minLength": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "whep_studio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "status", "sessions", "connect", "disconnect"]
+                    },
+                    "name": {"type": "string", "minLength": 1},
+                    "url": {"type": "string", "minLength": 1},
+                    "http_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "bind": {"type": "string", "minLength": 1},
+                    "token": {"type": "string"},
+                    "yolo": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5640,7 +5976,12 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "live_chapter_markers"
                     | "scene_collections"
+                    | "whep_studio"
+                    | "audio_loudness"
+                    | "audio_mastering"
+                    | "audio_route"
                     | "studio_audio_mixer"
                     | "mixer_widgets"
                     | "mixer_presets"
@@ -5660,7 +6001,9 @@ impl App for Desktop {
                         "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"
+                            | "live_chapter_markers"
                             | "scene_collections"
+                            | "whep_studio"
                             | "studio_audio_mixer"
                             | "mixer_widgets"
                             | "mixer_presets"
@@ -7668,5 +8011,49 @@ audio_mute track=1 mute=false
         );
 
         let _ = studio.capture_stop();
+    }
+
+    #[test]
+    fn builtin_chapter_marker_hotkey_attributes_hotkey_source() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("builtin-chapter-hotkey-source");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "recording.chapter_marker_hotkey=Ctrl+Alt+M".to_owned(),
+        ])
+        .unwrap();
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let dummy_rec = data.path.join("builtin-hk.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session);
+
+        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+M").unwrap();
+        let key_event = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke,
+        };
+        let res = studio
+            .dispatch_key_event(&key_event, &json!({"focused": true}))
+            .unwrap();
+        crate::live_chapter_markers::clear();
+
+        assert_eq!(res["matched"], json!(true), "{res}");
+        assert_eq!(res["builtin_action"], json!("add_chapter_marker"), "{res}");
+        assert_eq!(
+            res["results"][0]["marker"]["source"],
+            json!("hotkey"),
+            "builtin chapter marker hotkey must attribute source=hotkey: {res}"
+        );
+        let journal_text = fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"hotkey\""),
+            "journal must record source=hotkey: {journal_text}"
+        );
     }
 }

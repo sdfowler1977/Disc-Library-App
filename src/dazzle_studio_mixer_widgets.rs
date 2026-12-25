@@ -1957,8 +1957,14 @@ fn read_track(entry: &Json) -> Option<MixerTrack> {
         equalizer: json_bool(entry, "equalizer")?,
         noise_gate: json_bool(entry, "noise_gate")?,
         compressor: json_bool(entry, "compressor")?,
-        sidechain: json_bool(entry, "sidechain").unwrap_or(false),
-        de_esser: json_bool(entry, "de_esser")?,
+        sidechain: match get(entry, "sidechain") {
+            None => false,
+            Some(_) => json_bool(entry, "sidechain")?,
+        },
+        de_esser: match get(entry, "de_esser") {
+            None => false,
+            Some(_) => json_bool(entry, "de_esser")?,
+        },
         limiter: json_bool(entry, "limiter")?,
     };
     if track.fader_db.is_finite() && track.sync_offset_ms.is_finite() {

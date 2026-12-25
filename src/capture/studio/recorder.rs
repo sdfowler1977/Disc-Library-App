@@ -41,6 +41,7 @@ use super::stream::{
     StreamTracks,
 };
 use super::StudioSession;
+use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
@@ -567,6 +568,9 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
+    /// RAII guard for the live chapter marker session of a recording whose
+    /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
+    markers: Option<live_chapter_markers::LiveSessionGuard>,
 }
 
 /// The presentation timestamp and the duration of one audio block, in the
@@ -623,10 +627,11 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
-    let recording = open_recording(&mut session, settings, &out_dir, name)?;
+    let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
+    let trailing_markers = recording.markers;
     session.add_sink(Box::new(AdGateSink {
         inner: Box::new(PausingSink {
             inner: recording.sink,
@@ -1145,6 +1150,8 @@ fn run(
         }
     }
     ad_skip_gate.store(false, Ordering::Relaxed);
+    // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
+    // drops automatically, marking the session stopped and clearing `CURRENT`.
     session.finish()?;
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
@@ -1166,6 +1173,9 @@ fn run(
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(sidecar, text);
         }
+    }
+    if let Some(guard) = trailing_markers {
+        guard.finalize(&output)?;
     }
 
     let failed_notes: Vec<String> = destination_failures
@@ -1409,11 +1419,12 @@ impl AudioMixDspConfig {
             || self.compressor_enabled
             || self.de_esser_enabled
             || self.sidechain_enabled
+            || self.limiter_enabled
     }
 
-    fn build_realtime_strip(&self) -> disc_library::studio_audio_mixer::RealTimeStrip {
+    fn build_realtime_strip(&self, sample_rate: u32) -> disc_library::studio_audio_mixer::RealTimeStrip {
         use disc_library::studio_audio_mixer::{
-            preset_chain, CompressorSettings, EqBand, LimiterSettings, RealTimeStrip,
+            preset_chain, EqBand, LimiterSettings, RealTimeStrip,
             SidechainSettings, TrackSettings,
         };
         let mut settings = TrackSettings {
@@ -1468,18 +1479,12 @@ impl AudioMixDspConfig {
             settings.compressor = Some(comp);
         }
         if self.sidechain_enabled {
-            let mut comp = settings.compressor.unwrap_or(CompressorSettings {
-                threshold_db: 0.0,
-                ratio: 1.0,
-                ..CompressorSettings::default()
-            });
-            comp.sidechain = Some(SidechainSettings {
+            settings.sidechain = Some(SidechainSettings {
                 source_track: 0,
                 threshold_db: self.sidechain_threshold_db,
                 depth_db: self.sidechain_depth_db,
                 ..SidechainSettings::default()
             });
-            settings.compressor = Some(comp);
         }
         if self.de_esser_enabled {
             let mut ds = settings.de_esser.unwrap_or_default();
@@ -1488,14 +1493,17 @@ impl AudioMixDspConfig {
             ds.max_reduction_db = self.de_esser_max_reduction_db;
             settings.de_esser = Some(ds);
         }
-        RealTimeStrip::new(&settings, limiter, 48_000)
+        RealTimeStrip::new(&settings, limiter, sample_rate.max(1))
     }
 }
 
 #[derive(Default)]
 struct AudioMixDspState {
     cached_config: Option<AudioMixDspConfig>,
+    cached_sample_rate: u32,
     strip: Option<disc_library::studio_audio_mixer::RealTimeStrip>,
+    norm_scratch: Vec<f64>,
+    key_scratch: Vec<f64>,
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -1728,9 +1736,17 @@ fn mix_scene_audio(
     let mut stream_samples = Vec::<f64>::new();
     let mut isolated_desktop: Option<AudioChunk> = None;
     let mut isolated_mic: Option<AudioChunk> = None;
-    let add_to = |buf: &mut Vec<f64>, audio: &AudioChunk, level: f64| -> R<()> {
-        if audio.sample_rate != 48_000 || audio.channels != 2 {
-            return Err("Scene audio source must provide stereo PCM at 48 kHz".into());
+    let mut active_sample_rate: Option<u32> = None;
+    let mut add_to = |buf: &mut Vec<f64>, audio: &AudioChunk, level: f64| -> R<()> {
+        if audio.sample_rate == 0 || audio.channels != 2 {
+            return Err("Scene audio source must provide stereo PCM with positive sample rate".into());
+        }
+        match active_sample_rate {
+            None => active_sample_rate = Some(audio.sample_rate),
+            Some(rate) if rate != audio.sample_rate => {
+                return Err("Scene audio sources must share a matching sample rate".into());
+            }
+            Some(_) => {}
         }
         if buf.len() < audio.samples.len() {
             buf.resize(audio.samples.len(), 0.0);
@@ -1828,24 +1844,39 @@ fn mix_scene_audio(
     apply_live_audio_restoration(&mut samples, &dsp.restoration_preset);
 
     // Apply live pure-Rust Studio Audio DSP Rack (`studio_audio_mixer::RealTimeStrip`)
-    // when any EQ, gate, compressor, de-esser, sidechain, or preset chain is active.
+    // whenever any EQ, gate, compressor, de-esser, sidechain, limiter, or preset chain is active.
+    let mix_rate = active_sample_rate.unwrap_or(48_000);
     if dsp.needs_rack() {
-        if dsp_state.cached_config.as_ref() != Some(dsp) || dsp_state.strip.is_none() {
-            dsp_state.strip = Some(dsp.build_realtime_strip());
+        if dsp_state.cached_config.as_ref() != Some(dsp)
+            || dsp_state.cached_sample_rate != mix_rate
+            || dsp_state.strip.is_none()
+        {
+            dsp_state.strip = Some(dsp.build_realtime_strip(mix_rate));
             dsp_state.cached_config = Some(dsp.clone());
+            dsp_state.cached_sample_rate = mix_rate;
         }
-        let mut norm: Vec<f64> = samples.iter().map(|&s| s / 32768.0).collect();
-        let mic_key: Option<Vec<f64>> = if dsp.sidechain_enabled {
-            isolated_mic
-                .as_ref()
-                .map(|m| m.samples.iter().map(|&s| f64::from(s) / 32768.0).collect())
+        dsp_state.norm_scratch.clear();
+        dsp_state
+            .norm_scratch
+            .extend(samples.iter().map(|&s| s / 32768.0));
+        let has_key = if dsp.sidechain_enabled {
+            if let Some(m) = isolated_mic.as_ref() {
+                dsp_state.key_scratch.clear();
+                dsp_state
+                    .key_scratch
+                    .extend(m.samples.iter().map(|&s| f64::from(s) / 32768.0));
+                true
+            } else {
+                false
+            }
         } else {
-            None
+            false
         };
         if let Some(strip) = dsp_state.strip.as_mut() {
-            strip.process_interleaved(&mut norm, mic_key.as_deref());
+            let key_slice = has_key.then_some(dsp_state.key_scratch.as_slice());
+            strip.process_interleaved(&mut dsp_state.norm_scratch, key_slice);
         }
-        for (dst, src) in samples.iter_mut().zip(norm) {
+        for (dst, &src) in samples.iter_mut().zip(dsp_state.norm_scratch.iter()) {
             *dst = (src * 32768.0).clamp(-32768.0, 32767.0);
         }
     }
@@ -1859,7 +1890,7 @@ fn mix_scene_audio(
         .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
         .collect();
     let stream_out = need_separate_stream.then(|| AudioChunk {
-        sample_rate: 48_000,
+        sample_rate: mix_rate,
         channels: 2,
         samples: stream_samples
             .into_iter()
@@ -1869,7 +1900,7 @@ fn mix_scene_audio(
     measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
     Ok(MixedSceneAudio {
         program: Some(AudioChunk {
-            sample_rate: 48_000,
+            sample_rate: mix_rate,
             channels: 2,
             samples: out_samples,
         }),
@@ -2079,6 +2110,23 @@ fn register_scene_sources(
                 session
                     .registry_mut()
                     .register_network_stream(&id, &id, stop.clone())?;
+            }
+            SourceKind::WhepStream if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                match super::whep::parse_source_target(&id)? {
+                    super::whep::WhepSourceTarget::Local { endpoint, resource } => {
+                        session
+                            .registry_mut()
+                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
+                    }
+                    super::whep::WhepSourceTarget::RemoteUrl(url) => {
+                        session
+                            .registry_mut()
+                            .register_whep_url(&id, &url, None, stop.clone())?;
+                    }
+                }
             }
             _ => {}
         }
@@ -3206,6 +3254,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     use std::time::SystemTime;
 
@@ -3221,7 +3270,13 @@ fn open_recording(
         SystemTime::now(),
         parsed_container.key(),
     );
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4 {
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -3230,18 +3285,25 @@ fn open_recording(
             settings.studio.video_bitrate_kbps.max(64),
             Some((48_000, 2)),
         );
-        if let Ok(reg) = crate::engine_cli::runtime_settings() {
-            opts.apply_registry(&reg)?;
+        if let Some(reg) = registry.as_ref() {
+            opts.apply_registry(reg)?;
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
         opts.video_codec =
             crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-        let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            output.clone(),
+            live_settings,
+        )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
+        sink.attach_markers(markers)?;
         return Ok(Recording {
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
             output,
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+            markers: None,
         });
     }
     let mut video = settings::video_settings(
@@ -3293,6 +3355,22 @@ fn open_recording(
         profile.bit_depth,
         profile.pixel_format.label(),
     );
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_settings,
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    // The Media Foundation writer holds no marker session of its own and does
+    // not support segment rotation, so the recording registers the session
+    // itself, marks splitting unsupported, and guards it with an RAII guard.
+    {
+        let mut held = markers
+            .lock()
+            .map_err(|_| "The marker session is busy".to_owned())?;
+        held.set_split_supported(false);
+        held.begin_segment(output.clone(), 0);
+    }
+    live_chapter_markers::register(markers.clone());
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
@@ -3304,6 +3382,7 @@ fn open_recording(
         )),
         output,
         backend,
+        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
 
@@ -3351,6 +3430,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
@@ -3375,11 +3455,21 @@ fn open_recording(
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
-    let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_chapter_markers::LiveSettings::from_registry(
+            &crate::engine_cli::runtime_settings()
+                .unwrap_or_default(),
+        ),
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    sink.attach_markers(markers)?;
     Ok(Recording {
         sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
         output,
         backend: format!("Product video encoder ({})", container.label()),
+        markers: None,
     })
 }
 
@@ -3853,6 +3943,62 @@ mod tests {
             samples: vec![0; 256],
         };
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
+    }
+
+    #[test]
+    fn default_live_limiter_runs_realtime_strip_at_chunk_sample_rate_without_hard_clip() {
+        let mut session = session();
+        let dsp = AudioMixDspConfig::from_registry(None);
+        assert!(dsp.limiter_enabled, "default config enables limiter");
+        assert!(
+            dsp.needs_rack(),
+            "default limiter_enabled=true must activate RealTimeStrip instead of bypassing to hard clip"
+        );
+        let mut state = AudioMixDspState::default();
+
+        // Stream 44.1 kHz hot stereo sine in consecutive chunks; verify strip builds
+        // at 44.1 kHz (not hardcoded 48 kHz) and smoothly limits below ceiling without flat-top clipping.
+        let sr = 44_100u32;
+        let ceiling_i16 = (10.0_f64.powf(dsp.limiter_ceiling_db / 20.0) * 32768.0).ceil() as i16 + 2;
+        let mut out_all = Vec::new();
+        for chunk_idx in 0..8usize {
+            let mut pcm = Vec::with_capacity(512 * 2);
+            for i in 0..512usize {
+                let n = chunk_idx * 512 + i;
+                let s = ((2.0 * std::f64::consts::PI * 1000.0 * n as f64 / sr as f64).sin()
+                    * 32_000.0)
+                    .round() as i16;
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let chunk = AudioChunk {
+                sample_rate: sr,
+                channels: 2,
+                samples: pcm,
+            };
+            let res = mix_scene_audio(
+                &mut session,
+                chunk_idx as u64 * 12,
+                Some(chunk),
+                None,
+                &Default::default(),
+                &Default::default(),
+                &dsp,
+                &mut state,
+            )
+            .unwrap();
+            let prog = res.program.expect("program output");
+            assert_eq!(prog.sample_rate, sr, "live output must preserve actual sample rate");
+            out_all.extend(prog.samples);
+        }
+        assert_eq!(state.cached_sample_rate, sr);
+        assert!(state.strip.is_some());
+        let peak = out_all.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak <= ceiling_i16 as u16,
+            "live limiter ceiling exceeded: peak={peak} > {ceiling_i16}"
+        );
+        assert!(peak > 10_000, "live limiter output unexpectedly silent: {peak}");
     }
 
     #[test]

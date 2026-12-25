@@ -1091,3 +1091,28 @@ fn the_state_documents_carry_the_defaults_the_controls_start_at() {
     assert_eq!(FADER_DEFAULT_DB, 0.0);
     assert_eq!(SYNC_OFFSET_DEFAULT_MS, 0.0);
 }
+
+#[test]
+fn persisted_pre_upgrade_state_without_sidechain_or_de_esser_migrates_cleanly() {
+    // Legacy state JSON written by master before `sidechain` and `de_esser` were added.
+    let legacy = r#"{"loudness_lufs":-14.5,"mode":"professional","monitoring":true,"tracks":[{"compressor":true,"equalizer":true,"fader_db":-3.0,"limiter":true,"muted":false,"noise_gate":true,"solo":false,"sync_offset_ms":4.5}]}"#;
+    let restored = StudioAudioMixer::from_state_json(legacy)
+        .expect("legacy master state document without sidechain/de_esser must migrate");
+    assert_eq!(restored.mode(), StudioMode::Professional);
+    assert_eq!(restored.track_count(), 1);
+    let track = restored.track(0).expect("track 0");
+    assert_eq!(track.fader_db, -3.0);
+    assert!(track.compressor);
+    assert!(track.equalizer);
+    assert!(track.noise_gate);
+    assert!(track.limiter);
+    assert!(!track.sidechain, "missing sidechain must default to false");
+    assert!(!track.de_esser, "missing de_esser must default to false");
+
+    // Non-boolean `de_esser` or `sidechain` must still be rejected.
+    let bad_de_esser = r#"{"loudness_lufs":null,"mode":"basic","monitoring":false,"tracks":[{"compressor":false,"de_esser":123,"equalizer":false,"fader_db":0.0,"limiter":false,"muted":false,"noise_gate":false,"solo":false,"sync_offset_ms":0.0}]}"#;
+    assert!(
+        StudioAudioMixer::from_state_json(bad_de_esser).is_err(),
+        "malformed de_esser type must be rejected"
+    );
+}

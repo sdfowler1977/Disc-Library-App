@@ -1411,6 +1411,29 @@ impl App {
             }
             return;
         }
+        // The audio mastering panel's two text controls: the soundtrack path
+        // and the target loudness. Both carry typed text; the target parses
+        // when its Set button runs.
+        if self.page == Page::Capture
+            && matches!(self.cap_editing.as_str(), "am_source" | "am_target")
+        {
+            for ch in s.chars() {
+                if ch == '\u{8}' {
+                    if self.cap_editing == "am_source" {
+                        self.am_source_buf.pop();
+                    } else {
+                        self.am_target_buf.pop();
+                    }
+                } else if !ch.is_control() {
+                    if self.cap_editing == "am_source" {
+                        self.am_source_buf.push(ch);
+                    } else {
+                        self.am_target_buf.push(ch);
+                    }
+                }
+            }
+            return;
+        }
         if self.page == Page::Capture && self.capture.is_none() {
             // The Capture Studio's two text controls carry digits with no artificial
             // digit cap and write each parsed value straight through to the widget
@@ -1794,6 +1817,7 @@ impl App {
                 } else {
                     self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
                 }
+                self.reload_audio_mastering_target();
                 self.page = Page::Capture;
             }
             "cap_pb_open" => {
@@ -2262,8 +2286,16 @@ impl App {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
             }
             "capture_pause_toggle" => {
-                if let Some(cap) = &self.capture {
-                    let controller = cap.pause_controller();
+                let active_controller = self
+                    .capture
+                    .as_ref()
+                    .map(|cap| (cap.pause_controller(), Some(cap.frames())))
+                    .or_else(|| {
+                        crate::recording_pause::active_controller()
+                            .ok()
+                            .map(|controller| (controller, None))
+                    });
+                if let Some((controller, frames)) = active_controller {
                     let pause_enabled = crate::engine_cli::runtime_settings()
                         .ok()
                         .and_then(|settings| settings.get_bool("recording.pause_enabled").ok())
@@ -2275,11 +2307,20 @@ impl App {
                     ) {
                         Ok(status) => {
                             if status.state == crate::recording_pause::PauseState::Paused {
-                                self.status = format!(
-                                    "Recording paused at {} ({} frames captured).",
-                                    crate::recording_pause::format_clock(status.recorded_duration),
-                                    cap.frames()
-                                );
+                                self.status = match frames {
+                                    Some(count) => format!(
+                                        "Recording paused at {} ({count} frames captured).",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                    None => format!(
+                                        "Recording paused at {}.",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                };
                             } else {
                                 self.status = format!(
                                     "Recording resumed after {} paused ({} recorded).",
@@ -2778,6 +2819,133 @@ impl App {
                     &mut self.stream_deck,
                 );
             }
+            // The audio mastering panel drives the mastering widget through
+            // the engine: load a real soundtrack, measure it, master it to the
+            // persisted target and save the report and the mastered file.
+            "am_load" => {
+                let path = self.am_source_buf.trim().to_owned();
+                if path.is_empty() {
+                    self.status = "Enter the soundtrack file to load.".into();
+                } else {
+                    let path = std::path::PathBuf::from(&path);
+                    match self.audio_mastering.load_media(&path) {
+                        Ok(()) => {
+                            let frames = self.audio_mastering.soundtrack().frames();
+                            self.status = format!("Loaded {frames} frames from {}.", path.display());
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+            }
+            "am_format" => {
+                let cycle = disc_library::audio_codecs::FORMAT_CYCLE;
+                let current = self.audio_mastering.output_format();
+                let next_idx = cycle
+                    .iter()
+                    .position(|&item| item == current)
+                    .map(|idx| (idx + 1) % cycle.len())
+                    .unwrap_or(0);
+                let next = cycle[next_idx];
+                match self.audio_mastering.set_output_format(next) {
+                    Ok(()) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Mastering output format set to {next}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
+            "am_measure" => match self.audio_mastering.run("measure_loudness", None) {
+                Ok(_) => {
+                    self.status = self
+                        .audio_mastering
+                        .status_lines()
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_master" => match self.audio_mastering.run("apply_mastering", None) {
+                Ok(_) => {
+                    self.status = self.audio_mastering.result_lines().join(" ");
+                }
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_save" => {
+                if self.am_source_buf.trim().is_empty() {
+                    self.status = "Enter the soundtrack path before saving the mastered file.".into();
+                } else {
+                    let source = std::path::Path::new(self.am_source_buf.trim());
+                    let stem = source
+                        .file_stem()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "mastered".to_owned());
+                    let ext = if self.audio_mastering.output_format() != "auto" {
+                        self.audio_mastering.output_format().to_owned()
+                    } else {
+                        source
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(disc_library::audio_codecs::AudioFormat::from_extension)
+                            .map(|fmt| fmt.extension().to_owned())
+                            .unwrap_or_else(|| "flac".to_owned())
+                    };
+                    let mastered = source.with_file_name(format!("{stem}_mastered.{ext}"));
+                    match self.audio_mastering.save_mastered(&mastered) {
+                        Ok(()) => {
+                            self.status = format!("Mastered soundtrack saved to {}.", mastered.display());
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+            }
+            "am_export" => match self.audio_mastering.run("export_report", None) {
+                Ok(Some(document)) => {
+                    let path = home().join("mastering_report.json");
+                    if let Err(e) = fs::create_dir_all(home()).and_then(|()| fs::write(&path, &document)) {
+                        self.status = format!("Mastering error: {e}");
+                    } else {
+                        self.status = format!("Mastering report saved to {}.", path.display());
+                    }
+                }
+                Ok(None) => self.status = "The mastering holds no report to export.".into(),
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_target_set" => match self.am_target_buf.trim().parse::<f64>() {
+                Ok(target) if target.is_finite() => {
+                    let args = serde_json::json!({"target_loudness": target}).to_string();
+                    match self.audio_mastering.run("set_target_loudness", Some(&args)) {
+                        Ok(_) => {
+                            self.persist_audio_mastering();
+                            self.status = format!("Mastering target set to {target} LUFS.");
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+                _ => self.status = "The mastering target must be a number.".into(),
+            },
+            k if k.starts_with("am_arrangement:") => {
+                let name = &k["am_arrangement:".len()..];
+                let args = serde_json::json!({"arrangement": name}).to_string();
+                match self.audio_mastering.run("select_arrangement", Some(&args)) {
+                    Ok(_) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Mastering arrangement set to {name}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
+            k if k.starts_with("am_low_frequency:") => {
+                let name = &k["am_low_frequency:".len()..];
+                let args = serde_json::json!({"routing": name}).to_string();
+                match self.audio_mastering.run("select_low_frequency", Some(&args)) {
+                    Ok(_) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Low-frequency routing set to {name}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
             "disc_log" => {
                 let dir=crate::reliability::export()?;
                 self.open(dir)?;
@@ -3094,6 +3262,47 @@ impl App {
         {
             self.status = format!("Save widget state error: {e}");
         }
+    }
+
+    /// Store the mastering target the widget works with, the way the CLI and
+    /// the RPC persist it, so every surface reads the same delivery target.
+    fn persist_audio_mastering(&mut self) {
+        let target = self.audio_mastering.target().target_loudness;
+        let arrangement = self.audio_mastering.arrangement_name();
+        let routing = self.audio_mastering.low_frequency_name();
+        let format = self.audio_mastering.output_format();
+        if let Err(e) =
+            crate::engine_cli::save_audio_mastering_target(target, arrangement, routing, format)
+        {
+            self.status = format!("Save mastering target error: {e}");
+        }
+    }
+
+    /// Re-apply the persisted mastering target when the capture workspace
+    /// opens, so changes made through the CLI or the RPC reach the widget.
+    fn reload_audio_mastering_target(&mut self) {
+        let (target_lufs, arrangement, low_frequency, format) =
+            match crate::engine_cli::load_audio_mastering_target() {
+                Ok(values) => values,
+                Err(e) => {
+                    self.status = format!("Mastering target error: {e}");
+                    return;
+                }
+            };
+        let _ = self.audio_mastering.run(
+            "set_target_loudness",
+            Some(&serde_json::json!({"target_loudness": target_lufs}).to_string()),
+        );
+        let _ = self.audio_mastering.run(
+            "select_arrangement",
+            Some(&serde_json::json!({"arrangement": arrangement}).to_string()),
+        );
+        let _ = self.audio_mastering.run(
+            "select_low_frequency",
+            Some(&serde_json::json!({"routing": low_frequency}).to_string()),
+        );
+        let _ = self.audio_mastering.set_output_format(&format);
+        self.am_target_buf = target_lufs.to_string();
     }
 
     fn sync_selected_widget_source(&mut self) {

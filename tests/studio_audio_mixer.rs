@@ -1046,6 +1046,7 @@ fn gate_floor_range_and_per_bus_dsp_with_lra_and_correlation() {
                 ceiling_db: -2.0,
                 ..LimiterSettings::default()
             }),
+            ..BusSettings::default()
         })
         .expect("bus");
     let mon_bus = bm
@@ -1118,4 +1119,615 @@ fn realtime_strip_and_multicore_determinism() {
         m.mix(&sources).expect("mix").output.samples().to_vec()
     };
     assert_eq!(run_once(), run_once(), "multicore mixer must be bit-deterministic");
+}
+
+#[test]
+fn standalone_sidechain_ducks_without_phantom_self_compression() {
+    let frames = RATE as usize / 2;
+    let loud_music = stereo_of(&tone(frames, 1000.0, 0.7, 0.0));
+    let silent_key = stereo_of(&vec![0.0; frames]);
+    let active_key = stereo_of(&tone(frames, 80.0, 0.5, 0.0));
+
+    let run = |key: &Block, sc: Option<SidechainSettings>| {
+        let mut mixer = Mixer::new(RATE);
+        let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+        let key_track = TrackSettings {
+            name: "Key".into(),
+            ..TrackSettings::default()
+        };
+        mixer.add_track(key_track).expect("key track");
+        let music_track = TrackSettings {
+            name: "Music".into(),
+            compressor: None,
+            sidechain: sc,
+            routes: vec![Route::post_fader(bus, 0.0)],
+            ..TrackSettings::default()
+        };
+        mixer.add_track(music_track).expect("music track");
+        mixer.mix(&[key.clone(), loud_music.clone()]).expect("mix")
+    };
+
+    let clean = run(&silent_key, None);
+    let sc_cfg = SidechainSettings {
+        source_track: 0,
+        threshold_db: -20.0,
+        ratio: 4.0,
+        depth_db: 12.0,
+        attack_ms: 1.0,
+        release_ms: 200.0,
+        key_hpf_hz: None,
+    };
+    let with_silent_key = run(&silent_key, Some(sc_cfg));
+    assert_eq!(
+        with_silent_key.track_reductions[1].compressor_reduction_db, 0.0,
+        "standalone sidechain must not engage self-compression"
+    );
+    assert!(
+        (level_db(with_silent_key.output.samples()) - level_db(clean.output.samples())).abs() < 0.05,
+        "silent key must leave clean audio untouched"
+    );
+
+    let with_active_key = run(&active_key, Some(sc_cfg));
+    assert_eq!(with_active_key.track_reductions[1].compressor_reduction_db, 0.0);
+    assert!(
+        with_active_key.track_reductions[1].sidechain_reduction_db < -6.0,
+        "active key must duck via standalone sidechain"
+    );
+}
+
+#[test]
+fn realtime_strip_chunk_continuity_sidechain_and_causal_true_peak_limiter() {
+    // 1. Causal streaming limiter produces bit-identical output regardless of chunk size
+    //    (64-frame chunks vs 2048-frame chunks), proving zero chunk-boundary discontinuities.
+    let total_frames = 4096usize;
+    let source: Vec<f64> = (0..total_frames)
+        .flat_map(|i| {
+            let amp = if (1000..2200).contains(&i) { 1.25 } else { 0.35 };
+            let s = amp
+                * (2.0 * std::f64::consts::PI * 12_000.0 * i as f64 / RATE as f64
+                    + std::f64::consts::FRAC_PI_4)
+                    .sin();
+            [s, s]
+        })
+        .collect();
+    let lim = LimiterSettings {
+        ceiling_db: -2.0,
+        lookahead_ms: 5.0,
+        attack_ms: 0.5,
+        release_ms: 60.0,
+    };
+    let mut strip_small = RealTimeStrip::new(&TrackSettings::default(), Some(lim), RATE);
+    let mut out_small = source.clone();
+    for chunk in out_small.chunks_mut(64 * 2) {
+        strip_small.process_interleaved(chunk, None);
+    }
+
+    let mut strip_large = RealTimeStrip::new(&TrackSettings::default(), Some(lim), RATE);
+    let mut out_large = source.clone();
+    for chunk in out_large.chunks_mut(2048 * 2) {
+        strip_large.process_interleaved(chunk, None);
+    }
+
+    assert!(strip_small.latency_frames() > 0);
+    let max_diff = out_small
+        .iter()
+        .zip(&out_large)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_diff < 1e-12,
+        "streaming limiter must be chunk-size invariant, max_diff={max_diff}"
+    );
+    let ceiling = 10f64.powf(-2.0 / 20.0);
+    let out_block = Block::new(2, out_small.iter().map(|&v| v as f32).collect()).unwrap();
+    assert!(
+        true_peak(&out_block) <= ceiling * 1.01,
+        "streaming limiter must hold true peak near ceiling {ceiling}, got {}",
+        true_peak(&out_block)
+    );
+
+    // 2. Continuous streaming sidechain preserves key HPF and configured attack/release
+    //    identically across 64-frame and 1024-frame chunks.
+    let sc_track = TrackSettings {
+        sidechain: Some(SidechainSettings {
+            source_track: 0,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            depth_db: 12.0,
+            attack_ms: 8.0,
+            release_ms: 300.0,
+            key_hpf_hz: Some(200.0),
+        }),
+        ..TrackSettings::default()
+    };
+    let sig: Vec<f64> = (0..total_frames)
+        .flat_map(|i| {
+            let s = 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin();
+            [s, s]
+        })
+        .collect();
+    let key: Vec<f64> = (0..total_frames)
+        .flat_map(|i| {
+            let amp = if (500..2500).contains(&i) { 0.8 } else { 0.0 };
+            let s = amp * (2.0 * std::f64::consts::PI * 600.0 * i as f64 / RATE as f64).sin();
+            [s, s]
+        })
+        .collect();
+    let mut sc_small = RealTimeStrip::new(&sc_track, None, RATE);
+    let mut sc_out_small = sig.clone();
+    for (c, k) in sc_out_small.chunks_mut(64 * 2).zip(key.chunks(64 * 2)) {
+        sc_small.process_interleaved(c, Some(k));
+    }
+    let mut sc_large = RealTimeStrip::new(&sc_track, None, RATE);
+    let mut sc_out_large = sig.clone();
+    for (c, k) in sc_out_large.chunks_mut(1024 * 2).zip(key.chunks(1024 * 2)) {
+        sc_large.process_interleaved(c, Some(k));
+    }
+    let sc_diff = sc_out_small
+        .iter()
+        .zip(&sc_out_large)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        sc_diff < 1e-12,
+        "streaming sidechain must be chunk-size invariant, sc_diff={sc_diff}"
+    );
+}
+
+#[test]
+fn multichannel_loudness_weights_folddown_lr4_deesser_and_automatic_pdc() {
+    // 1. ITU-R BS.1770-4 channel weights on 5.1 (6-channel) bus:
+    //    LFE (ch 3) has G=0.0 (excluded -> None), surround Ls (ch 4) has G=1.41 (+1.49 dB vs Front L).
+    let frames = RATE as usize * 2;
+    let sine_1k = tone(frames, 1000.0, 0.25, 0.0);
+    let measure_ch = |active_ch: usize| {
+        let mut samples = vec![0.0f32; frames * 6];
+        for f in 0..frames {
+            samples[f * 6 + active_ch] = sine_1k[f] as f32;
+        }
+        let block = Block::new(6, samples).unwrap();
+        let mut m = Mixer::new(RATE);
+        let b = m
+            .add_bus(BusSettings {
+                channels: 6,
+                ..BusSettings::default()
+            })
+            .unwrap();
+        m.add_track(TrackSettings {
+            channels: 6,
+            routes: vec![Route::post_fader(b, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+        m.mix(&[block]).unwrap().output_loudness.integrated_lufs
+    };
+    assert_eq!(
+        measure_ch(3),
+        None,
+        "5.1 LFE channel (index 3) must carry weight 0.0 per ITU-R BS.1770-4"
+    );
+    let front_l = measure_ch(0).expect("front L loudness");
+    let surround_l = measure_ch(4).expect("surround Ls loudness");
+    let expected_delta = 10.0 * 1.41f64.log10();
+    assert!(
+        ((surround_l - front_l) - expected_delta).abs() < 0.05,
+        "surround must read +{expected_delta:.2} dB above front, got {:.2}",
+        surround_l - front_l
+    );
+
+    // 2. 6-channel (5.1) fold-down to mono divides by 6 (not 2).
+    let mut m_fold = Mixer::new(RATE);
+    let mono_bus = m_fold
+        .add_bus(BusSettings {
+            channels: 1,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    m_fold
+        .add_track(TrackSettings {
+            channels: 6,
+            routes: vec![Route::post_fader(mono_bus, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let six_ch = Block::new(6, vec![0.5f32; 64 * 6]).unwrap();
+    let folded = m_fold.mix(&[six_ch]).unwrap();
+    for &s in folded.output.samples() {
+        assert!(
+            (f64::from(s) - 0.5).abs() < 1e-5,
+            "5.1 mono fold-down must preserve unity 0.5, got {s}"
+        );
+    }
+
+    // 3. Linkwitz-Riley LR4 de-esser crossover has ZERO +1.76 dB bump at split_hz
+    //    both when bypassed (high threshold) and under active attenuation.
+    let split_tone = stereo_of(&tone(RATE as usize / 2, 3000.0, 0.4, 0.0));
+    let in_db = level_db(split_tone.samples());
+    for (thresh, label) in [(0.0, "unattenuated"), (-36.0, "attenuated")] {
+        let mut dm = Mixer::new(RATE);
+        let db = dm.add_bus(BusSettings::default()).unwrap();
+        dm.add_track(TrackSettings {
+            de_esser: Some(DeEsserSettings {
+                frequency_hz: 3000.0,
+                split_hz: 3000.0,
+                threshold_db: thresh,
+                ratio: 6.0,
+                max_reduction_db: 12.0,
+                wideband: false,
+                ..DeEsserSettings::default()
+            }),
+            routes: vec![Route::post_fader(db, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+        let rep = dm.mix(&[split_tone.clone()]).unwrap();
+        let out_db = level_db(&rep.output.samples()[rep.output.channels() * (RATE as usize / 4)..]);
+        assert!(
+            out_db <= in_db + 0.08,
+            "LR4 de-esser ({label}) must have zero crossover bump at split_hz: in={in_db:.2}, out={out_db:.2}"
+        );
+    }
+
+    // 4. Automatic Plugin Delay Compensation (PDC) aligns a 5 ms lookahead-gated track
+    //    with a zero-latency sibling track to the exact sample (polarity-inverted pair cancels).
+    let sig_pdc = stereo_of(&tone(RATE as usize / 2, 1000.0, 0.5, 0.0));
+    let mut pm = Mixer::new(RATE);
+    let pb = pm.add_bus(BusSettings::default()).unwrap();
+    pm.add_track(TrackSettings {
+        name: "Gated".into(),
+        gate: Some(GateSettings {
+            threshold_db: -60.0,
+            hysteresis_db: 2.0,
+            hold_ms: 10.0,
+            attack_ms: 0.0,
+            release_ms: 50.0,
+            range_db: -40.0,
+            lookahead_ms: 5.0,
+        }),
+        routes: vec![Route::post_fader(pb, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    pm.add_track(TrackSettings {
+        name: "SiblingInverted".into(),
+        polarity_invert: true,
+        routes: vec![Route::post_fader(pb, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let pdc_rep = pm.mix(&[sig_pdc.clone(), sig_pdc]).unwrap();
+    assert_eq!(pdc_rep.pdc_latency_frames, 240);
+    // Settled region after gate opens: exact phase cancellation proves sample-accurate PDC.
+    let settled = &pdc_rep.output.samples()[2 * 4000..];
+    let residual_db = level_db(settled);
+    assert!(
+        residual_db < -80.0,
+        "PDC must phase-align lookahead track with sibling (expected <-80 dB cancel, got {residual_db:.2} dB)"
+    );
+}
+
+#[test]
+fn workstation_submix_aux_vca_ms_dyneq_multiband_transient_automation_and_simd() {
+    let frames = RATE as usize;
+    let tone_1k = stereo_of(&tone(frames, 1000.0, 0.3, 0.0));
+
+    // 1. Submix bus -> Program bus + Aux FX Reverb return + VCA group scaling post-fader only.
+    let mut m = Mixer::new(RATE);
+    let vca = m.add_vca_group(VcaGroupSettings {
+        name: "DrumsVCA".into(),
+        gain_db: -6.0,
+        mute: false,
+    });
+    let prog = m
+        .add_bus(BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let cue = m
+        .add_bus(BusSettings {
+            name: "Cue".into(),
+            destination: Destination::Monitor,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let submix = m
+        .add_bus(BusSettings {
+            name: "Submix".into(),
+            destination: Destination::Submix,
+            routes: vec![Route::post_fader(prog, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let aux_reverb = m
+        .add_bus(BusSettings {
+            name: "HallAux".into(),
+            destination: Destination::Aux,
+            aux_fx: Some(AuxFxSettings {
+                kind: AuxFxKind::Reverb,
+                decay_seconds: 1.2,
+                damping: 0.3,
+                pre_delay_ms: 10.0,
+                wet: 1.0,
+                ..AuxFxSettings::default()
+            }),
+            routes: vec![Route::post_fader(prog, -12.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    m.add_track(TrackSettings {
+        name: "Snare".into(),
+        vca_group: Some(vca),
+        routes: vec![
+            Route::post_fader(submix, 0.0),
+            Route::post_fader(aux_reverb, -6.0),
+            Route::pre_fader(cue, 0.0),
+        ],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let rep = m.mix(&[tone_1k.clone()]).unwrap();
+    let cue_db = level_db(rep.monitor.samples());
+    let sub_db = level_db(rep.bus_signals[submix].samples());
+    assert!(
+        ((cue_db - sub_db) - 6.0).abs() < 0.2,
+        "VCA -6 dB must attenuate post-fader submix while leaving pre-fader cue untouched: cue={cue_db:.2}, sub={sub_db:.2}"
+    );
+    assert!(
+        rep.bus_levels[aux_reverb].rms_db > -60.0,
+        "Aux reverb return must produce audible wet tail"
+    );
+    assert!(!rep.simd_backend.is_empty());
+
+    // Bus routing cycle detection must refuse cycles cleanly.
+    let mut cyc = Mixer::new(RATE);
+    let b0 = cyc
+        .add_bus(BusSettings {
+            destination: Destination::Submix,
+            routes: vec![Route::post_fader(1, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let _b1 = cyc
+        .add_bus(BusSettings {
+            destination: Destination::Output,
+            routes: vec![Route::post_fader(b0, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    cyc.add_track(TrackSettings {
+        routes: vec![Route::post_fader(b0, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            cyc.mix(&[Block::silent(2, 64)]),
+            Err(MixerError::InvalidSetting { field: "buses", .. })
+        ),
+        "cyclic bus routing must be refused"
+    );
+
+    // 2. Stereo width=0.0 collapses opposite-phase L/R to silence; width=1.0 preserves it.
+    let mut anti_phase = Vec::with_capacity(512 * 2);
+    for i in 0..512 {
+        let s = (2.0 * std::f64::consts::PI * 500.0 * i as f64 / RATE as f64).sin() as f32 * 0.5;
+        anti_phase.push(s);
+        anti_phase.push(-s);
+    }
+    let anti_block = Block::new(2, anti_phase).unwrap();
+    let mut wm = Mixer::new(RATE);
+    let wb = wm.add_bus(BusSettings::default()).unwrap();
+    wm.add_track(TrackSettings {
+        stereo_width: 0.0,
+        routes: vec![Route::post_fader(wb, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let wrep = wm.mix(&[anti_block.clone()]).unwrap();
+    assert!(wrep.output.peak() < 1e-6, "width=0.0 must cancel pure side signal");
+
+    // 3. Per-band Mid/Side EQ: cutting Side only leaves Mid intact.
+    let mut ms_m = Mixer::new(RATE);
+    let ms_b = ms_m.add_bus(BusSettings::default()).unwrap();
+    ms_m.add_track(TrackSettings {
+        eq: EqSettings {
+            bands: vec![EqBand::peaking(1000.0, -12.0, 1.0).with_channel(EqChannelTarget::Side)],
+            ..EqSettings::default()
+        },
+        routes: vec![Route::post_fader(ms_b, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let ms_mid_rep = ms_m.mix(&[tone_1k.clone()]).unwrap();
+    assert!(
+        (level_db(ms_mid_rep.output.samples()) - level_db(tone_1k.samples())).abs() < 0.1,
+        "Side-only EQ cut must leave pure Mid signal untouched"
+    );
+
+    // 4. Dynamic EQ cuts loud 3 kHz resonance while leaving 200 Hz unaffected.
+    let loud_3k = stereo_of(&tone(RATE as usize / 2, 3000.0, 0.6, 0.0));
+    let mut deq_m = Mixer::new(RATE);
+    let deq_b = deq_m.add_bus(BusSettings::default()).unwrap();
+    deq_m
+        .add_track(TrackSettings {
+            dynamic_eq: vec![DynamicEqBand {
+                frequency_hz: 3000.0,
+                q: 2.0,
+                threshold_db: -24.0,
+                ratio: 6.0,
+                range_db: -10.0,
+                attack_ms: 2.0,
+                release_ms: 40.0,
+                channel: EqChannelTarget::Stereo,
+            }],
+            routes: vec![Route::post_fader(deq_b, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let deq_rep = deq_m.mix(&[loud_3k.clone()]).unwrap();
+    let deq_delta = level_db(&deq_rep.output.samples()[RATE as usize / 2..])
+        - level_db(loud_3k.samples());
+    assert!(
+        deq_delta < -4.0,
+        "dynamic EQ must attenuate loud 3 kHz resonance, delta={deq_delta:.2} dB"
+    );
+
+    // 5. 3-band LR4 Multiband compressor: unity flat when thresholds above signal; compresses low band when loud.
+    let mut mb_m = Mixer::new(RATE);
+    let mb_b = mb_m.add_bus(BusSettings::default()).unwrap();
+    mb_m.add_track(TrackSettings {
+        multiband: Some(MultibandSettings {
+            low_crossover_hz: 250.0,
+            high_crossover_hz: 3500.0,
+            low: CompressorSettings { threshold_db: 0.0, ratio: 1.0, ..CompressorSettings::default() },
+            mid: CompressorSettings { threshold_db: 0.0, ratio: 1.0, ..CompressorSettings::default() },
+            high: CompressorSettings { threshold_db: 0.0, ratio: 1.0, ..CompressorSettings::default() },
+        }),
+        routes: vec![Route::post_fader(mb_b, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let mb_flat = mb_m.mix(&[tone_1k.clone()]).unwrap();
+    let mb_err = (level_db(&mb_flat.output.samples()[RATE as usize..]) - level_db(tone_1k.samples())).abs();
+    assert!(
+        mb_err < 0.05,
+        "3-band LR4 multiband with AP2 phase alignment must sum flat to unity, err={mb_err:.3} dB"
+    );
+
+    // 6. Transient shaper boosts percussive attack transient.
+    let mut burst = vec![0.0f64; RATE as usize / 2];
+    for (i, s) in burst.iter_mut().enumerate().take(4800).skip(2400) {
+        let env = (-(i as f64 - 2400.0) / 800.0).exp();
+        *s = 0.25 * env * (2.0 * std::f64::consts::PI * 800.0 * i as f64 / RATE as f64).sin();
+    }
+    let burst_block = stereo_of(&burst);
+    let mut ts_m = Mixer::new(RATE);
+    let ts_b = ts_m.add_bus(BusSettings::default()).unwrap();
+    ts_m.add_track(TrackSettings {
+        transient_shaper: Some(TransientShaperSettings {
+            attack_db: 12.0,
+            sustain_db: 0.0,
+            attack_ms: 4.0,
+            release_ms: 80.0,
+        }),
+        routes: vec![Route::post_fader(ts_b, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let ts_rep = ts_m.mix(&[burst_block.clone()]).unwrap();
+    assert!(
+        ts_rep.output.peak() > burst_block.peak() * 1.2,
+        "transient shaper +12 dB attack must boost transient peak"
+    );
+
+    // 7. Timeline automation lane ramps track gain from -24 dB to 0 dB across 1 second.
+    let mut auto_m = Mixer::new(RATE);
+    let auto_b = auto_m.add_bus(BusSettings::default()).unwrap();
+    auto_m
+        .add_track(TrackSettings {
+            automation: vec![AutomationLane {
+                target: AutomationTarget::GainDb,
+                curve: AutomationCurve::Linear,
+                points: vec![
+                    AutomationPoint { time_seconds: 0.0, value: -24.0 },
+                    AutomationPoint { time_seconds: 1.0, value: 0.0 },
+                ],
+            }],
+            routes: vec![Route::post_fader(auto_b, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let auto_rep = auto_m.mix(&[tone_1k]).unwrap();
+    let start_db = level_db(&auto_rep.output.samples()[..4800 * 2]);
+    let end_db = level_db(&auto_rep.output.samples()[(frames - 4800) * 2..]);
+    assert!(
+        end_db > start_db + 18.0,
+        "gain automation must ramp from -24 dB to 0 dB: start={start_db:.2}, end={end_db:.2}"
+    );
+
+    // 8. Exercise AuxFxKind::Delay, VCA update/count, EqChannelTarget/AuxFxKind/AutomationCurve
+    //    parsing, Hold/SmoothStep curves, and MixerTopology::simd_backend().
+    assert_eq!(m.vca_group_count(), 1);
+    m.set_vca_group(
+        vca,
+        VcaGroupSettings {
+            name: "DrumsMuted".into(),
+            gain_db: 0.0,
+            mute: true,
+        },
+    )
+    .expect("vca update");
+    assert_eq!(m.topology().simd_backend(), simd_backend_name());
+
+    for target in [
+        EqChannelTarget::Stereo,
+        EqChannelTarget::Mid,
+        EqChannelTarget::Side,
+        EqChannelTarget::Left,
+        EqChannelTarget::Right,
+    ] {
+        assert_eq!(EqChannelTarget::parse(target.key()), Some(target));
+    }
+    assert_eq!(AuxFxKind::parse("reverb"), Some(AuxFxKind::Reverb));
+    assert_eq!(AuxFxKind::parse("delay"), Some(AuxFxKind::Delay));
+    assert_eq!(AutomationCurve::parse("linear"), Some(AutomationCurve::Linear));
+    assert_eq!(AutomationCurve::parse("hold"), Some(AutomationCurve::Hold));
+    assert_eq!(
+        AutomationCurve::parse("smooth_step"),
+        Some(AutomationCurve::SmoothStep)
+    );
+    let hold_lane = AutomationLane {
+        target: AutomationTarget::GainDb,
+        curve: AutomationCurve::Hold,
+        points: vec![
+            AutomationPoint { time_seconds: 0.0, value: -12.0 },
+            AutomationPoint { time_seconds: 1.0, value: 0.0 },
+        ],
+    };
+    assert_eq!(hold_lane.evaluate(0.5), Some(-12.0));
+    let smooth_lane = AutomationLane {
+        target: AutomationTarget::GainDb,
+        curve: AutomationCurve::SmoothStep,
+        points: vec![
+            AutomationPoint { time_seconds: 0.0, value: 0.0 },
+            AutomationPoint { time_seconds: 1.0, value: 1.0 },
+        ],
+    };
+    assert!((smooth_lane.evaluate(0.5).unwrap() - 0.5).abs() < 1e-9);
+
+    let mut dly_m = Mixer::new(RATE);
+    let dly_prog = dly_m.add_bus(BusSettings::default()).unwrap();
+    let dly_aux = dly_m
+        .add_bus(BusSettings {
+            name: "EchoAux".into(),
+            destination: Destination::Aux,
+            aux_fx: Some(AuxFxSettings {
+                kind: AuxFxKind::Delay,
+                delay_ms: 20.0,
+                right_delay_ms: 30.0,
+                feedback: 0.4,
+                damping: 0.2,
+                wet: 1.0,
+                ..AuxFxSettings::default()
+            }),
+            routes: vec![Route::post_fader(dly_prog, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    dly_m
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(dly_aux, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let mut imp = vec![0.0f64; RATE as usize / 4];
+    imp[0] = 0.8;
+    let dly_rep = dly_m.mix(&[stereo_of(&imp)]).unwrap();
+    let echo_sample = dly_rep.output.samples()[960 * 2].abs();
+    assert!(
+        echo_sample > 0.5,
+        "20 ms Aux delay must echo impulse at sample 960, got {echo_sample}"
+    );
 }

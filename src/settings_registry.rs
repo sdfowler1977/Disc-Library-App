@@ -533,8 +533,16 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
-    /// A sound level, never above full scale.
+    /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
+    /// A compressed audio stream bitrate across supported lossy codecs (16..=2304 kbps).
+    AudioBitrate,
+    /// A peak-limiter attack window in milliseconds ((0.0, 1000.0]).
+    LimiterAttackMs,
+    /// A peak-limiter release window in milliseconds ((0.0, 5000.0]).
+    LimiterReleaseMs,
+    /// A peak-limiter look-ahead window in milliseconds ([0.0, 250.0]).
+    LimiterLookaheadMs,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
@@ -625,8 +633,38 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::SoundLevel => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v > 0.0 => {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the level must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v > 0.0 => {
                     Err("the level must not be above full scale".to_owned())
+                }
+                SettingValue::Float(v) if *v < -70.0 => {
+                    Err("the level must not be below -70.0 dB".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::AudioBitrate => match value {
+                SettingValue::Int(v) if !(16..=2304).contains(v) => {
+                    Err("bitrate_kbps must be between 16 and 2304 kbps".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterAttackMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1000.0 => {
+                    Err("limiter attack_ms must be greater than 0 and at most 1000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterReleaseMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 5000.0 => {
+                    Err("limiter release_ms must be greater than 0 and at most 5000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterLookaheadMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 250.0 => {
+                    Err("limiter lookahead_ms must be between 0 and 250 ms".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -940,6 +978,13 @@ fn descriptor(
     }
 }
 
+/// All audio and container format choices accepted for `audio.format` and
+/// `audio.stem_format`.
+const AUDIO_FORMAT_CHOICES: &[&str] = &[
+    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif",
+    "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+];
+
 /// The bound a rule implies.
 fn bound_for(rule: &Rule) -> UpperBound {
     match rule {
@@ -966,6 +1011,22 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(*max)),
             quantity: "the supported physical window and display coordinate extent",
+        },
+        Rule::AudioBitrate => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(2304),
+            quantity: "8-channel compressed audio stream bitrate",
+        },
+        Rule::LimiterAttackMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(1000.0),
+            quantity: "one-second peak limiter attack window",
+        },
+        Rule::LimiterReleaseMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(5000.0),
+            quantity: "five-second peak limiter release window",
+        },
+        Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(250.0),
+            quantity: "quarter-second peak limiter look-ahead buffer",
         },
         _ => UpperBound::Unbounded,
     }
@@ -1499,7 +1560,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Int,
             Unit::KilobitsPerSecond,
             SettingValue::Int(192),
-            Rule::Positive,
+            Rule::AudioBitrate,
             BOTH_MODES,
             2,
         ),
@@ -1529,7 +1590,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(1.0),
-            Rule::Positive,
+            Rule::LimiterAttackMs,
             BOTH_MODES,
             2,
         ),
@@ -1539,7 +1600,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(60.0),
-            Rule::Positive,
+            Rule::LimiterReleaseMs,
             BOTH_MODES,
             2,
         ),
@@ -1549,7 +1610,27 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(5.0),
-            Rule::Positive,
+            Rule::LimiterLookaheadMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.format",
+            "Output format (auto follows output extension)",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.stem_format",
+            "Stem format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
             BOTH_MODES,
             2,
         ),
@@ -1666,7 +1747,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Recurrent occlusion anti-smear margin",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.22),
+            SettingValue::Float(0.08),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -1716,7 +1797,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal AI motion anchor threshold",
             ValueType::Float,
             Unit::Level,
-            SettingValue::Float(7.5),
+            SettingValue::Float(5.5),
             Rule::Positive,
             PROFESSIONAL_ONLY,
             2,
@@ -1746,7 +1827,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal anti-flicker strength",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.45),
+            SettingValue::Float(0.25),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -3283,9 +3364,29 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "whep_studio",
+        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
+    ),
+    (
+        "audio_loudness",
+        "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
+        r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_mastering",
+        "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
+        r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_route",
+        "Multi-bus routing and stem export across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (sources, buses, format, stem_format, bitrate_kbps)",
+        r#"{"buses":[],"format":"auto","stem_format":"auto"}"#,
     ),
     (
         "render_queue",
@@ -3361,6 +3462,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "restore_presets",
         "Restoration preset catalog and plan (preset, width, height, target, ask)",
         r#"{}"#,
+    ),
+    (
+        "live_chapter_markers",
+        "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
+        "{}",
     ),
 ];
 
@@ -4174,6 +4280,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
         ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
         ("nle.chapter_markers", "Embed chapter markers and text track", true),
+        (
+            "recording.chapter_markers_enabled",
+            "Drop chapter markers while recording",
+            true,
+        ),
+        (
+            "recording.embed_chapters_on_stop",
+            "Write the dropped markers into the recording as chapters",
+            true,
+        ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
@@ -4301,6 +4417,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
+        (
+            "recording.chapter_marker_hotkey",
+            "Hotkey: Add chapter marker",
+            "Ctrl+Shift+C",
+        ),
+        (
+            "recording.split_hotkey",
+            "Hotkey: Split recording",
+            "Ctrl+Shift+X",
+        ),
+        (
+            "recording.chapter_default_label",
+            "Default label for a chapter marker",
+            "",
+        ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
@@ -4359,6 +4490,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("recording.")
         || key == MODE_KEY
     {
         "broadcast_output"

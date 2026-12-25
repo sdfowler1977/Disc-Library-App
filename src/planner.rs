@@ -1914,7 +1914,7 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
             | "studio_audio_mixer" | "scene_transitions" | "time_remap"
             | "multicam_sync" | "video_filters" | "keyframe_motion"
             | "motion_graphics" | "interchange_atoms" | "audio_restoration"
-            | "mixer_widgets" | "mixer_presets" => {}
+            | "mixer_widgets" => {}
             "media_organizer" if i+1 == steps.len() => {}
             "media_organizer" => return Err("Organize the final output after all edits".into()),
             _ => return Err(format!("{name} is not a file processing operation")),
@@ -1941,4 +1941,16 @@ pub(crate) fn pipeline_steps(explicit: Option<&str>) -> R<V> {
     let steps: V = serde_json::from_str(&text).map_err(|e| format!("Media steps: {e}"))?;
     media_steps(&steps)?;
     Ok(steps)
+}
+
+#[test]
+fn media_steps_rejects_read_only_mixer_presets_catalog_query() {
+    let bad = serde_json::json!([{"operation": "mixer_presets"}]);
+    let err = media_steps(&bad).expect_err("mixer_presets must not be accepted as a file step");
+    assert!(
+        err.contains("is not a file processing operation"),
+        "unexpected error: {err}"
+    );
+    let ok = serde_json::json!([{"operation": "studio_audio_mixer", "gain_db": -3.0}]);
+    assert!(media_steps(&ok).is_ok());
 }

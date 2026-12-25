@@ -49,7 +49,7 @@ fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
         })
         .unwrap_or_default()
 }
-fn format_duration_ms(ms: u64) -> String {
+pub(crate) fn format_duration_ms(ms: u64) -> String {
     let total_secs = ms / 1000;
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
@@ -774,6 +774,83 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let endpoint = response["endpoint"].as_str().unwrap_or("default");
+    let state = response["state"].as_str().unwrap_or("active");
+    let role = response["role"].as_str();
+    let header = match role {
+        Some("viewer") => format!("WHEP studio viewer client: {state}  ·  Name: {endpoint}"),
+        _ => format!("WHEP studio viewer: {state}  ·  Endpoint: {endpoint}"),
+    };
+    push_wrapped(&mut lines, header);
+    if let Some(url) = response["url"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Stream URL: {url}"));
+    }
+    if let Some(loc) = response["location"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Session location: {loc}"));
+    }
+    if let Some(port) = response["http_port"].as_u64() {
+        push_wrapped(&mut lines, format!("Signaling port: {port}"));
+    }
+    if let (Some(whip), Some(whep)) = (
+        response["whip_path"].as_str(),
+        response["whep_path"].as_str(),
+    ) {
+        push_wrapped(&mut lines, format!("Routes: WHIP {whip}  ·  WHEP {whep}"));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(fingerprint) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("DTLS fingerprint: {fingerprint}"));
+    }
+    let sessions = response["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let viewers = response["viewers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if sessions.is_empty() && viewers.is_empty() {
+        push_wrapped(&mut lines, "Active streams: none connected".to_owned());
+        return lines;
+    }
+    for session in sessions {
+        if let Some(resource) = session.as_str() {
+            push_wrapped(&mut lines, format!("Stream: {resource}"));
+            continue;
+        }
+        let resource = session["resource"].as_str().unwrap_or("unknown");
+        let role_tag = session["role"].as_str().unwrap_or("stream");
+        let packets = session["packets"].as_u64().unwrap_or(0);
+        let lost = session["lost"].as_u64().unwrap_or(0);
+        let nacks = session["nacks"].as_u64().unwrap_or(0);
+        let plis = session["plis"].as_u64().unwrap_or(0);
+        let frames = session["frames"].as_u64().unwrap_or(0);
+        let audio = session["audio_chunks"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stream ({role_tag}): {resource}  ·  Frames: {frames}  ·  Audio: {audio}  ·  Packets: {packets}  ·  Lost: {lost}  ·  NACKs: {nacks}  ·  PLIs: {plis}"
+            ),
+        );
+    }
+    for viewer in viewers {
+        if let Some(id) = viewer.as_str() {
+            push_wrapped(&mut lines, format!("WHEP egress viewer: {id}"));
+            continue;
+        }
+        let vid = viewer["viewer_id"].as_str().unwrap_or("unknown");
+        let res = viewer["resource"].as_str().unwrap_or("unknown");
+        let vpkts = viewer["video_packets"].as_u64().unwrap_or(0);
+        let apkts = viewer["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("WHEP egress viewer: {res}/{vid}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"),
+        );
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -897,6 +974,193 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             &mut lines,
             format!("Engine {name}: {status}  ·  Vector width: {vec_bytes} B  ·  Workgroup: {wg}"),
         );
+    }
+    lines
+}
+
+/// Turn a chapter marker result into the lines the operations page shows.
+fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if response["recording"].is_boolean() {
+        let state = if response["recording"].as_bool().unwrap_or(false) {
+            "running"
+        } else {
+            "stopped"
+        };
+        let markers = response["marker_count"].as_u64().unwrap_or(0);
+        let paused = response["paused"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Recording {state}  ·  {markers} chapter marker{}  ·  paused: {paused}",
+                if markers == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(markers) = response["markers"].as_array() {
+            for marker in markers {
+                let at = marker["at_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  #{}  {}  {}",
+                        marker["id"].as_u64().unwrap_or(0),
+                        format_duration_ms(at),
+                        marker["label"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+        if let Some(path) = response["output"].as_str() {
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        if let Some(path) = response["journal"].as_str() {
+            push_wrapped(&mut lines, format!("Journal: {path}"));
+        }
+        return lines;
+    }
+    if let Some(markers) = response["markers"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} chapter marker{} on the recording.",
+                markers.len(),
+                if markers.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for marker in markers {
+            let at = marker["at_ms"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  #{}  {}  {}",
+                    marker["id"].as_u64().unwrap_or(0),
+                    format_duration_ms(at),
+                    marker["label"].as_str().unwrap_or("")
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(recordings) = response["recordings"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} unfinished recording{} found for recovery.",
+                recordings.len(),
+                if recordings.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for entry in recordings {
+            let count = entry["marker_count"].as_u64().unwrap_or(0);
+            let media_state = if entry["media_present"].as_bool().unwrap_or(false) {
+                "media present"
+            } else {
+                "media missing"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  {}  ·  {count} marker{}  ·  {media_state}",
+                    entry["recording"].as_str().unwrap_or(""),
+                    if count == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(finalized) = response["finalized"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} unfinished recording{} finalized.",
+                finalized.len(),
+                if finalized.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for entry in finalized {
+            let chapters = entry["chapters"].as_u64().unwrap_or(0);
+            let detail = if let Some(note) = entry["note"].as_str() {
+                note.to_owned()
+            } else if let Some(dur) = entry["duration_ms"].as_u64() {
+                format!("duration {}", format_duration_ms(dur))
+            } else {
+                "finalized".to_owned()
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  {}  ·  {chapters} chapter{}  ·  {detail}",
+                    entry["recording"].as_str().unwrap_or(""),
+                    if chapters == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(written) = response["chapters"].as_u64() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{written} chapter{} written into {}.",
+                if written == 1 { "" } else { "s" },
+                response["output"].as_str().unwrap_or("the recording")
+            ),
+        );
+        if let Some(list) = response["chapter_list"].as_array() {
+            for chapter in list {
+                let start = chapter["start_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  {}  {}",
+                        format_duration_ms(start),
+                        chapter["label"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+        return lines;
+    }
+    if let Some(action) = response["action"].as_str() {
+        if matches!(action, "pause" | "resume") {
+            let paused_ms = response["paused_ms"].as_u64().unwrap_or(0);
+            let verb = if action == "pause" { "paused" } else { "resumed" };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recording {verb}  ·  total paused {}.",
+                    format_duration_ms(paused_ms)
+                ),
+            );
+            return lines;
+        }
+    }
+    let marker_obj = response
+        .get("marker")
+        .filter(|v| v.is_object())
+        .unwrap_or(response);
+    if let Some(id) = marker_obj["id"].as_u64() {
+        let verb = match response["action"].as_str() {
+            Some("rename_marker") => "Renamed chapter marker",
+            Some("remove_marker") => "Removed chapter marker",
+            _ => "Chapter marker",
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{verb} #{id} at {} labelled {}.",
+                format_duration_ms(marker_obj["at_ms"].as_u64().unwrap_or(0)),
+                marker_obj["label"].as_str().unwrap_or("")
+            ),
+        );
+        return lines;
+    }
+    if let Some(at) = response["at_ms"].as_u64() {
+        push_wrapped(
+            &mut lines,
+            format!("Recording split at {}.", format_duration_ms(at)),
+        );
+        return lines;
     }
     lines
 }
@@ -2060,6 +2324,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "whep_studio" {
+            let lines = format_whep_studio_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -2108,6 +2378,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "live_chapter_markers" {
+            let lines = format_live_chapter_marker_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "scene_collections" {
             let lines = format_scene_collections_lines(resp);
             if !lines.is_empty() {
@@ -2124,6 +2400,12 @@ fn operation_result_lines(
             let lines = format_mixer_presets_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Presets"));
+            }
+        }
+        if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
+            let lines = format_audio_operation_lines(kind, resp);
+            if !lines.is_empty() {
+                return Some((lines, "Tracks"));
             }
         }
         if resp
@@ -2175,6 +2457,9 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "scene_collections"
+                | "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
                 | "studio_audio_mixer"
                 | "mixer_widgets"
                 | "mixer_presets"
@@ -2185,6 +2470,70 @@ fn operation_result_lines(
         }
     }
     None
+}
+
+fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let fmt = resp["format"]
+        .as_str()
+        .unwrap_or("wav")
+        .to_ascii_uppercase();
+    let tracks = resp["audio_tracks"].as_u64().unwrap_or(1);
+    let ch = resp["channels"].as_u64().unwrap_or(2);
+    let sr = resp["sample_rate"].as_u64().unwrap_or(48_000);
+    let frames = resp["frames"].as_u64().unwrap_or(0);
+    let detail = &resp["detail"];
+    let title = match kind {
+        "audio_loudness" => "Audio loudness",
+        "audio_mastering" => "Audio mastering",
+        _ => "Audio routing",
+    };
+    push_wrapped(
+        &mut lines,
+        format!("{title}: {fmt}  ·  {ch} ch @ {sr} Hz  ·  {frames} frames  ·  {tracks} track(s)"),
+    );
+    if let Some(out) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+    if resp["video_preserved"].as_bool() == Some(true) {
+        push_wrapped(&mut lines, "Video stream: preserved".to_owned());
+    }
+    if kind == "audio_route" {
+        if let Some(out_lufs) = detail["output_lufs"].as_f64() {
+            let lim = detail["output_limiter_reduction_db"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!("Program loudness: {out_lufs:.2} LUFS  ·  Limiter reduction: {lim:.2} dB"),
+            );
+        }
+        if let Some(buses) = detail["buses"].as_array() {
+            for bus in buses {
+                let name = bus["name"].as_str().unwrap_or("bus");
+                let bch = bus["channels"].as_u64().unwrap_or(2);
+                let lufs = bus["loudness_lufs"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2} LUFS"))
+                    .unwrap_or_else(|| "silent".to_owned());
+                push_wrapped(&mut lines, format!("Bus {name} ({bch} ch): {lufs}"));
+            }
+        }
+    } else {
+        let before = detail["measured_lufs"]
+            .as_f64()
+            .map(|v| format!("{v:.2} LUFS"))
+            .unwrap_or_else(|| "—".to_owned());
+        let after = detail["output_lufs"]
+            .as_f64()
+            .map(|v| format!("{v:.2} LUFS"))
+            .unwrap_or_else(|| "—".to_owned());
+        let gain = detail["applied_gain_db"].as_f64().unwrap_or(0.0);
+        let tp = detail["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Loudness: {before} -> {after}  ·  Gain: {gain:+.2} dB  ·  True peak: {tp:.2} dBTP"),
+        );
+    }
+    lines
 }
 
 fn operation_names() -> Vec<&'static str> {
@@ -2309,6 +2658,19 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "live_chapter_markers" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list_markers" | "split_now" | "pause" | "resume" => false,
+                    "add_marker" => key == "label",
+                    "rename_marker" => matches!(key, "id" | "label"),
+                    "remove_marker" => key == "id",
+                    "embed_chapters" => matches!(key, "source" | "output" | "journal" | "markers"),
+                    "recover" => matches!(key, "directory" | "finalize"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "scene_collections" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -2404,7 +2766,16 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "scene_collections"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "recording_pause"
+                | "live_chapter_markers"
+                | "scene_collections"
+                | "whep_studio"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2419,6 +2790,14 @@ impl OperationPanel {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
                     "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "whep_studio" {
+                match self.action {
+                    "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
+                    "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
+                    "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
                     _ => {}
                 }
             }
@@ -2534,10 +2913,27 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "live_chapter_markers" {
+                let keep = match self.action {
+                    "status" | "list_markers" | "split_now" | "pause" | "resume" => false,
+                    "add_marker" => key == "label",
+                    "rename_marker" => matches!(key, "id" | "label"),
+                    "remove_marker" => key == "id",
+                    "embed_chapters" => matches!(key, "source" | "output" | "journal"),
+                    "recover" => matches!(key, "directory" | "finalize"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "live_chapter_markers" && (self.action != "embed_chapters" || key != "markers") {
+                continue;
+            }
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
@@ -2549,6 +2945,18 @@ impl OperationPanel {
                             row["path"].as_str().ok_or("Enter reel path")?.into());
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "live_chapter_markers" && key == "markers" {
+                    let markers: Vec<OperationValue> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            let mut obj = row.as_object().cloned().unwrap_or_default();
+                            obj.entry("id".to_owned())
+                                .or_insert_with(|| OperationValue::from((index + 1) as u64));
+                            OperationValue::Object(obj)
+                        })
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(markers));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -2584,6 +2992,8 @@ impl OperationPanel {
                         "stream" => serde_json::json!({"kind":"toggle_streaming"}),
                         "scene" => serde_json::json!({"kind":"switch_scene","scene":row["scene"]}),
                         "macro" => serde_json::json!({"kind":"run_macro","name":row["macro_name"]}),
+                        "chapter_marker" | "add_chapter_marker" => serde_json::json!({"kind":"add_chapter_marker","label":row["scene"].as_str().unwrap_or("")}),
+                        "split" | "split_recording" => serde_json::json!({"kind":"split_recording"}),
                         _ => return Err("Unknown macro operation".into()),
                     };
                     grouped.entry(name).or_default().push(serde_json::json!({"delay_ms":row["delay_ms"].as_u64().unwrap_or(0),"operation":operation}));
@@ -2635,6 +3045,8 @@ impl OperationPanel {
                     Some("mute") => serde_json::json!({"kind":"toggle_source_mute"}),
                     Some("stream") => serde_json::json!({"kind":"toggle_streaming"}),
                     Some("macro") => serde_json::json!({"kind":"run_macro","name":self.field("name")}),
+                    Some("chapter_marker") => serde_json::json!({"kind":"add_chapter_marker","label":self.field("name")}),
+                    Some("split") => serde_json::json!({"kind":"split_recording"}),
                     _ => return Err("Unknown shortcut".into()),
                 };
                 values.insert("bindings".into(), serde_json::json!({(stroke): action}));
@@ -2802,6 +3214,27 @@ impl App {
             self.operation.fields.insert(name, (!current).to_string());
             return Ok(());
         }
+        if let Some(column) = key.strip_prefix("op:cell-choice:") {
+            if let Some(list_field) = self.operation.list.clone() {
+                if let Some((_, kind)) = list_columns(self.operation.kind, &list_field)
+                    .into_iter()
+                    .find(|(col, _)| *col == column)
+                {
+                    if let Some(opts) = kind.strip_prefix("choice:") {
+                        let choices: Vec<&str> = opts.split(',').collect();
+                        if !choices.is_empty() {
+                            let name = format!("cell.{column}");
+                            let cur = self.operation.field(&name);
+                            let idx = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                            let next = choices[(idx + 1) % choices.len()];
+                            self.operation.fields.insert(name, next.to_owned());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Err("Unknown list choice".into());
+        }
         if let Some(column) = key.strip_prefix("op:file:") {
             if let Some(path) = pick(self.win, false, "Choose media") {
                 self.operation.fields.insert(
@@ -2906,7 +3339,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" || value == "library_catalog" {
+            } else if value == "memory_budget" || value == "library_catalog" || value == "live_chapter_markers" {
                 "status"
             } else if value == "scene_collections" {
                 "list"
@@ -2916,16 +3349,63 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
-            if value == "audio_restoration" {
+            if matches!(
+                value,
+                "audio_restoration" | "audio_loudness" | "audio_mastering" | "audio_route"
+            ) {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+                let bools: &[&str] = match value {
+                    "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
+                    "audio_loudness" => &["dialogue", "limit", "downmix"],
+                    "audio_mastering" => &["limit", "cleanup", "downmix"],
+                    "audio_route" => &["downmix"],
+                    _ => &[],
+                };
+                for &key in bools {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                    let fallback = key != "downmix";
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
+                }
+                if matches!(value, "audio_loudness" | "audio_mastering" | "audio_route") {
+                    let (fmt_val, fmt_origin) = settings
+                        .get_with_origin("audio.format")
+                        .map_err(|e| e.to_string())?;
+                    let fmt = if fmt_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        fmt_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("format".into(), fmt);
+                }
+                if value == "audio_mastering" {
+                    let arr = configured["arrangement"]
+                        .as_str()
+                        .unwrap_or("source")
+                        .to_owned();
+                    let lfe = configured["low_frequency"]
+                        .as_str()
+                        .unwrap_or("drop")
+                        .to_owned();
+                    self.operation.fields.insert("arrangement".into(), arr);
+                    self.operation.fields.insert("low_frequency".into(), lfe);
+                }
+                if value == "audio_route" {
+                    let (stem_val, stem_origin) = settings
+                        .get_with_origin("audio.stem_format")
+                        .map_err(|e| e.to_string())?;
+                    let stem_fmt = if stem_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        stem_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["stem_format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("stem_format".into(), stem_fmt);
                 }
             }
             if value == "hw_encoder_tuning" {
@@ -2999,6 +3479,7 @@ impl App {
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
             self.operation.height.clear();
+            self.operation.bitrate.clear();
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
@@ -3111,6 +3592,22 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "scan" => "scan",
+                "report" => "report",
+                "save" => "save",
+                "add_marker" => "add_marker",
+                "list_markers" => "list_markers",
+                "rename_marker" => "rename_marker",
+                "remove_marker" => "remove_marker",
+                "split_now" => "split_now",
+                "pause" => "pause",
+                "resume" => "resume",
+                "embed_chapters" => "embed_chapters",
+                "start" => "start",
+                "stop" => "stop",
+                "sessions" => "sessions",
+                "connect" => "connect",
+                "disconnect" => "disconnect",
                 _ => match widget_list(self.operation.kind, "actions")
                     .into_iter()
                     .find(|action| *action == value)
@@ -3167,7 +3664,7 @@ impl App {
             }
             let folder = matches!(
                 field,
-                "directory" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination"
+                "directory" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
@@ -3500,6 +3997,25 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 c.txt(left, top, col, &name.replace('_', " "), 14, true, SOFT);
+                if let Some(opts) = kind.strip_prefix("choice:") {
+                    let choices: Vec<&str> = opts.split(',').collect();
+                    let shown = if value.is_empty() {
+                        choices.first().copied().unwrap_or("Choose")
+                    } else {
+                        &value
+                    };
+                    self.btn(
+                        c,
+                        left,
+                        top + 22,
+                        col,
+                        36,
+                        &format!("op:cell-choice:{name}"),
+                        &format!("{shown}   ›"),
+                        0,
+                    );
+                    continue;
+                }
                 let toggle = *kind == "bool";
                 let path = *kind == "path";
                 let label = if value.is_empty() {
@@ -4170,6 +4686,10 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "live_chapter_markers"
+                                    | "audio_loudness"
+                                    | "audio_mastering"
+                                    | "audio_route"
                             )
                         {
                             CYAN
@@ -6874,6 +7394,116 @@ mod operation_tests {
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
+    #[test]
+    fn live_chapter_markers_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("lcm-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:live_chapter_markers").unwrap();
+
+        // Pause and resume actions must be selectable in Operations UI.
+        app.action("op:action:pause").unwrap();
+        let pause_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(pause_payload, serde_json::json!({"action": "pause"}));
+        app.action("op:action:resume").unwrap();
+        let resume_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(resume_payload, serde_json::json!({"action": "resume"}));
+
+        // add_marker must emit label without rejected at_ms.
+        app.action("op:action:add_marker").unwrap();
+        app.action("op:field:label").unwrap();
+        app.input("Scene One");
+        let add_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(add_payload["action"], "add_marker");
+        assert_eq!(add_payload["label"], "Scene One");
+        assert!(add_payload.get("at_ms").is_none());
+
+        // embed_chapters must emit `markers` (with id, at_ms, label), never `chapters`.
+        app.action("op:action:embed_chapters").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("/tmp/in.mp4");
+        app.action("op:field:output").unwrap();
+        app.input("/tmp/out.mp4");
+        app.action("op:list:markers").unwrap();
+        for (cell, val) in [("at_ms", "500"), ("label", "Opening")] {
+            app.action(&format!("op:cell:{cell}")).unwrap();
+            app.input(val);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let embed_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(embed_payload.get("chapters").is_none());
+        assert_eq!(embed_payload["markers"][0]["id"], 1);
+        assert_eq!(embed_payload["markers"][0]["at_ms"], 500);
+        assert_eq!(embed_payload["markers"][0]["label"], "Opening");
+
+        // Switching to status/add_marker must not leak `markers` rows into other actions.
+        app.action("op:action:status").unwrap();
+        let status_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(status_payload, serde_json::json!({"action": "status"}));
+
+        // recover supports directory + finalize bool.
+        app.action("op:action:recover").unwrap();
+        app.action("op:field:directory").unwrap();
+        app.input("/tmp/captures");
+        app.action("op:toggle:finalize").unwrap();
+        let recover_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(recover_payload["directory"], "/tmp/captures");
+        assert_eq!(recover_payload["finalize"], true);
+
+        // Formatter must read real backend response shapes (nested `marker`,
+        // `recordings`, `finalized`, `pause`/`resume`).
+        let added_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "action": "add_marker",
+            "marker": {"id": 3, "at_ms": 4500, "label": "Act One"},
+            "marker_count": 3
+        }));
+        assert!(
+            added_lines.iter().any(|l| l.contains("#3") && l.contains("Act One") && l.contains("00:00:04")),
+            "unexpected add_marker lines: {added_lines:?}"
+        );
+        let rec_list_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "directory": "/tmp/captures",
+            "recordings": [{"recording": "/tmp/captures/a.mp4", "marker_count": 2, "media_present": true}]
+        }));
+        assert!(
+            rec_list_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            "unexpected recover(list) lines: {rec_list_lines:?}"
+        );
+        let rec_fin_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "directory": "/tmp/captures",
+            "unfinished": 1,
+            "finalized": [{"recording": "/tmp/captures/a.mp4", "chapters": 2, "duration_ms": 5000}]
+        }));
+        assert!(
+            rec_fin_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            "unexpected recover(finalize) lines: {rec_fin_lines:?}"
+        );
+        let pause_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "action": "pause",
+            "paused_ms": 1200
+        }));
+        assert!(
+            pause_lines.iter().any(|l| l.to_ascii_lowercase().contains("paused")),
+            "unexpected pause lines: {pause_lines:?}"
+        );
+
+        // hotkey_macros panel must also support chapter_marker and split.
+        app.action("op:kind:hotkey_macros").unwrap();
+        app.action("op:field:stroke").unwrap();
+        app.input("Ctrl+Shift+C");
+        app.action("op:choice:shortcut:chapter_marker").unwrap();
+        let hk_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(hk_payload["bindings"]["Ctrl+Shift+C"]["kind"], "add_chapter_marker");
+    }
 
     #[test]
     fn format_scene_collections_lines_renders_neutral_labels_and_zero_raw_json() {
@@ -7288,5 +7918,469 @@ mod operation_tests {
         assert!(pjoined.contains("podcast_broadcast"), "{pjoined}");
         assert!(pjoined.contains("live_stream_master"), "{pjoined}");
         assert!(!pjoined.contains('{') && !pjoined.contains('}'), "no raw JSON: {pjoined}");
+    }
+
+    #[test]
+    fn whep_studio_viewer_control_starts_the_endpoint_and_reads_back_its_state() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("whep-studio-viewer");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. The operations page offers the WHEP studio viewer control.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:whep_studio").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:start",
+            "op:action:stop",
+            "op:action:status",
+            "op:action:sessions",
+            "op:action:connect",
+            "op:action:disconnect",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "the WHEP control offers {action}"
+            );
+        }
+        for field in [
+            "op:field:name",
+            "op:field:url",
+            "op:field:http_port",
+            "op:field:bind",
+            "op:field:token",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == field),
+                "the WHEP control offers {field}"
+            );
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:yolo"),
+            "the WHEP control offers the yolo toggle"
+        );
+
+        // 2. Populate ALL start fields (including bind, http_port, token, yolo)
+        //    and start the endpoint; later status/sessions/stop actions must
+        //    filter out start-only fields automatically (P2-3).
+        app.action("op:field:name").unwrap();
+        app.operation.input("ui-ep");
+        app.action("op:field:http_port").unwrap();
+        app.operation.input("0");
+        app.action("op:field:bind").unwrap();
+        app.operation.input("127.0.0.1");
+        app.action("op:field:token").unwrap();
+        app.operation.input("ui-secret");
+        app.action("op:toggle:yolo").unwrap();
+
+        app.action("op:action:start").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "start failed: {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP result formats human-readable lines");
+        assert!(lines[0].starts_with("WHEP studio viewer:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Signaling port:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // 3. Status works with start fields still populated and reports YOLO mode.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "status failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP status formats human-readable lines");
+        assert!(lines[0].contains("listening"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+
+        // 4. Sessions works with start fields still populated.
+        app.action("op:action:sessions").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "sessions failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+
+        // 5. Stop works with start fields still populated and restores standard mode.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "stop failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP stop formats human-readable lines");
+        assert!(lines[0].contains("stopped"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn audio_loudness_mastering_and_route_run_through_operations_panel_with_formatted_lines() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-loudness-mastering-route");
+        let src_flac = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &src_flac,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. audio_loudness -> .flac
+        let out_loud = data.path.join("out_loud.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        assert!(app.operation.effective_bool("dialogue"));
+        assert!(app.operation.effective_bool("limit"));
+        app.action("op:field:source").unwrap();
+        app.input(src_flac.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_loud.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let loud_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(loud_json["format"], "flac");
+        assert!(out_loud.is_file());
+        let (loud_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_loudness formats human-readable lines");
+        assert!(loud_lines[0].starts_with("Audio loudness:"), "{loud_lines:?}");
+        assert!(loud_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{loud_lines:?}");
+
+        // 2. audio_mastering -> .m4a (reuses persisted `source` path box across operation switch)
+        let out_master = data.path.join("out_master.m4a");
+        app.action("op:kind:audio_mastering").unwrap();
+        assert!(app.operation.effective_bool("limit"));
+        assert!(app.operation.effective_bool("cleanup"));
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_master.to_str().unwrap());
+        app.action("op:choice:arrangement:mono").unwrap();
+        execute(&mut app, &mut canvas);
+        let master_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(master_json["format"], "m4a");
+        assert_eq!(master_json["channels"], 1);
+        assert!(out_master.is_file());
+        let (master_lines, _) = operation_result_lines(
+            "audio_mastering",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_mastering formats human-readable lines");
+        assert!(master_lines[0].starts_with("Audio mastering:"), "{master_lines:?}");
+        assert!(master_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{master_lines:?}");
+
+        // 3. audio_route -> .mkv with .ogg stem
+        let out_route = data.path.join("out_route.mkv");
+        let stems_dir = data.path.join("stems");
+        app.action("op:kind:audio_route").unwrap();
+        app.action("op:list:sources").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(src_flac.to_str().unwrap());
+        app.action("op:cell:bus").unwrap();
+        app.input("0");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:list:buses").unwrap();
+        app.action("op:cell:name").unwrap();
+        app.input("main");
+        app.action("op:cell:channels").unwrap();
+        app.input("2");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_route.to_str().unwrap());
+        app.action("op:field:stems_dir").unwrap();
+        app.input(stems_dir.to_str().unwrap());
+        app.action("op:choice:stem_format:ogg").unwrap();
+        execute(&mut app, &mut canvas);
+        let route_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(route_json["format"], "mkv");
+        assert!(out_route.is_file());
+        assert!(stems_dir.join("main.ogg").is_file());
+        let (route_lines, _) = operation_result_lines(
+            "audio_route",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_route formats human-readable lines");
+        assert!(route_lines[0].starts_with("Audio routing:"), "{route_lines:?}");
+        assert!(route_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{route_lines:?}");
+
+        // 4. Scoped validation errors (SoundLevel > 0) also render human-readable
+        //    Error lines (no raw `{` JSON) and leave no output file behind.
+        let bad_loud = data.path.join("bad_loud.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = src_flac.to_str().unwrap().to_owned();
+        app.operation.output = bad_loud.to_str().unwrap().to_owned();
+        app.operation
+            .fields
+            .insert("target_lufs".into(), "5".into());
+        execute(&mut app, &mut canvas);
+        assert!(!bad_loud.exists(), "invalid target_lufs must not write output");
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        let (err_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_loudness error formats human-readable lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+
+        let bad_master = data.path.join("bad_master.flac");
+        app.action("op:kind:audio_mastering").unwrap();
+        app.operation.source = src_flac.to_str().unwrap().to_owned();
+        app.operation.output = bad_master.to_str().unwrap().to_owned();
+        app.operation
+            .fields
+            .insert("ceiling_db".into(), "3".into());
+        execute(&mut app, &mut canvas);
+        assert!(!bad_master.exists(), "invalid ceiling_db must not write output");
+        let (merr_lines, _) = operation_result_lines(
+            "audio_mastering",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_mastering error formats human-readable lines");
+        assert!(merr_lines[0].starts_with("Error:"), "{merr_lines:?}");
+        assert!(merr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{merr_lines:?}");
+
+        let (rerr_lines, _) = operation_result_lines(
+            "audio_route",
+            None,
+            "Error: sources is required and must hold at least one source",
+        )
+        .expect("audio_route error formats human-readable lines");
+        assert!(rerr_lines[0].starts_with("Error:"), "{rerr_lines:?}");
+        assert!(rerr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{rerr_lines:?}");
+
+        // 5. Operations UI rejects 3-track input on single-stream output (.wav/.mp3)
+        //    unless `track` or `downmix` is selected, and rejects out-of-range bitrate_kbps.
+        let spa = disc_library::audio_codecs::PcmTrack {
+            language: *b"spa",
+            name: "Spanish".to_owned(),
+            ..track.clone()
+        };
+        let fra = disc_library::audio_codecs::PcmTrack {
+            language: *b"fra",
+            name: "French".to_owned(),
+            ..track.clone()
+        };
+        let multi_ogg = data.path.join("multi3.ogg");
+        fs::write(
+            &multi_ogg,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[track.clone(), spa, fra],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rej_multi_wav = data.path.join("rej_multi.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = rej_multi_wav.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            !rej_multi_wav.exists(),
+            "3-track source -> .wav must not write output without track/downmix"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("supports only 1 audio stream"),
+            "{}",
+            app.operation.result
+        );
+
+        // Explicit `track` = 1 in Operations UI writes 1 stream and reports "1 track(s)".
+        let picked_wav = data.path.join("picked_track1.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = picked_wav.to_str().unwrap().to_owned();
+        app.action("op:field:track").unwrap();
+        app.input("1");
+        execute(&mut app, &mut canvas);
+        let picked_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(picked_json["audio_tracks"], 1);
+        assert!(picked_wav.is_file());
+        let (picked_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(picked_lines[0].contains("1 track(s)"), "{picked_lines:?}");
+
+        // Explicit `downmix` toggle in Operations UI mixes 3 tracks -> 1 stream.
+        let downmixed_flac = data.path.join("downmixed.flac");
+        app.action("op:kind:audio_mastering").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = downmixed_flac.to_str().unwrap().to_owned();
+        app.action("op:toggle:downmix").unwrap();
+        execute(&mut app, &mut canvas);
+        let dm_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(dm_json["audio_tracks"], 1);
+        assert!(downmixed_flac.is_file());
+
+        // Out-of-range bitrate_kbps (5 and 99999) in Operations UI fails cleanly with no output.
+        for bad_br in ["5", "99999"] {
+            let bad_mp3 = data.path.join(format!("bad_br_{bad_br}.mp3"));
+            app.action("op:kind:audio_loudness").unwrap();
+            app.operation.source = src_flac.to_str().unwrap().to_owned();
+            app.operation.output = bad_mp3.to_str().unwrap().to_owned();
+            app.action("op:field:bitrate_kbps").unwrap();
+            app.input(bad_br);
+            execute(&mut app, &mut canvas);
+            assert!(
+                !bad_mp3.exists(),
+                "out-of-range bitrate_kbps={bad_br} must not write output"
+            );
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("bitrate_kbps"),
+                "{}",
+                app.operation.result
+            );
+        }
+    }
+
+    #[test]
+    fn payload_validation_error_after_success_clears_stale_response_and_shows_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-payload-error-after-success");
+        let src_wav = data.path.join("tone.wav");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.1;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &src_wav,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. Run a valid audio_loudness operation to populate `last_response` and `preview`.
+        let out_ok = data.path.join("gui_ok.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(src_wav.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_ok.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(out_ok.is_file());
+        assert!(
+            app.operation.last_response.is_some(),
+            "successful run must populate last_response"
+        );
+        let (ok_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("formatted success lines");
+        assert!(ok_lines[0].starts_with("Audio loudness:"), "{ok_lines:?}");
+
+        // 2. Enter non-numeric `abc` into `target_lufs` so `payload()` fails before spawning
+        //    the worker thread, then click Run (`op:execute`). Stale success lines MUST be
+        //    cleared and `Error: target_lufs must be a number` MUST be displayed.
+        let out_bad = data.path.join("gui_bad.flac");
+        app.operation.output = out_bad.to_str().unwrap().to_owned();
+        app.action("op:field:target_lufs").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "payload() validation failure must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "payload() validation failure must clear stale preview"
+        );
+        assert!(!out_bad.exists(), "invalid payload must not write output");
+        assert_eq!(app.operation.result, "Error: target_lufs must be a number");
+        let (err_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("formatted error lines");
+        assert_eq!(err_lines, vec!["Error: target_lufs must be a number".to_owned()]);
     }
 }

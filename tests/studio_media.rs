@@ -874,3 +874,175 @@ fn the_audio_mixer_presets_and_desk_options_reach_the_cli_and_mcp() {
     );
     assert_eq!(bad_nested["isError"], json!(true), "{bad_nested}");
 }
+
+fn wave_mono(path: &Path) {
+    let rate = 48_000u32;
+    let frames = 8192usize;
+    let mut bytes = Vec::with_capacity(44 + frames * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + frames as u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(frames as u32 * 2).to_le_bytes());
+    for index in 0..frames {
+        let s = ((2.0 * std::f64::consts::PI * 1000.0 * index as f64 / rate as f64).sin()
+            * 16_000.0)
+            .round() as i16;
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn mixer_remediation_regressions_sidechain_false_atomic_monitor_mixed_channels_and_workstation_rack() {
+    let work = Work::new();
+    let loud = work.file("loud.wav");
+    let mono = work.file("mono.wav");
+    wave(&loud, 0);
+    wave_mono(&mono);
+
+    // 1. P1-1 regression: sidechain_enabled: false and sidechain: {"enabled": false}
+    //    must NOT enable a 4:1 compressor or attenuate clean audio.
+    let clean_out = work.file("clean.wav");
+    let clean = work.cli(
+        "studio_audio_mixer",
+        json!({"source": loud, "output": clean_out}),
+    );
+    let clean_rms = clean["detail"]["rms_db"].as_f64().unwrap();
+    assert_eq!(clean["detail"]["track_reductions"][0]["compressor_reduction_db"], 0.0);
+
+    let sc_flat_false = work.cli(
+        "studio_audio_mixer",
+        json!({"source": loud, "output": work.file("sc-flat-false.wav"), "sidechain_enabled": false}),
+    );
+    assert_eq!(
+        sc_flat_false["detail"]["track_reductions"][0]["compressor_reduction_db"],
+        0.0,
+        "sidechain_enabled: false must not engage a compressor"
+    );
+    assert!(
+        (sc_flat_false["detail"]["rms_db"].as_f64().unwrap() - clean_rms).abs() < 0.05,
+        "sidechain_enabled: false must preserve clean audio RMS"
+    );
+
+    let sc_obj_false = work.cli(
+        "studio_audio_mixer",
+        json!({"source": loud, "output": work.file("sc-obj-false.wav"), "sidechain": {"enabled": false}}),
+    );
+    assert_eq!(
+        sc_obj_false["detail"]["track_reductions"][0]["compressor_reduction_db"],
+        0.0,
+        "sidechain: {{enabled: false}} must not engage a compressor"
+    );
+    assert!(
+        (sc_obj_false["detail"]["rms_db"].as_f64().unwrap() - clean_rms).abs() < 0.05,
+        "sidechain: {{enabled: false}} must preserve clean audio RMS"
+    );
+
+    // 2. P2-1 regression: invalid/existing `output` must NOT leave an orphan `monitor_output` file.
+    let orphan_mon = work.file("orphan-monitor.wav");
+    let fail = work
+        .command()
+        .args([
+            "--studio-audio-mixer",
+            &json!({
+                "source": loud,
+                "output": clean_out, // already exists!
+                "monitor_output": orphan_mon,
+                "buses": [
+                    {"name": "Program", "destination": "output", "channels": 2},
+                    {"name": "Cue", "destination": "monitor", "channels": 2}
+                ],
+                "routes": [{"bus": 0}, {"bus": 1}]
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success(), "existing output path must fail");
+    assert!(
+        !orphan_mon.exists(),
+        "failed output validation must not leave an orphan monitor_output WAV"
+    );
+
+    // 3. P2-2 regression: mixing a 1-channel mono WAV with a 2-channel stereo WAV succeeds.
+    let mixed_ch_out = work.file("mixed-mono-stereo.wav");
+    let mixed = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "tracks": [
+                {"source": mono, "name": "MonoVoice", "pan": 1.0},
+                {"source": loud, "name": "StereoBed", "gain_db": -6.0}
+            ],
+            "output": mixed_ch_out
+        }),
+    );
+    assert_eq!(mixed["output"], json!(mixed_ch_out));
+    assert!(wave_samples(&mixed_ch_out).1);
+
+    // 4. P2-4 workstation features + strict closed schema validation on new nested objects.
+    let ws_out = work.file("workstation.wav");
+    let ws = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "vca_groups": [{"name": "BandVCA", "gain_db": -3.0, "mute": false}],
+            "buses": [
+                {"name": "Program", "destination": "output", "channels": 2, "stereo_width": 1.1},
+                {
+                    "name": "HallAux",
+                    "destination": "aux",
+                    "channels": 2,
+                    "aux_fx": {"kind": "reverb", "decay_seconds": 1.0, "wet": 1.0},
+                    "routes": [{"bus": 0, "level_db": -12.0, "tap": "post_fader"}]
+                }
+            ],
+            "tracks": [
+                {
+                    "source": loud,
+                    "name": "Lead",
+                    "input_trim_db": 1.0,
+                    "polarity_invert": false,
+                    "mid_side": true,
+                    "vca_group": 0,
+                    "dynamic_eq": [{"frequency_hz": 2500.0, "q": 2.0, "threshold_db": -24.0, "ratio": 3.0, "range_db": -6.0, "channel": "mid"}],
+                    "transient_shaper": {"attack_db": 3.0, "sustain_db": -2.0},
+                    "multiband": {"low_crossover_hz": 250.0, "high_crossover_hz": 3500.0},
+                    "automation": [{"target": "gain_db", "curve": "smooth_step", "points": [{"time_seconds": 0.0, "value": -6.0}, {"time_seconds": 0.15, "value": 0.0}]}],
+                    "routes": [{"bus": 0, "level_db": 0.0}, {"bus": 1, "level_db": -6.0}]
+                }
+            ],
+            "output": ws_out,
+            "resource_mode": "yolo"
+        }),
+    );
+    assert_eq!(ws["output"], json!(ws_out));
+    assert!(ws["detail"]["simd_backend"].as_str().is_some());
+    assert_eq!(ws["detail"]["pdc_latency_frames"], 0);
+    assert!(wave_samples(&ws_out).1);
+
+    // Unknown nested fields in new workstation objects must be strictly rejected.
+    for (bad, needle) in [
+        (json!({"source": loud, "output": work.file("b-dyneq.wav"), "dynamic_eq": [{"bogus_deq": 1}]}), "bogus_deq"),
+        (json!({"source": loud, "output": work.file("b-ts.wav"), "transient_shaper": {"bogus_ts": 1}}), "bogus_ts"),
+        (json!({"source": loud, "output": work.file("b-mb.wav"), "multiband": {"bogus_mb": 1}}), "bogus_mb"),
+        (json!({"source": loud, "output": work.file("b-vca.wav"), "vca_groups": [{"bogus_vca": 1}]}), "bogus_vca"),
+    ] {
+        let rej = work
+            .command()
+            .args(["--studio-audio-mixer", &bad.to_string()])
+            .output()
+            .unwrap();
+        assert!(!rej.status.success(), "expected strict rejection for {bad}");
+        assert!(
+            String::from_utf8_lossy(&rej.stderr).contains(needle),
+            "expected {needle} in stderr"
+        );
+    }
+}

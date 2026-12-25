@@ -257,6 +257,47 @@ impl EqSlope {
     }
 }
 
+/// Target channel routing for a parametric or dynamic EQ band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EqChannelTarget {
+    /// Process all channels identically (standard linked stereo / multichannel).
+    #[default]
+    Stereo,
+    /// Process only the Mid (`(L+R)/sqrt(2)`) component of a stereo signal.
+    Mid,
+    /// Process only the Side (`(L-R)/sqrt(2)`) component of a stereo signal.
+    Side,
+    /// Process only the Left channel of a stereo signal.
+    Left,
+    /// Process only the Right channel of a stereo signal.
+    Right,
+}
+
+impl EqChannelTarget {
+    /// Canonical lowercase key name.
+    pub fn key(self) -> &'static str {
+        match self {
+            EqChannelTarget::Stereo => "stereo",
+            EqChannelTarget::Mid => "mid",
+            EqChannelTarget::Side => "side",
+            EqChannelTarget::Left => "left",
+            EqChannelTarget::Right => "right",
+        }
+    }
+
+    /// Parse a channel target name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "stereo" | "linked" | "all" => Some(EqChannelTarget::Stereo),
+            "mid" | "m" => Some(EqChannelTarget::Mid),
+            "side" | "s" => Some(EqChannelTarget::Side),
+            "left" | "l" => Some(EqChannelTarget::Left),
+            "right" | "r" => Some(EqChannelTarget::Right),
+            _ => None,
+        }
+    }
+}
+
 /// One band of the parametric equalizer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqBand {
@@ -268,6 +309,8 @@ pub struct EqBand {
     pub gain_db: f64,
     /// The resonance of the band.
     pub q: f64,
+    /// Which stereo / Mid-Side component this band targets.
+    pub channel: EqChannelTarget,
 }
 
 impl EqBand {
@@ -278,6 +321,7 @@ impl EqBand {
             frequency_hz,
             gain_db,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -288,6 +332,7 @@ impl EqBand {
             frequency_hz,
             gain_db,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -298,6 +343,7 @@ impl EqBand {
             frequency_hz,
             gain_db,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -308,6 +354,7 @@ impl EqBand {
             frequency_hz,
             gain_db: 0.0,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -318,6 +365,7 @@ impl EqBand {
             frequency_hz,
             gain_db: 0.0,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -328,6 +376,7 @@ impl EqBand {
             frequency_hz,
             gain_db: 0.0,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -338,6 +387,7 @@ impl EqBand {
             frequency_hz,
             gain_db: 0.0,
             q,
+            channel: EqChannelTarget::Stereo,
         }
     }
 
@@ -348,7 +398,14 @@ impl EqBand {
             frequency_hz,
             gain_db,
             q,
+            channel: EqChannelTarget::Stereo,
         }
+    }
+
+    /// Assign a Stereo / Mid / Side / Left / Right channel target to this band.
+    pub fn with_channel(mut self, channel: EqChannelTarget) -> Self {
+        self.channel = channel;
+        self
     }
 }
 
@@ -597,6 +654,284 @@ impl Default for LimiterSettings {
             lookahead_ms: 5.0,
             attack_ms: 0.5,
             release_ms: 80.0,
+        }
+    }
+}
+
+/// One dynamic EQ band using a band-pass detector and trapezoidal SVF bell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicEqBand {
+    /// Band centre frequency, in hertz.
+    pub frequency_hz: f64,
+    /// Filter resonance / bandwidth Q.
+    pub q: f64,
+    /// Detector threshold above which dynamic gain moves, in dBFS.
+    pub threshold_db: f64,
+    /// Dynamic slope ratio (`>= 1.0`).
+    pub ratio: f64,
+    /// Maximum dynamic excursion in decibels (negative cuts, positive boosts).
+    pub range_db: f64,
+    /// Attack time constant, in milliseconds.
+    pub attack_ms: f64,
+    /// Release time constant, in milliseconds.
+    pub release_ms: f64,
+    /// Channel / Mid-Side component targeted by this dynamic band.
+    pub channel: EqChannelTarget,
+}
+
+impl Default for DynamicEqBand {
+    fn default() -> Self {
+        DynamicEqBand {
+            frequency_hz: 3000.0,
+            q: 1.5,
+            threshold_db: -24.0,
+            ratio: 3.0,
+            range_db: -6.0,
+            attack_ms: 5.0,
+            release_ms: 80.0,
+            channel: EqChannelTarget::Stereo,
+        }
+    }
+}
+
+/// 3-band Linkwitz-Riley LR4 (24 dB/oct) phase-coherent multiband compressor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultibandSettings {
+    /// Crossover between Low and Mid bands, in hertz.
+    pub low_crossover_hz: f64,
+    /// Crossover between Mid and High bands, in hertz.
+    pub high_crossover_hz: f64,
+    /// Low-band compressor settings.
+    pub low: CompressorSettings,
+    /// Mid-band compressor settings.
+    pub mid: CompressorSettings,
+    /// High-band compressor settings.
+    pub high: CompressorSettings,
+}
+
+impl Default for MultibandSettings {
+    fn default() -> Self {
+        MultibandSettings {
+            low_crossover_hz: 250.0,
+            high_crossover_hz: 3500.0,
+            low: CompressorSettings {
+                threshold_db: -18.0,
+                ratio: 2.5,
+                attack_ms: 15.0,
+                release_ms: 150.0,
+                ..CompressorSettings::default()
+            },
+            mid: CompressorSettings {
+                threshold_db: -18.0,
+                ratio: 2.5,
+                attack_ms: 8.0,
+                release_ms: 100.0,
+                ..CompressorSettings::default()
+            },
+            high: CompressorSettings {
+                threshold_db: -20.0,
+                ratio: 3.0,
+                attack_ms: 3.0,
+                release_ms: 60.0,
+                ..CompressorSettings::default()
+            },
+        }
+    }
+}
+
+/// Dual-envelope transient shaper controlling attack punch and sustain tail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransientShaperSettings {
+    /// Attack transient boost or cut, in decibels (`-24.0..=24.0`).
+    pub attack_db: f64,
+    /// Sustain tail boost or cut, in decibels (`-24.0..=24.0`).
+    pub sustain_db: f64,
+    /// Fast transient window time constant, in milliseconds.
+    pub attack_ms: f64,
+    /// Sustain follower release time constant, in milliseconds.
+    pub release_ms: f64,
+}
+
+impl Default for TransientShaperSettings {
+    fn default() -> Self {
+        TransientShaperSettings {
+            attack_db: 0.0,
+            sustain_db: 0.0,
+            attack_ms: 5.0,
+            release_ms: 120.0,
+        }
+    }
+}
+
+/// Type of Aux FX return processor on an auxiliary bus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuxFxKind {
+    /// Algorithmic stereo damped comb + all-pass room/hall reverb.
+    #[default]
+    Reverb,
+    /// Stereo damped feedback delay line.
+    Delay,
+}
+
+impl AuxFxKind {
+    /// Parse an Aux FX kind name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "reverb" | "room" | "hall" => Some(AuxFxKind::Reverb),
+            "delay" | "echo" => Some(AuxFxKind::Delay),
+            _ => None,
+        }
+    }
+}
+
+/// Settings for an Aux FX send/return bus processor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuxFxSettings {
+    /// Processor type (`Reverb` or `Delay`).
+    pub kind: AuxFxKind,
+    /// Reverb RT60 decay time, in seconds.
+    pub decay_seconds: f64,
+    /// High-frequency damping factor in `[0.0, 0.95]`.
+    pub damping: f64,
+    /// Reverb pre-delay before reflections start, in milliseconds.
+    pub pre_delay_ms: f64,
+    /// Left / mono delay time, in milliseconds.
+    pub delay_ms: f64,
+    /// Right channel delay time, in milliseconds.
+    pub right_delay_ms: f64,
+    /// Delay feedback factor in `[0.0, 0.95]`.
+    pub feedback: f64,
+    /// Wet mix proportion in `[0.0, 1.0]` (`1.0` for pure Aux return buses).
+    pub wet: f64,
+}
+
+impl Default for AuxFxSettings {
+    fn default() -> Self {
+        AuxFxSettings {
+            kind: AuxFxKind::Reverb,
+            decay_seconds: 1.5,
+            damping: 0.35,
+            pre_delay_ms: 15.0,
+            delay_ms: 250.0,
+            right_delay_ms: 375.0,
+            feedback: 0.35,
+            wet: 1.0,
+        }
+    }
+}
+
+/// VCA control group scaling member track faders and post-fader sends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VcaGroupSettings {
+    /// Display name of the VCA group.
+    pub name: String,
+    /// Fader offset applied to member tracks and their post-fader sends, in dB.
+    pub gain_db: f64,
+    /// When set, mutes all member tracks' post-fader signal.
+    pub mute: bool,
+}
+
+impl Default for VcaGroupSettings {
+    fn default() -> Self {
+        VcaGroupSettings {
+            name: "VCA".to_string(),
+            gain_db: 0.0,
+            mute: false,
+        }
+    }
+}
+
+/// Interpolation curve between consecutive timeline automation keyframes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutomationCurve {
+    /// Linear ramp between adjacent keyframes.
+    #[default]
+    Linear,
+    /// Step-hold previous keyframe until the next keyframe timestamp.
+    Hold,
+    /// Smooth cubic Hermite S-curve between keyframes.
+    SmoothStep,
+}
+
+impl AutomationCurve {
+    /// Parse an automation curve name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(AutomationCurve::Linear),
+            "hold" | "step" => Some(AutomationCurve::Hold),
+            "smooth" | "smooth_step" | "smoothstep" | "ease" => Some(AutomationCurve::SmoothStep),
+            _ => None,
+        }
+    }
+}
+
+/// Parameter driven by a timeline automation lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomationTarget {
+    /// Track or bus fader gain, in decibels.
+    GainDb,
+    /// Track stereo pan in `[-1.0, 1.0]`.
+    Pan,
+    /// Track or bus stereo width in `[0.0, 2.0]`.
+    StereoWidth,
+    /// Send level to a specific bus index, in decibels.
+    SendLevelDb {
+        /// Destination bus index of the automated send.
+        bus: usize,
+    },
+}
+
+/// One timestamped automation keyframe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutomationPoint {
+    /// Timeline position, in seconds.
+    pub time_seconds: f64,
+    /// Parameter value at `time_seconds`.
+    pub value: f64,
+}
+
+/// Ordered timeline automation envelope for one parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutomationLane {
+    /// Parameter driven by this lane.
+    pub target: AutomationTarget,
+    /// Curve interpolation between points.
+    pub curve: AutomationCurve,
+    /// Keyframes ordered by ascending `time_seconds`.
+    pub points: Vec<AutomationPoint>,
+}
+
+impl AutomationLane {
+    /// Evaluate the automation curve at `time_seconds`.
+    pub fn evaluate(&self, time_seconds: f64) -> Option<f64> {
+        if self.points.is_empty() {
+            return None;
+        }
+        if self.points.len() == 1 || time_seconds <= self.points[0].time_seconds {
+            return Some(self.points[0].value);
+        }
+        let last = self.points.len() - 1;
+        if time_seconds >= self.points[last].time_seconds {
+            return Some(self.points[last].value);
+        }
+        let hi = self
+            .points
+            .partition_point(|p| p.time_seconds <= time_seconds)
+            .clamp(1, last);
+        let p0 = self.points[hi - 1];
+        let p1 = self.points[hi];
+        let span = p1.time_seconds - p0.time_seconds;
+        if span <= 1e-12 {
+            return Some(p1.value);
+        }
+        let t = ((time_seconds - p0.time_seconds) / span).clamp(0.0, 1.0);
+        match self.curve {
+            AutomationCurve::Hold => Some(p0.value),
+            AutomationCurve::Linear => Some(p0.value + (p1.value - p0.value) * t),
+            AutomationCurve::SmoothStep => {
+                let s = t * t * (3.0 - 2.0 * t);
+                Some(p0.value + (p1.value - p0.value) * s)
+            }
         }
     }
 }
@@ -1048,6 +1383,10 @@ pub enum Destination {
     Monitor,
     /// The mix the recorder takes.
     Output,
+    /// Intermediate submix bus feeding downstream buses via `routes`.
+    Submix,
+    /// Auxiliary FX send/return bus feeding downstream buses via `routes`.
+    Aux,
 }
 
 /// The settings of one track.
@@ -1057,6 +1396,14 @@ pub struct TrackSettings {
     pub name: String,
     /// The channel count of the source.
     pub channels: usize,
+    /// Pre-chain input trim gain applied before EQ and dynamics, in decibels.
+    pub input_trim_db: f64,
+    /// Invert signal polarity (`Ø`, `-1.0x`) right after input trim.
+    pub polarity_invert: bool,
+    /// Stereo width factor (`0.0` = mono, `1.0` = unaltered stereo, `2.0` = max side).
+    pub stereo_width: f64,
+    /// Process stereo EQ and dynamics in Mid-Side domain (`M=(L+R)/√2`, `S=(L-R)/√2`).
+    pub mid_side: bool,
     /// The fader, in decibels.
     pub gain_db: f64,
     /// The placement in the stereo field, from minus one (hard left) to plus
@@ -1067,20 +1414,41 @@ pub struct TrackSettings {
     /// Whether the track is soloed. A solo anywhere silences every track that
     /// is not soloed.
     pub solo: bool,
+    /// Optional VCA fader group index controlling this track's post-fader gain and mute.
+    pub vca_group: Option<usize>,
     /// Where the source sits on the timeline, in milliseconds. A positive
     /// value delays the source; a negative value advances it, so the part of
     /// the source that would have played before the start of the mix is cut.
     pub sync_offset_ms: f64,
     /// The equalizer of the track.
     pub eq: EqSettings,
+    /// Optional dynamic EQ bands applied after static EQ.
+    pub dynamic_eq: Vec<DynamicEqBand>,
     /// The gate of the track, when it has one.
     pub gate: Option<GateSettings>,
+    /// Optional dual-envelope transient shaper.
+    pub transient_shaper: Option<TransientShaperSettings>,
+    /// Optional 3-band LR4 multiband dynamics processor.
+    pub multiband: Option<MultibandSettings>,
     /// The compressor of the track, when it has one.
     pub compressor: Option<CompressorSettings>,
+    /// Independent sidechain ducker settings (does not force self-compression).
+    pub sidechain: Option<SidechainSettings>,
     /// The de-esser of the track, when it has one.
     pub de_esser: Option<DeEsserSettings>,
     /// The sends of the track.
     pub routes: Vec<Route>,
+    /// Timeline parameter automation envelopes for this track.
+    pub automation: Vec<AutomationLane>,
+}
+
+impl TrackSettings {
+    /// Resolve the active sidechain settings from either standalone `sidechain`
+    /// or the legacy `compressor.sidechain` slot.
+    pub fn effective_sidechain(&self) -> Option<SidechainSettings> {
+        self.sidechain
+            .or_else(|| self.compressor.and_then(|c| c.sidechain))
+    }
 }
 
 impl Default for TrackSettings {
@@ -1088,21 +1456,32 @@ impl Default for TrackSettings {
         TrackSettings {
             name: "Track".to_string(),
             channels: 2,
+            input_trim_db: 0.0,
+            polarity_invert: false,
+            stereo_width: 1.0,
+            mid_side: false,
             gain_db: 0.0,
             pan: 0.0,
             mute: false,
             solo: false,
+            vca_group: None,
             sync_offset_ms: 0.0,
             eq: EqSettings::default(),
+            dynamic_eq: Vec::new(),
             gate: None,
+            transient_shaper: None,
+            multiband: None,
             compressor: None,
+            sidechain: None,
             de_esser: None,
             routes: Vec::new(),
+            automation: Vec::new(),
         }
     }
 }
 
-/// The settings of one bus, including optional per-bus DSP effects rack.
+/// The settings of one bus, including optional per-bus DSP effects rack,
+/// Aux FX return processor, and submix routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BusSettings {
     /// The name the desk shows for the bus.
@@ -1111,16 +1490,36 @@ pub struct BusSettings {
     pub destination: Destination,
     /// The channel count of the bus.
     pub channels: usize,
+    /// Pre-chain input trim gain, in decibels.
+    pub input_trim_db: f64,
+    /// Invert bus polarity (`Ø`).
+    pub polarity_invert: bool,
+    /// Stereo width factor (`0.0` = mono, `1.0` = unchanged, `2.0` = max side).
+    pub stereo_width: f64,
+    /// Process stereo bus EQ and dynamics in Mid-Side domain.
+    pub mid_side: bool,
     /// The gain of the bus, in decibels.
     pub gain_db: f64,
     /// Whether the bus is silent.
     pub mute: bool,
     /// Optional per-bus parametric equalizer.
     pub eq: Option<EqSettings>,
+    /// Optional per-bus dynamic EQ bands.
+    pub dynamic_eq: Vec<DynamicEqBand>,
+    /// Optional per-bus transient shaper.
+    pub transient_shaper: Option<TransientShaperSettings>,
+    /// Optional per-bus 3-band LR4 multiband dynamics processor.
+    pub multiband: Option<MultibandSettings>,
     /// Optional per-bus glue compressor.
     pub compressor: Option<CompressorSettings>,
     /// Optional per-bus true-peak lookahead limiter.
     pub limiter: Option<LimiterSettings>,
+    /// Optional Aux FX return processor (reverb or stereo delay).
+    pub aux_fx: Option<AuxFxSettings>,
+    /// Optional bus-to-bus submix / Aux return sends to downstream buses.
+    pub routes: Vec<Route>,
+    /// Timeline parameter automation envelopes for this bus.
+    pub automation: Vec<AutomationLane>,
 }
 
 impl Default for BusSettings {
@@ -1129,11 +1528,21 @@ impl Default for BusSettings {
             name: "Bus".to_string(),
             destination: Destination::Output,
             channels: 2,
+            input_trim_db: 0.0,
+            polarity_invert: false,
+            stereo_width: 1.0,
+            mid_side: false,
             gain_db: 0.0,
             mute: false,
             eq: None,
+            dynamic_eq: Vec::new(),
+            transient_shaper: None,
+            multiband: None,
             compressor: None,
             limiter: None,
+            aux_fx: None,
+            routes: Vec::new(),
+            automation: Vec::new(),
         }
     }
 }
@@ -1227,6 +1636,11 @@ pub struct MixReport {
     pub bus_levels: Vec<BusLevel>,
     /// The gain reduction every track's chain applied.
     pub track_reductions: Vec<TrackReduction>,
+    /// Total automatic Plugin Delay Compensation (PDC) latency applied across
+    /// output buses, in sample frames.
+    pub pdc_latency_frames: usize,
+    /// Active runtime-dispatched SIMD kernel backend used for this mix.
+    pub simd_backend: &'static str,
 }
 
 /// What the rack refuses.
@@ -1324,7 +1738,7 @@ pub fn k_weighting_coefficients(sample_rate: u32) -> ([f64; 5], [f64; 5]) {
 
 /// The true peak of a block: the largest magnitude the band-limited
 /// reconstruction of the block reaches, counting the peaks that fall between
-/// the samples.
+/// the samples. Uses runtime-dispatched SIMD (AVX2+FMA / SSE2 / NEON) kernels.
 pub fn true_peak(block: &Block) -> f64 {
     let channels = block.channels();
     let frames = block.frames();
@@ -1334,26 +1748,124 @@ pub fn true_peak(block: &Block) -> f64 {
     let kernels = true_peak_kernels();
     let samples = block.samples();
     let mut peak = 0.0f64;
+    let mut window = [0.0f64; TRUE_PEAK_TAPS];
     for frame in 0..frames {
         for channel in 0..channels {
             peak = peak.max(f64::from(samples[frame * channels + channel]).abs());
-            // Phase 0 evaluates directly at the sample itself (already checked above);
-            // phases 1..4 reconstruct the 1/4, 2/4, and 3/4 inter-sample instants.
+            for (tap, slot) in window.iter_mut().enumerate() {
+                let index = frame as isize + tap as isize - TRUE_PEAK_HALF as isize;
+                *slot = if index < 0 || index as usize >= frames {
+                    0.0
+                } else {
+                    f64::from(samples[index as usize * channels + channel])
+                };
+            }
             for kernel in &kernels[1..] {
-                let mut interpolated = 0.0;
-                for (tap, &weight) in kernel.iter().enumerate() {
-                    let index = frame as isize + tap as isize - TRUE_PEAK_HALF as isize;
-                    if index < 0 || index as usize >= frames {
-                        continue;
-                    }
-                    interpolated +=
-                        weight * f64::from(samples[index as usize * channels + channel]);
-                }
-                peak = peak.max(interpolated.abs());
+                peak = peak.max(dot25(&window, kernel).abs());
             }
         }
     }
     peak
+}
+
+/// Encode stereo `(L, R)` planar signal in place to energy-preserving Mid-Side
+/// (`M = (L + R) / sqrt(2)`, `S = (L - R) / sqrt(2)`).
+#[inline]
+fn encode_mid_side(signal: &mut [Vec<f64>]) {
+    if signal.len() != 2 {
+        return;
+    }
+    let (left, right) = signal.split_at_mut(1);
+    let l = &mut left[0];
+    let r = &mut right[0];
+    let n = l.len().min(r.len());
+    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    for i in 0..n {
+        let a = l[i];
+        let b = r[i];
+        l[i] = (a + b) * scale;
+        r[i] = (a - b) * scale;
+    }
+}
+
+/// Decode Mid-Side `(M, S)` planar signal back to stereo `(L, R)`.
+#[inline]
+fn decode_mid_side(signal: &mut [Vec<f64>]) {
+    if signal.len() != 2 {
+        return;
+    }
+    let (left, right) = signal.split_at_mut(1);
+    let m = &mut left[0];
+    let s = &mut right[0];
+    let n = m.len().min(s.len());
+    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    for i in 0..n {
+        let mid = m[i];
+        let side = s[i];
+        m[i] = (mid + side) * scale;
+        s[i] = (mid - side) * scale;
+    }
+}
+
+/// Apply stereo width scaling (`0.0` = mono, `1.0` = unaltered, `2.0` = max side),
+/// optionally modulated per frame by a `StereoWidth` automation lane.
+fn apply_stereo_width(
+    signal: &mut [Vec<f64>],
+    width: f64,
+    automation: Option<&AutomationLane>,
+    sample_rate: u32,
+) {
+    if signal.len() != 2 {
+        return;
+    }
+    let has_auto = automation.is_some_and(|lane| !lane.points.is_empty());
+    let base_w = if width.is_finite() {
+        width.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    if !has_auto && (base_w - 1.0).abs() <= 1e-12 {
+        return;
+    }
+    let (left, right) = signal.split_at_mut(1);
+    let l = &mut left[0];
+    let r = &mut right[0];
+    let n = l.len().min(r.len());
+    let inv_rate = 1.0 / sample_rate.max(1) as f64;
+    for i in 0..n {
+        let w = if let Some(lane) = automation {
+            lane.evaluate(i as f64 * inv_rate)
+                .unwrap_or(base_w)
+                .clamp(0.0, 2.0)
+        } else {
+            base_w
+        };
+        let mid = 0.5 * (l[i] + r[i]);
+        let side = 0.5 * (l[i] - r[i]) * w;
+        l[i] = mid + side;
+        r[i] = mid - side;
+    }
+}
+
+/// Apply pre-chain input trim and polarity invert (`Ø`) in place.
+#[inline]
+fn apply_input_stage(signal: &mut [Vec<f64>], input_trim_db: f64, polarity_invert: bool) {
+    let mut factor = if input_trim_db.is_finite() && input_trim_db != 0.0 {
+        db_to_gain(input_trim_db)
+    } else {
+        1.0
+    };
+    if polarity_invert {
+        factor = -factor;
+    }
+    if (factor - 1.0).abs() <= 1e-15 {
+        return;
+    }
+    for channel in signal.iter_mut() {
+        for sample in channel.iter_mut() {
+            *sample *= factor;
+        }
+    }
 }
 
 /// Cascaded equalizer state shared by tracks, buses, and real-time strips.
@@ -1361,6 +1873,7 @@ struct EqState {
     channels: usize,
     high_pass: Vec<Biquad>,
     bands: Vec<Biquad>,
+    band_targets: Vec<EqChannelTarget>,
     low_pass: Vec<Biquad>,
 }
 
@@ -1370,6 +1883,7 @@ impl EqState {
             channels,
             high_pass: Vec::new(),
             bands: Vec::new(),
+            band_targets: Vec::new(),
             low_pass: Vec::new(),
         }
     }
@@ -1380,6 +1894,7 @@ impl EqState {
             self.channels = channels;
             self.high_pass.clear();
             self.bands.clear();
+            self.band_targets.clear();
             self.low_pass.clear();
         }
         // High-pass cascaded Butterworth stages
@@ -1403,8 +1918,10 @@ impl EqState {
         // Parametric bands — preserve filter memory when count matches
         self.bands
             .resize_with(settings.bands.len(), || Biquad::new(channels));
+        self.band_targets.clear();
         for (stage, &band) in self.bands.iter_mut().zip(&settings.bands) {
             stage.set(band_coefficients(band, rate));
+            self.band_targets.push(band.channel);
         }
 
         // Low-pass cascaded Butterworth stages
@@ -1430,8 +1947,52 @@ impl EqState {
         for stage in &mut self.high_pass {
             stage.process(signal);
         }
-        for band in &mut self.bands {
-            band.process(signal);
+        for (band, &target) in self.bands.iter_mut().zip(&self.band_targets) {
+            if signal.len() != 2 || target == EqChannelTarget::Stereo {
+                band.process(signal);
+            } else {
+                match target {
+                    EqChannelTarget::Left => {
+                        for sample in signal[0].iter_mut() {
+                            *sample = band.process_sample(0, *sample);
+                        }
+                    }
+                    EqChannelTarget::Right => {
+                        for sample in signal[1].iter_mut() {
+                            *sample = band.process_sample(1, *sample);
+                        }
+                    }
+                    EqChannelTarget::Mid => {
+                        let (left, right) = signal.split_at_mut(1);
+                        let l = &mut left[0];
+                        let r = &mut right[0];
+                        let n = l.len().min(r.len());
+                        let s = std::f64::consts::FRAC_1_SQRT_2;
+                        for i in 0..n {
+                            let m = (l[i] + r[i]) * s;
+                            let sd = (l[i] - r[i]) * s;
+                            let fm = band.process_sample(0, m);
+                            l[i] = (fm + sd) * s;
+                            r[i] = (fm - sd) * s;
+                        }
+                    }
+                    EqChannelTarget::Side => {
+                        let (left, right) = signal.split_at_mut(1);
+                        let l = &mut left[0];
+                        let r = &mut right[0];
+                        let n = l.len().min(r.len());
+                        let s = std::f64::consts::FRAC_1_SQRT_2;
+                        for i in 0..n {
+                            let m = (l[i] + r[i]) * s;
+                            let sd = (l[i] - r[i]) * s;
+                            let fsd = band.process_sample(1, sd);
+                            l[i] = (m + fsd) * s;
+                            r[i] = (m - fsd) * s;
+                        }
+                    }
+                    EqChannelTarget::Stereo => unreachable!(),
+                }
+            }
         }
         for stage in &mut self.low_pass {
             stage.process(signal);
@@ -1443,7 +2004,10 @@ impl EqState {
 struct Track {
     settings: TrackSettings,
     eq_state: EqState,
+    dynamic_eq: Vec<DynamicEqBandState>,
     gate: Option<GateState>,
+    transient_shaper: Option<TransientShaperState>,
+    multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
     de_esser: Option<DeEsserState>,
@@ -1460,7 +2024,10 @@ impl Track {
         let mut track = Track {
             settings: settings.clone(),
             eq_state: EqState::new(settings.channels),
+            dynamic_eq: Vec::new(),
             gate: None,
+            transient_shaper: None,
+            multiband: None,
             compressor: None,
             sidechain: None,
             de_esser: None,
@@ -1475,33 +2042,52 @@ impl Track {
         track
     }
 
+    /// Lookahead latency introduced by this track's DSP chain, in frames.
+    fn latency_frames(&self) -> usize {
+        self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+    }
+
     /// Takes the settings and updates the chain around them, preserving filter
     /// state on unchanged bands.
     fn apply(&mut self, settings: &TrackSettings, sample_rate: u32) {
         self.eq_state
             .apply(&settings.eq, settings.channels, sample_rate);
+        self.dynamic_eq = settings
+            .dynamic_eq
+            .iter()
+            .map(|band| DynamicEqBandState::new(band, settings.channels, sample_rate))
+            .collect();
         self.gate = settings
             .gate
             .map(|gate| GateState::new(&gate, settings.channels, sample_rate));
+        self.transient_shaper = settings
+            .transient_shaper
+            .map(|ts| TransientShaperState::new(&ts, settings.channels, sample_rate));
+        self.multiband = settings
+            .multiband
+            .map(|mb| MultibandState::new(&mb, settings.channels, sample_rate));
         self.compressor = settings
             .compressor
             .map(|compressor| CompressorState::new(&compressor, settings.channels, sample_rate));
         self.sidechain = settings
-            .compressor
-            .and_then(|compressor| compressor.sidechain)
-            .map(|sidechain| SidechainState::new(&sidechain, sample_rate));
+            .effective_sidechain()
+            .map(|sidechain| SidechainState::new(&sidechain, settings.channels, sample_rate));
         self.de_esser = settings
             .de_esser
             .map(|de_esser| DeEsserState::new(&de_esser, settings.channels, sample_rate));
     }
 }
 
-/// One bus: its settings and optional per-bus DSP rack state.
+/// One bus: its settings and optional per-bus DSP rack and Aux FX state.
 struct Bus {
     settings: BusSettings,
     eq_state: Option<EqState>,
+    dynamic_eq: Vec<DynamicEqBandState>,
+    transient_shaper: Option<TransientShaperState>,
+    multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     limiter: Option<LimiterState>,
+    aux_fx: Option<AuxFxState>,
 }
 
 impl Bus {
@@ -1509,8 +2095,12 @@ impl Bus {
         let mut bus = Bus {
             settings,
             eq_state: None,
+            dynamic_eq: Vec::new(),
+            transient_shaper: None,
+            multiband: None,
             compressor: None,
             limiter: None,
+            aux_fx: None,
         };
         bus.rebuild(sample_rate);
         bus
@@ -1523,6 +2113,20 @@ impl Bus {
             state.apply(eq, channels, sample_rate);
             state
         });
+        self.dynamic_eq = self
+            .settings
+            .dynamic_eq
+            .iter()
+            .map(|band| DynamicEqBandState::new(band, channels, sample_rate))
+            .collect();
+        self.transient_shaper = self
+            .settings
+            .transient_shaper
+            .map(|ts| TransientShaperState::new(&ts, channels, sample_rate));
+        self.multiband = self
+            .settings
+            .multiband
+            .map(|mb| MultibandState::new(&mb, channels, sample_rate));
         self.compressor = self
             .settings
             .compressor
@@ -1531,26 +2135,39 @@ impl Bus {
             .settings
             .limiter
             .map(|lim| LimiterState::new(lim, channels, sample_rate));
+        self.aux_fx = self
+            .settings
+            .aux_fx
+            .map(|fx| AuxFxState::new(&fx, channels, sample_rate));
     }
 }
 
 /// Real-time streaming audio DSP strip sharing the exact rack primitives used
-/// by [`Mixer`]. Used by live capture/studio audio paths for zero-subprocess,
-/// zero-allocation per-chunk processing.
+/// by [`Mixer`]. All scratch buffers, sidechain key detectors, and causal
+/// lookahead true-peak limiter ring buffers are pre-allocated on construction
+/// for zero-subprocess, zero-allocation steady-state per-chunk processing.
 pub struct RealTimeStrip {
     sample_rate: u32,
     channels: usize,
+    input_trim_db: f64,
+    polarity_invert: bool,
+    stereo_width: f64,
+    mid_side: bool,
     eq_state: EqState,
+    dynamic_eq: Vec<DynamicEqBandState>,
     gate: Option<GateState>,
+    transient_shaper: Option<TransientShaperState>,
+    multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
     de_esser: Option<DeEsserState>,
-    limiter: Option<LimiterState>,
+    limiter: Option<StreamingLimiterState>,
+    scratch_signal: Vec<Vec<f64>>,
 }
 
 impl RealTimeStrip {
     /// Build a live streaming DSP strip from track settings and an optional
-    /// output true-peak limiter.
+    /// causal streaming true-peak lookahead limiter.
     pub fn new(
         settings: &TrackSettings,
         limiter: Option<LimiterSettings>,
@@ -1560,29 +2177,53 @@ impl RealTimeStrip {
         let channels = settings.channels.max(1);
         let mut eq_state = EqState::new(channels);
         eq_state.apply(&settings.eq, channels, rate);
+        let scratch_signal = (0..channels).map(|_| Vec::with_capacity(4096)).collect();
         RealTimeStrip {
             sample_rate: rate,
             channels,
+            input_trim_db: settings.input_trim_db,
+            polarity_invert: settings.polarity_invert,
+            stereo_width: settings.stereo_width,
+            mid_side: settings.mid_side,
             eq_state,
+            dynamic_eq: settings
+                .dynamic_eq
+                .iter()
+                .map(|b| DynamicEqBandState::new(b, channels, rate))
+                .collect(),
             gate: settings
                 .gate
                 .map(|g| GateState::new(&g, channels, rate)),
+            transient_shaper: settings
+                .transient_shaper
+                .map(|ts| TransientShaperState::new(&ts, channels, rate)),
+            multiband: settings
+                .multiband
+                .map(|mb| MultibandState::new(&mb, channels, rate)),
             compressor: settings
                 .compressor
                 .map(|c| CompressorState::new(&c, channels, rate)),
             sidechain: settings
-                .compressor
-                .and_then(|c| c.sidechain)
-                .map(|s| SidechainState::new(&s, rate)),
+                .effective_sidechain()
+                .map(|s| SidechainState::new(&s, channels, rate)),
             de_esser: settings
                 .de_esser
                 .map(|d| DeEsserState::new(&d, channels, rate)),
-            limiter: limiter.map(|l| LimiterState::new(l, channels, rate)),
+            limiter: limiter.map(|l| StreamingLimiterState::new(l, channels, rate)),
+            scratch_signal,
         }
     }
 
+    /// Total causal lookahead latency of this streaming strip, in frames.
+    pub fn latency_frames(&self) -> usize {
+        self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+            + self.limiter.as_ref().map(|l| l.latency_frames()).unwrap_or(0)
+    }
+
     /// Process one interleaved buffer in place (samples in `[-1.0, 1.0]`),
-    /// optionally ducked by a sidechain key buffer of the same frame count.
+    /// optionally ducked by a continuous streaming sidechain key buffer of the
+    /// same frame count. Performs zero heap allocations when `frames <= 4096`
+    /// (or after any larger chunk has expanded the internal scratch capacity).
     pub fn process_interleaved(
         &mut self,
         interleaved: &mut [f64],
@@ -1593,57 +2234,50 @@ impl RealTimeStrip {
         if frames == 0 {
             return;
         }
-        let mut signal = vec![vec![0.0; frames]; channels];
+        for ch_buf in &mut self.scratch_signal {
+            ch_buf.resize(frames, 0.0);
+        }
         for frame in 0..frames {
             for ch in 0..channels {
-                signal[ch][frame] = interleaved[frame * channels + ch];
+                self.scratch_signal[ch][frame] = interleaved[frame * channels + ch];
             }
         }
-        self.eq_state.process(&mut signal);
+        apply_input_stage(&mut self.scratch_signal, self.input_trim_db, self.polarity_invert);
+        if self.mid_side && channels == 2 {
+            encode_mid_side(&mut self.scratch_signal);
+        }
+        self.eq_state.process(&mut self.scratch_signal);
+        for dyn_band in &mut self.dynamic_eq {
+            dyn_band.process(&mut self.scratch_signal);
+        }
         if let Some(gate) = &mut self.gate {
-            let _ = gate.process(&mut signal);
+            let _ = gate.process(&mut self.scratch_signal);
+        }
+        if let Some(ts) = &mut self.transient_shaper {
+            ts.process(&mut self.scratch_signal);
+        }
+        if let Some(mb) = &mut self.multiband {
+            let _ = mb.process(&mut self.scratch_signal);
         }
         if let Some(compressor) = &mut self.compressor {
-            let _ = compressor.process(&mut signal);
+            let _ = compressor.process(&mut self.scratch_signal);
         }
         if let (Some(sidechain), Some(key_buf)) = (&mut self.sidechain, key_interleaved) {
-            let key_frames = (key_buf.len() / channels).min(frames);
-            if key_frames > 0 {
-                let mut key_samples = Vec::with_capacity(frames * channels);
-                for frame in 0..frames {
-                    for ch in 0..channels {
-                        let s = if frame < key_frames {
-                            key_buf[frame * channels + ch] as f32
-                        } else {
-                            0.0
-                        };
-                        key_samples.push(s);
-                    }
-                }
-                if let Ok(key_block) = Block::new(channels, key_samples) {
-                    let key_settings = SidechainSettings {
-                        source_track: 0,
-                        threshold_db: sidechain.threshold_db,
-                        ratio: sidechain.ratio,
-                        depth_db: sidechain.depth_db,
-                        attack_ms: 1.0,
-                        release_ms: 150.0,
-                        key_hpf_hz: sidechain.key_hpf_hz,
-                    };
-                    let levels = sidechain_levels(&key_block, &key_settings, 0.0, self.sample_rate, frames);
-                    let _ = sidechain.process(&mut signal, Some(&levels));
-                }
-            }
+            let _ = sidechain.process_streaming(&mut self.scratch_signal, key_buf);
         }
         if let Some(de_esser) = &mut self.de_esser {
-            let _ = de_esser.process(&mut signal);
+            let _ = de_esser.process(&mut self.scratch_signal);
         }
+        if self.mid_side && channels == 2 {
+            decode_mid_side(&mut self.scratch_signal);
+        }
+        apply_stereo_width(&mut self.scratch_signal, self.stereo_width, None, self.sample_rate);
         if let Some(limiter) = &mut self.limiter {
-            let _ = limiter.process(&mut signal, 1);
+            let _ = limiter.process(&mut self.scratch_signal);
         }
         for frame in 0..frames {
             for ch in 0..channels {
-                interleaved[frame * channels + ch] = signal[ch][frame];
+                interleaved[frame * channels + ch] = self.scratch_signal[ch][frame];
             }
         }
     }
@@ -1654,6 +2288,8 @@ pub struct Mixer {
     sample_rate: u32,
     tracks: Vec<Track>,
     buses: Vec<Bus>,
+    vca_groups: Vec<VcaGroupSettings>,
+    pdc_tails: std::collections::BTreeMap<(u8, usize, usize), Vec<Vec<f64>>>,
     monitor_limiter: Option<LimiterSettings>,
     output_limiter: Option<LimiterSettings>,
     monitor_limiter_state: LimiterState,
@@ -1671,6 +2307,8 @@ impl Mixer {
             sample_rate: sample_rate.max(1),
             tracks: Vec::new(),
             buses: Vec::new(),
+            vca_groups: Vec::new(),
+            pdc_tails: std::collections::BTreeMap::new(),
             monitor_limiter: None,
             output_limiter: None,
             monitor_limiter_state: LimiterState::new(settings, 1, sample_rate),
@@ -1708,6 +2346,34 @@ impl Mixer {
     /// The number of buses the desk holds.
     pub fn bus_count(&self) -> usize {
         self.buses.len()
+    }
+
+    /// The number of VCA groups the desk holds.
+    pub fn vca_group_count(&self) -> usize {
+        self.vca_groups.len()
+    }
+
+    /// Adds a VCA fader group and returns its index.
+    pub fn add_vca_group(&mut self, settings: VcaGroupSettings) -> usize {
+        self.vca_groups.push(settings);
+        self.vca_groups.len() - 1
+    }
+
+    /// Replaces the settings of a VCA fader group.
+    pub fn set_vca_group(
+        &mut self,
+        index: usize,
+        settings: VcaGroupSettings,
+    ) -> Result<(), MixerError> {
+        let group = self
+            .vca_groups
+            .get_mut(index)
+            .ok_or(MixerError::InvalidSetting {
+                field: "vca_group",
+                reason: "unknown VCA group index",
+            })?;
+        *group = settings;
+        Ok(())
     }
 
     /// The settings of a track.
@@ -1838,121 +2504,216 @@ impl Mixer {
                     return Err(MixerError::UnknownBus { index: route.bus });
                 }
             }
-            if let Some(compressor) = &track.settings.compressor {
-                if let Some(sidechain) = &compressor.sidechain {
-                    if sidechain.source_track >= self.tracks.len() {
-                        return Err(MixerError::UnknownTrack {
-                            index: sidechain.source_track,
-                        });
-                    }
+            if let Some(vca_idx) = track.settings.vca_group {
+                if vca_idx >= self.vca_groups.len() {
+                    return Err(MixerError::InvalidSetting {
+                        field: "vca_group",
+                        reason: "unknown VCA group index",
+                    });
+                }
+            }
+            if let Some(sidechain) = track.settings.effective_sidechain() {
+                if sidechain.source_track >= self.tracks.len() {
+                    return Err(MixerError::UnknownTrack {
+                        index: sidechain.source_track,
+                    });
+                }
+            }
+        }
+        for (bus_idx, bus) in self.buses.iter().enumerate() {
+            for route in &bus.settings.routes {
+                if route.bus >= self.buses.len() {
+                    return Err(MixerError::UnknownBus { index: route.bus });
+                }
+                if route.bus == bus_idx {
+                    return Err(MixerError::InvalidSetting {
+                        field: "buses",
+                        reason: "bus routing contains a cycle",
+                    });
                 }
             }
         }
 
+        // Compute topological layers for bus-to-bus submix and Aux FX routing,
+        // rejecting any directed cycle cleanly.
+        let bus_count = self.buses.len();
+        let topo_levels = topological_bus_levels(&self.buses)?;
+
+        // Compute automatic Plugin Delay Compensation (PDC) latencies across
+        // tracks and cascaded buses so parallel paths always sum phase-aligned.
+        let track_latencies: Vec<usize> = self
+            .tracks
+            .iter()
+            .map(Track::latency_frames)
+            .collect();
+        let mut bus_latencies = vec![0usize; bus_count];
+        for level in &topo_levels {
+            for &b in level {
+                let mut arrival = 0usize;
+                for (t_idx, track) in self.tracks.iter().enumerate() {
+                    if track.settings.routes.iter().any(|r| r.bus == b) {
+                        arrival = arrival.max(track_latencies[t_idx]);
+                    }
+                }
+                for (u_idx, upstream) in self.buses.iter().enumerate() {
+                    if upstream.settings.routes.iter().any(|r| r.bus == b) {
+                        arrival = arrival.max(bus_latencies[u_idx]);
+                    }
+                }
+                bus_latencies[b] = arrival;
+            }
+        }
+
         // The keys are measured first: a key is the source of another track,
-        // taken before that track's own chain touches it.
-        let keys = self.measure_keys(sources, frames);
+        // taken before that track's own chain touches it, aligned with any
+        // pre-sidechain lookahead latency on the ducked track.
+        let keys = self.measure_keys(sources, frames, &track_latencies);
 
         // Every track is processed on its own. The tracks are independent, so
         // they are spread over the cores the machine has.
         let signals = self.process_tracks(sources, &keys, frames);
 
-        // The buses collect the routed tracks, then run their per-bus DSP rack
-        // (EQ -> Bus Compressor -> Bus Limiter -> Bus Fader/Mute) and metering
-        // in parallel across the discovered topology.
-        let mut bus_signals: Vec<Vec<Vec<f64>>> = self
-            .buses
-            .iter()
-            .map(|bus| vec![vec![0.0; frames]; bus.settings.channels])
+        // Evaluate buses in topological layers so upstream submix and Aux FX
+        // buses finish before downstream buses they feed, while parallelizing
+        // independent buses within each layer across discovered CPU cores.
+        let mut bus_signals: Vec<Vec<Vec<f64>>> = (0..bus_count)
+            .map(|b| vec![vec![0.0; frames]; self.buses[b].settings.channels])
             .collect();
+        let mut bus_levels: Vec<Option<BusLevel>> = vec![None; bus_count];
         let topology = self.topology();
         let sample_rate = self.sample_rate;
-        let bus_levels: Vec<BusLevel> = {
-            let bytes_per_worker = frames
-                .saturating_mul(self.buses.iter().map(|bus| bus.settings.channels).sum::<usize>())
-                .saturating_mul(std::mem::size_of::<f64>() * 2);
-            let workers = topology.workers(bus_signals.len(), bytes_per_worker).max(1);
-            let chunk_size = bus_signals.len().div_ceil(workers).max(1);
-            let tracks = &self.tracks;
-            let signals = &signals;
-            let bus_count = self.buses.len();
-            let mut work: Vec<(usize, &mut [Bus], &mut [Vec<Vec<f64>>])> = Vec::new();
-            let mut base = 0usize;
-            for (bus_chunk, sig_chunk) in self
-                .buses
-                .chunks_mut(chunk_size)
-                .zip(bus_signals.chunks_mut(chunk_size))
-            {
-                work.push((base, bus_chunk, sig_chunk));
-                base += chunk_size;
-            }
-            let mut levels = Vec::with_capacity(bus_count);
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(work.len());
-                for (base, bus_chunk, sig_chunk) in work {
-                    handles.push(scope.spawn(move || {
-                        let mut chunk_levels = Vec::with_capacity(bus_chunk.len());
-                        for (offset, (bus, signal)) in
-                            bus_chunk.iter_mut().zip(sig_chunk.iter_mut()).enumerate()
-                        {
-                            let index = base + offset;
-                            accumulate_bus(
-                                index,
-                                signal,
-                                &bus.settings,
-                                tracks,
-                                signals,
-                                frames,
-                            );
-                            if let Some(eq_state) = &mut bus.eq_state {
-                                eq_state.process(signal);
-                            }
-                            let compressor_reduction_db =
-                                if let Some(compressor) = &mut bus.compressor {
-                                    compressor.process(signal)
-                                } else {
-                                    0.0
-                                };
-                            let limiter_reduction_db = if let Some(limiter) = &mut bus.limiter {
-                                limiter.process(signal, 1)
-                            } else {
-                                0.0
-                            };
-                            let mut gain = db_to_gain(bus.settings.gain_db);
-                            if bus.settings.mute {
-                                gain = 0.0;
-                            }
-                            if gain != 1.0 {
-                                for channel in signal.iter_mut() {
-                                    for sample in channel.iter_mut() {
-                                        *sample *= gain;
-                                    }
-                                }
-                            }
-                            let block = block_from(signal);
-                            let mut meter = LoudnessMeter::new(bus.settings.channels, sample_rate);
-                            meter.feed(signal);
-                            chunk_levels.push(BusLevel {
-                                name: bus.settings.name.clone(),
-                                peak_db: 20.0 * block.peak().max(1e-12).log10(),
-                                true_peak_db: 20.0 * true_peak(&block).max(1e-12).log10(),
-                                rms_db: signal_rms_db(signal),
-                                loudness: meter.reading(),
-                                loudness_range_lu: meter.loudness_range_lu(),
-                                stereo_correlation: stereo_correlation(signal),
-                                compressor_reduction_db,
-                                limiter_reduction_db,
-                            });
+
+        for level in &topo_levels {
+            // Prepare accumulated inputs (with PDC alignment) for every bus in
+            // this topological layer sequentially so persistent PDC delay tails
+            // update deterministically, then execute per-bus DSP racks & meters
+            // in parallel across CPU cores.
+            for &b in level {
+                let arrival = bus_latencies[b];
+                accumulate_bus_with_pdc(
+                    b,
+                    &mut bus_signals[b],
+                    &self.buses[b].settings,
+                    &self.tracks,
+                    &self.vca_groups,
+                    &signals,
+                    &track_latencies,
+                    arrival,
+                    &mut self.pdc_tails,
+                    frames,
+                    sample_rate,
+                );
+                // Also accumulate any upstream buses (submix / Aux returns) routed into bus `b`.
+                for u in 0..bus_count {
+                    if u == b {
+                        continue;
+                    }
+                    let u_settings = &self.buses[u].settings;
+                    if u_settings.mute {
+                        continue;
+                    }
+                    let has_route = u_settings.routes.iter().any(|r| r.bus == b);
+                    if !has_route {
+                        continue;
+                    }
+                    let pad = arrival.saturating_sub(bus_latencies[u]);
+                    let upstream_sig = if pad > 0 {
+                        let tail = self
+                            .pdc_tails
+                            .entry((1, u, b))
+                            .or_insert_with(|| vec![vec![0.0; pad]; u_settings.channels]);
+                        apply_pdc_delay(&bus_signals[u], tail, pad, frames)
+                    } else {
+                        bus_signals[u].clone()
+                    };
+                    let u_fader = db_to_gain(u_settings.gain_db);
+                    for route in &u_settings.routes {
+                        if route.bus != b {
+                            continue;
                         }
-                        chunk_levels
+                        let send = db_to_gain(route.level_db);
+                        let gain = match route.tap {
+                            Tap::PreFader => send,
+                            Tap::PostFader => send * u_fader,
+                        };
+                        if gain == 0.0 {
+                            continue;
+                        }
+                        let src_ch = upstream_sig.len();
+                        let dst_ch = self.buses[b].settings.channels;
+                        for frame in 0..frames {
+                            place_into(
+                                &mut bus_signals[b],
+                                frame,
+                                &upstream_sig,
+                                src_ch,
+                                dst_ch,
+                                0.0,
+                                gain,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Run per-bus DSP racks & metering for all buses in this layer in parallel.
+            let layer_bytes = frames
+                .saturating_mul(
+                    level
+                        .iter()
+                        .map(|&b| self.buses[b].settings.channels)
+                        .sum::<usize>(),
+                )
+                .saturating_mul(std::mem::size_of::<f64>() * 2);
+            let workers = topology.workers(level.len(), layer_bytes).max(1);
+            let chunk_size = level.len().div_ceil(workers).max(1);
+
+            // Temporarily extract the buses and signals belonging to this layer
+            // so `thread::scope` can process each bus mutably with zero unsafe code.
+            let mut layer_items: Vec<(usize, Option<Bus>, Vec<Vec<f64>>)> = level
+                .iter()
+                .map(|&b| {
+                    let placeholder = Bus::new(BusSettings::default(), sample_rate);
+                    let bus = std::mem::replace(&mut self.buses[b], placeholder);
+                    let sig = std::mem::take(&mut bus_signals[b]);
+                    (b, Some(bus), sig)
+                })
+                .collect();
+
+            let mut completed_levels: Vec<(usize, BusLevel)> = Vec::with_capacity(level.len());
+            thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in layer_items.chunks_mut(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (b_idx, bus_slot, signal) in chunk.iter_mut() {
+                            let bus = bus_slot.as_mut().expect("bus present");
+                            let level_report =
+                                process_bus_dsp(bus, signal, frames, sample_rate);
+                            out.push((*b_idx, level_report));
+                        }
+                        out
                     }));
                 }
                 for handle in handles {
-                    levels.extend(handle.join().expect("a bus worker finished"));
+                    completed_levels.extend(handle.join().expect("a bus worker finished"));
                 }
             });
-            levels
-        };
+
+            for (b_idx, bus_slot, sig) in layer_items {
+                self.buses[b_idx] = bus_slot.expect("bus present");
+                bus_signals[b_idx] = sig;
+            }
+            for (b_idx, lvl) in completed_levels {
+                bus_levels[b_idx] = Some(lvl);
+            }
+        }
+
+        let bus_levels: Vec<BusLevel> = bus_levels
+            .into_iter()
+            .map(|entry| entry.unwrap_or_default())
+            .collect();
+
         let track_reductions: Vec<TrackReduction> = self
             .tracks
             .iter()
@@ -1967,7 +2728,7 @@ impl Mixer {
             })
             .collect();
 
-        // The two mixes collect the buses.
+        // The two final mixes collect their destination buses with cross-bus PDC alignment.
         let monitor_channels = self
             .buses
             .iter()
@@ -1982,12 +2743,53 @@ impl Mixer {
             .map(|bus| bus.settings.channels)
             .max()
             .unwrap_or(0);
+        let max_monitor_latency = self
+            .buses
+            .iter()
+            .enumerate()
+            .filter(|(_, bus)| bus.settings.destination == Destination::Monitor)
+            .map(|(idx, _)| bus_latencies[idx])
+            .max()
+            .unwrap_or(0);
+        let max_output_latency = self
+            .buses
+            .iter()
+            .enumerate()
+            .filter(|(_, bus)| bus.settings.destination == Destination::Output)
+            .map(|(idx, _)| bus_latencies[idx])
+            .max()
+            .unwrap_or(0);
         let mut monitor = vec![vec![0.0; frames]; monitor_channels];
         let mut output = vec![vec![0.0; frames]; output_channels];
         for (index, bus) in self.buses.iter().enumerate() {
             match bus.settings.destination {
-                Destination::Monitor => add_into(&mut monitor, &bus_signals[index], 1.0),
-                Destination::Output => add_into(&mut output, &bus_signals[index], 1.0),
+                Destination::Monitor => {
+                    let pad = max_monitor_latency.saturating_sub(bus_latencies[index]);
+                    if pad > 0 {
+                        let tail = self
+                            .pdc_tails
+                            .entry((2, index, 0))
+                            .or_insert_with(|| vec![vec![0.0; pad]; bus.settings.channels]);
+                        let delayed = apply_pdc_delay(&bus_signals[index], tail, pad, frames);
+                        add_into(&mut monitor, &delayed, 1.0);
+                    } else {
+                        add_into(&mut monitor, &bus_signals[index], 1.0);
+                    }
+                }
+                Destination::Output => {
+                    let pad = max_output_latency.saturating_sub(bus_latencies[index]);
+                    if pad > 0 {
+                        let tail = self
+                            .pdc_tails
+                            .entry((3, index, 0))
+                            .or_insert_with(|| vec![vec![0.0; pad]; bus.settings.channels]);
+                        let delayed = apply_pdc_delay(&bus_signals[index], tail, pad, frames);
+                        add_into(&mut output, &delayed, 1.0);
+                    } else {
+                        add_into(&mut output, &bus_signals[index], 1.0);
+                    }
+                }
+                Destination::Submix | Destination::Aux => {}
             }
         }
 
@@ -2021,6 +2823,8 @@ impl Mixer {
                 .collect(),
             bus_levels,
             track_reductions,
+            pdc_latency_frames: max_output_latency,
+            simd_backend: simd_backend_name(),
         })
     }
 
@@ -2085,6 +2889,7 @@ impl Mixer {
         let settings = match destination {
             Destination::Monitor => self.monitor_limiter,
             Destination::Output => self.output_limiter,
+            Destination::Submix | Destination::Aux => return 0.0,
         };
         let Some(settings) = settings else {
             return 0.0;
@@ -2098,19 +2903,23 @@ impl Mixer {
         let state = match destination {
             Destination::Monitor => &mut self.monitor_limiter_state,
             Destination::Output => &mut self.output_limiter_state,
+            Destination::Submix | Destination::Aux => return 0.0,
         };
         state.ensure(settings, channels, self.sample_rate);
         state.process(signal, workers)
     }
 
-    /// Measures the sidechain keys of the tracks that have one.
-    fn measure_keys(&self, sources: &[Block], frames: usize) -> Vec<Option<Vec<f64>>> {
+    /// Measures the sidechain keys of the tracks that have one, aligning the
+    /// key envelope to any pre-sidechain lookahead latency on the target track.
+    fn measure_keys(
+        &self,
+        sources: &[Block],
+        frames: usize,
+        track_latencies: &[usize],
+    ) -> Vec<Option<Vec<f64>>> {
         let mut keys: Vec<Option<Vec<f64>>> = vec![None; self.tracks.len()];
         for (index, track) in self.tracks.iter().enumerate() {
-            let Some(compressor) = &track.settings.compressor else {
-                continue;
-            };
-            let Some(sidechain) = &compressor.sidechain else {
+            let Some(sidechain) = track.settings.effective_sidechain() else {
                 continue;
             };
             let Some(source) = sources.get(sidechain.source_track) else {
@@ -2121,15 +2930,187 @@ impl Mixer {
                 .get(sidechain.source_track)
                 .map(|t| t.settings.sync_offset_ms)
                 .unwrap_or(0.0);
-            keys[index] = Some(sidechain_levels(
+            let mut levels = sidechain_levels(
                 source,
-                sidechain,
+                &sidechain,
                 key_offset_ms,
                 self.sample_rate,
                 frames,
-            ));
+            );
+            let pre_delay = track_latencies.get(index).copied().unwrap_or(0);
+            if pre_delay > 0 && frames > 0 {
+                let mut shifted = vec![-180.0; frames];
+                if pre_delay < frames {
+                    shifted[pre_delay..].copy_from_slice(&levels[..frames - pre_delay]);
+                }
+                levels = shifted;
+            }
+            keys[index] = Some(levels);
         }
         keys
+    }
+}
+
+/// Partition buses into topological evaluation levels via Kahn's algorithm,
+/// rejecting directed cycles cleanly.
+fn topological_bus_levels(buses: &[Bus]) -> Result<Vec<Vec<usize>>, MixerError> {
+    let n = buses.len();
+    let mut in_degree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, bus) in buses.iter().enumerate() {
+        let mut seen = Vec::new();
+        for route in &bus.settings.routes {
+            if !seen.contains(&route.bus) {
+                seen.push(route.bus);
+                in_degree[route.bus] += 1;
+                dependents[u].push(route.bus);
+            }
+        }
+    }
+    let mut levels = Vec::new();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut visited = 0usize;
+    while !ready.is_empty() {
+        visited += ready.len();
+        let mut next = Vec::new();
+        for &u in &ready {
+            for &v in &dependents[u] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    next.push(v);
+                }
+            }
+        }
+        next.sort_unstable();
+        levels.push(ready);
+        ready = next;
+    }
+    if visited != n {
+        return Err(MixerError::InvalidSetting {
+            field: "buses",
+            reason: "bus routing contains a cycle",
+        });
+    }
+    Ok(levels)
+}
+
+/// Delay a planar signal by `pad` frames using persistent `tail` history for
+/// seamless multi-block Plugin Delay Compensation.
+fn apply_pdc_delay(
+    signal: &[Vec<f64>],
+    tail: &mut Vec<Vec<f64>>,
+    pad: usize,
+    frames: usize,
+) -> Vec<Vec<f64>> {
+    let channels = signal.len();
+    if tail.len() != channels || tail.first().map(Vec::len).unwrap_or(0) != pad {
+        *tail = vec![vec![0.0; pad]; channels];
+    }
+    let mut out = vec![vec![0.0; frames]; channels];
+    for ch in 0..channels {
+        let src = &signal[ch];
+        let t = &mut tail[ch];
+        if frames >= pad {
+            out[ch][..pad].copy_from_slice(t);
+            out[ch][pad..].copy_from_slice(&src[..frames - pad]);
+            t.copy_from_slice(&src[frames - pad..frames]);
+        } else {
+            out[ch].copy_from_slice(&t[..frames]);
+            t.copy_within(frames..pad, 0);
+            t[pad - frames..pad].copy_from_slice(&src[..frames]);
+        }
+    }
+    out
+}
+
+/// Execute one bus's complete DSP rack (input stage -> M/S encode -> EQ ->
+/// Dynamic EQ -> Transient Shaper -> Multiband -> Compressor -> Aux FX ->
+/// M/S decode -> Stereo Width -> Limiter -> Fader/Mute/Automation) and meter.
+fn process_bus_dsp(
+    bus: &mut Bus,
+    signal: &mut [Vec<f64>],
+    frames: usize,
+    sample_rate: u32,
+) -> BusLevel {
+    let channels = bus.settings.channels;
+    apply_input_stage(signal, bus.settings.input_trim_db, bus.settings.polarity_invert);
+    if bus.settings.mid_side && channels == 2 {
+        encode_mid_side(signal);
+    }
+    if let Some(eq_state) = &mut bus.eq_state {
+        eq_state.process(signal);
+    }
+    for dyn_band in &mut bus.dynamic_eq {
+        dyn_band.process(signal);
+    }
+    if let Some(ts) = &mut bus.transient_shaper {
+        ts.process(signal);
+    }
+    if let Some(mb) = &mut bus.multiband {
+        let _ = mb.process(signal);
+    }
+    let compressor_reduction_db = if let Some(compressor) = &mut bus.compressor {
+        compressor.process(signal)
+    } else {
+        0.0
+    };
+    if let Some(fx) = &mut bus.aux_fx {
+        fx.process(signal);
+    }
+    if bus.settings.mid_side && channels == 2 {
+        decode_mid_side(signal);
+    }
+    let width_auto = bus
+        .settings
+        .automation
+        .iter()
+        .find(|lane| lane.target == AutomationTarget::StereoWidth);
+    apply_stereo_width(signal, bus.settings.stereo_width, width_auto, sample_rate);
+    let limiter_reduction_db = if let Some(limiter) = &mut bus.limiter {
+        limiter.process(signal, 1)
+    } else {
+        0.0
+    };
+    let gain_auto = bus
+        .settings
+        .automation
+        .iter()
+        .find(|lane| lane.target == AutomationTarget::GainDb && !lane.points.is_empty());
+    if bus.settings.mute {
+        for channel in signal.iter_mut() {
+            channel.fill(0.0);
+        }
+    } else if let Some(lane) = gain_auto {
+        let inv_rate = 1.0 / sample_rate.max(1) as f64;
+        for frame in 0..frames {
+            let g = db_to_gain(lane.evaluate(frame as f64 * inv_rate).unwrap_or(bus.settings.gain_db));
+            for channel in signal.iter_mut() {
+                channel[frame] *= g;
+            }
+        }
+    } else {
+        let gain = db_to_gain(bus.settings.gain_db);
+        if gain != 1.0 {
+            for channel in signal.iter_mut() {
+                for sample in channel.iter_mut() {
+                    *sample *= gain;
+                }
+            }
+        }
+    }
+    let block = block_from(signal);
+    let mut meter = LoudnessMeter::new(channels, sample_rate);
+    meter.feed(signal);
+    BusLevel {
+        name: bus.settings.name.clone(),
+        peak_db: 20.0 * block.peak().max(1e-12).log10(),
+        true_peak_db: 20.0 * true_peak(&block).max(1e-12).log10(),
+        rms_db: signal_rms_db(signal),
+        loudness: meter.reading(),
+        loudness_range_lu: meter.loudness_range_lu(),
+        stereo_correlation: stereo_correlation(signal),
+        compressor_reduction_db,
+        limiter_reduction_db,
     }
 }
 
@@ -2151,10 +3132,23 @@ fn process_track(
         }
     }
     apply_sync_offset(&mut signal, track.settings.sync_offset_ms, sample_rate);
+    apply_input_stage(&mut signal, track.settings.input_trim_db, track.settings.polarity_invert);
+    if track.settings.mid_side && channels == 2 {
+        encode_mid_side(&mut signal);
+    }
     track.eq_state.process(&mut signal);
+    for dyn_band in &mut track.dynamic_eq {
+        dyn_band.process(&mut signal);
+    }
     track.gate_reduction_db = 0.0;
     if let Some(gate) = &mut track.gate {
         track.gate_reduction_db = gate.process(&mut signal);
+    }
+    if let Some(ts) = &mut track.transient_shaper {
+        ts.process(&mut signal);
+    }
+    if let Some(mb) = &mut track.multiband {
+        let _ = mb.process(&mut signal);
     }
     track.compressor_reduction_db = 0.0;
     if let Some(compressor) = &mut track.compressor {
@@ -2168,6 +3162,15 @@ fn process_track(
     if let Some(de_esser) = &mut track.de_esser {
         track.de_esser_reduction_db = de_esser.process(&mut signal);
     }
+    if track.settings.mid_side && channels == 2 {
+        decode_mid_side(&mut signal);
+    }
+    let width_auto = track
+        .settings
+        .automation
+        .iter()
+        .find(|lane| lane.target == AutomationTarget::StereoWidth);
+    apply_stereo_width(&mut signal, track.settings.stereo_width, width_auto, sample_rate);
     track.peak_db = signal_peak_db(&signal);
     track.rms_db = signal_rms_db(&signal);
     signal
@@ -2228,52 +3231,134 @@ fn interpolate(samples: &[f64], position: f64) -> f64 {
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * fraction * fraction * fraction)
 }
 
-/// Adds the routed tracks into one bus.
-///
-/// Only the sends that name this bus reach it: the routing matrix holds one
-/// entry for every track and bus pair that carries signal.
-fn accumulate_bus(
+/// Adds the routed tracks into one bus, applying VCA fader group offsets,
+/// per-frame timeline parameter automation, and automatic Plugin Delay
+/// Compensation (PDC).
+#[allow(clippy::too_many_arguments)]
+fn accumulate_bus_with_pdc(
     index: usize,
     bus: &mut [Vec<f64>],
     settings: &BusSettings,
     tracks: &[Track],
+    vca_groups: &[VcaGroupSettings],
     signals: &[Vec<Vec<f64>>],
+    track_latencies: &[usize],
+    bus_arrival_latency: usize,
+    pdc_tails: &mut std::collections::BTreeMap<(u8, usize, usize), Vec<Vec<f64>>>,
     frames: usize,
+    sample_rate: u32,
 ) {
     let bus_channels = settings.channels;
     let soloed = tracks.iter().any(|track| track.settings.solo);
+    let inv_rate = 1.0 / sample_rate.max(1) as f64;
     for (track_index, track) in tracks.iter().enumerate() {
         if track.settings.mute || (soloed && !track.settings.solo) {
             continue;
         }
-        let signal = &signals[track_index];
-        if signal.is_empty() {
+        if !track.settings.routes.iter().any(|r| r.bus == index) {
             continue;
         }
+        let raw_signal = &signals[track_index];
+        if raw_signal.is_empty() {
+            continue;
+        }
+        let pad = bus_arrival_latency.saturating_sub(track_latencies[track_index]);
+        let delayed_storage;
+        let signal: &[Vec<f64>] = if pad > 0 {
+            let tail = pdc_tails
+                .entry((0, track_index, index))
+                .or_insert_with(|| vec![vec![0.0; pad]; raw_signal.len()]);
+            delayed_storage = apply_pdc_delay(raw_signal, tail, pad, frames);
+            &delayed_storage
+        } else {
+            raw_signal
+        };
         let source_channels = signal.len();
-        let fader = db_to_gain(track.settings.gain_db);
+        let vca = track
+            .settings
+            .vca_group
+            .and_then(|g| vca_groups.get(g));
+        let vca_gain_db = vca.map(|g| g.gain_db).unwrap_or(0.0);
+        let vca_muted = vca.is_some_and(|g| g.mute);
+
+        let gain_auto = track
+            .settings
+            .automation
+            .iter()
+            .find(|l| l.target == AutomationTarget::GainDb && !l.points.is_empty());
+        let pan_auto = track
+            .settings
+            .automation
+            .iter()
+            .find(|l| l.target == AutomationTarget::Pan && !l.points.is_empty());
+        let send_auto = track.settings.automation.iter().find(|l| {
+            l.target == AutomationTarget::SendLevelDb { bus: index } && !l.points.is_empty()
+        });
+        let has_auto = gain_auto.is_some() || pan_auto.is_some() || send_auto.is_some();
+
+        let base_fader = if vca_muted {
+            0.0
+        } else {
+            db_to_gain(track.settings.gain_db + vca_gain_db)
+        };
         for route in &track.settings.routes {
             if route.bus != index {
                 continue;
             }
-            let send = db_to_gain(route.level_db);
-            let gain = match route.tap {
-                Tap::PreFader => send,
-                Tap::PostFader => send * fader,
-            };
-            if gain == 0.0 {
-                continue;
-            }
-            for frame in 0..frames {
-                place_into(
-                    bus,
-                    frame,
-                    signal,
-                    source_channels,
-                    bus_channels,
-                    track.settings.pan,
-                    gain,
-                );
+            if !has_auto {
+                let send = db_to_gain(route.level_db);
+                let gain = match route.tap {
+                    Tap::PreFader => send,
+                    Tap::PostFader => send * base_fader,
+                };
+                if gain == 0.0 {
+                    continue;
+                }
+                for frame in 0..frames {
+                    place_into(
+                        bus,
+                        frame,
+                        signal,
+                        source_channels,
+                        bus_channels,
+                        track.settings.pan,
+                        gain,
+                    );
+                }
+            } else {
+                for frame in 0..frames {
+                    let t = frame as f64 * inv_rate;
+                    let send_db = send_auto
+                        .and_then(|l| l.evaluate(t))
+                        .unwrap_or(route.level_db);
+                    let send = db_to_gain(send_db);
+                    let fader = if vca_muted {
+                        0.0
+                    } else if let Some(lane) = gain_auto {
+                        db_to_gain(lane.evaluate(t).unwrap_or(track.settings.gain_db) + vca_gain_db)
+                    } else {
+                        base_fader
+                    };
+                    let gain = match route.tap {
+                        Tap::PreFader => send,
+                        Tap::PostFader => send * fader,
+                    };
+                    if gain == 0.0 {
+                        continue;
+                    }
+                    let pan = pan_auto
+                        .and_then(|l| l.evaluate(t))
+                        .unwrap_or(track.settings.pan);
+                    place_into(
+                        bus,
+                        frame,
+                        signal,
+                        source_channels,
+                        bus_channels,
+                        pan,
+                        gain,
+                    );
+                }
             }
         }
     }
@@ -2283,7 +3368,8 @@ fn accumulate_bus(
 ///
 /// A mono source is placed in the stereo field by its pan, with equal power
 /// across the two sides. A source with two channels or more is balanced by
-/// its pan. A bus with one channel folds the source down to it.
+/// its pan. A bus with one channel folds the source down normalized by the
+/// source channel count so surround fold-down never overshoots.
 fn place_into(
     bus: &mut [Vec<f64>],
     frame: usize,
@@ -2308,7 +3394,7 @@ fn place_into(
         for channel in 0..source_channels {
             sum += source[channel][frame];
         }
-        bus[0][frame] += sum * 0.5 * gain;
+        bus[0][frame] += (sum / source_channels as f64) * gain;
         return;
     }
     let (left, right) = balance_gains(pan);
@@ -2482,6 +3568,11 @@ impl MixerTopology {
         MixerTopology::for_policy(&crate::memory_budget::shared_policy())
     }
 
+    /// Active runtime-dispatched SIMD kernel backend on the current processor.
+    pub fn simd_backend(&self) -> &'static str {
+        simd_backend_name()
+    }
+
     /// The number of workers for `items` independent jobs that each hold
     /// `bytes_per_worker` bytes of working set. In YOLO mode software memory
     /// throttling is lifted so every available CPU core can participate.
@@ -2500,6 +3591,220 @@ impl MixerTopology {
         let by_memory = usize::try_from(ceiling).unwrap_or(usize::MAX);
         by_cores.min(by_memory.max(1))
     }
+}
+
+/// Active runtime-dispatched SIMD kernel backend for the current processor.
+pub fn simd_backend_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "avx2+fma";
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            return "sse2";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "neon";
+        }
+    }
+    "scalar"
+}
+
+/// Scalar 25-tap dot product fallback for 4x true-peak reconstruction.
+#[inline]
+fn dot25_scalar(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..TRUE_PEAK_TAPS {
+        sum += samples[i] * kernel[i];
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot25_avx2_fma(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i < 24 {
+        let s = _mm256_loadu_pd(samples.as_ptr().add(i));
+        let k = _mm256_loadu_pd(kernel.as_ptr().add(i));
+        acc = _mm256_fmadd_pd(s, k, acc);
+        i += 4;
+    }
+    let mut lanes = [0.0f64; 4];
+    _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + samples[24] * kernel[24]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot25_sse2(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm_setzero_pd();
+    let mut i = 0usize;
+    while i < 24 {
+        let s = _mm_loadu_pd(samples.as_ptr().add(i));
+        let k = _mm_loadu_pd(kernel.as_ptr().add(i));
+        acc = _mm_add_pd(acc, _mm_mul_pd(s, k));
+        i += 2;
+    }
+    let mut lanes = [0.0f64; 2];
+    _mm_storeu_pd(lanes.as_mut_ptr(), acc);
+    lanes[0] + lanes[1] + samples[24] * kernel[24]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot25_neon(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i < 24 {
+        let s = vld1q_f64(samples.as_ptr().add(i));
+        let k = vld1q_f64(kernel.as_ptr().add(i));
+        acc = vfmaq_f64(acc, s, k);
+        i += 2;
+    }
+    vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1) + samples[24] * kernel[24]
+}
+
+/// Runtime-dispatched 25-tap SIMD dot product for 4x polyphase true-peak reconstruction.
+#[inline]
+fn dot25(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 + FMA runtime feature check succeeded; arrays have exact length 25.
+            return unsafe { dot25_avx2_fma(samples, kernel) };
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 runtime feature check succeeded; arrays have exact length 25.
+            return unsafe { dot25_sse2(samples, kernel) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime feature check succeeded; arrays have exact length 25.
+            return unsafe { dot25_neon(samples, kernel) };
+        }
+    }
+    dot25_scalar(samples, kernel)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn biquad_process_stereo_avx2_fma(
+    c: BiquadCoefficients,
+    z1: &mut [f64; 2],
+    z2: &mut [f64; 2],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let n = left.len().min(right.len());
+    let b0 = _mm_set1_pd(c.b0);
+    let b1 = _mm_set1_pd(c.b1);
+    let b2 = _mm_set1_pd(c.b2);
+    let na1 = _mm_set1_pd(-c.a1);
+    let na2 = _mm_set1_pd(-c.a2);
+    let mut s1 = _mm_loadu_pd(z1.as_ptr());
+    let mut s2 = _mm_loadu_pd(z2.as_ptr());
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    for i in 0..n {
+        let inp = _mm_set_pd(*rp.add(i), *lp.add(i));
+        let out = _mm_fmadd_pd(b0, inp, s1);
+        s1 = _mm_fmadd_pd(b1, inp, _mm_fmadd_pd(na1, out, s2));
+        s2 = _mm_fmadd_pd(b2, inp, _mm_mul_pd(na2, out));
+        let mut tmp = [0.0f64; 2];
+        _mm_storeu_pd(tmp.as_mut_ptr(), out);
+        *lp.add(i) = tmp[0];
+        *rp.add(i) = tmp[1];
+    }
+    _mm_storeu_pd(z1.as_mut_ptr(), s1);
+    _mm_storeu_pd(z2.as_mut_ptr(), s2);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn biquad_process_quad_avx2_fma(
+    c: BiquadCoefficients,
+    z1: &mut [f64; 4],
+    z2: &mut [f64; 4],
+    ch0: &mut [f64],
+    ch1: &mut [f64],
+    ch2: &mut [f64],
+    ch3: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let n = ch0.len().min(ch1.len()).min(ch2.len()).min(ch3.len());
+    let b0 = _mm256_set1_pd(c.b0);
+    let b1 = _mm256_set1_pd(c.b1);
+    let b2 = _mm256_set1_pd(c.b2);
+    let na1 = _mm256_set1_pd(-c.a1);
+    let na2 = _mm256_set1_pd(-c.a2);
+    let mut s1 = _mm256_loadu_pd(z1.as_ptr());
+    let mut s2 = _mm256_loadu_pd(z2.as_ptr());
+    let p0 = ch0.as_mut_ptr();
+    let p1 = ch1.as_mut_ptr();
+    let p2 = ch2.as_mut_ptr();
+    let p3 = ch3.as_mut_ptr();
+    for i in 0..n {
+        let inp = _mm256_set_pd(*p3.add(i), *p2.add(i), *p1.add(i), *p0.add(i));
+        let out = _mm256_fmadd_pd(b0, inp, s1);
+        s1 = _mm256_fmadd_pd(b1, inp, _mm256_fmadd_pd(na1, out, s2));
+        s2 = _mm256_fmadd_pd(b2, inp, _mm256_mul_pd(na2, out));
+        let mut tmp = [0.0f64; 4];
+        _mm256_storeu_pd(tmp.as_mut_ptr(), out);
+        *p0.add(i) = tmp[0];
+        *p1.add(i) = tmp[1];
+        *p2.add(i) = tmp[2];
+        *p3.add(i) = tmp[3];
+    }
+    _mm256_storeu_pd(z1.as_mut_ptr(), s1);
+    _mm256_storeu_pd(z2.as_mut_ptr(), s2);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn biquad_process_stereo_neon(
+    c: BiquadCoefficients,
+    z1: &mut [f64; 2],
+    z2: &mut [f64; 2],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+    let n = left.len().min(right.len());
+    let b0 = vdupq_n_f64(c.b0);
+    let b1 = vdupq_n_f64(c.b1);
+    let b2 = vdupq_n_f64(c.b2);
+    let na1 = vdupq_n_f64(-c.a1);
+    let na2 = vdupq_n_f64(-c.a2);
+    let mut s1 = vld1q_f64(z1.as_ptr());
+    let mut s2 = vld1q_f64(z2.as_ptr());
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    for i in 0..n {
+        let pair = [*lp.add(i), *rp.add(i)];
+        let inp = vld1q_f64(pair.as_ptr());
+        let out = vfmaq_f64(s1, b0, inp);
+        s1 = vfmaq_f64(vfmaq_f64(s2, na1, out), b1, inp);
+        s2 = vfmaq_f64(vmulq_f64(na2, out), b2, inp);
+        *lp.add(i) = vgetq_lane_f64(out, 0);
+        *rp.add(i) = vgetq_lane_f64(out, 1);
+    }
+    vst1q_f64(z1.as_mut_ptr(), s1);
+    vst1q_f64(z2.as_mut_ptr(), s2);
 }
 
 /// The coefficients of one biquad.
@@ -2577,22 +3882,124 @@ impl Biquad {
         output
     }
 
-    /// Filters every channel of the signal in place.
+    /// True when the filter has exact unity pass-through coefficients and zero
+    /// residual state, allowing a bit-identical fast bypass.
+    #[inline]
+    fn is_unity_bypass(&self) -> bool {
+        let c = self.coefficients;
+        (c.b0 - 1.0).abs() <= 1e-14
+            && (c.b1 - c.a1).abs() <= 1e-14
+            && (c.b2 - c.a2).abs() <= 1e-14
+            && self.z1.iter().all(|&v| v == 0.0)
+            && self.z2.iter().all(|&v| v == 0.0)
+    }
+
+    /// Filters every channel of the signal in place using runtime-dispatched
+    /// multi-channel SIMD kernels (AVX2+FMA 4-lane/2-lane, NEON 2-lane) with
+    /// deterministic scalar fallback.
     fn process(&mut self, signal: &mut [Vec<f64>]) {
         if self.z1.len() < signal.len() {
             self.z1.resize(signal.len(), 0.0);
             self.z2.resize(signal.len(), 0.0);
         }
+        if self.is_unity_bypass() {
+            return;
+        }
         let coefficients = self.coefficients;
-        for channel in 0..signal.len() {
-            for index in 0..signal[channel].len() {
-                let input = signal[channel][index];
-                let output = coefficients.b0 * input + self.z1[channel];
-                self.z1[channel] =
-                    coefficients.b1 * input - coefficients.a1 * output + self.z2[channel];
-                self.z2[channel] = coefficients.b2 * input - coefficients.a2 * output;
-                signal[channel][index] = output;
+        let channels = signal.len();
+        let mut ch = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                while ch + 4 <= channels {
+                    let mut z1_q = [
+                        self.z1[ch],
+                        self.z1[ch + 1],
+                        self.z1[ch + 2],
+                        self.z1[ch + 3],
+                    ];
+                    let mut z2_q = [
+                        self.z2[ch],
+                        self.z2[ch + 1],
+                        self.z2[ch + 2],
+                        self.z2[ch + 3],
+                    ];
+                    let (s0, rest) = signal[ch..ch + 4].split_at_mut(1);
+                    let (s1, rest) = rest.split_at_mut(1);
+                    let (s2, s3) = rest.split_at_mut(1);
+                    // SAFETY: AVX2+FMA runtime feature check passed; 4 distinct channel slices.
+                    unsafe {
+                        biquad_process_quad_avx2_fma(
+                            coefficients,
+                            &mut z1_q,
+                            &mut z2_q,
+                            &mut s0[0],
+                            &mut s1[0],
+                            &mut s2[0],
+                            &mut s3[0],
+                        );
+                    }
+                    self.z1[ch..ch + 4].copy_from_slice(&z1_q);
+                    self.z2[ch..ch + 4].copy_from_slice(&z2_q);
+                    ch += 4;
+                }
+                while ch + 2 <= channels {
+                    let mut z1_p = [self.z1[ch], self.z1[ch + 1]];
+                    let mut z2_p = [self.z2[ch], self.z2[ch + 1]];
+                    let (s0, s1) = signal[ch..ch + 2].split_at_mut(1);
+                    // SAFETY: AVX2+FMA runtime feature check passed; 2 distinct channel slices.
+                    unsafe {
+                        biquad_process_stereo_avx2_fma(
+                            coefficients,
+                            &mut z1_p,
+                            &mut z2_p,
+                            &mut s0[0],
+                            &mut s1[0],
+                        );
+                    }
+                    self.z1[ch..ch + 2].copy_from_slice(&z1_p);
+                    self.z2[ch..ch + 2].copy_from_slice(&z2_p);
+                    ch += 2;
+                }
             }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                while ch + 2 <= channels {
+                    let mut z1_p = [self.z1[ch], self.z1[ch + 1]];
+                    let mut z2_p = [self.z2[ch], self.z2[ch + 1]];
+                    let (s0, s1) = signal[ch..ch + 2].split_at_mut(1);
+                    // SAFETY: NEON runtime feature check passed; 2 distinct channel slices.
+                    unsafe {
+                        biquad_process_stereo_neon(
+                            coefficients,
+                            &mut z1_p,
+                            &mut z2_p,
+                            &mut s0[0],
+                            &mut s1[0],
+                        );
+                    }
+                    self.z1[ch..ch + 2].copy_from_slice(&z1_p);
+                    self.z2[ch..ch + 2].copy_from_slice(&z2_p);
+                    ch += 2;
+                }
+            }
+        }
+        for channel in ch..channels {
+            let mut s1 = self.z1[channel];
+            let mut s2 = self.z2[channel];
+            for sample in signal[channel].iter_mut() {
+                let input = *sample;
+                let output = coefficients.b0 * input + s1;
+                s1 = coefficients.b1 * input - coefficients.a1 * output + s2;
+                s2 = coefficients.b2 * input - coefficients.a2 * output;
+                *sample = output;
+            }
+            self.z1[channel] = s1;
+            self.z2[channel] = s2;
         }
     }
 }
@@ -2674,6 +4081,28 @@ fn biquad_low_pass_q_coefficients(
 /// Second-order Butterworth low-pass filter (12 dB/octave).
 fn low_pass_coefficients(frequency_hz: f64, sample_rate: f64) -> BiquadCoefficients {
     biquad_low_pass_q_coefficients(frequency_hz, std::f64::consts::FRAC_1_SQRT_2, sample_rate)
+}
+
+/// Second-order Butterworth high-pass filter (12 dB/octave).
+fn high_pass_butterworth_coefficients(frequency_hz: f64, sample_rate: f64) -> BiquadCoefficients {
+    biquad_high_pass_q_coefficients(frequency_hz, std::f64::consts::FRAC_1_SQRT_2, sample_rate)
+}
+
+/// Second-order all-pass phase-matching filter (`Q = 1/sqrt(2)`) whose phase
+/// response matches an LR4 (24 dB/oct) crossover sum identically.
+fn all_pass_lr4_coefficients(frequency_hz: f64, sample_rate: f64) -> BiquadCoefficients {
+    let freq = safe_frequency_hz(frequency_hz, sample_rate);
+    let omega = 2.0 * std::f64::consts::PI * freq / sample_rate;
+    let alpha = omega.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+    let cosine = omega.cos();
+    let a0 = 1.0 + alpha;
+    BiquadCoefficients {
+        b0: (1.0 - alpha) / a0,
+        b1: -2.0 * cosine / a0,
+        b2: (1.0 + alpha) / a0,
+        a1: -2.0 * cosine / a0,
+        a2: (1.0 - alpha) / a0,
+    }
 }
 
 /// Constant-peak-gain band-pass filter.
@@ -2892,6 +4321,7 @@ struct GateState {
     lookahead_frames: usize,
     delay: Vec<Vec<f64>>,
     delay_pos: usize,
+    scratch_frame: Vec<f64>,
 }
 
 impl GateState {
@@ -2931,24 +4361,27 @@ impl GateState {
             lookahead_frames,
             delay,
             delay_pos: 0,
+            scratch_frame: vec![0.0; channels],
         }
     }
 
     /// Applies the gate to a signal and returns the deepest attenuation
-    /// applied, in decibels.
+    /// applied, in decibels. Performs zero heap allocations in steady state.
     fn process(&mut self, signal: &mut [Vec<f64>]) -> f64 {
         let frames = signal.first().map(Vec::len).unwrap_or(0);
         let channels = signal.len();
         if frames == 0 || channels == 0 {
             return 0.0;
         }
-        let mut frame = vec![0.0; channels];
+        if self.scratch_frame.len() < channels {
+            self.scratch_frame.resize(channels, 0.0);
+        }
         let mut min_gain = 1.0f64;
         for index in 0..frames {
             for channel in 0..channels {
-                frame[channel] = signal[channel][index];
+                self.scratch_frame[channel] = signal[channel][index];
             }
-            let level = self.envelope.follow(&frame);
+            let level = self.envelope.follow(&self.scratch_frame[..channels]);
             let level_db = 20.0 * level.max(1e-9).log10();
             if self.open {
                 if level_db < self.close_threshold_db {
@@ -3009,6 +4442,7 @@ struct CompressorState {
     mix: f64,
     attack: f64,
     release: f64,
+    scratch_frame: Vec<f64>,
 }
 
 impl CompressorState {
@@ -3055,6 +4489,7 @@ impl CompressorState {
             mix: settings.mix.clamp(0.0, 1.0),
             attack: smoothing_coefficient(settings.attack_ms, sample_rate),
             release: smoothing_coefficient(settings.release_ms, sample_rate),
+            scratch_frame: vec![0.0; channels],
         }
     }
 
@@ -3080,7 +4515,7 @@ impl CompressorState {
     }
 
     /// Applies the compression to a signal and returns the deepest reduction
-    /// it applied, in decibels.
+    /// it applied, in decibels. Performs zero heap allocations in steady state.
     fn process(&mut self, signal: &mut [Vec<f64>]) -> f64 {
         let frames = signal.first().map(Vec::len).unwrap_or(0);
         let channels = signal.len();
@@ -3090,14 +4525,16 @@ impl CompressorState {
         if self.rms_power.len() < channels {
             self.rms_power.resize(channels, 0.0);
         }
-        let mut frame = vec![0.0; channels];
+        if self.scratch_frame.len() < channels {
+            self.scratch_frame.resize(channels, 0.0);
+        }
         let mut deepest = 0.0f64;
         let wet = self.mix;
         let dry = 1.0 - wet;
         for index in 0..frames {
             for channel in 0..channels {
                 let sample = signal[channel][index];
-                frame[channel] = if let Some(hpf) = &mut self.detector_hpf {
+                self.scratch_frame[channel] = if let Some(hpf) = &mut self.detector_hpf {
                     hpf.process_sample(channel, sample)
                 } else {
                     sample
@@ -3106,14 +4543,14 @@ impl CompressorState {
             let level = if self.use_rms {
                 let mut worst = 0.0f64;
                 for channel in 0..channels {
-                    let sq = frame[channel] * frame[channel];
+                    let sq = self.scratch_frame[channel] * self.scratch_frame[channel];
                     let p = &mut self.rms_power[channel];
                     *p += (sq - *p) * self.rms_coeff;
                     worst = worst.max(p.max(0.0).sqrt());
                 }
                 worst
             } else {
-                self.envelope.follow(&frame)
+                self.envelope.follow(&self.scratch_frame[..channels])
             };
             let level_db = 20.0 * level.max(1e-9).log10();
             let target = self.target_reduction_db(level_db);
@@ -3140,7 +4577,8 @@ impl CompressorState {
     }
 }
 
-/// The state of the sidechain duck.
+/// The state of the sidechain duck, including persistent key HPF and envelope
+/// follower for seamless, zero-allocation real-time streaming across chunks.
 struct SidechainState {
     reduction_db: f64,
     attack: f64,
@@ -3148,11 +4586,26 @@ struct SidechainState {
     threshold_db: f64,
     ratio: f64,
     depth_db: f64,
-    key_hpf_hz: Option<f64>,
+    key_hpf: Option<Biquad>,
+    key_envelope: Envelope,
+    scratch_key_frame: Vec<f64>,
 }
 
 impl SidechainState {
-    fn new(settings: &SidechainSettings, sample_rate: u32) -> Self {
+    fn new(settings: &SidechainSettings, channels: usize, sample_rate: u32) -> Self {
+        let ch = channels.max(1);
+        let key_hpf = settings
+            .key_hpf_hz
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|freq| {
+                let mut hpf = Biquad::new(ch);
+                hpf.set(biquad_high_pass_q_coefficients(
+                    freq,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    sample_rate.max(1) as f64,
+                ));
+                hpf
+            });
         SidechainState {
             reduction_db: 0.0,
             attack: smoothing_coefficient(settings.attack_ms, sample_rate),
@@ -3160,12 +4613,13 @@ impl SidechainState {
             threshold_db: settings.threshold_db,
             ratio: settings.ratio.max(1.0),
             depth_db: settings.depth_db.abs(),
-            key_hpf_hz: settings.key_hpf_hz,
+            key_hpf,
+            key_envelope: Envelope::new(ch, settings.attack_ms, settings.release_ms, sample_rate),
+            scratch_key_frame: vec![0.0; ch],
         }
     }
 
-    /// Applies the duck to a signal and returns the deepest attenuation
-    /// applied, in decibels.
+    /// Applies the duck using pre-measured per-frame key levels (in dBFS).
     fn process(&mut self, signal: &mut [Vec<f64>], key: Option<&Vec<f64>>) -> f64 {
         let Some(key) = key else {
             return 0.0;
@@ -3198,11 +4652,72 @@ impl SidechainState {
         }
         deepest
     }
+
+    /// Applies continuous streaming sidechain ducking from an interleaved key
+    /// buffer, preserving the key HPF and key envelope across chunk boundaries
+    /// with zero per-chunk heap allocations.
+    fn process_streaming(&mut self, signal: &mut [Vec<f64>], key_interleaved: &[f64]) -> f64 {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len();
+        if frames == 0 || channels == 0 {
+            return 0.0;
+        }
+        if self.scratch_key_frame.len() < channels {
+            self.scratch_key_frame.resize(channels, 0.0);
+        }
+        let key_frames = key_interleaved.len() / channels;
+        let slope = 1.0 - 1.0 / self.ratio;
+        let mut deepest = 0.0f64;
+        for index in 0..frames {
+            for ch in 0..channels {
+                let raw = if index < key_frames {
+                    key_interleaved[index * channels + ch]
+                } else {
+                    0.0
+                };
+                self.scratch_key_frame[ch] = if let Some(hpf) = &mut self.key_hpf {
+                    hpf.process_sample(ch, raw)
+                } else {
+                    raw
+                };
+            }
+            let level = self.key_envelope.follow(&self.scratch_key_frame[..channels]);
+            let key_db = 20.0 * level.max(1e-9).log10();
+            let over = key_db - self.threshold_db;
+            let target = if over > 0.0 {
+                -(over * slope).min(self.depth_db)
+            } else {
+                0.0
+            };
+            let coefficient = if target < self.reduction_db {
+                self.attack
+            } else {
+                self.release
+            };
+            self.reduction_db += (target - self.reduction_db) * coefficient;
+            deepest = deepest.min(self.reduction_db);
+            if self.reduction_db < 0.0 {
+                let gain = db_to_gain(self.reduction_db);
+                for ch in 0..channels {
+                    signal[ch][index] *= gain;
+                }
+            }
+        }
+        deepest
+    }
 }
 
-/// The state of the de-esser.
+/// Phase-coherent Linkwitz-Riley LR4 (24 dB/oct) split-band and wideband de-esser.
+///
+/// The split-band path cascades two 2nd-order Butterworth LPFs and two 2nd-order
+/// Butterworth HPFs at `split_hz`, producing zero-degree phase difference and
+/// exact unity all-pass summation (`|H_LP + g * H_HP| <= 1.0` for all `0 <= g <= 1`)
+/// with zero magnitude bump at the crossover frequency.
 struct DeEsserState {
-    split_low: Biquad,
+    split_low_1: Biquad,
+    split_low_2: Biquad,
+    split_high_1: Biquad,
+    split_high_2: Biquad,
     sibilance: Biquad,
     sibilance_envelope: Envelope,
     upper_envelope: Envelope,
@@ -3214,13 +4729,24 @@ struct DeEsserState {
     release: f64,
     listen: bool,
     wideband: bool,
+    scratch_low: Vec<f64>,
+    scratch_high: Vec<f64>,
+    scratch_sibilance: Vec<f64>,
 }
 
 impl DeEsserState {
     fn new(settings: &DeEsserSettings, channels: usize, sample_rate: u32) -> Self {
         let rate = sample_rate.max(1) as f64;
-        let mut split_low = Biquad::new(channels);
-        split_low.set(low_pass_coefficients(settings.split_hz, rate));
+        let lp_coeff = low_pass_coefficients(settings.split_hz, rate);
+        let hp_coeff = high_pass_butterworth_coefficients(settings.split_hz, rate);
+        let mut split_low_1 = Biquad::new(channels);
+        split_low_1.set(lp_coeff);
+        let mut split_low_2 = Biquad::new(channels);
+        split_low_2.set(lp_coeff);
+        let mut split_high_1 = Biquad::new(channels);
+        split_high_1.set(hp_coeff);
+        let mut split_high_2 = Biquad::new(channels);
+        split_high_2.set(hp_coeff);
         let mut sibilance = Biquad::new(channels);
         sibilance.set(band_pass_coefficients(
             settings.frequency_hz,
@@ -3228,7 +4754,10 @@ impl DeEsserState {
             rate,
         ));
         DeEsserState {
-            split_low,
+            split_low_1,
+            split_low_2,
+            split_high_1,
+            split_high_2,
             sibilance,
             sibilance_envelope: Envelope::new(
                 channels,
@@ -3250,31 +4779,42 @@ impl DeEsserState {
             release: smoothing_coefficient(settings.release_ms, sample_rate),
             listen: settings.listen,
             wideband: settings.wideband,
+            scratch_low: vec![0.0; channels],
+            scratch_high: vec![0.0; channels],
+            scratch_sibilance: vec![0.0; channels],
         }
     }
 
     /// Applies the de-esser to a signal and returns the deepest reduction it
-    /// applied, in decibels.
+    /// applied, in decibels. Performs zero heap allocations in steady state.
     fn process(&mut self, signal: &mut [Vec<f64>]) -> f64 {
         let frames = signal.first().map(Vec::len).unwrap_or(0);
         let channels = signal.len();
         if frames == 0 || channels == 0 {
             return 0.0;
         }
+        if self.scratch_low.len() < channels {
+            self.scratch_low.resize(channels, 0.0);
+            self.scratch_high.resize(channels, 0.0);
+            self.scratch_sibilance.resize(channels, 0.0);
+        }
         let slope = 1.0 - 1.0 / self.ratio;
         let mut deepest = 0.0f64;
-        let mut low = vec![0.0; channels];
-        let mut high = vec![0.0; channels];
-        let mut sibilance = vec![0.0; channels];
         for index in 0..frames {
             for channel in 0..channels {
                 let input = signal[channel][index];
-                low[channel] = self.split_low.process_sample(channel, input);
-                high[channel] = input - low[channel];
-                sibilance[channel] = self.sibilance.process_sample(channel, input);
+                let l1 = self.split_low_1.process_sample(channel, input);
+                self.scratch_low[channel] = self.split_low_2.process_sample(channel, l1);
+                let h1 = self.split_high_1.process_sample(channel, input);
+                self.scratch_high[channel] = self.split_high_2.process_sample(channel, h1);
+                self.scratch_sibilance[channel] = self.sibilance.process_sample(channel, input);
             }
-            let sibilance_level = self.sibilance_envelope.follow(&sibilance);
-            let upper_level = self.upper_envelope.follow(&high);
+            let sibilance_level = self
+                .sibilance_envelope
+                .follow(&self.scratch_sibilance[..channels]);
+            let upper_level = self
+                .upper_envelope
+                .follow(&self.scratch_high[..channels]);
             let weight = if self.wideband {
                 1.0
             } else if upper_level > 1e-12 {
@@ -3300,15 +4840,764 @@ impl DeEsserState {
             let gain = db_to_gain(applied_db);
             for channel in 0..channels {
                 signal[channel][index] = if self.listen {
-                    sibilance[channel]
+                    self.scratch_sibilance[channel]
                 } else if self.wideband {
                     signal[channel][index] * gain
                 } else {
-                    low[channel] + high[channel] * gain
+                    self.scratch_low[channel] + self.scratch_high[channel] * gain
                 };
             }
         }
         deepest
+    }
+}
+
+/// Dynamic EQ band using a band-pass sidechain detector and unconditionally
+/// stable Cytomic trapezoidal State-Variable Filter (SVF) peaking bell.
+struct DynamicEqBandState {
+    g: f64,
+    q: f64,
+    threshold_db: f64,
+    ratio: f64,
+    range_db: f64,
+    attack: f64,
+    release: f64,
+    channel_target: EqChannelTarget,
+    detector: Biquad,
+    envelope: Envelope,
+    current_gain_db: f64,
+    ic1eq: Vec<f64>,
+    ic2eq: Vec<f64>,
+    scratch_det: Vec<f64>,
+}
+
+impl DynamicEqBandState {
+    fn new(settings: &DynamicEqBand, channels: usize, sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1) as f64;
+        let freq = safe_frequency_hz(settings.frequency_hz, rate);
+        let q = settings.q.clamp(0.1, 30.0);
+        let g = (std::f64::consts::PI * freq / rate).tan();
+        let mut detector = Biquad::new(channels);
+        detector.set(band_pass_coefficients(freq, q, rate));
+        DynamicEqBandState {
+            g,
+            q,
+            threshold_db: settings.threshold_db,
+            ratio: settings.ratio.max(1.0),
+            range_db: settings.range_db.clamp(-24.0, 24.0),
+            attack: smoothing_coefficient(settings.attack_ms, sample_rate),
+            release: smoothing_coefficient(settings.release_ms, sample_rate),
+            channel_target: settings.channel,
+            detector,
+            envelope: Envelope::new(channels, settings.attack_ms, settings.release_ms, sample_rate),
+            current_gain_db: 0.0,
+            ic1eq: vec![0.0; channels],
+            ic2eq: vec![0.0; channels],
+            scratch_det: vec![0.0; channels],
+        }
+    }
+
+    #[inline]
+    fn svf_bell_sample(&mut self, channel: usize, v0: f64, a1: f64, a2: f64, a3: f64, m1: f64) -> f64 {
+        let ic1 = self.ic1eq[channel];
+        let ic2 = self.ic2eq[channel];
+        let v3 = v0 - ic2;
+        let v1 = a1 * ic1 + a2 * v3;
+        let v2 = ic2 + a2 * ic1 + a3 * v3;
+        self.ic1eq[channel] = 2.0 * v1 - ic1;
+        self.ic2eq[channel] = 2.0 * v2 - ic2;
+        v0 + m1 * v1
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>]) {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len();
+        if frames == 0 || channels == 0 || self.range_db.abs() <= 1e-9 {
+            return;
+        }
+        if self.ic1eq.len() < channels {
+            self.ic1eq.resize(channels, 0.0);
+            self.ic2eq.resize(channels, 0.0);
+            self.scratch_det.resize(channels, 0.0);
+        }
+        let slope = 1.0 - 1.0 / self.ratio;
+        let scale = std::f64::consts::FRAC_1_SQRT_2;
+        let use_ms = channels == 2
+            && matches!(self.channel_target, EqChannelTarget::Mid | EqChannelTarget::Side);
+
+        for index in 0..frames {
+            let level = if use_ms {
+                let l = signal[0][index];
+                let r = signal[1][index];
+                let target_sample = if self.channel_target == EqChannelTarget::Mid {
+                    (l + r) * scale
+                } else {
+                    (l - r) * scale
+                };
+                self.scratch_det[0] = self.detector.process_sample(0, target_sample);
+                self.scratch_det[1] = self.scratch_det[0];
+                self.envelope.follow(&self.scratch_det[..1])
+            } else if channels == 2 && self.channel_target == EqChannelTarget::Left {
+                self.scratch_det[0] = self.detector.process_sample(0, signal[0][index]);
+                self.envelope.follow(&self.scratch_det[..1])
+            } else if channels == 2 && self.channel_target == EqChannelTarget::Right {
+                self.scratch_det[0] = self.detector.process_sample(1, signal[1][index]);
+                self.envelope.follow(&self.scratch_det[..1])
+            } else {
+                for ch in 0..channels {
+                    self.scratch_det[ch] = self.detector.process_sample(ch, signal[ch][index]);
+                }
+                self.envelope.follow(&self.scratch_det[..channels])
+            };
+
+            let level_db = 20.0 * level.max(1e-9).log10();
+            let over = level_db - self.threshold_db;
+            let target_db = if over > 0.0 {
+                let mag = (over * slope).min(self.range_db.abs());
+                if self.range_db < 0.0 { -mag } else { mag }
+            } else {
+                0.0
+            };
+            let coeff = if target_db.abs() > self.current_gain_db.abs() {
+                self.attack
+            } else {
+                self.release
+            };
+            self.current_gain_db += (target_db - self.current_gain_db) * coeff;
+
+            let amp = 10f64.powf(self.current_gain_db / 40.0);
+            let k = 1.0 / (self.q * amp);
+            let a1 = 1.0 / (1.0 + self.g * (self.g + k));
+            let a2 = self.g * a1;
+            let a3 = self.g * a2;
+            let m1 = k * (amp * amp - 1.0);
+
+            if use_ms {
+                let l = signal[0][index];
+                let r = signal[1][index];
+                let mut m = (l + r) * scale;
+                let mut s = (l - r) * scale;
+                if self.channel_target == EqChannelTarget::Mid {
+                    m = self.svf_bell_sample(0, m, a1, a2, a3, m1);
+                } else {
+                    s = self.svf_bell_sample(1, s, a1, a2, a3, m1);
+                }
+                signal[0][index] = (m + s) * scale;
+                signal[1][index] = (m - s) * scale;
+            } else if channels == 2 && self.channel_target == EqChannelTarget::Left {
+                signal[0][index] = self.svf_bell_sample(0, signal[0][index], a1, a2, a3, m1);
+            } else if channels == 2 && self.channel_target == EqChannelTarget::Right {
+                signal[1][index] = self.svf_bell_sample(1, signal[1][index], a1, a2, a3, m1);
+            } else {
+                for ch in 0..channels {
+                    signal[ch][index] = self.svf_bell_sample(ch, signal[ch][index], a1, a2, a3, m1);
+                }
+            }
+        }
+    }
+}
+
+/// 3-band Linkwitz-Riley LR4 (24 dB/oct) multiband compressor with all-pass
+/// phase alignment on the Low band for flat unity summation.
+struct MultibandState {
+    low_lp_1: Biquad,
+    low_lp_2: Biquad,
+    low_hp_1: Biquad,
+    low_hp_2: Biquad,
+    low_phase_ap: Biquad,
+    high_lp_1: Biquad,
+    high_lp_2: Biquad,
+    high_hp_1: Biquad,
+    high_hp_2: Biquad,
+    low_comp: CompressorState,
+    mid_comp: CompressorState,
+    high_comp: CompressorState,
+    low_buf: Vec<Vec<f64>>,
+    mid_buf: Vec<Vec<f64>>,
+    high_buf: Vec<Vec<f64>>,
+}
+
+impl MultibandState {
+    fn new(settings: &MultibandSettings, channels: usize, sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1) as f64;
+        let low_hz = settings.low_crossover_hz.clamp(20.0, rate * 0.4);
+        let high_hz = settings
+            .high_crossover_hz
+            .clamp((low_hz * 1.25).min(rate * 0.45), rate * 0.45);
+        let mk = |c: BiquadCoefficients| {
+            let mut b = Biquad::new(channels);
+            b.set(c);
+            b
+        };
+        let low_lp = low_pass_coefficients(low_hz, rate);
+        let low_hp = high_pass_butterworth_coefficients(low_hz, rate);
+        let high_lp = low_pass_coefficients(high_hz, rate);
+        let high_hp = high_pass_butterworth_coefficients(high_hz, rate);
+        let low_ap = all_pass_lr4_coefficients(high_hz, rate);
+        MultibandState {
+            low_lp_1: mk(low_lp),
+            low_lp_2: mk(low_lp),
+            low_hp_1: mk(low_hp),
+            low_hp_2: mk(low_hp),
+            low_phase_ap: mk(low_ap),
+            high_lp_1: mk(high_lp),
+            high_lp_2: mk(high_lp),
+            high_hp_1: mk(high_hp),
+            high_hp_2: mk(high_hp),
+            low_comp: CompressorState::new(&settings.low, channels, sample_rate),
+            mid_comp: CompressorState::new(&settings.mid, channels, sample_rate),
+            high_comp: CompressorState::new(&settings.high, channels, sample_rate),
+            low_buf: (0..channels).map(|_| Vec::with_capacity(4096)).collect(),
+            mid_buf: (0..channels).map(|_| Vec::with_capacity(4096)).collect(),
+            high_buf: (0..channels).map(|_| Vec::with_capacity(4096)).collect(),
+        }
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>]) -> f64 {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len();
+        if frames == 0 || channels == 0 {
+            return 0.0;
+        }
+        for buf in [&mut self.low_buf, &mut self.mid_buf, &mut self.high_buf] {
+            if buf.len() != channels {
+                *buf = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+            }
+            for ch_buf in buf.iter_mut() {
+                ch_buf.resize(frames, 0.0);
+            }
+        }
+        for ch in 0..channels {
+            for frame in 0..frames {
+                let x = signal[ch][frame];
+                let l1 = self.low_lp_1.process_sample(ch, x);
+                let l2 = self.low_lp_2.process_sample(ch, l1);
+                self.low_buf[ch][frame] = self.low_phase_ap.process_sample(ch, l2);
+
+                let mh1 = self.low_hp_1.process_sample(ch, x);
+                let mh = self.low_hp_2.process_sample(ch, mh1);
+
+                let m1 = self.high_lp_1.process_sample(ch, mh);
+                self.mid_buf[ch][frame] = self.high_lp_2.process_sample(ch, m1);
+
+                let h1 = self.high_hp_1.process_sample(ch, mh);
+                self.high_buf[ch][frame] = self.high_hp_2.process_sample(ch, h1);
+            }
+        }
+        let r_lo = self.low_comp.process(&mut self.low_buf);
+        let r_mid = self.mid_comp.process(&mut self.mid_buf);
+        let r_hi = self.high_comp.process(&mut self.high_buf);
+        for ch in 0..channels {
+            for frame in 0..frames {
+                signal[ch][frame] =
+                    self.low_buf[ch][frame] + self.mid_buf[ch][frame] + self.high_buf[ch][frame];
+            }
+        }
+        r_lo.min(r_mid).min(r_hi)
+    }
+}
+
+/// Dual-envelope transient shaper controlling attack punch and sustain tail.
+struct TransientShaperState {
+    fast_env: Envelope,
+    slow_env: Envelope,
+    sustain_env: Envelope,
+    attack_db: f64,
+    sustain_db: f64,
+    gain_db: f64,
+    smooth_coeff: f64,
+    scratch_frame: Vec<f64>,
+}
+
+impl TransientShaperState {
+    fn new(settings: &TransientShaperSettings, channels: usize, sample_rate: u32) -> Self {
+        let atk = settings.attack_ms.clamp(0.5, 100.0);
+        let rel = settings.release_ms.clamp(10.0, 2000.0);
+        TransientShaperState {
+            fast_env: Envelope::new(channels, 0.5, atk * 4.0, sample_rate),
+            slow_env: Envelope::new(channels, atk * 6.0, rel, sample_rate),
+            sustain_env: Envelope::new(channels, atk * 2.0, rel * 4.0, sample_rate),
+            attack_db: settings.attack_db.clamp(-24.0, 24.0),
+            sustain_db: settings.sustain_db.clamp(-24.0, 24.0),
+            gain_db: 0.0,
+            smooth_coeff: smoothing_coefficient(2.0, sample_rate),
+            scratch_frame: vec![0.0; channels],
+        }
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>]) {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len();
+        if frames == 0 || channels == 0 {
+            return;
+        }
+        if self.attack_db.abs() <= 1e-9 && self.sustain_db.abs() <= 1e-9 {
+            return;
+        }
+        if self.scratch_frame.len() < channels {
+            self.scratch_frame.resize(channels, 0.0);
+        }
+        for index in 0..frames {
+            for ch in 0..channels {
+                self.scratch_frame[ch] = signal[ch][index];
+            }
+            let fast = self.fast_env.follow(&self.scratch_frame[..channels]);
+            let slow = self.slow_env.follow(&self.scratch_frame[..channels]);
+            let sust = self.sustain_env.follow(&self.scratch_frame[..channels]);
+            let atk_ratio = ((fast - slow).max(0.0) / (fast + 1e-6)).clamp(0.0, 1.0);
+            let sus_ratio = ((sust - fast).max(0.0) / (sust + 1e-6)).clamp(0.0, 1.0);
+            let target_db = (atk_ratio * self.attack_db + sus_ratio * self.sustain_db)
+                .clamp(-24.0, 24.0);
+            self.gain_db += (target_db - self.gain_db) * self.smooth_coeff;
+            let gain = db_to_gain(self.gain_db);
+            for ch in 0..channels {
+                signal[ch][index] *= gain;
+            }
+        }
+    }
+}
+
+/// Damped comb filter stage for algorithmic Aux reverb.
+struct DampedComb {
+    buf: Vec<f64>,
+    pos: usize,
+    feedback: f64,
+    damp1: f64,
+    damp2: f64,
+    filter_store: f64,
+}
+
+impl DampedComb {
+    fn new(len: usize, feedback: f64, damping: f64) -> Self {
+        DampedComb {
+            buf: vec![0.0; len.max(1)],
+            pos: 0,
+            feedback: feedback.clamp(0.0, 0.98),
+            damp1: damping.clamp(0.0, 0.95),
+            damp2: 1.0 - damping.clamp(0.0, 0.95),
+            filter_store: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, input: f64) -> f64 {
+        let out = self.buf[self.pos];
+        self.filter_store = out * self.damp2 + self.filter_store * self.damp1;
+        self.buf[self.pos] = input + self.filter_store * self.feedback;
+        self.pos += 1;
+        if self.pos >= self.buf.len() {
+            self.pos = 0;
+        }
+        out
+    }
+}
+
+/// All-pass diffuser stage for algorithmic Aux reverb.
+struct AllPassDiffuser {
+    buf: Vec<f64>,
+    pos: usize,
+    feedback: f64,
+}
+
+impl AllPassDiffuser {
+    fn new(len: usize, feedback: f64) -> Self {
+        AllPassDiffuser {
+            buf: vec![0.0; len.max(1)],
+            pos: 0,
+            feedback,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, input: f64) -> f64 {
+        let buf_out = self.buf[self.pos];
+        let out = -input + buf_out;
+        self.buf[self.pos] = input + buf_out * self.feedback;
+        self.pos += 1;
+        if self.pos >= self.buf.len() {
+            self.pos = 0;
+        }
+        out
+    }
+}
+
+/// Pure-Rust Aux FX processor (algorithmic stereo reverb or damped stereo feedback delay).
+enum AuxFxEngine {
+    Reverb {
+        pre_delay: Vec<Vec<f64>>,
+        pre_pos: usize,
+        combs: Vec<[DampedComb; 4]>,
+        allpasses: Vec<[AllPassDiffuser; 2]>,
+    },
+    Delay {
+        lines: Vec<Vec<f64>>,
+        positions: Vec<usize>,
+        lp_state: Vec<f64>,
+        feedback: f64,
+        damping: f64,
+    },
+}
+
+struct AuxFxState {
+    wet: f64,
+    engine: AuxFxEngine,
+}
+
+impl AuxFxState {
+    fn new(settings: &AuxFxSettings, channels: usize, sample_rate: u32) -> Self {
+        let ch = channels.max(1);
+        let rate = sample_rate.max(1) as f64;
+        let wet = settings.wet.clamp(0.0, 1.0);
+        let damping = settings.damping.clamp(0.0, 0.95);
+        let engine = match settings.kind {
+            AuxFxKind::Reverb => {
+                let pre_len = ((settings.pre_delay_ms.clamp(0.0, 200.0) * 0.001 * rate).round()
+                    as usize)
+                    .max(1);
+                let rt60 = settings.decay_seconds.clamp(0.1, 15.0);
+                // Mutually prime comb lengths (scaled from 44.1 kHz Freeverb geometry)
+                let base_combs: [f64; 4] = [1116.0, 1277.0, 1422.0, 1617.0];
+                let base_ap: [f64; 2] = [556.0, 341.0];
+                let scale = rate / 44_100.0;
+                let mut combs = Vec::with_capacity(ch);
+                let mut allpasses = Vec::with_capacity(ch);
+                for c in 0..ch {
+                    let spread = (c as f64) * 23.0 * scale;
+                    let comb_arr = std::array::from_fn(|k| {
+                        let len = ((base_combs[k] * scale + spread).round() as usize).max(8);
+                        let delay_s = len as f64 / rate;
+                        let fb = 10f64.powf(-3.0 * delay_s / rt60).clamp(0.1, 0.96);
+                        DampedComb::new(len, fb, damping)
+                    });
+                    let ap_arr = std::array::from_fn(|k| {
+                        let len = ((base_ap[k] * scale + spread * 0.5).round() as usize).max(4);
+                        AllPassDiffuser::new(len, 0.5)
+                    });
+                    combs.push(comb_arr);
+                    allpasses.push(ap_arr);
+                }
+                AuxFxEngine::Reverb {
+                    pre_delay: vec![vec![0.0; pre_len]; ch],
+                    pre_pos: 0,
+                    combs,
+                    allpasses,
+                }
+            }
+            AuxFxKind::Delay => {
+                let left_len = ((settings.delay_ms.clamp(1.0, 2000.0) * 0.001 * rate).round()
+                    as usize)
+                    .max(1);
+                let right_len = ((settings.right_delay_ms.clamp(1.0, 2000.0) * 0.001 * rate).round()
+                    as usize)
+                    .max(1);
+                let lines = (0..ch)
+                    .map(|c| {
+                        let len = if c % 2 == 0 { left_len } else { right_len };
+                        vec![0.0; len]
+                    })
+                    .collect();
+                AuxFxEngine::Delay {
+                    lines,
+                    positions: vec![0; ch],
+                    lp_state: vec![0.0; ch],
+                    feedback: settings.feedback.clamp(0.0, 0.95),
+                    damping,
+                }
+            }
+        };
+        AuxFxState { wet, engine }
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>]) {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len();
+        if frames == 0 || channels == 0 {
+            return;
+        }
+        let wet = self.wet;
+        let dry = 1.0 - wet;
+        match &mut self.engine {
+            AuxFxEngine::Reverb {
+                pre_delay,
+                pre_pos,
+                combs,
+                allpasses,
+            } => {
+                let pre_len = pre_delay.first().map(Vec::len).unwrap_or(1);
+                for frame in 0..frames {
+                    for ch in 0..channels.min(combs.len()) {
+                        let dry_s = signal[ch][frame];
+                        let delayed = if pre_len > 1 {
+                            let d = pre_delay[ch][*pre_pos];
+                            pre_delay[ch][*pre_pos] = dry_s;
+                            d
+                        } else {
+                            dry_s
+                        };
+                        let mut acc = 0.0;
+                        for comb in combs[ch].iter_mut() {
+                            acc += comb.tick(delayed);
+                        }
+                        acc *= 0.25;
+                        for ap in allpasses[ch].iter_mut() {
+                            acc = ap.tick(acc);
+                        }
+                        signal[ch][frame] = dry_s * dry + acc * wet;
+                    }
+                    *pre_pos += 1;
+                    if *pre_pos >= pre_len {
+                        *pre_pos = 0;
+                    }
+                }
+            }
+            AuxFxEngine::Delay {
+                lines,
+                positions,
+                lp_state,
+                feedback,
+                damping,
+            } => {
+                let d1 = *damping;
+                let d2 = 1.0 - d1;
+                let fb = *feedback;
+                for frame in 0..frames {
+                    for ch in 0..channels.min(lines.len()) {
+                        let dry_s = signal[ch][frame];
+                        let pos = positions[ch];
+                        let delayed = lines[ch][pos];
+                        lp_state[ch] = delayed * d2 + lp_state[ch] * d1;
+                        lines[ch][pos] = dry_s + lp_state[ch] * fb;
+                        positions[ch] = (pos + 1) % lines[ch].len();
+                        signal[ch][frame] = dry_s * dry + delayed * wet;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact L1-norm upper bound over inter-sample phases `1..TRUE_PEAK_PHASES`
+/// of the 4x Kaiser-windowed sinc kernel. By Hölder's inequality, when every
+/// sample in a 25-sample window has magnitude `<= ceiling / L1_max`, no
+/// inter-sample peak can exceed `ceiling`.
+fn true_peak_kernel_l1_max() -> f64 {
+    static L1_MAX: OnceLock<f64> = OnceLock::new();
+    *L1_MAX.get_or_init(|| {
+        true_peak_kernels()[1..]
+            .iter()
+            .map(|k| k.iter().map(|w| w.abs()).sum::<f64>())
+            .fold(1.0f64, f64::max)
+    })
+}
+
+/// Causal, zero-allocation streaming true-peak lookahead limiter for live
+/// `RealTimeStrip` audio callbacks. Uses a persistent 4x Kaiser-windowed sinc
+/// history ring, an exact Hölder-inequality quiet-window fast path, a
+/// fixed-capacity O(1)-amortized monotonic deque, a persistent audio delay
+/// line, and a causal boxcar attack smoother guaranteeing `g[k] <= req[k]`
+/// with zero chunk-boundary clicks.
+struct StreamingLimiterState {
+    ceiling: f64,
+    fast_thresh: f64,
+    channels: usize,
+    lookahead: usize,
+    attack_len: usize,
+    release_coeff: f64,
+    delay_len: usize,
+    delay: Vec<Vec<f64>>,
+    delay_pos: usize,
+    tp_hist: Vec<Vec<f64>>,
+    tp_pos: usize,
+    hot_countdown: Vec<usize>,
+    deque_idx: Vec<u64>,
+    deque_val: Vec<f64>,
+    deque_head: usize,
+    deque_len: usize,
+    deque_cap: usize,
+    sample_clock: u64,
+    release_gain: f64,
+    attack_ring: Vec<f64>,
+    attack_pos: usize,
+    attack_sum: f64,
+    resum_counter: u32,
+    reduction_db: f64,
+    scratch_window: [f64; TRUE_PEAK_TAPS],
+}
+
+impl StreamingLimiterState {
+    fn new(settings: LimiterSettings, channels: usize, sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1);
+        let ch = channels.max(1);
+        let ceiling = db_to_gain(settings.ceiling_db);
+        let fast_thresh = (ceiling / true_peak_kernel_l1_max()) * (1.0 - 1e-12);
+        let lookahead = ((settings.lookahead_ms.max(0.0) * 0.001 * rate as f64).round() as usize)
+            .max(1);
+        let attack_len = ((settings.attack_ms.max(0.0) * 0.001 * rate as f64).round() as usize)
+            .clamp(1, lookahead);
+        let release_coeff = smoothing_coefficient(settings.release_ms, rate);
+        let delay_len = (TRUE_PEAK_HALF + lookahead - 1).max(1);
+        let deque_cap = lookahead + 2;
+        StreamingLimiterState {
+            ceiling,
+            fast_thresh,
+            channels: ch,
+            lookahead,
+            attack_len,
+            release_coeff,
+            delay_len,
+            delay: vec![vec![0.0; delay_len]; ch],
+            delay_pos: 0,
+            tp_hist: vec![vec![0.0; TRUE_PEAK_TAPS]; ch],
+            tp_pos: 0,
+            hot_countdown: vec![0; ch],
+            deque_idx: vec![0; deque_cap],
+            deque_val: vec![1.0; deque_cap],
+            deque_head: 0,
+            deque_len: 0,
+            deque_cap,
+            sample_clock: 0,
+            release_gain: 1.0,
+            attack_ring: vec![1.0; attack_len],
+            attack_pos: 0,
+            attack_sum: attack_len as f64,
+            resum_counter: 0,
+            reduction_db: 0.0,
+            scratch_window: [0.0; TRUE_PEAK_TAPS],
+        }
+    }
+
+    fn latency_frames(&self) -> usize {
+        self.delay_len
+    }
+
+    /// Process one streaming chunk in place with zero heap allocations and
+    /// continuous causal lookahead across arbitrary chunk boundaries.
+    fn process(&mut self, signal: &mut [Vec<f64>]) -> f64 {
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        let channels = signal.len().min(self.channels);
+        if frames == 0 || channels == 0 {
+            return self.reduction_db;
+        }
+        let kernels = true_peak_kernels();
+        let lookahead_u64 = self.lookahead as u64;
+        let cap = self.deque_cap;
+        let mut deepest = 1.0f64;
+
+        for frame in 0..frames {
+            // 1. Push incoming samples into the 25-tap FIR ring; only evaluate
+            //    the 4x polyphase sinc dot products on channels whose window
+            //    contains a sample above `ceiling / L1_max` (exact Hölder bound).
+            let mut peak = 0.0f64;
+            let tp_pos = self.tp_pos;
+            let mut any_hot = false;
+            for ch in 0..channels {
+                let x = signal[ch][frame];
+                self.tp_hist[ch][tp_pos] = x;
+                if x.abs() > self.fast_thresh {
+                    self.hot_countdown[ch] = TRUE_PEAK_TAPS;
+                    any_hot = true;
+                } else if self.hot_countdown[ch] > 0 {
+                    self.hot_countdown[ch] -= 1;
+                    any_hot = true;
+                }
+            }
+            if any_hot {
+                for ch in 0..channels {
+                    if self.hot_countdown[ch] == 0 {
+                        continue;
+                    }
+                    let mut idx = tp_pos + 1;
+                    if idx == TRUE_PEAK_TAPS {
+                        idx = 0;
+                    }
+                    for tap in 0..TRUE_PEAK_TAPS {
+                        self.scratch_window[tap] = self.tp_hist[ch][idx];
+                        idx += 1;
+                        if idx == TRUE_PEAK_TAPS {
+                            idx = 0;
+                        }
+                    }
+                    peak = peak.max(self.scratch_window[TRUE_PEAK_HALF].abs());
+                    for kernel in &kernels[1..] {
+                        peak = peak.max(dot25(&self.scratch_window, kernel).abs());
+                    }
+                }
+            }
+            self.tp_pos = if tp_pos + 1 == TRUE_PEAK_TAPS {
+                0
+            } else {
+                tp_pos + 1
+            };
+
+            // 2. Push `(clock, req)` into the fixed-capacity monotonic deque.
+            let req = if any_hot && peak > self.ceiling {
+                (self.ceiling / peak).min(1.0)
+            } else {
+                1.0
+            };
+            while self.deque_len > 0 {
+                let back_slot = (self.deque_head + self.deque_len - 1) % cap;
+                if self.deque_val[back_slot] >= req {
+                    self.deque_len -= 1;
+                } else {
+                    break;
+                }
+            }
+            let push_slot = (self.deque_head + self.deque_len) % cap;
+            self.deque_idx[push_slot] = self.sample_clock;
+            self.deque_val[push_slot] = req;
+            self.deque_len += 1;
+
+            while self.deque_len > 0
+                && self.deque_idx[self.deque_head] + lookahead_u64 <= self.sample_clock
+            {
+                self.deque_head = (self.deque_head + 1) % cap;
+                self.deque_len -= 1;
+            }
+            let window_min = self.deque_val[self.deque_head];
+
+            // 3. Asymmetric release follower (always <= window_min) followed by
+            //    causal boxcar attack smoother of length `attack_len <= lookahead`.
+            if window_min < self.release_gain {
+                self.release_gain = window_min;
+            } else {
+                self.release_gain += (window_min - self.release_gain) * self.release_coeff;
+            }
+            let old = self.attack_ring[self.attack_pos];
+            self.attack_ring[self.attack_pos] = self.release_gain;
+            self.attack_sum += self.release_gain - old;
+            self.attack_pos += 1;
+            if self.attack_pos >= self.attack_len {
+                self.attack_pos = 0;
+            }
+            self.resum_counter = self.resum_counter.wrapping_add(1);
+            if self.resum_counter & 4095 == 0 {
+                self.attack_sum = self.attack_ring.iter().sum();
+            }
+            let gain = (self.attack_sum / self.attack_len as f64).clamp(0.0, 1.0);
+            deepest = deepest.min(gain);
+
+            // 4. Advance the causal audio delay line and apply smooth gain.
+            let dpos = self.delay_pos;
+            for ch in 0..channels {
+                let delayed = self.delay[ch][dpos];
+                self.delay[ch][dpos] = signal[ch][frame];
+                signal[ch][frame] = delayed * gain;
+            }
+            self.delay_pos = if dpos + 1 == self.delay_len {
+                0
+            } else {
+                dpos + 1
+            };
+            self.sample_clock = self.sample_clock.wrapping_add(1);
+        }
+
+        self.reduction_db = if deepest > 0.0 {
+            (20.0 * deepest.log10()).min(0.0)
+        } else {
+            0.0
+        };
+        self.reduction_db
     }
 }
 
@@ -3556,23 +5845,36 @@ impl LimiterState {
     }
 }
 
-/// Evaluate true-peak frame envelopes for a slice range `[start..end)`.
+/// Evaluate true-peak frame envelopes for a slice range `[start..end)` using
+/// runtime-dispatched SIMD 25-tap dot products.
 fn frame_peaks_range(signal: &[Vec<f64>], frames: usize, start: usize, end: usize, out: &mut [f64]) {
     let kernels = true_peak_kernels();
+    let mut window = [0.0f64; TRUE_PEAK_TAPS];
     for (local, frame) in (start..end).enumerate() {
         let mut peak = 0.0f64;
+        let interior = frame >= TRUE_PEAK_HALF && frame + TRUE_PEAK_HALF < frames;
         for channel in signal {
             peak = peak.max(channel[frame].abs());
-            for kernel in &kernels[1..] {
-                let mut interpolated = 0.0;
-                for (tap, &weight) in kernel.iter().enumerate() {
-                    let index = frame as isize + tap as isize - TRUE_PEAK_HALF as isize;
-                    if index < 0 || index as usize >= frames {
-                        continue;
-                    }
-                    interpolated += weight * channel[index as usize];
+            if interior {
+                let slice: &[f64; TRUE_PEAK_TAPS] = channel
+                    [frame - TRUE_PEAK_HALF..=frame + TRUE_PEAK_HALF]
+                    .try_into()
+                    .expect("interior 25-sample window");
+                for kernel in &kernels[1..] {
+                    peak = peak.max(dot25(slice, kernel).abs());
                 }
-                peak = peak.max(interpolated.abs());
+            } else {
+                for (tap, slot) in window.iter_mut().enumerate() {
+                    let index = frame as isize + tap as isize - TRUE_PEAK_HALF as isize;
+                    *slot = if index < 0 || index as usize >= frames {
+                        0.0
+                    } else {
+                        channel[index as usize]
+                    };
+                }
+                for kernel in &kernels[1..] {
+                    peak = peak.max(dot25(&window, kernel).abs());
+                }
             }
         }
         out[local] = peak;
@@ -3708,12 +6010,16 @@ impl LoudnessMeter {
         }
     }
 
-    /// Closes the hop and updates the readings.
+    /// Closes the hop and updates the readings using ITU-R BS.1770-4 channel
+    /// weighting (`1.0` front/center, `0.0` LFE at channel 3 in 5.1/7.1,
+    /// `1.41` surrounds/backs).
     fn close_hop(&mut self) {
         self.frames_in_hop = 0;
+        let channels = self.channels.min(self.hop.len());
         let mut energy = 0.0;
-        for channel in 0..self.channels.min(self.hop.len()) {
-            energy += self.hop[channel];
+        for channel in 0..channels {
+            let weight = loudness_channel_weight(channels, channel);
+            energy += self.hop[channel] * weight;
         }
         for value in self.hop.iter_mut() {
             *value = 0.0;
@@ -3813,6 +6119,24 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     let hi = pos.ceil() as usize;
     let frac = pos - lo as f64;
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// ITU-R BS.1770-4 channel weighting factor `G_i` (SMPTE / WAV channel order).
+/// Fronts/Center = 1.0, LFE (index 3 in 6/7/8-channel layouts) = 0.0,
+/// Surrounds/Backs = 1.41 (~+1.5 dB).
+fn loudness_channel_weight(channels: usize, channel: usize) -> f64 {
+    const SURROUND_WEIGHT: f64 = 1.41;
+    match channels {
+        1..=3 => 1.0,
+        4 => if channel >= 2 { SURROUND_WEIGHT } else { 1.0 },
+        5 => if channel >= 3 { SURROUND_WEIGHT } else { 1.0 },
+        6..=8 => match channel {
+            0..=2 => 1.0,
+            3 => 0.0,
+            _ => SURROUND_WEIGHT,
+        },
+        _ => 1.0,
+    }
 }
 
 /// The loudness of an energy, in loudness units.

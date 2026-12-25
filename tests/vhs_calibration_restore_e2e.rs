@@ -1291,7 +1291,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
     let controls = ops["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 47,
-        "Expected at least 46 existing controls plus mixer_presets, got {}",
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + whep_studio + mixer_presets, got {}",
         controls.len()
     );
     for expected in [
@@ -1310,6 +1310,8 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
+        "whep_studio",
+        "live_chapter_markers",
         "mixer_presets",
     ] {
         assert!(
