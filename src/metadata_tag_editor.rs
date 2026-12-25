@@ -664,28 +664,29 @@ pub fn operation(input: &Value) -> R<Value> {
 }
 
 /// Run the operation when saved settings defaults were merged into `input`,
-/// keeping track of null tag defaults that did not appear in the explicit
-/// request so they are not injected as unsupported removals on containers that
-/// cannot carry those tags.
+/// keeping track of tag defaults that did not appear in the explicit request
+/// so saved container-specific defaults (both values and `null` removals) are
+/// skipped on containers that cannot carry those tags while explicit requests
+/// for unsupported tags are still refused.
 pub fn operation_with_defaults(
     input: &Value,
     explicit: &Map<String, Value>,
     saved_defaults: &Map<String, Value>,
 ) -> R<Value> {
     let explicit_tags = explicit.get("tags").and_then(Value::as_object);
-    let mut default_nulls = BTreeSet::new();
+    let mut default_tags = BTreeSet::new();
     for tag in TAGS {
-        let is_saved_null = matches!(saved_defaults.get(tag), Some(Value::Null));
+        let is_saved = saved_defaults.contains_key(tag);
         let is_explicit = explicit.contains_key(tag)
             || explicit_tags.is_some_and(|tags| tags.contains_key(tag));
-        if is_saved_null && !is_explicit {
-            default_nulls.insert(tag.to_owned());
+        if is_saved && !is_explicit {
+            default_tags.insert(tag.to_owned());
         }
     }
-    run_operation(input, &default_nulls)
+    run_operation(input, &default_tags)
 }
 
-fn run_operation(input: &Value, default_nulls: &BTreeSet<String>) -> R<Value> {
+fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
     reject_unknown_fields(input)?;
     let action = match input.get("action") {
         None => "inspect",
@@ -735,10 +736,8 @@ fn run_operation(input: &Value, default_nulls: &BTreeSet<String>) -> R<Value> {
                 let outcome = (|| -> R<Value> {
                     let (container, bytes) = detect(source)?;
                     let mut effective = changes.clone();
-                    effective.retain(|tag, change| {
-                        !(matches!(change, TagChange::Remove)
-                            && default_nulls.contains(tag)
-                            && !container.supports(tag))
+                    effective.retain(|tag, _| {
+                        !(default_tags.contains(tag) && !container.supports(tag))
                     });
                     reject_unsupported(container, &effective)?;
                     let target = resolve_output(source, container, output, batch)?;
@@ -1616,9 +1615,13 @@ fn write_flac(bytes: &[u8], changes: &TagChanges) -> R<Vec<u8>> {
             inserted = true;
             continue;
         }
+        let start = out.len();
         out.extend_from_slice(&bytes[block.header..block.header + 4 + block.size]);
         if need_insert && !inserted && block.ty == 0 {
-            out.extend_from_slice(&with_last_flag(&vc_payload, false));
+            if block.last {
+                out[start] &= 0x7F;
+            }
+            out.extend_from_slice(&with_last_flag(&vc_payload, block.last));
             inserted = true;
         }
     }

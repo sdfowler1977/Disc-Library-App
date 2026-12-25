@@ -2799,3 +2799,407 @@ fn cli_and_rpc_saved_null_language_default_allows_wav_and_mp4_writes() {
     let _ = child.wait();
     let _ = stderr_drainer.join();
 }
+
+#[test]
+fn flac_streaminfo_only_write_strip_and_import_roundtrip() {
+    let dir = scratch("flac-streaminfo-only");
+    let audio = flac_audio();
+
+    // 1. Valid RFC 9639 STREAMINFO-only FLAC (last-metadata-block flag 0x80 on STREAMINFO).
+    let mut minimal = b"fLaC".to_vec();
+    minimal.extend_from_slice(&flac_block(0, true, &vec![0u8; 34]));
+    minimal.extend_from_slice(&audio);
+    let minimal_path = dir.join("minimal.flac");
+    write_file(&minimal_path, &minimal);
+
+    let tagged_path = dir.join("minimal-tagged.flac");
+    let write_res = op_ok(json!({
+        "action": "write",
+        "source": minimal_path.display().to_string(),
+        "output": tagged_path.display().to_string(),
+        "title": "Streaminfo Title",
+        "artist": "Streaminfo Artist",
+        "language": "eng"
+    }));
+    assert_eq!(write_res["applied"]["title"], "Streaminfo Title");
+    assert_eq!(write_res["applied"]["artist"], "Streaminfo Artist");
+    assert_eq!(write_res["applied"]["language"], "eng");
+
+    let tagged_bytes = read_file(&tagged_path);
+    assert_eq!(
+        tagged_bytes[4], 0x00,
+        "STREAMINFO must clear LAST_METADATA_BLOCK when VORBIS_COMMENT is inserted after it"
+    );
+    let vc_header_pos = 4 + 4 + 34;
+    assert_eq!(
+        tagged_bytes[vc_header_pos], 0x84,
+        "inserted VORBIS_COMMENT must inherit LAST_METADATA_BLOCK (0x80 | 4)"
+    );
+    let inspected = op_ok(json!({
+        "action": "inspect",
+        "source": tagged_path.display().to_string()
+    }));
+    assert_eq!(inspected["tags"]["title"], "Streaminfo Title");
+    assert_eq!(inspected["tags"]["artist"], "Streaminfo Artist");
+    assert_eq!(inspected["tags"]["language"], "eng");
+
+    // 2. strip -> write round-trip on a no-PADDING FLAC (STREAMINFO + VORBIS_COMMENT only).
+    let stripped_path = dir.join("minimal-stripped.flac");
+    op_ok(json!({
+        "action": "strip",
+        "source": tagged_path.display().to_string(),
+        "output": stripped_path.display().to_string()
+    }));
+    let stripped_bytes = read_file(&stripped_path);
+    assert_eq!(
+        stripped_bytes[4], 0x80,
+        "strip restores LAST_METADATA_BLOCK on STREAMINFO when no other metadata blocks remain"
+    );
+
+    let retagged_path = dir.join("minimal-retagged.flac");
+    op_ok(json!({
+        "action": "write",
+        "source": stripped_path.display().to_string(),
+        "output": retagged_path.display().to_string(),
+        "title": "Back After Strip"
+    }));
+    let retagged = op_ok(json!({
+        "action": "inspect",
+        "source": retagged_path.display().to_string()
+    }));
+    assert_eq!(retagged["tags"]["title"], "Back After Strip");
+
+    // 3. import_sidecar into a STREAMINFO-only FLAC also preserves block framing.
+    let sidecar_path = dir.join("tags.json");
+    op_ok(json!({
+        "action": "export_sidecar",
+        "source": tagged_path.display().to_string(),
+        "sidecar": sidecar_path.display().to_string()
+    }));
+    let imported_path = dir.join("minimal-imported.flac");
+    op_ok(json!({
+        "action": "import_sidecar",
+        "source": minimal_path.display().to_string(),
+        "sidecar": sidecar_path.display().to_string(),
+        "output": imported_path.display().to_string()
+    }));
+    let imported = op_ok(json!({
+        "action": "inspect",
+        "source": imported_path.display().to_string()
+    }));
+    assert_eq!(imported["tags"]["title"], "Streaminfo Title");
+    assert_eq!(imported["tags"]["artist"], "Streaminfo Artist");
+    assert_eq!(imported["tags"]["language"], "eng");
+}
+
+#[test]
+fn cli_and_rpc_saved_non_null_container_defaults_allow_unsupported_containers() {
+    let dir = scratch("non-null-container-defaults");
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(dir.join("settings"), settings).unwrap();
+
+    let wav_src = dir.join("song.wav");
+    let mp4_src = dir.join("clip.mp4");
+    let m4a_src = dir.join("audio.m4a");
+    let mov_src = dir.join("movie.mov");
+    let mp3_src = dir.join("track.mp3");
+    let flac_src = dir.join("lossless.flac");
+    write_file(&wav_src, &wav_fixture());
+    write_file(&mp4_src, &mp4_fixture(b"isom"));
+    write_file(&m4a_src, &mp4_fixture(b"M4A "));
+    write_file(&mov_src, &mp4_fixture(b"qt  "));
+    write_file(&mp3_src, &mp3_fixture());
+    write_file(&flac_src, &flac_fixture());
+
+    // Persist metadata_tag_editor={"language":"eng"}.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"language\":\"eng\"}"],
+    );
+    assert!(ok, "{stderr}");
+
+    // CLI writes omitting language succeed on WAV, MP4, M4A, and MOV — both with
+    // explicit tags and with no explicit tags at all.
+    for (src, ext) in [
+        (&wav_src, "wav"),
+        (&mp4_src, "mp4"),
+        (&m4a_src, "m4a"),
+        (&mov_src, "mov"),
+    ] {
+        let out = dir.join(format!("eng-default.{ext}"));
+        let title = format!("EngDef {ext}");
+        let (ok, stdout, stderr) = cli(
+            &dir,
+            &[
+                "--metadata-tag-editor",
+                &json!({
+                    "action": "write",
+                    "source": src.display().to_string(),
+                    "output": out.display().to_string(),
+                    "title": title
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            ok,
+            "{ext} write must succeed with saved language=eng: {stderr}"
+        );
+        let parsed: V = serde_json::from_str(stdout.trim()).expect("JSON");
+        assert_eq!(parsed["applied"]["title"], title);
+        assert!(
+            parsed["applied"].get("language").is_none(),
+            "{ext} must not inject unsupported saved language default: {parsed}"
+        );
+        assert_eq!(parsed["removed"], json!([]));
+        let reread = op_ok(json!({"action": "inspect", "source": out.display().to_string()}));
+        assert_eq!(reread["tags"]["title"], title);
+
+        // No explicit tags at all also succeeds cleanly.
+        let bare_out = dir.join(format!("eng-default-bare.{ext}"));
+        let (ok, stdout, stderr) = cli(
+            &dir,
+            &[
+                "--metadata-tag-editor",
+                &json!({
+                    "action": "write",
+                    "source": src.display().to_string(),
+                    "output": bare_out.display().to_string()
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            ok,
+            "{ext} bare write must succeed with saved language=eng: {stderr}"
+        );
+        let bare_parsed: V = serde_json::from_str(stdout.trim()).expect("bare JSON");
+        assert_eq!(bare_parsed["applied"], json!({}));
+        assert_eq!(bare_parsed["removed"], json!([]));
+
+        // Explicit language (top-level or under tags) is STILL refused truthfully.
+        for req in [
+            json!({
+                "action": "write",
+                "source": src.display().to_string(),
+                "title": "Refused",
+                "language": "eng"
+            }),
+            json!({
+                "action": "write",
+                "source": src.display().to_string(),
+                "tags": {"language": "fra"}
+            }),
+        ] {
+            let (ok, _, stderr) = cli(&dir, &["--metadata-tag-editor", &req.to_string()]);
+            assert!(!ok, "explicit language on {ext} must still be refused");
+            assert!(
+                stderr.contains(&format!("The {ext} container does not carry the language tag")),
+                "{stderr}"
+            );
+        }
+    }
+
+    // Supported containers (MP3, FLAC) still receive the saved language="eng" default.
+    for (src, ext) in [(&mp3_src, "mp3"), (&flac_src, "flac")] {
+        let out = dir.join(format!("eng-default.{ext}"));
+        let (ok, stdout, stderr) = cli(
+            &dir,
+            &[
+                "--metadata-tag-editor",
+                &json!({
+                    "action": "write",
+                    "source": src.display().to_string(),
+                    "output": out.display().to_string(),
+                    "title": "With Language"
+                })
+                .to_string(),
+            ],
+        );
+        assert!(ok, "{ext} write must succeed with saved language=eng: {stderr}");
+        let parsed: V = serde_json::from_str(stdout.trim()).expect("JSON");
+        assert_eq!(parsed["applied"]["language"], "eng");
+        let reread = op_ok(json!({"action": "inspect", "source": out.display().to_string()}));
+        assert_eq!(reread["tags"]["language"], "eng");
+    }
+
+    // Saved container-specific defaults across show/season/episode/track/language
+    // apply only the subset each container supports.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &[
+            "--settings-set",
+            "metadata_tag_editor={\"language\":\"eng\",\"show\":\"Archive Series\",\"season\":\"2\",\"episode\":\"5\",\"track\":\"3/10\",\"artist\":\"Default Artist\"}",
+        ],
+    );
+    assert!(ok, "{stderr}");
+
+    let wav_multi = dir.join("multi.wav");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": wav_src.display().to_string(),
+                "output": wav_multi.display().to_string(),
+                "title": "Multi WAV"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "WAV multi-default write must succeed: {stderr}");
+    let wav_multi_res: V = serde_json::from_str(stdout.trim()).expect("WAV multi JSON");
+    assert_eq!(wav_multi_res["applied"]["title"], "Multi WAV");
+    assert_eq!(wav_multi_res["applied"]["artist"], "Default Artist");
+    for skipped in ["language", "show", "season", "episode", "track"] {
+        assert!(
+            wav_multi_res["applied"].get(skipped).is_none(),
+            "WAV must skip unsupported default {skipped}: {wav_multi_res}"
+        );
+    }
+
+    let mp4_multi = dir.join("multi.mp4");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": mp4_src.display().to_string(),
+                "output": mp4_multi.display().to_string(),
+                "title": "Multi MP4"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "MP4 multi-default write must succeed: {stderr}");
+    let mp4_multi_res: V = serde_json::from_str(stdout.trim()).expect("MP4 multi JSON");
+    assert_eq!(mp4_multi_res["applied"]["show"], "Archive Series");
+    assert_eq!(mp4_multi_res["applied"]["season"], "2");
+    assert_eq!(mp4_multi_res["applied"]["episode"], "5");
+    assert_eq!(mp4_multi_res["applied"]["track"], "3/10");
+    assert!(
+        mp4_multi_res["applied"].get("language").is_none(),
+        "MP4 must skip unsupported default language: {mp4_multi_res}"
+    );
+
+    // Reset saved defaults to {"language":"eng"} and verify MCP writes on WAV and MP4.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"language\":\"eng\"}"],
+    );
+    assert!(ok, "{stderr}");
+
+    let port = free_port();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--serve")
+        .arg(port.to_string())
+        .env("DISC_LIBRARY_DATA", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the served product starts");
+    let mut stdout = BufReader::new(child.stdout.take().expect("the server stdout"));
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("the server prints its address");
+    assert!(line.trim().starts_with("http://127.0.0.1:"), "{line}");
+    let stderr_drainer = {
+        let stderr = child.stderr.take().expect("the server stderr");
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink);
+        })
+    };
+    let key = {
+        let mut key = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+                if !text.trim().is_empty() {
+                    key = text.trim().to_owned();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!key.is_empty(), "the bearer key appears");
+        key
+    };
+    let post = |body: &V| -> V {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("timeout");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("head");
+        stream.write_all(payload.as_bytes()).expect("body");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("response");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head ends");
+        serde_json::from_slice(&raw[split + 4..]).expect("JSON")
+    };
+
+    for (id, src, ext) in [(1, &wav_src, "wav"), (2, &mp4_src, "mp4")] {
+        let out = dir.join(format!("mcp-eng-default.{ext}"));
+        let call = post(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "metadata_tag_editor",
+                "arguments": {
+                    "action": "write",
+                    "source": src.display().to_string(),
+                    "output": out.display().to_string(),
+                    "title": format!("MCP {ext}")
+                }
+            }
+        }));
+        let result = &call["result"];
+        assert_ne!(
+            result["isError"],
+            json!(true),
+            "MCP {ext} write must succeed with saved language=eng: {}",
+            result["content"][0]["text"]
+        );
+        assert_eq!(result["structuredContent"]["applied"]["title"], format!("MCP {ext}"));
+        assert!(result["structuredContent"]["applied"].get("language").is_none());
+    }
+
+    // Explicit language over MCP on WAV is still rejected.
+    let call = post(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {
+                "action": "write",
+                "source": wav_src.display().to_string(),
+                "language": "eng"
+            }
+        }
+    }));
+    let result = &call["result"];
+    assert_eq!(result["isError"], json!(true));
+    let err_text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        err_text.contains("The wav container does not carry the language tag"),
+        "{err_text}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = stderr_drainer.join();
+}

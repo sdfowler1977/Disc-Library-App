@@ -881,3 +881,149 @@ fn ffmpeg_mp3_txxx_comment_round_trip_v24_and_v23() {
         assert_eq!(probe_tag(&stripped, "comment"), None);
     }
 }
+
+#[test]
+fn ffmpeg_flac_streaminfo_only_and_nopad_strip_write_roundtrip() {
+    let dir = scratch("flac-streaminfo-roundtrip");
+    let source = dir.join("sample.flac");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.5",
+        "-c:a",
+        "flac",
+        "-metadata",
+        "title=Orig Title",
+        "-metadata",
+        "artist=Orig Artist",
+        source.to_str().expect("the fixture path is text"),
+    ]);
+
+    // Parse real ffmpeg FLAC metadata blocks and locate the audio frames.
+    let raw = fs::read(&source).expect("ffmpeg flac is readable");
+    assert_eq!(&raw[0..4], b"fLaC");
+    let mut blocks: Vec<(u8, usize, usize)> = Vec::new();
+    let mut pos = 4usize;
+    loop {
+        let first = raw[pos];
+        let last = first & 0x80 != 0;
+        let ty = first & 0x7F;
+        let size = ((raw[pos + 1] as usize) << 16)
+            | ((raw[pos + 2] as usize) << 8)
+            | (raw[pos + 3] as usize);
+        blocks.push((ty, pos, 4 + size));
+        pos += 4 + size;
+        if last {
+            break;
+        }
+    }
+    let audio_frames = &raw[pos..];
+    let streaminfo = blocks
+        .iter()
+        .find(|(ty, _, _)| *ty == 0)
+        .expect("STREAMINFO exists");
+    let vorbis = blocks
+        .iter()
+        .find(|(ty, _, _)| *ty == 4)
+        .expect("VORBIS_COMMENT exists");
+
+    let verify_ffmpeg_decode = |path: &Path, label: &str| {
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(path)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("ffmpeg decodes the flac");
+        assert!(
+            decode.status.success(),
+            "{label}: ffmpeg decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&decode.stderr).trim().is_empty(),
+            "{label}: ffmpeg reported warnings/errors: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    };
+
+    // 1. STREAMINFO-only FLAC (last=1 on STREAMINFO) + real ffmpeg audio frames.
+    let minimal = dir.join("minimal.flac");
+    let mut min_bytes = b"fLaC".to_vec();
+    let mut si_block = raw[streaminfo.1..streaminfo.1 + streaminfo.2].to_vec();
+    si_block[0] = 0x80; // STREAMINFO with LAST_METADATA_BLOCK set
+    min_bytes.extend_from_slice(&si_block);
+    min_bytes.extend_from_slice(audio_frames);
+    fs::write(&minimal, &min_bytes).expect("minimal flac written");
+    verify_ffmpeg_decode(&minimal, "minimal fixture");
+
+    let min_tagged = dir.join("minimal-tagged.flac");
+    op_ok(json!({
+        "action": "write",
+        "source": minimal.display().to_string(),
+        "output": min_tagged.display().to_string(),
+        "title": "MinTitle",
+        "comment": "MinComment"
+    }));
+    let min_inspect = op_ok(json!({"action": "inspect", "source": min_tagged.display().to_string()}));
+    assert_eq!(min_inspect["tags"]["title"], "MinTitle");
+    assert_eq!(min_inspect["tags"]["comment"], "MinComment");
+    assert_eq!(probe_tag(&min_tagged, "TITLE").as_deref(), Some("MinTitle"));
+    assert_eq!(probe_tag(&min_tagged, "COMMENT").as_deref(), Some("MinComment"));
+    verify_ffmpeg_decode(&min_tagged, "minimal tagged");
+
+    // 1b. import_sidecar into the STREAMINFO-only FLAC also produces valid RFC 9639 FLAC.
+    let sidecar = dir.join("minimal.json");
+    op_ok(json!({
+        "action": "export_sidecar",
+        "source": min_tagged.display().to_string(),
+        "sidecar": sidecar.display().to_string()
+    }));
+    let min_imported = dir.join("minimal-imported.flac");
+    op_ok(json!({
+        "action": "import_sidecar",
+        "source": minimal.display().to_string(),
+        "sidecar": sidecar.display().to_string(),
+        "output": min_imported.display().to_string()
+    }));
+    assert_eq!(probe_tag(&min_imported, "TITLE").as_deref(), Some("MinTitle"));
+    assert_eq!(probe_tag(&min_imported, "COMMENT").as_deref(), Some("MinComment"));
+    verify_ffmpeg_decode(&min_imported, "minimal imported");
+
+    // 2. No-PADDING FLAC (STREAMINFO + VORBIS_COMMENT only) -> strip -> write round-trip.
+    let nopad = dir.join("nopad.flac");
+    let mut nopad_bytes = b"fLaC".to_vec();
+    let mut si_not_last = raw[streaminfo.1..streaminfo.1 + streaminfo.2].to_vec();
+    si_not_last[0] &= 0x7F;
+    let mut vc_last = raw[vorbis.1..vorbis.1 + vorbis.2].to_vec();
+    vc_last[0] |= 0x80;
+    nopad_bytes.extend_from_slice(&si_not_last);
+    nopad_bytes.extend_from_slice(&vc_last);
+    nopad_bytes.extend_from_slice(audio_frames);
+    fs::write(&nopad, &nopad_bytes).expect("nopad flac written");
+    verify_ffmpeg_decode(&nopad, "nopad fixture");
+
+    let nopad_stripped = dir.join("nopad-stripped.flac");
+    op_ok(json!({
+        "action": "strip",
+        "source": nopad.display().to_string(),
+        "output": nopad_stripped.display().to_string()
+    }));
+    verify_ffmpeg_decode(&nopad_stripped, "nopad stripped");
+
+    let nopad_retagged = dir.join("nopad-retagged.flac");
+    op_ok(json!({
+        "action": "write",
+        "source": nopad_stripped.display().to_string(),
+        "output": nopad_retagged.display().to_string(),
+        "title": "Back",
+        "artist": "Returned"
+    }));
+    let retagged_inspect =
+        op_ok(json!({"action": "inspect", "source": nopad_retagged.display().to_string()}));
+    assert_eq!(retagged_inspect["tags"]["title"], "Back");
+    assert_eq!(retagged_inspect["tags"]["artist"], "Returned");
+    assert_eq!(probe_tag(&nopad_retagged, "TITLE").as_deref(), Some("Back"));
+    assert_eq!(probe_tag(&nopad_retagged, "ARTIST").as_deref(), Some("Returned"));
+    verify_ffmpeg_decode(&nopad_retagged, "nopad retagged");
+}
