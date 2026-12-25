@@ -20,9 +20,8 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("delivery-presets-scratch")
+        let path = std::env::temp_dir()
+            .join("disc-library-delivery-presets-e2e")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -247,8 +246,8 @@ fn the_command_line_lists_plans_and_carries_the_extension() {
     assert_eq!(listed["format"], json!("disc-delivery-presets"));
     let ids = listed["ids"].as_array().expect("the identifiers").clone();
     assert!(ids.contains(&json!("archival-master")));
-    assert!(ids.contains(&json!("youtube-upload")));
-    assert!(ids.contains(&json!("twitch-broadcast")));
+    assert!(ids.contains(&json!("vod-upload-1080p")));
+    assert!(ids.contains(&json!("live-broadcast-1080p60")));
     assert_eq!(ids.len(), listed["count"].as_u64().expect("the count") as usize);
 
     // The action form carries the same operation.
@@ -267,13 +266,36 @@ fn the_command_line_lists_plans_and_carries_the_extension() {
     assert_eq!(planned["estimate"]["gop_frames"], json!(60u64));
     assert_eq!(planned["compatibility"]["compatible"], json!(true));
 
-    // A platform preset is planned by its own identifier.
-    let twitch = cli_ok(
+    // The live broadcast preset is planned by its own neutral identifier.
+    let live = cli_ok(
         &data,
-        &["--delivery-presets", r#"{"action":"plan","preset":"twitch-broadcast","duration_seconds":60}"#],
+        &["--delivery-presets", r#"{"action":"plan","preset":"live-broadcast-1080p60","duration_seconds":60}"#],
     );
-    assert_eq!(twitch["preset"]["video"]["frame_rate"], json!("60/1"));
-    assert_eq!(twitch["estimate"]["gop_frames"], json!(120u64));
+    assert_eq!(live["preset"]["video"]["frame_rate"], json!("60/1"));
+    assert_eq!(live["estimate"]["gop_frames"], json!(120u64));
+
+    // Built-in removal persists across processes instead of resurrecting.
+    let removed_builtin = cli_ok(
+        &data,
+        &["--delivery-presets", r#"{"action":"remove","preset":"live-broadcast-1080p60"}"#],
+    );
+    assert_eq!(
+        removed_builtin["count"],
+        listed["count"].as_u64().expect("the count") - 1
+    );
+    let after_builtin_remove = cli_ok(&data, &["--delivery-presets", r#"{"action":"list"}"#]);
+    assert_eq!(after_builtin_remove["count"], removed_builtin["count"]);
+    assert!(
+        !after_builtin_remove["ids"]
+            .as_array()
+            .expect("ids")
+            .contains(&json!("live-broadcast-1080p60")),
+        "removed built-in preset must not resurrect on the next CLI call"
+    );
+    // Clearing delivery_presets.catalog restores the built-in catalog.
+    cli_ok(&data, &["--settings-set", "delivery_presets.catalog="]);
+    let restored = cli_ok(&data, &["--delivery-presets", r#"{"action":"list"}"#]);
+    assert_eq!(restored["count"], listed["count"]);
 
     // An add extends the catalog and the extension is persisted, so the next
     // process lists it.
@@ -327,6 +349,46 @@ fn the_command_line_lists_plans_and_carries_the_extension() {
     assert!(refused.contains("program length"), "{refused}");
     let refused = cli_fails(&data, &["--delivery-presets", r#"{"action":"erase"}"#]);
     assert!(refused.contains("erase"), "{refused}");
+
+    // Strict per-action validation rejects action-mismatched fields, uppercase
+    // action drift, and non-boolean overwrite.
+    let refused = cli_fails(
+        &data,
+        &["--delivery-presets", r#"{"action":"list","output":"/tmp/nope.json"}"#],
+    );
+    assert!(refused.contains("output"), "{refused}");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--delivery-presets",
+            &format!(r#"{{"action":"add","preset":{},"duration_seconds":60}}"#, custom_preset()),
+        ],
+    );
+    assert!(refused.contains("duration_seconds"), "{refused}");
+    let refused = cli_fails(&data, &["--delivery-presets", r#"{"action":"LIST"}"#]);
+    assert!(refused.contains("LIST"), "{refused}");
+    let refused = cli_fails(
+        &data,
+        &["--delivery-presets", r#"{"action":"export","overwrite":"yes"}"#],
+    );
+    assert!(refused.contains("boolean"), "{refused}");
+
+    // Overflowing byte counts fail cleanly instead of truncating u128 -> u64,
+    // and sub-millisecond durations preserve exact precision.
+    let refused = cli_fails(
+        &data,
+        &[
+            "--delivery-presets",
+            r#"{"action":"plan","preset":"web-streaming","duration_seconds":16,"overrides":["web-streaming.video.bitrate_bps=10000000000000000000"]}"#,
+        ],
+    );
+    assert!(refused.contains("overflows"), "{refused}");
+    let sub_ms = cli_ok(
+        &data,
+        &["--delivery-presets", r#"{"action":"plan","preset":"web-streaming","duration_seconds":0.0001}"#],
+    );
+    assert_eq!(sub_ms["estimate"]["video_bytes"], json!(100u64));
+    assert_eq!(sub_ms["estimate"]["total_bytes"], json!(102u64));
 }
 
 #[test]
@@ -420,7 +482,8 @@ fn the_saved_settings_carry_the_extension_and_the_tokens() {
     );
     assert_eq!(own["preset"]["video"]["bitrate_bps"], json!(9_000_000u64));
 
-    // The saved catalog carries a runtime extension into every request.
+    // The saved catalog carries a runtime extension into every request without
+    // permanently baking saved overrides into unrelated presets.
     let added = cli_ok(
         &data,
         &[
@@ -431,6 +494,19 @@ fn the_saved_settings_carry_the_extension_and_the_tokens() {
     assert_eq!(added["count"], json!(10u64));
     let listed = cli_ok(&data, &["--delivery-presets", r#"{"action":"list"}"#]);
     assert_eq!(listed["count"], json!(10u64));
+
+    // Clearing delivery_presets.overrides to empty string succeeds and restores
+    // web-streaming to its built-in 8 Mbit/s rate (not permanently baked to 25 Mbit/s).
+    cli_ok(&data, &["--settings-set", "delivery_presets.overrides="]);
+    let after_clear = cli_ok(
+        &data,
+        &["--delivery-presets", r#"{"action":"plan","preset":"web-streaming","duration_seconds":60}"#],
+    );
+    assert_eq!(
+        after_clear["preset"]["video"]["bitrate_bps"],
+        json!(8_000_000u64),
+        "saved overrides must not bake into delivery_presets.catalog on write actions"
+    );
 
     // The operation is described with the settings, and its saved default is
     // empty so a read never rewrites what the user saved.
@@ -480,6 +556,31 @@ fn the_export_writes_one_file_and_never_overwrites_silently() {
     );
     assert!(refused.contains("parent segment"), "{refused}");
 
+    // Inline export emits action=export and bytes alongside catalog.
+    let inline = cli_ok(&data, &["--delivery-presets", r#"{"action":"export"}"#]);
+    assert_eq!(inline["action"], json!("export"));
+    assert!(inline["bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(inline["catalog"].as_str().unwrap_or("").contains("disc-delivery-presets"));
+
+    // Export refuses symlinks even when overwrite=true, leaving the target untouched.
+    #[cfg(unix)]
+    {
+        let victim = scratch.path().join("victim.txt");
+        fs::write(&victim, "DO NOT OVERWRITE").expect("victim");
+        let link = scratch.path().join("export-link.json");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let link_str = link.to_str().expect("link path");
+        let refused = cli_fails(
+            &data,
+            &[
+                "--delivery-presets",
+                &format!(r#"{{"action":"export","output":"{link_str}","overwrite":true}}"#),
+            ],
+        );
+        assert!(refused.contains("symbolic link"), "{refused}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO NOT OVERWRITE");
+    }
+
     // The exported catalog reads back through an import.
     let imported = cli_ok(
         &data,
@@ -489,6 +590,7 @@ fn the_export_writes_one_file_and_never_overwrites_silently() {
         ],
     );
     assert_eq!(imported["action"], json!("import"));
+    assert_eq!(imported["imported"], json!(9u64));
     assert_eq!(imported["count"], json!(9u64));
 }
 
@@ -513,7 +615,15 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
             "the served tool offers {action}: {actions:?}"
         );
     }
-    for field in ["preset", "duration_seconds", "file", "output", "overwrite", "overrides"] {
+    for field in [
+        "preset",
+        "duration_seconds",
+        "file",
+        "output",
+        "overwrite",
+        "catalog",
+        "overrides",
+    ] {
         assert!(
             tool["inputSchema"]["properties"][field].is_object(),
             "the served tool describes {field}"
@@ -523,9 +633,21 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
     // The listing, the estimate and the extension all run over RPC.
     let listed = server.call("delivery_presets", json!({"action": "list"}));
     assert_eq!(listed["count"], json!(9u64));
+    // Direct catalog field is accepted on MCP (both empty string and pretty JSON).
+    let with_empty_catalog =
+        server.call("delivery_presets", json!({"action": "list", "catalog": ""}));
+    assert_eq!(with_empty_catalog["count"], json!(9u64));
+    let exported = server.call("delivery_presets", json!({"action": "export"}));
+    assert_eq!(exported["action"], json!("export"));
+    let with_pretty_catalog = server.call(
+        "delivery_presets",
+        json!({"action": "list", "catalog": exported["catalog"]}),
+    );
+    assert_eq!(with_pretty_catalog["count"], json!(9u64));
+
     let planned = server.call(
         "delivery_presets",
-        json!({"action": "plan", "preset": "youtube-upload", "duration_seconds": 60}),
+        json!({"action": "plan", "preset": "vod-upload-1080p", "duration_seconds": 60}),
     );
     assert_eq!(planned["preset"]["video"]["bitrate_bps"], json!(8_000_000u64));
     assert_eq!(planned["estimate"]["gop_frames"], json!(60u64));
@@ -535,6 +657,34 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
     );
     assert_eq!(added["action"], json!("add"));
     assert_eq!(added["count"], json!(10u64));
+
+    // Built-in removal over MCP persists on the next MCP list call.
+    let removed = server.call(
+        "delivery_presets",
+        json!({"action": "remove", "preset": "optical-dvd"}),
+    );
+    assert_eq!(removed["count"], json!(9u64));
+    let after_remove = server.call("delivery_presets", json!({"action": "list"}));
+    assert_eq!(after_remove["count"], json!(9u64));
+    assert!(
+        !after_remove["ids"]
+            .as_array()
+            .expect("ids")
+            .contains(&json!("optical-dvd")),
+        "removed built-in must stay removed over MCP"
+    );
+
+    // Mixed `input` + direct arguments and `input: null` are refused.
+    let mixed = server.fails(
+        "delivery_presets",
+        json!({"input": {"action": "list"}, "action": "remove", "preset": "optical-bluray"}),
+    );
+    assert!(
+        mixed.contains("Use either input or direct operation arguments"),
+        "{mixed}"
+    );
+    let null_input = server.fails("delivery_presets", json!({"input": null}));
+    assert!(!null_input.is_empty());
 
     // The refusal travels back as a tool error, not as a false success.
     let refused = server.fails(

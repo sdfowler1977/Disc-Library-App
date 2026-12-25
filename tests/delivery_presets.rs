@@ -33,14 +33,15 @@ use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
 
 /// The nine published presets, in catalog order: one per delivery category,
-/// with the two platform streaming presets inside the streaming category and
-/// the optical category carrying one preset per disc format.
+/// with the streaming category carrying dedicated VOD upload and live
+/// broadcast presets and the optical category carrying one preset per disc
+/// format.
 const PUBLISHED: [(&str, &str); 9] = [
     ("archival-master", "Archival Master"),
     ("broadcast-mastering", "Broadcast Mastering"),
     ("web-streaming", "Web Streaming"),
-    ("youtube-upload", "YouTube Upload"),
-    ("twitch-broadcast", "Twitch Broadcast"),
+    ("vod-upload-1080p", "VOD Upload 1080p"),
+    ("live-broadcast-1080p60", "Live Broadcast 1080p60"),
     ("mobile-playback", "Mobile Playback"),
     ("optical-dvd", "Optical Disc DVD"),
     ("optical-bluray", "Optical Disc Blu-ray"),
@@ -424,10 +425,15 @@ fn the_compatibility_estimator_reports_every_published_limit() {
     let report = compatibility(&dvd, &estimate(&dvd, 20_000.0).expect("the estimate"));
     assert!(!check(&report, "disc capacity").compatible);
     assert!(check(&report, "video bitrate").compatible);
-    // The Blu-ray preset fits, a 500 megabit override is reported, and the
-    // Blu-ray target publishes no picture group limit.
+    // The Blu-ray preset carries true 24-bit / 48 kHz / 6-channel PCM
+    // (6,912,000 bits/s), fits HD BD-ROM limits, enforces the 1-second GOP
+    // ceiling above 15 Mbit/s (2 seconds at or below 15 Mbit/s), and reports
+    // a 500 Mbit/s or 4K override past HD BD-ROM limits while UHD-BD carries
+    // 4K up to 108 Mbit/s video / 128 Mbit/s muxed.
     let bluray = catalog.get("optical-bluray").expect("the preset").clone();
+    assert_eq!(bluray.audio.bitrate_bps, 6_912_000, "24 * 48000 * 6 PCM");
     let plan = estimate(&bluray, 3_600.0).expect("the estimate");
+    assert_eq!(plan.audio_bytes, 3_110_400_000);
     assert!(compatibility(&bluray, &plan).compatible);
     let mut wide = bluray.clone();
     wide.apply_field("video.bitrate_bps", "500000000").expect("the override");
@@ -437,7 +443,33 @@ fn the_compatibility_estimator_reports_every_published_limit() {
     let bluray_report = compatibility(&bluray, &plan);
     let group = check(&bluray_report, "picture group");
     assert!(group.compatible);
-    assert!(group.detail.contains("no picture group limit"), "{}", group.detail);
+    assert!(group.detail.contains("24 pictures"), "{}", group.detail);
+    // Above 15 Mbit/s, a 2-second GOP exceeds the 1-second BD-ROM limit.
+    let mut long_gop = bluray.clone();
+    long_gop.apply_field("video.gop_seconds", "2").expect("the override");
+    let report = compatibility(&long_gop, &estimate(&long_gop, 60.0).expect("the estimate"));
+    assert!(!check(&report, "picture group").compatible);
+    // At or below 15 Mbit/s, a 2-second GOP fits while 3 seconds exceeds.
+    let mut low_rate = bluray.clone();
+    low_rate.apply_field("video.bitrate_bps", "15000000").expect("the override");
+    low_rate.apply_field("video.gop_seconds", "2").expect("the override");
+    let report = compatibility(&low_rate, &estimate(&low_rate, 60.0).expect("the estimate"));
+    assert!(check(&report, "picture group").compatible);
+    low_rate.apply_field("video.gop_seconds", "3").expect("the override");
+    let report = compatibility(&low_rate, &estimate(&low_rate, 60.0).expect("the estimate"));
+    assert!(!check(&report, "picture group").compatible);
+    // 4K 100 Mbit/s exceeds HD BD-ROM (1920x1080 / 40 Mbit/s) but fits UHD-BD.
+    let mut uhd = bluray.clone();
+    uhd.apply_field("video.width", "3840").expect("width");
+    uhd.apply_field("video.height", "2160").expect("height");
+    uhd.apply_field("video.bitrate_bps", "100000000").expect("bitrate");
+    let hd_report = compatibility(&uhd, &estimate(&uhd, 3_600.0).expect("the estimate"));
+    assert!(!check(&hd_report, "picture width").compatible);
+    assert!(!check(&hd_report, "picture height").compatible);
+    assert!(!check(&hd_report, "video bitrate").compatible);
+    uhd.apply_field("target", "bluray-uhd").expect("uhd target");
+    let uhd_report = compatibility(&uhd, &estimate(&uhd, 3_600.0).expect("the estimate"));
+    assert!(uhd_report.compatible, "{:?}", uhd_report.checks);
     // A file target publishes no limit on any field.
     let archival = catalog.get("archival-master").expect("the preset").clone();
     let report = compatibility(&archival, &estimate(&archival, 100.0).expect("the estimate"));
@@ -760,16 +792,128 @@ fn the_request_export_writes_one_file_and_never_overwrites_silently() {
     let err = request(&json!({"action": "export", "output": "../catalog.json"})).unwrap_err();
     assert!(err.contains("parent segment"), "{err}");
 
-    // An export that names no file carries the catalog in the reply.
+    // An export that names no file carries the catalog and action in the reply.
     let carried = request(&json!({"action": "export"})).expect("the carried export");
+    assert_eq!(carried["action"], json!("export"));
+    assert!(carried["bytes"].as_u64().expect("bytes") > 0);
     assert!(carried["catalog"].as_str().expect("the catalog").contains(FORMAT_MARKER));
+
+    // Non-boolean overwrite is rejected rather than silently coerced to false.
+    let err = request(&json!({
+        "action": "export",
+        "output": output.to_str().expect("the path"),
+        "overwrite": "yes",
+    }))
+    .unwrap_err();
+    assert!(err.contains("boolean"), "{err}");
+
+    // Exporting onto a directory is refused even with overwrite=true.
+    let subdir = dir.join("subdir");
+    std::fs::create_dir_all(&subdir).expect("subdir");
+    let err = request(&json!({
+        "action": "export",
+        "output": subdir.to_str().expect("the path"),
+        "overwrite": true,
+    }))
+    .unwrap_err();
+    assert!(err.contains("directory"), "{err}");
 
     #[cfg(unix)]
     {
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "DO NOT OVERWRITE").expect("victim");
         let link = dir.join("link.json");
-        std::os::unix::fs::symlink(dir.join("absent.json"), &link).expect("the link");
+        std::os::unix::fs::symlink(&victim, &link).expect("the link");
         let err = request(&json!({"action": "export", "output": link.to_str().expect("the path")})).unwrap_err();
         assert!(err.contains("already holds"), "{err}");
+        // Even with overwrite=true, a symbolic link is refused and the target stays untouched.
+        let err = request(&json!({
+            "action": "export",
+            "output": link.to_str().expect("the path"),
+            "overwrite": true,
+        }))
+        .unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO NOT OVERWRITE");
+    }
+}
+
+#[test]
+fn removing_a_builtin_persists_through_saved_catalog_and_overrides_never_bake_in() {
+    let removed = request(&json!({"action": "remove", "preset": "live-broadcast-1080p60"}))
+        .expect("builtin remove");
+    assert_eq!(removed["count"], json!(PUBLISHED.len() - 1));
+    let saved_catalog = removed["catalog"].as_str().expect("saved catalog");
+    let listed = request(&json!({"action": "list", "catalog": saved_catalog}))
+        .expect("list after builtin remove");
+    assert_eq!(listed["count"], json!(PUBLISHED.len() - 1));
+    let ids = listed["ids"].as_array().expect("ids");
+    assert!(
+        !ids.contains(&json!("live-broadcast-1080p60")),
+        "removed built-in must not resurrect: {ids:?}"
+    );
+
+    // Transient overrides supplied alongside a write action must not bake into
+    // the persisted catalog, and empty override text is an empty list.
+    let added = request(&json!({
+        "action": "add",
+        "preset": request_preset(),
+        "overrides": ["web-streaming.video.bitrate_bps=25000000"],
+    }))
+    .expect("add with transient overrides");
+    let after_add = request(&json!({
+        "action": "plan",
+        "preset": "web-streaming",
+        "duration_seconds": 60.0,
+        "catalog": added["catalog"].as_str().unwrap(),
+        "overrides": "",
+    }))
+    .expect("plan with cleared overrides");
+    assert_eq!(
+        after_add["preset"]["video"]["bitrate_bps"],
+        json!(8_000_000u64),
+        "transient override must not permanently bake into saved catalog"
+    );
+}
+
+#[test]
+fn estimate_rejects_u64_overflow_and_preserves_sub_millisecond_precision() {
+    let catalog = PresetCatalog::with_builtins();
+    let mut huge = catalog.get("web-streaming").unwrap().clone();
+    huge.video.bitrate_bps = 10_000_000_000_000_000_000u64;
+    // Exact 20_000_000_000_000_000_000 bytes > u64::MAX must fail, never wrap.
+    let err = estimate(&huge, 16.0).unwrap_err();
+    assert!(err.contains("overflows"), "{err}");
+    // Huge finite duration also fails cleanly instead of saturating.
+    let err = estimate(catalog.get("web-streaming").unwrap(), 1e20).unwrap_err();
+    assert!(err.contains("overflows"), "{err}");
+    // Sub-millisecond duration keeps exact byte count instead of rounding to 0 ms.
+    let sub_ms = estimate(catalog.get("web-streaming").unwrap(), 0.0001).expect("sub-ms estimate");
+    assert_eq!(sub_ms.video_bytes, 100, "8 Mbps * 0.0001s / 8 = 100 bytes");
+    assert_eq!(sub_ms.audio_bytes, 2, "192 kbps * 0.0001s / 8 = 2.4 -> 2 bytes");
+    assert_eq!(sub_ms.total_bytes, 102);
+    // Overflowing GOP frame count is refused.
+    let mut huge_gop = catalog.get("web-streaming").unwrap().clone();
+    huge_gop.video.gop_seconds = 1e20;
+    let err = estimate(&huge_gop, 10.0).unwrap_err();
+    assert!(err.contains("overflows"), "{err}");
+}
+
+#[test]
+fn import_rejects_parent_segments_directories_symlinks_and_oversized_files() {
+    let dir = scratch_dir("import-safety");
+    let err = request(&json!({"action": "import", "file": "../catalog.json"})).unwrap_err();
+    assert!(err.contains("parent segment"), "{err}");
+    let err = request(&json!({"action": "import", "file": dir.to_str().unwrap()})).unwrap_err();
+    assert!(err.contains("regular file"), "{err}");
+    #[cfg(unix)]
+    {
+        let target = dir.join("real.json");
+        std::fs::write(&target, r#"{"format":"disc-delivery-presets","presets":[]}"#).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = request(&json!({"action": "import", "file": link.to_str().unwrap()})).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
     }
 }
 

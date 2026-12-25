@@ -12,8 +12,9 @@ use std::path::Path;
 
 use super::profile::Colour;
 use super::source::{
-    AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_EAC3, AUDIO_MP2, AUDIO_PCM, AUDIO_TRUEHD, Info,
-    VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2, VIDEO_VC1,
+    AUDIO_AAC, AUDIO_AC3, AUDIO_ALAC, AUDIO_DTS, AUDIO_EAC3, AUDIO_FLAC, AUDIO_MP2, AUDIO_MP3,
+    AUDIO_OPUS, AUDIO_PCM, AUDIO_TRUEHD, AUDIO_VORBIS, Info, VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2,
+    VIDEO_VC1,
 };
 
 type R<T> = Result<T, String>;
@@ -786,22 +787,30 @@ fn read_matroska_track(
         }
         2 => {
             tracks.audio_tracks += 1;
-            let ac = if codec == b"A_AC3" {
+            let trimmed = codec.strip_suffix(b"\0").unwrap_or(codec.as_slice());
+            let ac = if trimmed == b"A_AC3" {
                 AUDIO_AC3
-            } else if codec == b"A_EAC3" {
+            } else if trimmed == b"A_EAC3" {
                 AUDIO_EAC3
-            } else if codec == b"A_DTS" || codec.starts_with(b"A_DTS/") {
+            } else if trimmed == b"A_DTS" || trimmed.starts_with(b"A_DTS/") {
                 AUDIO_DTS
-            } else if codec == b"A_TRUEHD" {
+            } else if trimmed == b"A_TRUEHD" {
                 AUDIO_TRUEHD
-            } else if codec.starts_with(b"A_PCM/") {
+            } else if trimmed.starts_with(b"A_PCM/") {
                 AUDIO_PCM
-            } else if codec == b"A_AAC"
-                || codec == b"A_AAC/MPEG4/LC"
-                || codec == b"A_AAC/MPEG2/LC"
-            {
+            } else if trimmed == b"A_AAC" || trimmed.starts_with(b"A_AAC/") {
                 AUDIO_AAC
-            } else if codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
+            } else if trimmed == b"A_FLAC" {
+                AUDIO_FLAC
+            } else if trimmed == b"A_OPUS" {
+                AUDIO_OPUS
+            } else if trimmed == b"A_VORBIS" {
+                AUDIO_VORBIS
+            } else if trimmed == b"A_ALAC" {
+                AUDIO_ALAC
+            } else if trimmed == b"A_MPEG/L3" {
+                AUDIO_MP3
+            } else if trimmed == b"A_MPEG/L2" || trimmed == b"A_MPEG/L1" {
                 AUDIO_MP2
             } else {
                 0

@@ -10,10 +10,37 @@
 #![allow(dead_code)]
 
 use super::types::{ExecReceipt, MemoryPolicy};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
+
+// True while this thread is executing a pool job's closure. The pool holds a
+// single job slot and keeps `submit_lock` for the whole job, so a nested
+// `parallel_for`/`parallel_map` submitted from inside a job would block on
+// that lock while the outer barrier waits for the very worker that is
+// blocked. A nested job therefore runs inline on the calling thread instead
+// of re-entering the pool, which also keeps tracks x channels work from
+// oversubscribing the cores.
+thread_local! {
+    static NESTED_JOB: Cell<bool> = Cell::new(false);
+}
+
+/// Marks the current thread as inside a pool job for the guard's lifetime.
+struct NestedJobGuard;
+
+impl NestedJobGuard {
+    fn enter() -> Self {
+        NESTED_JOB.with(|nested| nested.set(true));
+        Self
+    }
+}
+
+impl Drop for NestedJobGuard {
+    fn drop(&mut self) {
+        NESTED_JOB.with(|nested| nested.set(false));
+    }
+}
 
 /// Memory ceiling derived from the machine and the active policy.
 #[derive(Debug, Clone)]
@@ -216,7 +243,7 @@ impl ThreadPool {
         if tasks == 0 {
             return;
         }
-        if self.workers == 0 || tasks == 1 {
+        if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
             for index in 0..tasks {
                 f(index);
             }
@@ -244,6 +271,7 @@ impl ThreadPool {
         }
         {
             let _finish_guard = FinishGuard(self);
+            let _nested = NestedJobGuard::enter();
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if static_dispatch {
                     f(0);
@@ -308,6 +336,7 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         let ctx_ptr = pool.ctx.load(Ordering::Acquire);
         let ctx = unsafe { &*(ctx_ptr as *const JobCtx) };
         let _finish_guard = FinishGuard(&pool);
+        let _nested = NestedJobGuard::enter();
         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if ctx.static_dispatch {
                 if worker_id < ctx.tasks {
@@ -456,5 +485,23 @@ mod tests {
             sum.fetch_add(index + 1, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), (16 * 17) / 2);
+    }
+
+    #[test]
+    fn nested_parallel_jobs_run_inline_without_deadlock() {
+        // A job submitted from inside another job must not re-enter the pool's
+        // single job slot: the outer barrier holds `submit_lock` while it waits
+        // for the worker that would submit the inner job, so the inner job runs
+        // inline instead. The tracks x channels audio operations rely on this.
+        let outer = AtomicUsize::new(0);
+        let inner = AtomicUsize::new(0);
+        parallel_for(3, |track| {
+            outer.fetch_add(1, Ordering::Relaxed);
+            parallel_for(2, |channel| {
+                inner.fetch_add(track * 2 + channel + 1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(outer.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.load(Ordering::Relaxed), (1 + 2) + (3 + 4) + (5 + 6));
     }
 }
