@@ -1012,7 +1012,9 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
-                    | crate::settings_registry::Rule::SoundLevel => {
+                    | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::MonitorIndex => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1385,7 +1387,9 @@ impl App {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
-                        crate::settings_registry::Rule::NonNegative => 0,
+                        crate::settings_registry::Rule::NonNegative
+                        | crate::settings_registry::Rule::MonitorIndex => 0,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
                     let next = if inc {

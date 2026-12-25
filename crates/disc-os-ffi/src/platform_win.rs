@@ -89,6 +89,7 @@ extern "system" {
     fn SetClipboardData(f: u32, h: H) -> H;
     fn GetClipboardData(f: u32) -> H;
     fn DestroyWindow(w: H) -> i32;
+    fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn SetForegroundWindow(w: H) -> i32;
     fn GetForegroundWindow() -> H;
     fn SetFocus(w: H) -> H;
@@ -184,6 +185,24 @@ pub fn main_window_proc() -> WindowProc {
 }
 pub fn dvd_window_proc() -> WindowProc {
     dvd_proc
+}
+
+/// The window procedure of a projector window: the pointer is hidden over
+/// the window and the background is left to the caller that paints it.
+unsafe extern "system" fn projector_proc(w: H, m: u32, a: usize, b: H) -> H {
+    match m {
+        // WM_SETCURSOR: a projector window shows no pointer.
+        0x0020 => {
+            SetCursor(0);
+            1
+        }
+        // WM_ERASEBKGND: the window paints every pixel itself.
+        0x0014 => 1,
+        _ => def_window_proc(w, m, a, b),
+    }
+}
+pub fn projector_window_proc() -> WindowProc {
+    projector_proc
 }
 
 pub fn def_window_proc(w: H, m: u32, a: usize, b: H) -> H {
@@ -307,10 +326,26 @@ pub fn create_window(
     parent: H,
     inst: H,
 ) -> H {
+    create_window_ex(0, class, title, style, x, y, w, h, parent, inst)
+}
+/// Creates a window with the extended style the caller asks for.
+#[allow(clippy::too_many_arguments)]
+pub fn create_window_ex(
+    ex_style: u32,
+    class: &[u16],
+    title: &[u16],
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: H,
+    inst: H,
+) -> H {
     // SAFETY: class and title are NUL-terminated UTF-16 buffers alive for the call; other arguments are scalars or handles.
     unsafe {
         CreateWindowExW(
-            0,
+            ex_style,
             class.as_ptr(),
             title.as_ptr(),
             style,
@@ -323,6 +358,18 @@ pub fn create_window(
             inst,
             0,
         )
+    }
+}
+/// Places a window above or below the others, and moves it to a place.
+pub fn set_window_pos(w: H, after: H, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 {
+    // SAFETY: SetWindowPos takes handles, coordinates and flags; no pointers into this process are read.
+    unsafe { SetWindowPos(w, after, x, y, width, height, flags) }
+}
+/// Hides the pointer over the window the caller owns.
+pub fn hide_cursor() {
+    // SAFETY: SetCursor accepts a null handle and takes no pointers.
+    unsafe {
+        SetCursor(0);
     }
 }
 pub fn dwm_set_u32(w: H, attr: u32, value: u32) {

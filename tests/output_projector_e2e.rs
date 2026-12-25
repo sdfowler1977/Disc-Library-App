@@ -207,6 +207,12 @@ fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    rpc_reply(port, key, method, params)["result"].clone()
+}
+
+/// Call one JSON-RPC method and return the whole reply, so a refusal can
+/// be read from the error member.
+fn rpc_reply(port: u16, key: &str, method: &str, params: Value) -> Value {
     let body =
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
@@ -221,14 +227,13 @@ fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
     .expect("the request writes");
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("the reply reads");
-    let reply: Value = serde_json::from_str(
+    serde_json::from_str(
         response
             .split_once("\r\n\r\n")
             .unwrap_or_else(|| panic!("bad RPC reply: {response}"))
             .1,
     )
-    .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"));
-    reply["result"].clone()
+    .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"))
 }
 
 /// Call one operation over the RPC and return its structured content.
@@ -419,7 +424,6 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
             "action": "render_frame",
             "projector": "projector-0",
             "source": "program",
-            "source_path": "program",
             "output": png_path.to_string_lossy(),
             "badge": ""
         }),
@@ -428,6 +432,29 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     assert_eq!(preview["format"], json!("png"));
     let png = fs::read(&png_path).expect("read the PNG");
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "the PNG signature is missing");
+
+    // A source path that names no file is refused: the show sources are
+    // named by the source field, and a file that does not exist is not a
+    // picture to draw.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": "program",
+            "output": data.join("refused.png").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("not a file"),
+        "the refusal does not name the file: {refusal}"
+    );
+    assert!(
+        !data.join("refused.png").exists(),
+        "the refused write created the file it was refused"
+    );
 
     // The state survives into the next process.
     assert!(
@@ -730,7 +757,7 @@ fn strict_validation_rejects_unknown_fields_actions_and_bad_values() {
         flag,
         json!({"action": "open", "mode": "fullscreen", "monitor": 99}),
     );
-    assert!(refusal.contains("exceeds the 64 limit"), "{refusal}");
+    assert!(refusal.contains("monitor index 99"), "{refusal}");
     let refusal = run_cli_failure(&data, flag, json!({"action": "configure"}));
     assert!(
         refusal.contains("configure requires at least one output_projector setting"),
@@ -968,4 +995,548 @@ fn serve_rpc_delivers_targets_and_full_lifecycle() {
         json!({"action": "open", "source": "bogus"}),
     );
     assert!(refusal.contains("Unsupported source target"), "{refusal}");
+}
+
+// ---------------------------------------------------------------------------
+// The settings surfaces refuse a projector value the host cannot carry
+// ---------------------------------------------------------------------------
+
+/// The temporary files a write leaves behind, if any.
+fn leftover_temporaries(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).expect("the scratch reads") {
+        let entry = entry.expect("the directory entry reads");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            names.push(name);
+        }
+    }
+    names
+}
+
+#[test]
+fn settings_surfaces_refuse_a_projector_value_the_host_cannot_carry() {
+    let data = scratch_dir("settings-bounds");
+
+    // The CLI surface refuses an edge no frame can carry.
+    let width = run_cli_args(
+        &data,
+        &["--settings-set", "output_projector.default_window_width=1000000"],
+    );
+    assert!(
+        !width.status.success(),
+        "an oversized projector width was stored"
+    );
+    let message = String::from_utf8_lossy(&width.stderr);
+    assert!(
+        message.contains("16384"),
+        "the refusal does not name the bound: {message}"
+    );
+
+    // The CLI surface refuses a monitor index no display carries.
+    let monitor = run_cli_args(
+        &data,
+        &["--settings-set", "output_projector.default_monitor=999"],
+    );
+    assert!(
+        !monitor.status.success(),
+        "a monitor index no display carries was stored"
+    );
+    let message = String::from_utf8_lossy(&monitor.stderr);
+    assert!(
+        message.contains("monitor index 999"),
+        "the refusal does not name the index: {message}"
+    );
+
+    // A value the host can carry is stored.
+    let carried = run_cli_args(
+        &data,
+        &["--settings-set", "output_projector.default_window_width=320"],
+    );
+    assert!(
+        carried.status.success(),
+        "a carried width was refused: {}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+    let carried = run_cli_args(
+        &data,
+        &["--settings-set", "output_projector.default_monitor=0"],
+    );
+    assert!(
+        carried.status.success(),
+        "the default monitor was refused: {}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+
+    // The MCP surface and the dotted surface refuse the same values.
+    let serve_data = scratch_dir("settings-bounds-serve");
+    enable_mcp_settings(&serve_data);
+    let (_server, port, key) = start_serve(&serve_data);
+    let refusal = tool_fails(
+        port,
+        &key,
+        "settings_set",
+        json!({"key": "output_projector.default_window_width", "value": 1000000}),
+    );
+    assert!(
+        refusal.contains("16384"),
+        "the served refusal does not name the bound: {refusal}"
+    );
+    let refusal = tool_fails(
+        port,
+        &key,
+        "settings_set",
+        json!({"key": "output_projector.default_monitor", "value": 999}),
+    );
+    assert!(
+        refusal.contains("monitor index 999"),
+        "the served refusal does not name the index: {refusal}"
+    );
+
+    let dotted = rpc_reply(
+        port,
+        &key,
+        "settings.set",
+        json!({"key": "output_projector.default_window_width", "value": 1000000}),
+    );
+    let error = dotted["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the dotted surface accepted the value: {dotted}"));
+    assert!(
+        error.contains("16384"),
+        "the dotted refusal does not name the bound: {error}"
+    );
+    let dotted = rpc_reply(
+        port,
+        &key,
+        "settings.set",
+        json!({"key": "output_projector.default_monitor", "value": 999}),
+    );
+    let error = dotted["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the dotted surface accepted the value: {dotted}"));
+    assert!(
+        error.contains("monitor index 999"),
+        "the dotted refusal does not name the index: {error}"
+    );
+}
+
+#[test]
+fn serve_states_the_projector_bounds_in_its_schema() {
+    let data = scratch_dir("schema-bounds");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve(&data);
+    let catalog = rpc_call(port, &key, "tools/list", json!({}));
+    let tools = catalog["tools"].as_array().expect("the tools");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "output_projector")
+        .unwrap_or_else(|| panic!("output_projector is not served"));
+    let properties = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("the properties");
+    for edge in ["width", "height", "default_window_width", "default_window_height"] {
+        let property = &properties[edge];
+        assert_eq!(
+            property["minimum"],
+            json!(1),
+            "the {edge} schema has no floor: {property}"
+        );
+        assert_eq!(
+            property["maximum"],
+            json!(16_384),
+            "the {edge} schema has no ceiling: {property}"
+        );
+    }
+    let monitor = &properties["default_monitor"];
+    assert_eq!(monitor["minimum"], json!(0), "the monitor schema has no floor");
+    assert!(
+        monitor["maximum"].as_i64().is_some(),
+        "the monitor schema has no ceiling: {monitor}"
+    );
+    let badge = &properties["badge"];
+    assert_eq!(
+        badge["maxLength"],
+        json!(64),
+        "the badge schema has no ceiling: {badge}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The render writes are safe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
+    let data = scratch_dir("safe-write");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    open_windowed(&data, &targets, 64, 64);
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let bmp_path = data.join("frame.bmp");
+
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["format"], json!("bmp"));
+    let written = fs::read(&bmp_path).expect("the BMP writes");
+    assert!(!written.is_empty(), "the BMP is empty");
+
+    // A second write to the same path is refused, and the file is the one
+    // the first write left there.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("already exists"),
+        "the refusal does not name the file: {refusal}"
+    );
+    assert_eq!(
+        fs::read(&bmp_path).expect("the BMP reads"),
+        written,
+        "the refused write changed the file"
+    );
+    assert_eq!(
+        leftover_temporaries(&data),
+        Vec::<String>::new(),
+        "a refused write left a temporary file behind"
+    );
+
+    // A write that is asked for replaces the file.
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": bmp_path.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["format"], json!("bmp"));
+    assert_eq!(
+        leftover_temporaries(&data),
+        Vec::<String>::new(),
+        "the write left a temporary file behind"
+    );
+
+    // A link is not a file to write over.
+    let link_path = data.join("link.bmp");
+    let link_target = data.join("link-target.bmp");
+    fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
+    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": link_path.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("link"),
+        "the refusal does not name the link: {refusal}"
+    );
+    assert_eq!(
+        fs::read(&link_target).expect("the target reads"),
+        b"the bytes that must survive",
+        "the refused write reached through the link"
+    );
+
+    // A link that names nothing is refused as well.
+    let dangling = data.join("dangling.bmp");
+    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": dangling.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("link"),
+        "the refusal does not name the link: {refusal}"
+    );
+
+    // A path that walks out of its folder is refused.
+    let outside = data.join("..").join("outside.bmp");
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": outside.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains(".."),
+        "the refusal does not name the traversal: {refusal}"
+    );
+    assert!(
+        !outside.exists(),
+        "the refused write created the file it was refused"
+    );
+    assert_eq!(
+        leftover_temporaries(&data),
+        Vec::<String>::new(),
+        "a refused write left a temporary file behind"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The projector owns a window on the display server
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_server_owns_a_native_projector_window() {
+    // The projector window is a real window on the display server the host
+    // reports, and the frame the projector draws reaches the screen.
+    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
+        eprintln!("this host reports no display; the native window check needs one");
+        return;
+    };
+    let data = scratch_dir("native-window");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve(&data);
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 40,
+            "y": 30,
+            "width": 320,
+            "height": 240,
+            "badge": ""
+        }),
+    );
+    let window = opened["window"]["window_id"]
+        .as_u64()
+        .expect("the open names no window on the display server");
+    assert!(window > 0, "the open names no window on the display server");
+    assert_eq!(
+        opened["window"]["native"],
+        json!(true),
+        "the open opened no native window: {opened}"
+    );
+    assert_eq!(
+        opened["window"]["shown"],
+        json!(true),
+        "the open drew no frame in its window: {opened}"
+    );
+
+    // The window system lists the window the projector owns.
+    let listed = std::process::Command::new("xwininfo")
+        .args(["-root", "-tree", "-display", &display])
+        .output();
+    if let Ok(listed) = listed {
+        let tree = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            tree.contains(&format!("0x{window:x}")),
+            "the window {window:x} is not on the display server:\n{tree}"
+        );
+    }
+
+    // The frame the projector draws is on the screen.
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let drawn = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": data.join("frame.bmp").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(drawn["format"], json!("bmp"));
+    let shot = std::process::Command::new("import")
+        .args([
+            "-display",
+            &display,
+            "-window",
+            "root",
+            data.join("screen.png").to_string_lossy().as_ref(),
+        ])
+        .output();
+    if let Ok(shot) = shot {
+        if shot.status.success() {
+            let mean = std::process::Command::new("convert")
+                .args([
+                    data.join("screen.png").to_string_lossy().as_ref(),
+                    "-crop",
+                    "64x64+180+150",
+                    "+repage",
+                    "-format",
+                    "%[fx:mean]",
+                    "info:",
+                ])
+                .output();
+            if let Ok(mean) = mean {
+                let mean = String::from_utf8_lossy(&mean.stdout);
+                let mean: f64 = mean.trim().parse().unwrap_or(0.0);
+                assert!(
+                    mean > 0.9,
+                    "the projector window does not show the frame: mean {mean}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The requests carry only the fields their mode can use
+// ---------------------------------------------------------------------------
+
+#[test]
+fn open_refuses_a_field_the_mode_cannot_use() {
+    let data = scratch_dir("cross-mode");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+
+    // A windowed projector takes no monitor and no style.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "monitor": 0,
+            "width": 64,
+            "height": 64
+        }),
+    );
+    assert!(
+        refusal.contains("monitor does not apply"),
+        "the refusal does not name the field: {refusal}"
+    );
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "style": "borderless",
+            "width": 64,
+            "height": 64
+        }),
+    );
+    assert!(
+        refusal.contains("style does not apply"),
+        "the refusal does not name the field: {refusal}"
+    );
+
+    // A fullscreen projector takes no window geometry and no file.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({"action": "open", "mode": "fullscreen", "width": 320}),
+    );
+    assert!(
+        refusal.contains("width does not apply"),
+        "the refusal does not name the field: {refusal}"
+    );
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({"action": "open", "mode": "fullscreen", "source_path": "../../etc/passwd"}),
+    );
+    assert!(
+        refusal.contains("source_path does not apply"),
+        "the refusal does not name the field: {refusal}"
+    );
+
+    // A window no frame can draw is refused.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "x": x,
+            "y": y,
+            "width": 20000,
+            "height": 64
+        }),
+    );
+    assert!(
+        refusal.contains("20000") || refusal.contains("width"),
+        "the refusal does not name the width: {refusal}"
+    );
+
+    // A window placed off the desktop is refused.
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "x": -5,
+            "y": y,
+            "width": 64,
+            "height": 64
+        }),
+    );
+    assert!(
+        refusal.contains("x -5 is out of range"),
+        "the refusal does not name the field: {refusal}"
+    );
+
+    // A source path that names no file is refused.
+    open_windowed(&data, &targets, 64, 64);
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let refusal = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": "program",
+            "output": data.join("frame.bmp").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(
+        refusal.contains("not a file"),
+        "the refusal does not name the file: {refusal}"
+    );
+    assert!(
+        !data.join("frame.bmp").exists(),
+        "the refused write created the file it was refused"
+    );
 }

@@ -4920,6 +4920,13 @@ impl Desktop {
                     "tile_height": {"type": "integer"}
                 });
             } else if name == "output_projector" {
+                // The bounds a projector request carries are the bounds the
+                // host and the renderer impose: a window edge is the edge
+                // the renderer draws, and a monitor index names one of the
+                // displays this host reports.
+                let edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+                let monitor = disc_library::projector_limits::live_display_count()
+                    .saturating_sub(1) as i64;
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -4930,8 +4937,8 @@ impl Desktop {
                     "style": {"type": "string", "enum": ["borderless", "exclusive"]},
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "width": {"type": "integer"},
-                    "height": {"type": "integer"},
+                    "width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "height": {"type": "integer", "minimum": 1, "maximum": edge},
                     "always_on_top": {"type": "boolean"},
                     "hide_cursor": {"type": "boolean"},
                     "save_on_exit": {"type": "boolean"},
@@ -4941,11 +4948,11 @@ impl Desktop {
                     "source_path": {"type": "string"},
                     "output": {"type": "string"},
                     "safe_guides": {"type": "boolean"},
-                    "badge": {"type": "string", "minLength": 0},
+                    "badge": {"type": "string", "minLength": 0, "maxLength": disc_library::projector_limits::MAX_BADGE_LEN},
                     "default_mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
-                    "default_monitor": {"type": "integer"},
-                    "default_window_width": {"type": "integer"},
-                    "default_window_height": {"type": "integer"},
+                    "default_monitor": {"type": "integer", "minimum": 0, "maximum": monitor},
+                    "default_window_width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "default_window_height": {"type": "integer", "minimum": 1, "maximum": edge},
                     "save_projectors_on_exit": {"type": "boolean"},
                     "preserve_aspect_ratio": {"type": "boolean"}
                 });

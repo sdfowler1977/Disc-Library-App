@@ -14,6 +14,72 @@ pub struct Rect {
     pub r: i32,
     pub b: i32,
 }
+
+/// The attributes a window is created with, in the layout Xlib uses.
+///
+/// The field order and the field widths are Xlib's own: the structure is
+/// read by the X server through the X protocol, so a field that sits in the
+/// wrong place would put the wrong value into the request.
+#[repr(C)]
+#[derive(Default)]
+pub struct XSetWindowAttributes {
+    pub background_pixmap: u64,
+    pub background_pixel: u64,
+    pub border_pixmap: u64,
+    pub border_pixel: u64,
+    pub bit_gravity: i32,
+    pub win_gravity: i32,
+    pub backing_store: i32,
+    pub backing_planes: i32,
+    pub backing_pixel: i32,
+    pub save_under: i32,
+    pub event_mask: i64,
+    pub do_not_propagate_mask: i64,
+    pub override_redirect: i64,
+    pub colormap: u64,
+    pub cursor: u64,
+}
+
+/// An Xlib colour value.
+///
+/// The field order and the field widths are Xlib's own: the structure is
+/// handed to the X server through the X protocol, so a field that sits in
+/// the wrong place would put the wrong colour into the request.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct XColor {
+    /// The pixel the colour names.
+    pub pixel: u64,
+    /// The red channel.
+    pub red: u16,
+    /// The green channel.
+    pub green: u16,
+    /// The blue channel.
+    pub blue: u16,
+    /// The channels that carry a value.
+    pub flags: i8,
+    /// Padding the C structure keeps.
+    pub pad: i8,
+}
+
+/// The attribute bits of [`XSetWindowAttributes`], in Xlib's order.
+pub mod cw {
+    pub const BACK_PIXMAP: u64 = 1 << 0;
+    pub const BACK_PIXEL: u64 = 1 << 1;
+    pub const BORDER_PIXMAP: u64 = 1 << 2;
+    pub const BORDER_PIXEL: u64 = 1 << 3;
+    pub const BIT_GRAVITY: u64 = 1 << 4;
+    pub const WIN_GRAVITY: u64 = 1 << 5;
+    pub const BACKING_STORE: u64 = 1 << 6;
+    pub const BACKING_PLANES: u64 = 1 << 7;
+    pub const BACKING_PIXEL: u64 = 1 << 8;
+    pub const OVERRIDE_REDIRECT: u64 = 1 << 9;
+    pub const SAVE_UNDER: u64 = 1 << 10;
+    pub const EVENT_MASK: u64 = 1 << 11;
+    pub const DONT_PROPAGATE: u64 = 1 << 12;
+    pub const COLORMAP: u64 = 1 << 13;
+    pub const CURSOR: u64 = 1 << 14;
+}
 #[derive(Default, Clone, Copy)]
 pub struct Msg {
     pub hwnd: H,
@@ -83,6 +149,17 @@ api!(xlib,
  XGetInputFocus(d:P,focus:*mut H,revert:*mut i32)->i32;
  XSetErrorHandler(handler:Option<unsafe extern "C" fn(P,P)->i32>)->P;
  XSync(d:P,discard:i32)->i32;
+ XCreatePixmapCursor(d:P,source:H,mask:H,fore:*const XColor,back:*const XColor,x:i32,y:i32)->H;
+ XCreateBitmapFromData(d:P,drawable:H,data:*const u8,w:u32,h:u32,src_x:u32,src_y:u32)->H;
+ XFreePixmap(d:P,pixmap:H)->i32;
+ XFreeCursor(d:P,c:H)->i32;
+ XCreateWindow(d:P,parent:H,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,class:i32,visual:P,valuemask:u64,attributes:*const XSetWindowAttributes)->H;
+ XCreateColormap(d:P,w:H,visual:P,alloc:i32)->H;
+ XFreeColormap(d:P,cmap:H)->i32;
+ XRaiseWindow(d:P,w:H)->i32;
+ XCloseDisplay(d:P)->i32;
+ XGetWindowProperty(d:P,w:H,property:H,long_offset:i64,long_length:i64,delete:i32,req_type:i32,value:*mut P,rtype:*mut H,format:*mut i32,items:*mut u64,bytes_after:*mut u64)->i32;
+ XFree(data:P)->i32;
 );
 api!(gtk,
  gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const i8,parent:P,action:i32,accept:*const i8,cancel:*const i8)->P;
@@ -242,6 +319,91 @@ pub fn safe_XPutImage(d:P, w:H, gc:P, im:P, x:i32, y:i32, a:i32, b:i32, width:u3
 pub fn safe_XDestroyImage(im:P) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XDestroyImage call sites; callers pass handles and buffers valid for the call.
     unsafe { XDestroyImage(im) }
+}
+/// Safe wrapper for XCreatePixmapCursor (xlib).
+///
+/// A cursor drawn from no pixmap and no colour is the blank cursor: the
+/// pointer over the window is hidden without the pointer being moved.
+pub fn safe_XCreateBlankCursor(d:P, drawable:H) -> H {
+    // A one-bit pixmap with no bit set is an empty shape: the server
+    // draws nothing of it, so the pointer is not seen over the window.
+    let blank: [u8; 1] = [0];
+    // SAFETY: the display connection is the one the caller owns, and the
+    // bitmap data is one byte of a one-bit pixmap the server reads during
+    // the call.
+    let pixmap = unsafe { XCreateBitmapFromData(d, drawable, blank.as_ptr(), 1, 1, 0, 0) };
+    if pixmap == 0 {
+        return 0;
+    }
+    let colour = XColor::default();
+    // SAFETY: the colour pair is a live XColor the server reads during
+    // the call; the pixmap is the one just created on the same display.
+    let cursor = unsafe { XCreatePixmapCursor(d, pixmap, pixmap, &colour, &colour, 0, 0) };
+    // SAFETY: the pixmap was created on this display and is no longer
+    // needed once the cursor carries its shape.
+    unsafe { XFreePixmap(d, pixmap) };
+    cursor
+}
+/// Safe wrapper for XFreeCursor (xlib).
+pub fn safe_XFreeCursor(d:P, c:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XFreeCursor call sites; callers pass a display connection and a cursor they own.
+    unsafe { XFreeCursor(d,c) }
+}
+/// Safe wrapper for XCreateWindow (xlib).
+pub fn safe_XCreateWindow(d:P, parent:H, x:i32, y:i32, w:u32, h:u32, b:u32, depth:i32, class:i32, visual:P, valuemask:u64, attributes:*const XSetWindowAttributes) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XCreateWindow call sites; callers pass a display connection, a parent window and an attribute block whose mask names the fields it fills.
+    unsafe { XCreateWindow(d,parent,x,y,w,h,b,depth,class,visual,valuemask,attributes) }
+}
+/// Safe wrapper for XCreateColormap (xlib).
+pub fn safe_XCreateColormap(d:P, w:H, visual:P, alloc:i32) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XCreateColormap call sites; callers pass a display connection, a window and the visual of that window.
+    unsafe { XCreateColormap(d,w,visual,alloc) }
+}
+/// Safe wrapper for XFreeColormap (xlib).
+pub fn safe_XFreeColormap(d:P, cmap:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XFreeColormap call sites; callers pass a display connection and a colormap that was made on it.
+    unsafe { XFreeColormap(d,cmap) }
+}
+/// Safe wrapper for XRaiseWindow (xlib).
+pub fn safe_XRaiseWindow(d:P, w:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XRaiseWindow call sites; callers pass a display connection and a window on it.
+    unsafe { XRaiseWindow(d,w) }
+}
+/// Safe wrapper for XCloseDisplay (xlib).
+pub fn safe_XCloseDisplay(d:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XCloseDisplay call sites; callers pass a display connection they own.
+    unsafe { XCloseDisplay(d) }
+}
+/// The property a window holds, read back from the X server.
+pub struct XProperty {
+    /// The atoms the property holds.
+    pub atoms: Vec<H>,
+    /// The type the server reports for the property.
+    pub kind: H,
+    /// The format the server reports for the property.
+    pub format: i32,
+}
+
+/// Safe wrapper for XGetWindowProperty (xlib).
+pub fn safe_XGetWindowProperty(d:P, w:H, property:H, long_offset:i64, long_length:i64, delete:i32, req_type:i32) -> Option<XProperty> {
+    // SAFETY: the call reads a property of a window on this display into buffers this function owns; the property is freed with XFree below.
+    unsafe {
+        let mut value: P = null_mut();
+        let mut kind: H = 0;
+        let mut format: i32 = 0;
+        let mut items: u64 = 0;
+        let mut bytes_after: u64 = 0;
+        let status = XGetWindowProperty(d, w, property, long_offset, long_length, delete, req_type, &mut value, &mut kind, &mut format, &mut items, &mut bytes_after);
+        if status != 0 || value.is_null() {
+            return None;
+        }
+        let mut atoms = Vec::with_capacity(items as usize);
+        for index in 0..items as usize {
+            atoms.push(*(value as *const H).add(index));
+        }
+        XFree(value);
+        Some(XProperty { atoms, kind, format })
+    }
 }
 /// Safe wrapper for gtk_init_check (gtk).
 pub fn safe_gtk_init_check(argc:P, argv:P) -> i32 {

@@ -89,6 +89,10 @@ mod memory_budget;
 mod net;
 mod network_delivery;
 mod output_projector;
+mod projector_feed;
+mod projector_window;
+#[allow(dead_code)]
+mod studio_compositor;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
@@ -154,6 +158,9 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1)
         }
+        // The projectors that asked for their layout to be saved keep it
+        // when the server stops.
+        output_projector::save_layouts_on_exit();
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
@@ -349,7 +356,11 @@ fn main() {
             }
         }
     } else if a.len() > 1 {
-        match command::cli(&a) {
+        let result = command::cli(&a);
+        // The projectors that asked for their layout to be saved keep it
+        // when this process ends.
+        output_projector::save_layouts_on_exit();
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

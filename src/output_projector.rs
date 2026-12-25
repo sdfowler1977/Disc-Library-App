@@ -13,26 +13,29 @@
 //! file is checked against the format its name claims.
 
 use crate::disc::R;
+use crate::projector_window::{
+    ProjectorPicture, ProjectorWindow, ProjectorWindowSpec, WindowStyle,
+};
 use crate::screen_capture::studio::scene::SceneSet;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Component, Path};
+use std::sync::{Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The file the projector sessions persist in, under the data folder.
 const STATE_FILE_NAME: &str = "output_projector.json";
 /// The largest edge a rendered projector frame may carry.
-const MAX_CANVAS_EDGE: u32 = 16_384;
+const MAX_CANVAS_EDGE: u32 = disc_library::projector_limits::MAX_PICTURE_EDGE as u32;
 /// The largest frame area a rendered projector frame may carry.
 const MAX_PROJECTOR_PIXELS: u64 = 8_192 * 8_192;
 /// The default in-process byte budget one render may draw under.
 const DEFAULT_OPERATION_BUDGET_BYTES: usize = 512 * 1024 * 1024;
-/// The largest window dimension and coordinate the program accepts.
-const MAX_DIMENSION: i64 = 65_536;
-/// The largest monitor index the program accepts.
-const MAX_MONITOR_INDEX: i64 = 64;
+/// The largest window edge the program accepts: the edge the renderer can
+/// draw, so a window no frame can fill is refused at the door.
+const MAX_WINDOW_EDGE: i64 = disc_library::projector_limits::MAX_PICTURE_EDGE;
 /// The largest badge the on-screen display carries.
-const MAX_BADGE_LEN: usize = 64;
+const MAX_BADGE_LEN: usize = disc_library::projector_limits::MAX_BADGE_LEN;
 /// The size of the built-in preview pattern.
 const PREVIEW_WIDTH: u32 = 1_280;
 const PREVIEW_HEIGHT: u32 = 720;
@@ -118,6 +121,31 @@ impl Frame {
     }
 }
 
+/// The picture of a source target.
+///
+/// The picture is the live one the studio renders when the studio keeps a
+/// show; a studio that keeps no show has nothing to show, and the preview
+/// pattern stands in for it.
+fn source_frame(target: &str, width: u32, height: u32) -> R<(Frame, String)> {
+    if crate::projector_feed::ProjectorFeed::show_exists() {
+        let mut feed = crate::projector_feed::ProjectorFeed::load()?;
+        feed.refresh_live();
+        let picture = feed.picture_for(target, width, height)?;
+        return Ok((
+            Frame {
+                width: picture.width,
+                height: picture.height,
+                pixels: picture.rgba,
+            },
+            format!("live {target}"),
+        ));
+    }
+    Ok((
+        preview_frame(PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
+        "preview pattern".to_owned(),
+    ))
+}
+
 /// Validate a frame's pixel count and in-process byte budget before it is
 /// drawn.
 fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> {
@@ -144,8 +172,18 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
 }
 
 /// The byte budget one render may draw under.
+///
+/// The budget comes from the product's memory budget rather than from a
+/// number of its own: the standard mode keeps a render inside what the
+/// host can spare, the performance mode gives it the ceiling and the
+/// unbounded mode takes what it needs.
 fn default_operation_budget_bytes() -> usize {
-    DEFAULT_OPERATION_BUDGET_BYTES
+    let policy = crate::memory_budget::shared_policy();
+    let budget = crate::memory_budget::capture_ring_budget(
+        &policy,
+        DEFAULT_OPERATION_BUDGET_BYTES as u64,
+    );
+    usize::try_from(budget).unwrap_or(usize::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,10 +191,16 @@ fn default_operation_budget_bytes() -> usize {
 // ---------------------------------------------------------------------------
 
 /// Reject `.` and `..` components in a supplied path.
+///
+/// A path that walks out of the folder it was given, or one that steps
+/// through the folder it was given, is refused before it reaches the disk.
 fn reject_path_traversal(path: &Path, label: &str) -> R<()> {
     for component in path.components() {
         match component {
-            Component::Normal(_) | Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+            Component::Normal(_) | Component::Prefix(_) | Component::RootDir => {}
+            Component::CurDir => {
+                return Err(format!("{label} must not contain '.'"));
+            }
             Component::ParentDir => {
                 return Err(format!("{label} must not contain '..'"));
             }
@@ -187,24 +231,103 @@ fn validate_source_path(path: &Path) -> R<std::path::PathBuf> {
     Ok(canonical)
 }
 
-/// Validate a supplied output path: non-empty, no traversal, and not an
-/// existing directory.
-fn validate_output_writable(path: &Path) -> R<std::path::PathBuf> {
+/// Validate a supplied output path.
+///
+/// The path names a real file: a link is refused whatever it points at, a
+/// dangling link included; a file that is already there is kept unless the
+/// caller asked for it to be replaced; and the folder the file sits in
+/// must be a real folder, because the write goes through a temporary file
+/// beside it.
+fn validate_output_writable(path: &Path, overwrite: bool) -> R<std::path::PathBuf> {
     if path.as_os_str().is_empty() {
         return Err("output is empty".to_owned());
     }
     reject_path_traversal(path, "output")?;
-    let canonical = if path.is_absolute() {
+    let target = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(|e| format!("output: {e}"))?
             .join(path)
     };
-    if canonical.is_dir() {
-        return Err(format!("output {} is a directory", canonical.display()));
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!("output {} is a symbolic link", target.display()));
+            }
+            if metadata.is_dir() {
+                return Err(format!("output {} is a directory", target.display()));
+            }
+            if !overwrite {
+                return Err(format!(
+                    "output {} already exists; pass overwrite to replace it",
+                    target.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot read {}: {error}", target.display())),
     }
-    Ok(canonical)
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("output {} names no folder", target.display()))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("output folder {}: {e}", parent.display()))?;
+    if !canonical_parent.is_dir() {
+        return Err(format!(
+            "output folder {} is not a folder",
+            canonical_parent.display()
+        ));
+    }
+    let name = target
+        .file_name()
+        .ok_or_else(|| format!("output {} names no file", target.display()))?;
+    Ok(canonical_parent.join(name))
+}
+
+/// The name of the temporary file a write goes through.
+///
+/// The name carries the process and a counter, so two writers in the same
+/// folder never share one temporary file.
+fn temporary_file_name(name: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{}.{counter}.tmp", std::process::id())
+}
+
+/// The path of the temporary file a write goes through, beside its
+/// target.
+fn temporary_path(path: &Path) -> std::path::PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().unwrap_or_default();
+    parent.join(temporary_file_name(&name.to_string_lossy()))
+}
+
+/// Write bytes to a path without leaving a half-written file behind.
+///
+/// The bytes go to a temporary file beside the target and are renamed over
+/// it, so a reader either sees the old file or the new one. A write that
+/// fails leaves the target as it was and takes the temporary file with it.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> R<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} names no folder", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", path.display()))?;
+    let temporary = parent.join(temporary_file_name(&name.to_string_lossy()));
+    let result = (|| -> R<()> {
+        fs::write(&temporary, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+        fs::rename(&temporary, path)
+            .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Refuse a value outside a fixed list, naming the whole list in the error.
@@ -283,9 +406,10 @@ fn crc32_chunk(kind: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 fn try_grow(buffer: &mut Vec<u8>, additional: usize) -> R<()> {
-    if buffer.len().saturating_add(additional) > DEFAULT_OPERATION_BUDGET_BYTES {
+    let budget = default_operation_budget_bytes();
+    if buffer.len().saturating_add(additional) > budget {
         return Err(format!(
-            "projector picture exceeds the {DEFAULT_OPERATION_BUDGET_BYTES}-byte budget"
+            "projector picture exceeds the {budget}-byte budget"
         ));
     }
     buffer.reserve(additional);
@@ -1513,26 +1637,26 @@ fn parse_monitor(
     }
 }
 
+/// Validate a monitor binding against the displays the host reports.
+///
+/// The host's display list governs: the index has to name a display the
+/// host carries. A host that reports no display has no monitor to bind to,
+/// so only the default binding is accepted there.
 fn validate_monitor_index(index: i64, displays: &[LiveDisplay]) -> R<i64> {
-    if index < 0 {
-        return Err(format!("monitor index {index} is out of range"));
+    let count = displays.len();
+    if disc_library::projector_limits::monitor_index_binds(index, count) {
+        return Ok(index);
     }
-    if index > MAX_MONITOR_INDEX {
-        return Err(format!(
-            "monitor index {index} exceeds the {MAX_MONITOR_INDEX} limit"
-        ));
-    }
-    if !displays.is_empty() && index >= displays.len() as i64 {
-        return Err(format!(
-            "monitor index {index} is out of range; {} displays are live",
-            displays.len()
-        ));
-    }
-    Ok(index)
+    Err(disc_library::projector_limits::monitor_index_refusal(index, count))
 }
 
-/// Validate windowed geometry: positive dimensions within the limit and a
-/// top-left corner inside the virtual desktop.
+/// Validate windowed geometry: positive dimensions within the edge the
+/// renderer can draw and a top-left corner inside the virtual desktop.
+///
+/// The dimensions are bounded by the frame the renderer can fill, so a
+/// window no frame can carry is refused. The corner is bounded by the
+/// desktop the host reports; a host that reports no display has no
+/// desktop to sit in, so only a negative corner is refused there.
 fn validate_window_geometry(
     x: i64,
     y: i64,
@@ -1540,19 +1664,23 @@ fn validate_window_geometry(
     height: i64,
     displays: &[LiveDisplay],
 ) -> R<()> {
-    if width < 1 || width > MAX_DIMENSION {
-        return Err(format!("width {width} is out of range (1..={MAX_DIMENSION})"));
+    if width < 1 || width > MAX_WINDOW_EDGE {
+        return Err(format!(
+            "width {width} is out of range (1..={MAX_WINDOW_EDGE})"
+        ));
     }
-    if height < 1 || height > MAX_DIMENSION {
-        return Err(format!("height {height} is out of range (1..={MAX_DIMENSION})"));
+    if height < 1 || height > MAX_WINDOW_EDGE {
+        return Err(format!(
+            "height {height} is out of range (1..={MAX_WINDOW_EDGE})"
+        ));
+    }
+    if x < 0 {
+        return Err(format!("x {x} is out of range (0..)"));
+    }
+    if y < 0 {
+        return Err(format!("y {y} is out of range (0..)"));
     }
     if displays.is_empty() {
-        if x < 0 || x >= MAX_DIMENSION {
-            return Err(format!("x {x} is out of range (0..{MAX_DIMENSION})"));
-        }
-        if y < 0 || y >= MAX_DIMENSION {
-            return Err(format!("y {y} is out of range (0..{MAX_DIMENSION})"));
-        }
         return Ok(());
     }
     let min_x = displays.iter().map(|display| display.x).min().unwrap_or(0);
@@ -1994,6 +2122,7 @@ fn action_fields(action: &str) -> &'static [&'static str] {
             "output",
             "safe_guides",
             "badge",
+            "overwrite",
         ],
         "close" => &["projector"],
         _ => &[],
@@ -2040,7 +2169,7 @@ fn check_field_type(key: &str, value: &Value) -> R<()> {
             })
         }
         "always_on_top" | "hide_cursor" | "save_on_exit" | "resizable" | "aspect_locked"
-        | "safe_guides" | "save_projectors_on_exit" | "preserve_aspect_ratio" => {
+        | "safe_guides" | "save_projectors_on_exit" | "preserve_aspect_ratio" | "overwrite" => {
             value.as_bool().map(|_| ()).ok_or_else(|| {
                 format!("{key} must be true or false, found {}", json_kind(value))
             })
@@ -2114,10 +2243,9 @@ pub fn validate_persisted_defaults(input: &Value) -> R<()> {
                 json_kind(value)
             )
         })?;
-        if index < 0 || index > MAX_MONITOR_INDEX {
-            return Err(format!(
-                "default_monitor {index} is out of range (0..={MAX_MONITOR_INDEX})"
-            ));
+        let displays = live_displays();
+        if !disc_library::projector_limits::monitor_index_binds(index, displays.len()) {
+            return Err(disc_library::projector_limits::monitor_index_refusal(index, displays.len()));
         }
     }
     for key in ["default_window_width", "default_window_height"] {
@@ -2128,12 +2256,222 @@ pub fn validate_persisted_defaults(input: &Value) -> R<()> {
                     json_kind(value)
                 )
             })?;
-            if edge < 1 || edge > MAX_DIMENSION {
-                return Err(format!("{key} {edge} is out of range (1..={MAX_DIMENSION})"));
+            if edge < 1 || edge > MAX_WINDOW_EDGE {
+                return Err(format!("{key} {edge} is out of range (1..={MAX_WINDOW_EDGE})"));
             }
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Native projector windows
+// ---------------------------------------------------------------------------
+
+/// One native window this process holds open.
+struct OpenWindow {
+    /// The projector the window belongs to.
+    id: String,
+    /// The window itself.
+    window: ProjectorWindow,
+}
+
+/// The native windows this process holds open.
+static OPEN_WINDOWS: Mutex<Vec<OpenWindow>> = Mutex::new(Vec::new());
+
+/// The window style a session asks for.
+fn window_style(session: &ProjectorSession) -> WindowStyle {
+    session
+        .style
+        .as_deref()
+        .and_then(WindowStyle::parse)
+        .unwrap_or(WindowStyle::Borderless)
+}
+
+/// The picture a projector window shows.
+///
+/// The picture is the live one the studio renders: the program, the
+/// preview, a scene, a source or the multiview, drawn by the product's
+/// own compositor. A studio that keeps no show has nothing to show, and
+/// the preview pattern stands in for it.
+fn projector_picture(session: &ProjectorSession) -> R<ProjectorPicture> {
+    let width = session.width.max(1) as u32;
+    let height = session.height.max(1) as u32;
+    if crate::projector_feed::ProjectorFeed::show_exists() {
+        let mut feed = crate::projector_feed::ProjectorFeed::load()?;
+        feed.refresh_live();
+        return feed.picture_for(&session.source, width, height);
+    }
+    let frame = preview_frame(width, height)?;
+    Ok(ProjectorPicture {
+        width: frame.width,
+        height: frame.height,
+        rgba: frame.pixels,
+    })
+}
+
+/// Opens the native window a projector session asks for.
+///
+/// A host with no display cannot open a window. That is reported rather
+/// than failed: the projector still runs, it just has no screen of its
+/// own to run on.
+fn open_native_window(session: &ProjectorSession) -> Value {
+    if session.width <= 0 || session.height <= 0 {
+        return json!({
+            "native": false,
+            "reason": "the projector has no live screen to open a window on",
+        });
+    }
+    let spec = ProjectorWindowSpec {
+        title: format!("Disc Library - {}", session.source),
+        x: session.x as i32,
+        y: session.y as i32,
+        width: session.width.max(1) as u32,
+        height: session.height.max(1) as u32,
+        style: window_style(session),
+        always_on_top: session.always_on_top,
+        hide_cursor: session.hide_cursor,
+        resizable: session.resizable,
+    };
+    let mut window = match ProjectorWindow::open(&spec) {
+        Ok(window) => window,
+        Err(error) => {
+            return json!({
+                "native": false,
+                "reason": error,
+            });
+        }
+    };
+    let shown = match projector_picture(session) {
+        Ok(picture) => window.present(&picture).is_ok(),
+        // A window whose picture cannot be drawn still shows a plain field
+        // rather than whatever the window system left in it.
+        Err(_) => ProjectorPicture::solid(
+            spec.width,
+            spec.height,
+            [16, 16, 20, 255],
+        )
+        .and_then(|plain| window.present(&plain))
+        .is_ok(),
+    };
+    let window_id = window.id();
+    let traits = window.traits();
+    if let Ok(mut windows) = OPEN_WINDOWS.lock() {
+        windows.retain(|open| open.id != session.id);
+        windows.push(OpenWindow {
+            id: session.id.clone(),
+            window,
+        });
+    }
+    json!({
+        "native": true,
+        "window_id": window_id,
+        "shown": shown,
+        "style": traits.style.name(),
+        "always_on_top": traits.always_on_top,
+        "hide_cursor": traits.hide_cursor,
+        "resizable": traits.resizable,
+    })
+}
+
+/// Shows a picture in the native window of a projector.
+fn present_native_window(session: &ProjectorSession, picture: &ProjectorPicture) -> Option<Value> {
+    let mut windows = OPEN_WINDOWS.lock().ok()?;
+    let open = windows.iter_mut().find(|open| open.id == session.id)?;
+    let shown = open.window.present(picture).is_ok();
+    let traits = open.window.traits();
+    Some(json!({
+        "native": true,
+        "window_id": open.window.id(),
+        "shown": shown,
+        "style": traits.style.name(),
+        "always_on_top": traits.always_on_top,
+        "hide_cursor": traits.hide_cursor,
+        "resizable": traits.resizable,
+    }))
+}
+
+/// Shows the live picture in the native window of a projector.
+fn refresh_native_window(session: &ProjectorSession) -> Option<Value> {
+    let picture = projector_picture(session).ok()?;
+    present_native_window(session, &picture)
+}
+
+/// Closes the native window of a projector.
+fn close_native_window(id: &str) -> bool {
+    let Ok(mut windows) = OPEN_WINDOWS.lock() else {
+        return false;
+    };
+    let Some(index) = windows.iter().position(|open| open.id == id) else {
+        return false;
+    };
+    let open = windows.remove(index);
+    let _ = open.window.close();
+    true
+}
+
+/// Closes every native window this process holds open.
+fn close_all_native_windows() -> usize {
+    let Ok(mut windows) = OPEN_WINDOWS.lock() else {
+        return 0;
+    };
+    let count = windows.len();
+    for open in windows.drain(..) {
+        let _ = open.window.close();
+    }
+    count
+}
+
+/// The layouts this process will save when it ends.
+fn pending_layout_count(state: &ProjectorState) -> usize {
+    state
+        .projectors
+        .iter()
+        .filter(|session| session.save_on_exit)
+        .count()
+}
+
+/// Saves the layout of every projector that asked for it when this
+/// process ends.
+///
+/// The layout is written when the process ends, not when the projector
+/// opens: the layout that survives is the layout the projector had when
+/// it was last on the screen.
+pub fn save_layouts_on_exit() {
+    let Ok(mut state) = load_state() else {
+        return;
+    };
+    let layouts: Vec<ProjectorSession> = state
+        .projectors
+        .iter()
+        .filter(|session| session.save_on_exit)
+        .cloned()
+        .collect();
+    if layouts.is_empty() {
+        return;
+    }
+    for session in layouts {
+        state.saved_layouts.retain(|layout| layout.id != session.id);
+        state.saved_layouts.push(session);
+    }
+    let _ = save_state(&state);
+}
+
+/// Opens the projectors whose layout was saved when the last process
+/// ended.
+///
+/// The restore happens once per process: the saved layouts are the
+/// windows the studio had when it was last used.
+pub fn restore_saved_layouts() {
+    static RESTORED: Once = Once::new();
+    RESTORED.call_once(|| {
+        let Ok(state) = load_state() else {
+            return;
+        };
+        for layout in state.saved_layouts.iter() {
+            let _ = open_native_window(layout);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2186,6 +2524,24 @@ fn action_open(fields: &Map<String, Value>) -> R<Value> {
         )?,
         None => "program".to_owned(),
     };
+    // A field the mode does not take is refused rather than ignored: a
+    // request that carries a window size for a fullscreen projector, or a
+    // monitor for a windowed one, asks for something the projector cannot
+    // honour.
+    for (key, applies) in [
+        ("monitor", mode == "fullscreen"),
+        ("style", mode == "fullscreen"),
+        ("source_path", false),
+        ("x", mode == "windowed"),
+        ("y", mode == "windowed"),
+        ("width", mode == "windowed"),
+        ("height", mode == "windowed"),
+        ("resizable", mode == "windowed"),
+    ] {
+        if !applies && fields.contains_key(key) {
+            return Err(format!("{key} does not apply to a {mode} projector"));
+        }
+    }
     let displays = live_displays();
     let mut state = load_state()?;
     let id = format!("projector-{}", state.next_id);
@@ -2258,17 +2614,18 @@ fn action_open(fields: &Map<String, Value>) -> R<Value> {
         frames: 0,
         last_frame: None,
     };
-    if save_on_exit {
-        state.saved_layouts.retain(|layout| layout.id != session.id);
-        state.saved_layouts.push(session.clone());
-    }
+    // The layout of a projector that asked for it is saved when this
+    // process ends, not now: the layout that survives is the layout the
+    // projector had when it was last on the screen.
     state.projectors.push(session.clone());
     save_state(&state)?;
+    let window = open_native_window(&session);
     Ok(json!({
         "action": "open",
         "projector": session.to_json(),
         "active_projectors": state.projectors.len(),
-        "saved_layouts": state.saved_layouts.len(),
+        "saved_layouts": pending_layout_count(&state),
+        "window": window,
     }))
 }
 
@@ -2356,27 +2713,27 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
             let text = value.as_str().ok_or_else(|| {
                 format!("source_path must be a string, found {}", json_kind(value))
             })?;
-            if text == source {
-                (
-                    preview_frame(PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
-                    "preview pattern".to_owned(),
-                )
-            } else {
-                let path = validate_source_path(Path::new(text))?;
-                let frame = decode_input_picture(&path)?;
-                (frame, format!("file {}", path.display()))
+            // source_path names a file. A name that names no file is
+            // refused rather than read as a source of the show: the show
+            // sources are named by the source field, and a file that does
+            // not exist is not a picture to draw.
+            if !Path::new(text).is_file() {
+                return Err(format!(
+                    "source_path {text} is not a file"
+                ));
             }
+            let path = validate_source_path(Path::new(text))?;
+            let frame = decode_input_picture(&path)?;
+            (frame, format!("file {}", path.display()))
         }
-        None => (
-            preview_frame(PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
-            "preview pattern".to_owned(),
-        ),
+        None => source_frame(&source, canvas_width, canvas_height)?,
     };
+    let overwrite = field_bool(fields, "overwrite", false)?;
     let output_text = fields
         .get("output")
         .and_then(Value::as_str)
         .ok_or("render_frame requires an output path")?;
-    let output = validate_output_writable(Path::new(output_text))?;
+    let output = validate_output_writable(Path::new(output_text), overwrite)?;
     let format = parse_output_format(&output)?;
     let safe_guides = field_bool(fields, "safe_guides", session.safe_guides)?;
     let badge = match fields.get("badge") {
@@ -2422,11 +2779,26 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
             }
             (encoded, canvas_width, canvas_height)
         }
-        _ => encode_mp4(canvas_width, canvas_height, &pixels, &output)?,
+        _ => {
+            // The container is written beside the target and renamed over
+            // it, so a reader never sees a half-written file.
+            let temporary = temporary_path(&output);
+            match encode_mp4(canvas_width, canvas_height, &pixels, &temporary) {
+                Ok((bytes, width, height)) => {
+                    fs::rename(&temporary, &output).map_err(|e| {
+                        format!("cannot replace {}: {e}", output.display())
+                    })?;
+                    (bytes, width, height)
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error);
+                }
+            }
+        }
     };
     if format != "mp4" {
-        fs::write(&output, &bytes)
-            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+        write_file_atomic(&output, &bytes)?;
     }
     let written = fs::metadata(&output)
         .map_err(|e| format!("cannot read back {}: {e}", output.display()))?
@@ -2448,6 +2820,21 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
     state.projectors[index].frames += 1;
     state.projectors[index].last_frame = Some(receipt.clone());
     save_state(&state)?;
+    // The rendered frame is the picture the projector window shows.
+    let window = if i64::from(canvas_width) == session.width
+        && i64::from(canvas_height) == session.height
+    {
+        present_native_window(
+            &session,
+            &ProjectorPicture {
+                width: canvas_width,
+                height: canvas_height,
+                rgba: pixels.clone(),
+            },
+        )
+    } else {
+        refresh_native_window(&session)
+    };
     Ok(json!({
         "action": "render_frame",
         "projector": session.id,
@@ -2458,6 +2845,8 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
         "format": format,
         "bytes": receipt.bytes,
         "output": receipt.path,
+        "overwrite": overwrite,
+        "window": window,
         "framing": {
             "mode": framing.mode,
             "top": framing.top,
@@ -2508,10 +2897,9 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
     }
     if let Some(value) = fields.get("default_monitor") {
         let index = value.as_i64().ok_or("default_monitor must be a whole number")?;
-        if index < 0 || index > MAX_MONITOR_INDEX {
-            return Err(format!(
-                "default_monitor {index} is out of range (0..={MAX_MONITOR_INDEX})"
-            ));
+        let displays = live_displays();
+        if !disc_library::projector_limits::monitor_index_binds(index, displays.len()) {
+            return Err(disc_library::projector_limits::monitor_index_refusal(index, displays.len()));
         }
         settings
             .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(index))
@@ -2525,8 +2913,8 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
     ] {
         if let Some(value) = fields.get(field) {
             let edge = value.as_i64().ok_or("the dimension must be a whole number")?;
-            if edge < 1 || edge > MAX_DIMENSION {
-                return Err(format!("{key} {edge} is out of range (1..={MAX_DIMENSION})"));
+            if edge < 1 || edge > MAX_WINDOW_EDGE {
+                return Err(format!("{key} {edge} is out of range (1..={MAX_WINDOW_EDGE})"));
             }
             settings
                 .set_user(key, SettingValue::Int(edge))
@@ -2560,11 +2948,13 @@ fn action_close(fields: &Map<String, Value>) -> R<Value> {
         .ok_or_else(|| format!("unknown projector '{projector_id}'"))?;
     let closed = state.projectors.remove(index);
     save_state(&state)?;
+    let window_closed = close_native_window(projector_id);
     Ok(json!({
         "action": "close",
         "closed": closed.to_json(),
         "active_projectors": state.projectors.len(),
-        "saved_layouts": state.saved_layouts.len(),
+        "saved_layouts": pending_layout_count(&state),
+        "window_closed": window_closed,
     }))
 }
 
@@ -2577,17 +2967,38 @@ fn action_close_all() -> R<Value> {
         .collect();
     state.projectors.clear();
     save_state(&state)?;
+    let windows_closed = close_all_native_windows();
     Ok(json!({
         "action": "close_all",
         "closed": closed,
         "closed_count": closed.len(),
         "active_projectors": 0,
-        "saved_layouts": state.saved_layouts.len(),
+        "saved_layouts": pending_layout_count(&state),
+        "windows_closed": windows_closed,
     }))
 }
 
 fn action_status() -> R<Value> {
     let state = load_state()?;
+    let windows = OPEN_WINDOWS
+        .lock()
+        .map(|windows| {
+            windows
+                .iter()
+                .map(|open| {
+                    json!({
+                        "projector": open.id,
+                        "window_id": open.window.id(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // The scenes the studio keeps are the targets a projector may show, so
+    // the status names them.
+    let scenes = crate::projector_feed::ProjectorFeed::load()
+        .map(|feed| feed.scene_names())
+        .unwrap_or_default();
     Ok(json!({
         "action": "status",
         "projectors": state.projectors.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
@@ -2595,6 +3006,8 @@ fn action_status() -> R<Value> {
         "settings": settings_status()?,
         "active_count": state.projectors.len(),
         "saved_layout_count": state.saved_layouts.len(),
+        "windows": windows,
+        "scenes": scenes,
     }))
 }
 
@@ -2604,6 +3017,9 @@ fn action_status() -> R<Value> {
 
 /// Run one output projector operation.
 pub fn operation(input: &Value) -> R<Value> {
+    // The projectors whose layout was saved when the last process ended
+    // come back before anything else happens.
+    restore_saved_layouts();
     let fields: Map<String, Value> = input
         .as_object()
         .cloned()

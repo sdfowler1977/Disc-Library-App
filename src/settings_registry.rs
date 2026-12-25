@@ -503,6 +503,16 @@ pub enum Rule {
     PositiveU32,
     /// A number of zero or more.
     NonNegative,
+    /// A whole number inside a fixed range, where the range names a fact
+    /// about what carries the value.
+    BoundedInt {
+        /// The smallest value the setting accepts.
+        min: i64,
+        /// The largest value the setting accepts.
+        max: i64,
+    },
+    /// A display the host reports, named by its index.
+    MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
     /// carried on a 4:2:0 grid.
     PictureSize,
@@ -565,6 +575,26 @@ impl Rule {
                     Err("the value must not be below zero".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::BoundedInt { min, max } => match value {
+                SettingValue::Int(v) if *v < *min => Err(format!(
+                    "the value must be at least {min}"
+                )),
+                SettingValue::Int(v) if *v > *max => Err(format!(
+                    "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::MonitorIndex => match value {
+                SettingValue::Int(index) => {
+                    let displays = crate::projector_limits::live_display_count();
+                    if crate::projector_limits::monitor_index_binds(*index, displays) {
+                        Ok(())
+                    } else {
+                        Err(crate::projector_limits::monitor_index_refusal(*index, displays))
+                    }
+                }
+                _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::PictureSize => match value {
                 SettingValue::Int(v) if *v <= 0 => {
@@ -910,6 +940,19 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PositiveU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(*max),
+            quantity: match *min {
+                0 => "the value the host carries",
+                _ => "the range the renderer carries",
+            },
+        },
+        Rule::MonitorIndex => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(
+                crate::projector_limits::live_display_count().saturating_sub(1) as i64,
+            ),
+            quantity: "the displays the host reports",
         },
         _ => UpperBound::Unbounded,
     }
@@ -4107,7 +4150,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(0),
-        Rule::NonNegative,
+        Rule::MonitorIndex,
         BOTH_MODES,
         1,
     ));
@@ -4117,7 +4160,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Pixels,
         SettingValue::Int(1280),
-        Rule::Positive,
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
         BOTH_MODES,
         1,
     ));
@@ -4127,7 +4173,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Pixels,
         SettingValue::Int(720),
-        Rule::Positive,
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
         BOTH_MODES,
         1,
     ));
