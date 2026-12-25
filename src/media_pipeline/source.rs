@@ -69,12 +69,17 @@ pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
 pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const AUDIO_MP2: u32 = 0x0000_0050;
+pub const AUDIO_MP3: u32 = 0x0000_0055;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
 pub const AUDIO_EAC3: u32 = 0x3343_4145; // 'EAC3'
 pub const AUDIO_DTS: u32 = 0x2053_5444; // 'DTS '
 pub const AUDIO_TRUEHD: u32 = 0x4448_5254; // 'TRHD'
 pub const AUDIO_PCM: u32 = 0x4D43_504C; // 'LPCM'
+pub const AUDIO_FLAC: u32 = 0x4341_4C46; // 'FLAC'
+pub const AUDIO_OPUS: u32 = 0x5355_504F; // 'OPUS'
+pub const AUDIO_VORBIS: u32 = 0x4252_4F56; // 'VORB'
+pub const AUDIO_ALAC: u32 = 0x4341_4C41; // 'ALAC'
 
 // The codes of the older codecs the library still holds. Each one is written
 // the same way as the codes above, so the little-endian bytes of the number
@@ -114,12 +119,17 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_CINEPAK => "cvid",
         VIDEO_INDEO => "iv32",
         AUDIO_MP2 => "mp2",
+        AUDIO_MP3 => "mp3",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
         AUDIO_EAC3 => "eac3",
         AUDIO_DTS => "dts",
         AUDIO_TRUEHD => "truehd",
         AUDIO_PCM => "pcm_bluray",
+        AUDIO_FLAC => "flac",
+        AUDIO_OPUS => "opus",
+        AUDIO_VORBIS => "vorbis",
+        AUDIO_ALAC => "alac",
         _ => "",
     }
 }
@@ -473,6 +483,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
         ticks,
         video: video
             .map(|t| match t.codec.as_str() {
+                "hvc1" | "hev1" => VIDEO_HEVC,
                 "avc1" | "avc3" => VIDEO_H264,
                 "mp4v" => VIDEO_MPEG4,
                 _ => 0,
@@ -482,12 +493,21 @@ fn probe_mp4(path: &Path) -> R<Info> {
             .map(|t| {
                 if t.is_ac3 {
                     AUDIO_AC3
-                } else if matches!(t.codec.as_str(), ".mp2" | ".mp3") {
+                } else if t.codec == ".mp2" {
                     AUDIO_MP2
                 } else if t.codec == "mp4a" {
                     AUDIO_AAC
+                } else if t.codec == ".mp3" {
+                    AUDIO_MP3
+                } else if t.codec == "alac" {
+                    AUDIO_ALAC
+                } else if matches!(
+                    t.codec.as_str(),
+                    "lpcm" | "sowt" | "twos" | "fl32" | "in24" | "in32"
+                ) {
+                    AUDIO_PCM
                 } else {
-                    0
+                    AUDIO_AAC
                 }
             })
             .unwrap_or(0),
