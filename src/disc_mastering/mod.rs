@@ -51,6 +51,59 @@ pub struct MasteringProgress {
     pub detail: String,
 }
 
+/// Resolve the active R16 [`MemoryPolicy`] from `crate::memory_budget::shared_policy()`.
+pub fn active_memory_policy() -> crate::media_pipeline::types::MemoryPolicy {
+    match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            crate::media_pipeline::types::MemoryPolicy::Standard
+        }
+        crate::memory_budget::ResourceMode::Performance => {
+            crate::media_pipeline::types::MemoryPolicy::Performance
+        }
+        crate::memory_budget::ResourceMode::Yolo => {
+            crate::media_pipeline::types::MemoryPolicy::Yolo
+        }
+    }
+}
+
+/// Discover the host [`ComputeTopology`] under the live R16 resource mode and R20
+/// accelerator policy (accelerators enabled by default with deterministic multicore CPU fallback
+/// unless explicitly disabled via `DISC_LIBRARY_DISABLE_ACCELERATORS=1`).
+pub fn active_compute_topology() -> crate::media_pipeline::compute::ComputeTopology {
+    let policy = active_memory_policy();
+    let accelerators_enabled = !std::env::var("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    crate::media_pipeline::compute::ComputeTopology::discover(policy, accelerators_enabled)
+}
+
+/// Compute a bounded frame-batch count for streaming video mastering pipelines so
+/// Standard mode stays far below R16's 50% (16 GB on 32 GB hosts) resident RAM ceiling,
+/// Performance mode scales up proportionally, and YOLO mode lifts software batch caps.
+pub fn active_streaming_frame_batch_len(width: u16, height: u16, workers: usize) -> usize {
+    let frame_bytes = (usize::from(width.max(16)) * usize::from(height.max(16)) * 3 / 2).max(1);
+    let policy = crate::memory_budget::shared_policy();
+    let ceiling = policy.system_ceiling();
+    let min_batch = workers.clamp(1, 32);
+    match policy.mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            // Keep transient frame batch buffers <= min(128 MiB, ceiling / 64), ensuring
+            // even 1080p Blu-ray mastering stays comfortably under ~256 MiB resident RAM.
+            let budget_bytes = (ceiling / 64).clamp(16 << 20, 128 << 20) as usize;
+            (budget_bytes / frame_bytes).clamp(min_batch.min(8), 64)
+        }
+        crate::memory_budget::ResourceMode::Performance => {
+            let budget_bytes = (ceiling / 16).clamp(64 << 20, 512 << 20) as usize;
+            (budget_bytes / frame_bytes).clamp(min_batch, 192)
+        }
+        crate::memory_budget::ResourceMode::Yolo => {
+            // Software batch budget lifted in YOLO mode; chunk in large parallel waves
+            // while still streaming I/O cleanly to disk.
+            workers.saturating_mul(16).clamp(64, 512)
+        }
+    }
+}
+
 const ALLOWED_FIELDS: &[&str] = &[
     "action",
     "filesystem",
@@ -850,6 +903,8 @@ pub fn operation_with_progress(
                 "bdmv": receipt.bdmv_dir.display().to_string(),
                 "volume_label": receipt.volume_label,
                 "disc_title": receipt.disc_title,
+                "width": receipt.width,
+                "height": receipt.height,
                 "video_coding": receipt.video_coding,
                 "audio_coding": receipt.audio_coding,
                 "m2ts_packet_count": receipt.m2ts_packet_count,
@@ -1271,6 +1326,7 @@ pub fn operation_with_progress(
                 "finalized": receipt.finalized,
                 "verified": receipt.verified,
                 "verified_sectors": receipt.verified_sectors,
+                "cdtext_written": receipt.cdtext_written,
                 "image_sha256": sha,
             }))
         }
@@ -1315,6 +1371,7 @@ pub fn operation_with_progress(
                 "finalized": receipt.finalized,
                 "verified": receipt.verified,
                 "verified_sectors": receipt.verified_sectors,
+                "cdtext_written": receipt.cdtext_written,
                 "image_sha256": sha,
             }))
         }

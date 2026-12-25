@@ -145,6 +145,9 @@ pub struct OpticalBurnReceipt {
     pub finalized: bool,
     pub verified: bool,
     pub verified_sectors: u64,
+    /// True when Red Book CD-Text R-W subchannel packs were actually transmitted
+    /// into the physical CD Lead-In during an Audio CD-DA Session-At-Once burn.
+    pub cdtext_written: bool,
 }
 
 /// Decode a SCSI MMC-6 current profile identifier into a neutral standard name.
@@ -228,7 +231,180 @@ fn frames_to_bcd_msf(frames: u64) -> (u8, u8, u8) {
     (to_bcd(mm), to_bcd(ss), to_bcd(ff))
 }
 
-fn build_mmc_sao_mode_page_05(finalize: bool) -> [u8; 60] {
+/// Parse vendor, model, and revision ASCII fields from a standard 36-byte SCSI `INQUIRY` (`0x12`) response.
+pub fn parse_scsi_inquiry(buf: &[u8]) -> (String, String, String) {
+    if buf.len() < 36 {
+        return (String::new(), String::new(), String::new());
+    }
+    let trim_ascii = |slice: &[u8]| -> String {
+        String::from_utf8_lossy(slice)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
+    (
+        trim_ascii(&buf[8..16]),
+        trim_ascii(&buf[16..32]),
+        trim_ascii(&buf[32..36]),
+    )
+}
+
+/// Parse a SCSI MMC-6 `GET CONFIGURATION` (`0x46`) response buffer:
+/// - extracts the currently active profile code,
+/// - populates `caps` from every entry in Feature `0x0000` (Profile List) plus the current profile,
+/// - returns `(current_profile_code, supports_cd_mastering_sao_rw)` where the bool indicates
+///   Feature `0x002E` advertises both `SAO` (`0x20`) and `R-W` (`0x01`) Lead-In CD-Text writing.
+pub fn parse_mmc_get_configuration(buf: &[u8], caps: &mut BurnerCapabilities) -> (u16, bool) {
+    if buf.len() < 8 {
+        return (0, false);
+    }
+    let current = u16::from_be_bytes([buf[6], buf[7]]);
+    apply_profile_capability(caps, current);
+    let total = (u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize)
+        .saturating_add(4)
+        .min(buf.len());
+    let mut pos = 8usize;
+    let mut cd_mastering_sao_rw = false;
+    while pos + 4 <= total {
+        let feature = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let add_len = buf[pos + 3] as usize;
+        let end = (pos + 4 + add_len).min(total);
+        if feature == 0x0000 {
+            let mut p = pos + 4;
+            while p + 4 <= end {
+                let prof = u16::from_be_bytes([buf[p], buf[p + 1]]);
+                apply_profile_capability(caps, prof);
+                p += 4;
+            }
+        } else if feature == 0x002E && pos + 5 <= end {
+            // MMC-6 Feature 0x002E (CD Mastering) byte 4:
+            // bit 5 (0x20) = SAO supported, bit 0 (0x01) = R-W subchannel in Lead-In supported.
+            let flags = buf[pos + 4];
+            if (flags & 0x20) != 0 && (flags & 0x01) != 0 {
+                cd_mastering_sao_rw = true;
+            }
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    (current, cd_mastering_sao_rw)
+}
+
+/// Parse `Last Session Lead-in Start Address` (bytes 16..20, MSF `[_, M, S, F]`) from a
+/// SCSI MMC-6 `READ DISC INFORMATION` (`0x51`) response into a signed negative Lead-In start LBA.
+/// Returns `None` if the drive reports an unset/invalid ATIP address or one not preceding `-150`.
+pub fn parse_leadin_start_lba(disc_info_buf: &[u8]) -> Option<i32> {
+    if disc_info_buf.len() < 20 {
+        return None;
+    }
+    let m = disc_info_buf[17];
+    let s = disc_info_buf[18];
+    let f = disc_info_buf[19];
+    // Standard ATIP Lead-In start MSF sits in 90:00:00..=99:59:74 (0xFF means unknown/not applicable).
+    if !(90..=99).contains(&m) || s >= 60 || f >= 75 {
+        return None;
+    }
+    let abs_frames = (i32::from(m) * 60 + i32::from(s)) * 75 + i32::from(f);
+    let signed_lba = abs_frames - 450_150;
+    if signed_lba < -150 {
+        Some(signed_lba)
+    } else {
+        None
+    }
+}
+
+/// Validate a binary Red Book `.cdt` payload (non-empty multiple of 18-byte CD-Text packs).
+pub fn validate_cdtext_packs(cdtext_bytes: &[u8]) -> Result<Vec<[u8; 18]>, String> {
+    if cdtext_bytes.is_empty() || cdtext_bytes.len() % 18 != 0 {
+        return Err(format!(
+            "Invalid CD-Text binary size {} (must be a non-empty multiple of 18 bytes)",
+            cdtext_bytes.len()
+        ));
+    }
+    let mut packs = Vec::with_capacity(cdtext_bytes.len() / 18);
+    for chunk in cdtext_bytes.chunks_exact(18) {
+        let mut pack = [0u8; 18];
+        pack.copy_from_slice(chunk);
+        packs.push(pack);
+    }
+    Ok(packs)
+}
+
+/// Expand one 18-byte CD-Text pack (144 bits) into 24 six-bit R-W subchannel symbols (`0x00..=0x3F`)
+/// per IEC 60908 / MMC-6 Packed R-W subchannel encoding (`Data Form = 0x41`).
+pub fn encode_cdtext_18_to_rw24(pack18: &[u8; 18]) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    for g in 0..6 {
+        let b0 = pack18[g * 3];
+        let b1 = pack18[g * 3 + 1];
+        let b2 = pack18[g * 3 + 2];
+        out[g * 4] = (b0 >> 2) & 0x3F;
+        out[g * 4 + 1] = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F);
+        out[g * 4 + 2] = ((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03);
+        out[g * 4 + 3] = b2 & 0x3F;
+    }
+    out
+}
+
+/// Inverse of [`encode_cdtext_18_to_rw24`]: reconstruct an 18-byte CD-Text pack from 24 six-bit R-W symbols.
+pub fn decode_cdtext_rw24_to_18(rw24: &[u8; 24]) -> [u8; 18] {
+    let mut out = [0u8; 18];
+    for g in 0..6 {
+        let s0 = rw24[g * 4] & 0x3F;
+        let s1 = rw24[g * 4 + 1] & 0x3F;
+        let s2 = rw24[g * 4 + 2] & 0x3F;
+        let s3 = rw24[g * 4 + 3] & 0x3F;
+        out[g * 3] = (s0 << 2) | (s1 >> 4);
+        out[g * 3 + 1] = (s1 << 4) | (s2 >> 2);
+        out[g * 3 + 2] = (s2 << 6) | s3;
+    }
+    out
+}
+
+/// Build one 96-byte Packed R-W Lead-In subchannel sector (4 × 24-byte CD-Text R-W packs,
+/// cycling cleanly through `packs18` for MMC-6 `Data Form = 0x41` Lead-In `WRITE (10)`).
+pub fn build_cdtext_leadin_rw_sector(packs18: &[[u8; 18]], sector_index: usize) -> [u8; 96] {
+    let mut sector = [0u8; 96];
+    if packs18.is_empty() {
+        return sector;
+    }
+    for slot in 0..4 {
+        let pack_idx = (sector_index * 4 + slot) % packs18.len();
+        let rw24 = encode_cdtext_18_to_rw24(&packs18[pack_idx]);
+        sector[slot * 24..(slot + 1) * 24].copy_from_slice(&rw24);
+    }
+    sector
+}
+
+/// Build a SCSI MMC-6 `MODE SELECT (10)` parameter list carrying Write Parameters Mode Page `0x05`
+/// for optical data profiles that require it (CD-R, CD-RW, DVD-R, DVD-RW Sequential, DVD-R DL).
+/// Returns `None` for profiles that use direct defect-managed writes without Mode Page `0x05`
+/// (DVD+R, DVD+RW, DVD+R DL, DVD-RAM, DVD-RW Restricted, BD-R, BD-RE).
+pub fn build_mmc_data_mode_page_05(profile_code: u16, finalize: bool) -> Option<[u8; 60]> {
+    let (write_type, link_size) = match profile_code {
+        // CD-R / CD-RW: Track-At-Once (0x01), Mode 1 2048-byte blocks.
+        0x0009 | 0x000A => (0x01u8, 0x00u8),
+        // DVD-R / DVD-RW Sequential / DVD-R DL: Incremental (0x00) with 16-sector DVD ECC link size.
+        0x0011 | 0x0014 | 0x0015 | 0x0016 => (0x00u8, 0x10u8),
+        _ => return None,
+    };
+    let mut buf = [0u8; 60];
+    // 8-byte MODE SELECT (10) header + 52-byte Write Parameters Mode Page (0x05, length 0x32).
+    buf[8] = 0x05;
+    buf[9] = 0x32;
+    buf[10] = 0x40 | (write_type & 0x0F); // BUFE=1 (buffer underrun protection) | Write Type
+    buf[11] = if finalize { 0x04 } else { 0xC4 }; // Track Mode=4 (data), Multi-Session=11b when open
+    buf[12] = 0x08; // Data Block Type = 8 (Mode 1, 2048 bytes/sector)
+    buf[13] = link_size;
+    buf[16] = 0x00; // Session Format = CD-ROM / DVD data
+    Some(buf)
+}
+
+pub fn build_mmc_sao_mode_page_05(finalize: bool) -> [u8; 60] {
     let mut buf = [0u8; 60];
     // 8-byte MODE SELECT (10) parameter list header
     // Followed by 52-byte Write Parameters Mode Page (0x05, length 0x32)
@@ -240,14 +416,16 @@ fn build_mmc_sao_mode_page_05(finalize: bool) -> [u8; 60] {
     buf
 }
 
-fn build_mmc_sao_cue_sheet(
+pub fn build_mmc_sao_cue_sheet(
     tracks: &[CddaCueTrackEntry],
     total_bin_frames: u64,
     has_cdtext: bool,
 ) -> Vec<u8> {
     let leadin_offset = tracks.first().map_or(150, |t| t.pregap_frames.max(150));
     let mut cue = Vec::with_capacity((tracks.len() * 2 + 2) * 8);
-    // Lead-in descriptor (Track 00, Index 00)
+    // Lead-in descriptor (Track 00, Index 00):
+    // 0x41 = Drive generates main data, host transmits 96-byte Packed R-W CD-Text Lead-In sectors.
+    // 0x01 = Drive generates Lead-In with zero R-W subchannel.
     let leadin_form = if has_cdtext { 0x41 } else { 0x01 };
     cue.extend_from_slice(&[0x01, 0x00, 0x00, leadin_form, 0x00, 0x00, 0x00, 0x00]);
 
@@ -275,6 +453,7 @@ mod platform {
     use super::*;
     use std::ffi::{c_int, c_uchar, c_uint, c_ulong, c_ushort, c_void};
     use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
@@ -431,7 +610,7 @@ mod platform {
         }
     }
 
-    fn query_mmc_profile(file: &File, caps: &mut BurnerCapabilities) -> u16 {
+    fn query_mmc_profile(file: &File, caps: &mut BurnerCapabilities) -> (u16, bool) {
         let mut buf = [0u8; 512];
         let cdb = [
             0x46,
@@ -446,31 +625,12 @@ mod platform {
             0x00,
         ];
         if sg_cmd(file, &cdb, SG_DXFER_FROM_DEV, &mut buf, 5_000).is_err() {
-            return 0;
+            return (0, false);
         }
-        let current = u16::from_be_bytes([buf[6], buf[7]]);
-        // Walk feature descriptors starting at byte 8 to collect supported write profiles.
-        let total = (u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize + 4)
-            .min(buf.len());
-        let mut pos = 8usize;
-        while pos + 4 <= total {
-            let feature = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-            let add_len = buf[pos + 3] as usize;
-            let end = (pos + 4 + add_len).min(total);
-            if feature == 0x0000 {
-                let mut p = pos + 4;
-                while p + 4 <= end {
-                    let prof = u16::from_be_bytes([buf[p], buf[p + 1]]);
-                    apply_profile_capability(caps, prof);
-                    p += 4;
-                }
-            }
-            pos = end;
-        }
-        current
+        parse_mmc_get_configuration(&buf, caps)
     }
 
-    fn query_disc_info(file: &File) -> Option<(DiscRecordStatus, bool, u16)> {
+    fn query_disc_info(file: &File) -> Option<(DiscRecordStatus, bool, u16, Option<i32>)> {
         let mut buf = [0u8; 34];
         let cdb = [0x51, 0, 0, 0, 0, 0, 0, 0, buf.len() as u8, 0];
         sg_cmd(file, &cdb, SG_DXFER_FROM_DEV, &mut buf, 5_000).ok()?;
@@ -483,7 +643,8 @@ mod platform {
         };
         let erasable = (buf[2] & 0x10) != 0;
         let sessions = u16::from(buf[4]) | (u16::from(buf[9]) << 8);
-        Some((status, erasable, sessions))
+        let leadin_start_lba = parse_leadin_start_lba(&buf);
+        Some((status, erasable, sessions, leadin_start_lba))
     }
 
     fn query_track_info(file: &File) -> Option<(Option<u32>, u64)> {
@@ -545,13 +706,13 @@ mod platform {
         let tray_state = query_drive_status(&file);
         let mut capabilities = BurnerCapabilities::default();
         query_kernel_caps(&file, &mut capabilities);
-        let current_profile_code = query_mmc_profile(&file, &mut capabilities);
+        let (current_profile_code, _) = query_mmc_profile(&file, &mut capabilities);
         let current_profile_name = profile_name(current_profile_code).to_owned();
 
-        let (disc_status, erasable, sessions) = if tray_state == DriveTrayState::DiscPresent {
-            query_disc_info(&file).unwrap_or((DiscRecordStatus::Unknown, false, 0))
+        let (disc_status, erasable, sessions, _) = if tray_state == DriveTrayState::DiscPresent {
+            query_disc_info(&file).unwrap_or((DiscRecordStatus::Unknown, false, 0, None))
         } else {
-            (DiscRecordStatus::Unknown, false, 0)
+            (DiscRecordStatus::Unknown, false, 0, None)
         };
         let (next_writable_lba, free_sectors) = if tray_state == DriveTrayState::DiscPresent {
             query_track_info(&file).unwrap_or((None, 0))
@@ -616,11 +777,17 @@ mod platform {
 
     pub fn burn_image_to_device(
         device_path: &Path,
-        image_bytes: &[u8],
+        image_path: &Path,
         params: OpticalWriteParams,
         mut on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<OpticalBurnReceipt, String> {
-        if image_bytes.is_empty() {
+        let mut image_file = File::open(image_path)
+            .map_err(|e| format!("Cannot open disc image {}: {e}", image_path.display()))?;
+        let image_len = image_file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect disc image {}: {e}", image_path.display()))?
+            .len();
+        if image_len == 0 {
             return Err("Refusing to burn an empty disc image".to_owned());
         }
         if !device_path.exists() {
@@ -649,7 +816,7 @@ mod platform {
             ));
         }
 
-        let total_sectors = image_bytes.len().div_ceil(OPTICAL_SECTOR_SIZE) as u64;
+        let total_sectors = image_len.div_ceil(OPTICAL_SECTOR_SIZE as u64);
         if info.free_sectors > 0 && total_sectors > info.free_sectors {
             return Err(format!(
                 "Image requires {total_sectors} sectors but {} has only {} free sectors",
@@ -691,17 +858,45 @@ mod platform {
         ];
         let _ = sg_cmd(&file, &speed_cdb, SG_DXFER_NONE, &mut [], 10_000);
 
-        // 3. Stream sectors via SCSI WRITE (10) in 32-sector chunks (64 KiB)
+        // 2b. Configure MMC-6 Write Parameters Mode Page 0x05 for sequential CD-R/RW and DVD-R/RW profiles.
+        if let Some(mut mode_page) =
+            build_mmc_data_mode_page_05(info.current_profile_code, params.finalize)
+        {
+            let mode_len = mode_page.len() as u16;
+            let mode_cdb = [
+                0x55,
+                0x10,
+                0,
+                0,
+                0,
+                0,
+                0,
+                (mode_len >> 8) as u8,
+                mode_len as u8,
+                0,
+            ];
+            sg_cmd(&file, &mode_cdb, SG_DXFER_TO_DEV, &mut mode_page, 15_000).map_err(|e| {
+                format!("Configure optical data write parameters (Mode Page 0x05) failed: {e}")
+            })?;
+        }
+
+        // 3. Stream sectors directly from disk via SCSI WRITE (10) in bounded 32-sector chunks (64 KiB)
         const CHUNK_SECTORS: usize = 32;
         let mut written_sectors = 0u64;
         let mut padded_chunk = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
         while written_sectors < total_sectors {
             let batch = ((total_sectors - written_sectors) as usize).min(CHUNK_SECTORS);
-            let byte_start = (written_sectors as usize) * OPTICAL_SECTOR_SIZE;
+            let byte_start = written_sectors * OPTICAL_SECTOR_SIZE as u64;
             let byte_len = batch * OPTICAL_SECTOR_SIZE;
             padded_chunk[..byte_len].fill(0);
-            let avail = image_bytes.len().saturating_sub(byte_start).min(byte_len);
-            padded_chunk[..avail].copy_from_slice(&image_bytes[byte_start..byte_start + avail]);
+            let avail = image_len
+                .saturating_sub(byte_start)
+                .min(byte_len as u64) as usize;
+            if avail > 0 {
+                image_file
+                    .read_exact(&mut padded_chunk[..avail])
+                    .map_err(|e| format!("Failed reading disc image at byte {byte_start}: {e}"))?;
+            }
 
             let lba = start_lba.saturating_add(written_sectors as u32);
             let write_cdb = [
@@ -760,9 +955,12 @@ mod platform {
             .map_err(|e| format!("Disc finalization failed: {e}"))?;
         }
 
-        // 6. Optional read-back verification
+        // 6. Optional streaming read-back verification (bounded 64 KiB comparison window)
         let mut verified_sectors = 0u64;
         if params.verify_after_burn {
+            image_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot rewind disc image for verification: {e}"))?;
             let mut read_buf = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
             while verified_sectors < total_sectors {
                 let batch = ((total_sectors - verified_sectors) as usize).min(CHUNK_SECTORS);
@@ -788,12 +986,21 @@ mod platform {
                     60_000,
                 )
                 .map_err(|e| format!("Verification read failed at LBA {lba}: {e}"))?;
-                let byte_start = (verified_sectors as usize) * OPTICAL_SECTOR_SIZE;
-                let avail = image_bytes.len().saturating_sub(byte_start).min(byte_len);
-                if read_buf[..avail] != image_bytes[byte_start..byte_start + avail] {
-                    return Err(format!(
-                        "Verification mismatch at LBA {lba}: burned disc bytes differ from mastered image"
-                    ));
+                let byte_start = verified_sectors * OPTICAL_SECTOR_SIZE as u64;
+                let avail = image_len
+                    .saturating_sub(byte_start)
+                    .min(byte_len as u64) as usize;
+                if avail > 0 {
+                    image_file
+                        .read_exact(&mut padded_chunk[..avail])
+                        .map_err(|e| {
+                            format!("Failed reading disc image during verify at byte {byte_start}: {e}")
+                        })?;
+                    if read_buf[..avail] != padded_chunk[..avail] {
+                        return Err(format!(
+                            "Verification mismatch at LBA {lba}: burned disc bytes differ from mastered image"
+                        ));
+                    }
                 }
                 verified_sectors += batch as u64;
                 on_progress("verifying", verified_sectors, total_sectors);
@@ -809,23 +1016,34 @@ mod platform {
             finalized: params.finalize,
             verified: params.verify_after_burn && verified_sectors == total_sectors,
             verified_sectors,
+            cdtext_written: false,
         })
     }
 
     pub fn burn_cdda_to_device(
         device_path: &Path,
-        bin_bytes: &[u8],
+        bin_path: &Path,
         tracks: &[CddaCueTrackEntry],
         cdtext_bytes: Option<&[u8]>,
         params: OpticalWriteParams,
         mut on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<OpticalBurnReceipt, String> {
-        if bin_bytes.is_empty() || bin_bytes.len() % CDDA_SECTOR_SIZE != 0 {
+        let mut bin_file = File::open(bin_path)
+            .map_err(|e| format!("Cannot open Audio CD BIN {}: {e}", bin_path.display()))?;
+        let bin_len = bin_file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect Audio CD BIN {}: {e}", bin_path.display()))?
+            .len();
+        if bin_len == 0 || bin_len % CDDA_SECTOR_SIZE as u64 != 0 {
             return Err("Refusing to burn invalid or misaligned CD-DA PCM image".to_owned());
         }
         if tracks.is_empty() || tracks.len() > 99 {
             return Err("Red Book Audio CD burn requires between 1 and 99 tracks".to_owned());
         }
+        let cdt_packs = match cdtext_bytes {
+            Some(bytes) if !bytes.is_empty() => Some(validate_cdtext_packs(bytes)?),
+            _ => None,
+        };
         if !device_path.exists() {
             return Err(format!(
                 "Optical burner device does not exist: {}",
@@ -853,7 +1071,7 @@ mod platform {
             ));
         }
 
-        let total_frames = (bin_bytes.len() / CDDA_SECTOR_SIZE) as u64;
+        let total_frames = bin_len / CDDA_SECTOR_SIZE as u64;
         if info.free_sectors > 0 && total_frames > info.free_sectors {
             return Err(format!(
                 "Audio CD requires {total_frames} frames but {} has only {} free sectors",
@@ -889,6 +1107,12 @@ mod platform {
         ];
         let _ = sg_cmd(&file, &speed_cdb, SG_DXFER_NONE, &mut [], 10_000);
 
+        // Query Feature 0x002E (SAO + R-W CD-Text Lead-In capability) and ATIP Lead-In start LBA.
+        let mut probe_caps = BurnerCapabilities::default();
+        let (_, supports_cdtext_rw) = query_mmc_profile(&file, &mut probe_caps);
+        let leadin_start_lba = query_disc_info(&file).and_then(|(_, _, _, lba)| lba);
+        let pregap = tracks[0].pregap_frames.max(150) as i32;
+
         // Configure Write Parameters Mode Page (0x05) for SAO Raw 2352-byte CD-DA.
         let mut mode_page = build_mmc_sao_mode_page_05(params.finalize);
         let mode_len = mode_page.len() as u16;
@@ -907,26 +1131,84 @@ mod platform {
         sg_cmd(&file, &mode_cdb, SG_DXFER_TO_DEV, &mut mode_page, 15_000)
             .map_err(|e| format!("Configure CD-DA SAO write mode failed: {e}"))?;
 
-        let has_cdt = cdtext_bytes.is_some_and(|b| !b.is_empty());
-        let mut cue_sheet = build_mmc_sao_cue_sheet(tracks, total_frames, has_cdt);
-        let cue_len = cue_sheet.len() as u32;
-        let cue_cdb = [
-            0x5D,
-            0,
-            0,
-            0,
-            0,
-            0,
-            (cue_len >> 16) as u8,
-            (cue_len >> 8) as u8,
-            cue_len as u8,
-            0,
-        ];
-        sg_cmd(&file, &cue_cdb, SG_DXFER_TO_DEV, &mut cue_sheet, 30_000)
-            .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+        // Only advertise Lead-In Data Form 0x41 when the drive supports R-W Lead-In CD-Text,
+        // reports a valid ATIP Lead-In start LBA (< -pregap), and accepts SEND CUE SHEET with 0x41.
+        let mut cdtext_written = false;
+        let send_cue_with_flag = |with_cdtext: bool| -> io::Result<()> {
+            let mut cue_sheet = build_mmc_sao_cue_sheet(tracks, total_frames, with_cdtext);
+            let cue_len = cue_sheet.len() as u32;
+            let cue_cdb = [
+                0x5D,
+                0,
+                0,
+                0,
+                0,
+                0,
+                (cue_len >> 16) as u8,
+                (cue_len >> 8) as u8,
+                cue_len as u8,
+                0,
+            ];
+            sg_cmd(&file, &cue_cdb, SG_DXFER_TO_DEV, &mut cue_sheet, 30_000)
+        };
 
-        // Write Track 1 pregap silence (-150..-1 signed LBA) before LBA 0.
-        let pregap = tracks[0].pregap_frames.max(150) as i32;
+        let mut active_cdtext_leadin: Option<(i32, &[[u8; 18]])> = None;
+        if let (Some(packs), true, Some(li_lba)) = (
+            cdt_packs.as_deref(),
+            supports_cdtext_rw,
+            leadin_start_lba.filter(|&l| l < -pregap),
+        ) {
+            if send_cue_with_flag(true).is_ok() {
+                active_cdtext_leadin = Some((li_lba, packs));
+            } else {
+                send_cue_with_flag(false)
+                    .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+            }
+        } else {
+            send_cue_with_flag(false).map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+        }
+
+        // When Data Form 0x41 was accepted, transmit the exact 96-byte Packed R-W CD-Text Lead-In
+        // sectors from `leadin_start_lba` up to `-pregap - 1` before writing Track 1 pregap.
+        if let Some((li_lba, packs)) = active_cdtext_leadin {
+            const CDTEXT_CHUNK_SECTORS: usize = 256; // 256 * 96 = 24,576 bytes
+            let total_li = (-pregap - li_lba) as usize;
+            let mut rw_buf = vec![0u8; CDTEXT_CHUNK_SECTORS * 96];
+            let mut done = 0usize;
+            while done < total_li {
+                let batch = (total_li - done).min(CDTEXT_CHUNK_SECTORS);
+                for i in 0..batch {
+                    let sec = build_cdtext_leadin_rw_sector(packs, done + i);
+                    rw_buf[i * 96..(i + 1) * 96].copy_from_slice(&sec);
+                }
+                let lba_u32 = (li_lba + done as i32) as u32;
+                let write_cdb = [
+                    0x2A,
+                    0x00,
+                    (lba_u32 >> 24) as u8,
+                    (lba_u32 >> 16) as u8,
+                    (lba_u32 >> 8) as u8,
+                    lba_u32 as u8,
+                    0x00,
+                    (batch >> 8) as u8,
+                    batch as u8,
+                    0x00,
+                ];
+                sg_cmd(
+                    &file,
+                    &write_cdb,
+                    SG_DXFER_TO_DEV,
+                    &mut rw_buf[..batch * 96],
+                    60_000,
+                )
+                .map_err(|e| format!("CD-Text Lead-In R-W write failed at LBA {lba_u32}: {e}"))?;
+                done += batch;
+                on_progress("writing_cdtext", done as u64, total_li as u64);
+            }
+            cdtext_written = true;
+        }
+
+        // Write Track 1 pregap silence (-pregap..-1 signed LBA) before LBA 0.
         const CHUNK_FRAMES: usize = 27; // 27 * 2352 = 63,504 bytes (< 64 KiB)
         let mut zero_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
         let mut pg_done = 0i32;
@@ -956,14 +1238,15 @@ mod platform {
             pg_done += batch as i32;
         }
 
-        // Stream 2352-byte Red Book audio frames starting at LBA 0.
+        // Stream 2352-byte Red Book audio frames directly from disk starting at LBA 0.
         let mut written_frames = 0u64;
         let mut chunk_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
         while written_frames < total_frames {
             let batch = ((total_frames - written_frames) as usize).min(CHUNK_FRAMES);
-            let byte_start = (written_frames as usize) * CDDA_SECTOR_SIZE;
             let byte_len = batch * CDDA_SECTOR_SIZE;
-            chunk_buf[..byte_len].copy_from_slice(&bin_bytes[byte_start..byte_start + byte_len]);
+            bin_file
+                .read_exact(&mut chunk_buf[..byte_len])
+                .map_err(|e| format!("Failed reading Audio CD BIN at frame {written_frames}: {e}"))?;
             let lba = written_frames as u32;
             let write_cdb = [
                 0x2A,
@@ -1013,6 +1296,9 @@ mod platform {
 
         let mut verified_frames = 0u64;
         if params.verify_after_burn {
+            bin_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot rewind Audio CD BIN for verification: {e}"))?;
             let mut read_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
             while verified_frames < total_frames {
                 let batch = ((total_frames - verified_frames) as usize).min(CHUNK_FRAMES);
@@ -1041,8 +1327,12 @@ mod platform {
                     60_000,
                 )
                 .map_err(|e| format!("Audio CD verification read failed at frame {lba}: {e}"))?;
-                let byte_start = (verified_frames as usize) * CDDA_SECTOR_SIZE;
-                if read_buf[..byte_len] != bin_bytes[byte_start..byte_start + byte_len] {
+                bin_file
+                    .read_exact(&mut chunk_buf[..byte_len])
+                    .map_err(|e| {
+                        format!("Failed reading Audio CD BIN during verify at frame {lba}: {e}")
+                    })?;
+                if read_buf[..byte_len] != chunk_buf[..byte_len] {
                     return Err(format!(
                         "Audio CD verification mismatch at frame {lba}: burned PCM differs from mastered BIN"
                     ));
@@ -1061,6 +1351,7 @@ mod platform {
             finalized: params.finalize,
             verified: params.verify_after_burn && verified_frames == total_frames,
             verified_sectors: verified_frames,
+            cdtext_written,
         })
     }
 }
@@ -1069,6 +1360,8 @@ mod platform {
 mod platform {
     use super::*;
     use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -1080,6 +1373,9 @@ mod platform {
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
     const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
+    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+    const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
     const SCSI_IOCTL_DATA_OUT: u8 = 0;
     const SCSI_IOCTL_DATA_IN: u8 = 1;
     const SCSI_IOCTL_DATA_UNSPECIFIED: u8 = 2;
@@ -1128,6 +1424,108 @@ mod platform {
             returned: *mut u32,
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
+    }
+
+    /// RAII guard for a Windows optical volume handle that locks & dismounts the
+    /// filesystem before raw SPTD writes and unlocks + closes on drop.
+    struct WinVolumeGuard {
+        handle: Handle,
+        locked: bool,
+    }
+
+    impl WinVolumeGuard {
+        fn open_for_write(device_path: &Path) -> Result<Self, String> {
+            let dev = device_volume_name(device_path)
+                .ok_or_else(|| "Invalid Windows optical device path".to_owned())?;
+            let w = wide(OsStr::new(&dev));
+            // SAFETY: w is a valid NUL-terminated UTF-16 device path.
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "Cannot open {}: {}",
+                    device_path.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            let mut guard = Self {
+                handle: h,
+                locked: false,
+            };
+            let mut returned = 0u32;
+            // SAFETY: guard.handle is a valid Win32 volume handle; FSCTL_LOCK_VOLUME takes no buffers.
+            let lock_ok = unsafe {
+                DeviceIoControl(
+                    guard.handle,
+                    FSCTL_LOCK_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if lock_ok != 0 {
+                guard.locked = true;
+                // SAFETY: guard.handle is locked; FSCTL_DISMOUNT_VOLUME takes no buffers.
+                let _ = unsafe {
+                    DeviceIoControl(
+                        guard.handle,
+                        FSCTL_DISMOUNT_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+            } else {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+                    return Err(format!(
+                        "Cannot lock optical volume {} for burning (drive in use): {err}",
+                        device_path.display()
+                    ));
+                }
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for WinVolumeGuard {
+        fn drop(&mut self) {
+            if self.locked {
+                let mut returned = 0u32;
+                // SAFETY: self.handle is valid and currently locked.
+                unsafe {
+                    DeviceIoControl(
+                        self.handle,
+                        FSCTL_UNLOCK_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            // SAFETY: self.handle is closed exactly once on drop.
+            unsafe {
+                CloseHandle(self.handle as *mut std::ffi::c_void);
+            }
+        }
     }
 
     fn wide(s: &OsStr) -> Vec<u16> {
@@ -1208,6 +1606,56 @@ mod platform {
         Ok(())
     }
 
+    fn query_mmc_profile(handle: Handle, caps: &mut BurnerCapabilities) -> (u16, bool) {
+        let mut cfg = [0u8; 512];
+        if sptd_cmd(
+            handle,
+            &[
+                0x46,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                (cfg.len() >> 8) as u8,
+                cfg.len() as u8,
+                0,
+            ],
+            SCSI_IOCTL_DATA_IN,
+            &mut cfg,
+            10,
+        )
+        .is_err()
+        {
+            return (0, false);
+        }
+        parse_mmc_get_configuration(&cfg, caps)
+    }
+
+    fn query_disc_info(handle: Handle) -> Option<(DiscRecordStatus, bool, u16, Option<i32>)> {
+        let mut disc_buf = [0u8; 34];
+        sptd_cmd(
+            handle,
+            &[0x51, 0, 0, 0, 0, 0, 0, 0, disc_buf.len() as u8, 0],
+            SCSI_IOCTL_DATA_IN,
+            &mut disc_buf,
+            10,
+        )
+        .ok()?;
+        let st = match disc_buf[2] & 0x03 {
+            0 => DiscRecordStatus::Blank,
+            1 => DiscRecordStatus::Appendable,
+            2 => DiscRecordStatus::Finalized,
+            3 => DiscRecordStatus::RewritableRandom,
+            _ => DiscRecordStatus::Unknown,
+        };
+        let erasable = (disc_buf[2] & 0x10) != 0;
+        let sessions = u16::from(disc_buf[4]) | (u16::from(disc_buf[9]) << 8);
+        let leadin_start_lba = parse_leadin_start_lba(&disc_buf);
+        Some((st, erasable, sessions, leadin_start_lba))
+    }
+
     pub fn probe_device(device_path: &Path) -> OpticalBurnerInfo {
         let Some(dev) = device_volume_name(device_path) else {
             return OpticalBurnerInfo {
@@ -1257,48 +1705,61 @@ mod platform {
                 free_sectors: 0,
                 capabilities: BurnerCapabilities::default(),
                 accessible: false,
-                status_note: format!("Cannot open {}: {}", device_path.display(), io::Error::last_os_error()),
+                status_note: format!(
+                    "Cannot open {}: {}",
+                    device_path.display(),
+                    io::Error::last_os_error()
+                ),
             };
         }
-        let mut caps = BurnerCapabilities::default();
-        let mut cfg = [0u8; 512];
-        let profile_code = if sptd_cmd(
+        // SCSI INQUIRY (0x12) for vendor / model / revision strings.
+        let mut inq = [0u8; 36];
+        let (vendor, model, revision) = if sptd_cmd(
             h,
-            &[0x46, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+            &[0x12, 0, 0, 0, inq.len() as u8, 0],
             SCSI_IOCTL_DATA_IN,
-            &mut cfg,
+            &mut inq,
             10,
         )
         .is_ok()
         {
-            u16::from_be_bytes([cfg[6], cfg[7]])
+            parse_scsi_inquiry(&inq)
         } else {
-            0
+            (String::new(), String::new(), String::new())
         };
-        let ready = sptd_cmd(h, &[0x00, 0, 0, 0, 0, 0], SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 5).is_ok();
+
+        let mut caps = BurnerCapabilities::default();
+        let (profile_code, _) = query_mmc_profile(h, &mut caps);
+        let ready =
+            sptd_cmd(h, &[0x00, 0, 0, 0, 0, 0], SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 5).is_ok();
         let tray_state = if ready {
             DriveTrayState::DiscPresent
         } else {
             DriveTrayState::NoDisc
         };
-        let mut disc_buf = [0u8; 34];
-        let (disc_status, erasable, sessions) = if ready
-            && sptd_cmd(h, &[0x51, 0, 0, 0, 0, 0, 0, 0, 34, 0], SCSI_IOCTL_DATA_IN, &mut disc_buf, 10).is_ok()
-        {
-            let st = match disc_buf[2] & 0x03 {
-                0 => DiscRecordStatus::Blank,
-                1 => DiscRecordStatus::Appendable,
-                2 => DiscRecordStatus::Finalized,
-                3 => DiscRecordStatus::RewritableRandom,
-                _ => DiscRecordStatus::Unknown,
-            };
-            (st, (disc_buf[2] & 0x10) != 0, u16::from(disc_buf[4]))
+        let (disc_status, erasable, sessions, _) = if ready {
+            query_disc_info(h).unwrap_or((DiscRecordStatus::Unknown, false, 0, None))
         } else {
-            (DiscRecordStatus::Unknown, false, 0)
+            (DiscRecordStatus::Unknown, false, 0, None)
         };
         let mut trk = [0u8; 36];
         let (next_writable_lba, free_sectors) = if ready
-            && sptd_cmd(h, &[0x52, 1, 0, 0, 0, 0xFF, 0, 0, 36, 0], SCSI_IOCTL_DATA_IN, &mut trk, 10).is_ok()
+            && (sptd_cmd(
+                h,
+                &[0x52, 1, 0, 0, 0, 0xFF, 0, 0, 36, 0],
+                SCSI_IOCTL_DATA_IN,
+                &mut trk,
+                10,
+            )
+            .is_ok()
+                || sptd_cmd(
+                    h,
+                    &[0x52, 1, 0, 0, 0, 0x01, 0, 0, 36, 0],
+                    SCSI_IOCTL_DATA_IN,
+                    &mut trk,
+                    10,
+                )
+                .is_ok())
         {
             let nwa = if trk[7] & 1 != 0 {
                 Some(u32::from_be_bytes([trk[12], trk[13], trk[14], trk[15]]))
@@ -1310,15 +1771,14 @@ mod platform {
         } else {
             (None, 0)
         };
-        apply_profile_capability(&mut caps, profile_code);
         // SAFETY: h is a valid Win32 handle opened above.
         unsafe { CloseHandle(h as *mut std::ffi::c_void) };
         let prof_name = profile_name(profile_code).to_owned();
         OpticalBurnerInfo {
             device_path: device_path.to_path_buf(),
-            vendor: String::new(),
-            model: String::new(),
-            revision: String::new(),
+            vendor,
+            model,
+            revision,
             tray_state,
             current_profile_code: profile_code,
             current_profile_name: prof_name.clone(),
@@ -1330,7 +1790,14 @@ mod platform {
             capabilities: caps,
             accessible: true,
             status_note: if ready {
-                format!("{prof_name} ({})", disc_status.as_str())
+                if disc_status.is_writable() && profile_is_writable(profile_code) {
+                    format!(
+                        "Writable {prof_name} ({}, {free_sectors} free sectors)",
+                        disc_status.as_str()
+                    )
+                } else {
+                    format!("Non-writable {prof_name} ({})", disc_status.as_str())
+                }
             } else {
                 "No disc inserted".to_owned()
             },
@@ -1346,16 +1813,26 @@ mod platform {
 
     pub fn burn_image_to_device(
         device_path: &Path,
-        image_bytes: &[u8],
+        image_path: &Path,
         params: OpticalWriteParams,
         mut on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<OpticalBurnReceipt, String> {
-        if image_bytes.is_empty() {
+        let mut image_file = File::open(image_path)
+            .map_err(|e| format!("Cannot open disc image {}: {e}", image_path.display()))?;
+        let image_len = image_file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect disc image {}: {e}", image_path.display()))?
+            .len();
+        if image_len == 0 {
             return Err("Refusing to burn an empty disc image".to_owned());
         }
         let info = probe_device(device_path);
         if !info.accessible || info.tray_state != DriveTrayState::DiscPresent {
-            return Err(format!("No writable disc in {}: {}", device_path.display(), info.status_note));
+            return Err(format!(
+                "No writable disc in {}: {}",
+                device_path.display(),
+                info.status_note
+            ));
         }
         if !profile_is_writable(info.current_profile_code) || !info.disc_status.is_writable() {
             return Err(format!(
@@ -1364,7 +1841,7 @@ mod platform {
                 info.current_profile_name
             ));
         }
-        let total_sectors = image_bytes.len().div_ceil(OPTICAL_SECTOR_SIZE) as u64;
+        let total_sectors = image_len.div_ceil(OPTICAL_SECTOR_SIZE as u64);
         if info.free_sectors > 0 && total_sectors > info.free_sectors {
             return Err(format!(
                 "Image requires {total_sectors} sectors but {} has only {} free sectors",
@@ -1373,116 +1850,193 @@ mod platform {
             ));
         }
         let start_lba = params.start_lba.or(info.next_writable_lba).unwrap_or(0);
-        let dev = device_volume_name(device_path)
-            .ok_or_else(|| "Invalid Windows optical device path".to_owned())?;
-        let w = wide(OsStr::new(&dev));
-        // SAFETY: w is a valid NUL-terminated UTF-16 device path.
-        let h = unsafe {
-            CreateFileW(
-                w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
+        let guard = WinVolumeGuard::open_for_write(device_path)?;
+        let h = guard.handle;
+
+        let write_kbps = speed_kbps_for_profile(info.current_profile_code, params.write_speed_x);
+        let _ = sptd_cmd(
+            h,
+            &[
+                0xBB,
+                0,
+                0xFF,
+                0xFF,
+                (write_kbps >> 8) as u8,
+                write_kbps as u8,
                 0,
                 0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            SCSI_IOCTL_DATA_UNSPECIFIED,
+            &mut [],
+            10,
+        );
+
+        if let Some(mut mode_page) =
+            build_mmc_data_mode_page_05(info.current_profile_code, params.finalize)
+        {
+            let mode_len = mode_page.len() as u16;
+            sptd_cmd(
+                h,
+                &[0x55, 0x10, 0, 0, 0, 0, 0, (mode_len >> 8) as u8, mode_len as u8, 0],
+                SCSI_IOCTL_DATA_OUT,
+                &mut mode_page,
+                15,
             )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(format!("Cannot open {}: {}", device_path.display(), io::Error::last_os_error()));
+            .map_err(|e| {
+                format!("Configure optical data write parameters (Mode Page 0x05) failed: {e}")
+            })?;
         }
-        let write_res = (|| -> Result<OpticalBurnReceipt, String> {
-            let write_kbps = speed_kbps_for_profile(info.current_profile_code, params.write_speed_x);
+
+        const CHUNK_SECTORS: usize = 32;
+        let mut written_sectors = 0u64;
+        let mut padded = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
+        while written_sectors < total_sectors {
+            let batch = ((total_sectors - written_sectors) as usize).min(CHUNK_SECTORS);
+            let byte_start = written_sectors * OPTICAL_SECTOR_SIZE as u64;
+            let byte_len = batch * OPTICAL_SECTOR_SIZE;
+            padded[..byte_len].fill(0);
+            let avail = image_len
+                .saturating_sub(byte_start)
+                .min(byte_len as u64) as usize;
+            if avail > 0 {
+                image_file
+                    .read_exact(&mut padded[..avail])
+                    .map_err(|e| format!("Failed reading disc image at byte {byte_start}: {e}"))?;
+            }
+            let lba = start_lba.saturating_add(written_sectors as u32);
+            sptd_cmd(
+                h,
+                &[
+                    0x2A,
+                    0,
+                    (lba >> 24) as u8,
+                    (lba >> 16) as u8,
+                    (lba >> 8) as u8,
+                    lba as u8,
+                    0,
+                    (batch >> 8) as u8,
+                    batch as u8,
+                    0,
+                ],
+                SCSI_IOCTL_DATA_OUT,
+                &mut padded[..byte_len],
+                60,
+            )
+            .map_err(|e| format!("Write failed at LBA {lba}: {e}"))?;
+            written_sectors += batch as u64;
+            on_progress("writing", written_sectors, total_sectors);
+        }
+        sptd_cmd(
+            h,
+            &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            SCSI_IOCTL_DATA_UNSPECIFIED,
+            &mut [],
+            120,
+        )
+        .map_err(|e| format!("Synchronize cache failed: {e}"))?;
+        if params.finalize {
             let _ = sptd_cmd(
                 h,
-                &[0xBB, 0, 0xFF, 0xFF, (write_kbps >> 8) as u8, write_kbps as u8, 0, 0, 0, 0, 0, 0],
+                &[0x5B, 0, 1, 0, 0, 0xFF, 0, 0, 0, 0],
                 SCSI_IOCTL_DATA_UNSPECIFIED,
                 &mut [],
-                10,
+                180,
             );
-            const CHUNK_SECTORS: usize = 32;
-            let mut written_sectors = 0u64;
-            let mut padded = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
-            while written_sectors < total_sectors {
-                let batch = ((total_sectors - written_sectors) as usize).min(CHUNK_SECTORS);
-                let byte_start = (written_sectors as usize) * OPTICAL_SECTOR_SIZE;
+            sptd_cmd(
+                h,
+                &[0x5B, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+                SCSI_IOCTL_DATA_UNSPECIFIED,
+                &mut [],
+                180,
+            )
+            .map_err(|e| format!("Finalization failed: {e}"))?;
+        }
+        let mut verified_sectors = 0u64;
+        if params.verify_after_burn {
+            image_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot rewind disc image for verification: {e}"))?;
+            let mut read_buf = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
+            while verified_sectors < total_sectors {
+                let batch = ((total_sectors - verified_sectors) as usize).min(CHUNK_SECTORS);
                 let byte_len = batch * OPTICAL_SECTOR_SIZE;
-                padded[..byte_len].fill(0);
-                let avail = image_bytes.len().saturating_sub(byte_start).min(byte_len);
-                padded[..avail].copy_from_slice(&image_bytes[byte_start..byte_start + avail]);
-                let lba = start_lba.saturating_add(written_sectors as u32);
+                let lba = start_lba.saturating_add(verified_sectors as u32);
                 sptd_cmd(
                     h,
-                    &[0x2A, 0, (lba >> 24) as u8, (lba >> 16) as u8, (lba >> 8) as u8, lba as u8, 0, (batch >> 8) as u8, batch as u8, 0],
-                    SCSI_IOCTL_DATA_OUT,
-                    &mut padded[..byte_len],
+                    &[
+                        0x28,
+                        0,
+                        (lba >> 24) as u8,
+                        (lba >> 16) as u8,
+                        (lba >> 8) as u8,
+                        lba as u8,
+                        0,
+                        (batch >> 8) as u8,
+                        batch as u8,
+                        0,
+                    ],
+                    SCSI_IOCTL_DATA_IN,
+                    &mut read_buf[..byte_len],
                     60,
                 )
-                .map_err(|e| format!("Write failed at LBA {lba}: {e}"))?;
-                written_sectors += batch as u64;
-                on_progress("writing", written_sectors, total_sectors);
-            }
-            sptd_cmd(h, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 120)
-                .map_err(|e| format!("Synchronize cache failed: {e}"))?;
-            if params.finalize {
-                let _ = sptd_cmd(h, &[0x5B, 0, 1, 0, 0, 0xFF, 0, 0, 0, 0], SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180);
-                sptd_cmd(h, &[0x5B, 0, 2, 0, 0, 0, 0, 0, 0, 0], SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180)
-                    .map_err(|e| format!("Finalization failed: {e}"))?;
-            }
-            let mut verified_sectors = 0u64;
-            if params.verify_after_burn {
-                let mut read_buf = vec![0u8; CHUNK_SECTORS * OPTICAL_SECTOR_SIZE];
-                while verified_sectors < total_sectors {
-                    let batch = ((total_sectors - verified_sectors) as usize).min(CHUNK_SECTORS);
-                    let byte_len = batch * OPTICAL_SECTOR_SIZE;
-                    let lba = start_lba.saturating_add(verified_sectors as u32);
-                    sptd_cmd(
-                        h,
-                        &[0x28, 0, (lba >> 24) as u8, (lba >> 16) as u8, (lba >> 8) as u8, lba as u8, 0, (batch >> 8) as u8, batch as u8, 0],
-                        SCSI_IOCTL_DATA_IN,
-                        &mut read_buf[..byte_len],
-                        60,
-                    )
-                    .map_err(|e| format!("Verification read failed at LBA {lba}: {e}"))?;
-                    let byte_start = (verified_sectors as usize) * OPTICAL_SECTOR_SIZE;
-                    let avail = image_bytes.len().saturating_sub(byte_start).min(byte_len);
-                    if read_buf[..avail] != image_bytes[byte_start..byte_start + avail] {
+                .map_err(|e| format!("Verification read failed at LBA {lba}: {e}"))?;
+                let byte_start = verified_sectors * OPTICAL_SECTOR_SIZE as u64;
+                let avail = image_len
+                    .saturating_sub(byte_start)
+                    .min(byte_len as u64) as usize;
+                if avail > 0 {
+                    image_file.read_exact(&mut padded[..avail]).map_err(|e| {
+                        format!("Failed reading disc image during verify at byte {byte_start}: {e}")
+                    })?;
+                    if read_buf[..avail] != padded[..avail] {
                         return Err(format!("Verification mismatch at LBA {lba}"));
                     }
-                    verified_sectors += batch as u64;
-                    on_progress("verifying", verified_sectors, total_sectors);
                 }
+                verified_sectors += batch as u64;
+                on_progress("verifying", verified_sectors, total_sectors);
             }
-            Ok(OpticalBurnReceipt {
-                device_path: device_path.to_path_buf(),
-                profile_name: info.current_profile_name,
-                start_lba,
-                sectors_written: written_sectors,
-                bytes_written: written_sectors * OPTICAL_SECTOR_SIZE as u64,
-                finalized: params.finalize,
-                verified: params.verify_after_burn && verified_sectors == total_sectors,
-                verified_sectors,
-            })
-        })();
-        // SAFETY: h is a valid Win32 handle opened above.
-        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
-        write_res
+        }
+        Ok(OpticalBurnReceipt {
+            device_path: device_path.to_path_buf(),
+            profile_name: info.current_profile_name,
+            start_lba,
+            sectors_written: written_sectors,
+            bytes_written: written_sectors * OPTICAL_SECTOR_SIZE as u64,
+            finalized: params.finalize,
+            verified: params.verify_after_burn && verified_sectors == total_sectors,
+            verified_sectors,
+            cdtext_written: false,
+        })
     }
 
     pub fn burn_cdda_to_device(
         device_path: &Path,
-        bin_bytes: &[u8],
+        bin_path: &Path,
         tracks: &[CddaCueTrackEntry],
         cdtext_bytes: Option<&[u8]>,
         params: OpticalWriteParams,
         mut on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<OpticalBurnReceipt, String> {
-        if bin_bytes.is_empty() || bin_bytes.len() % CDDA_SECTOR_SIZE != 0 {
+        let mut bin_file = File::open(bin_path)
+            .map_err(|e| format!("Cannot open Audio CD BIN {}: {e}", bin_path.display()))?;
+        let bin_len = bin_file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect Audio CD BIN {}: {e}", bin_path.display()))?
+            .len();
+        if bin_len == 0 || bin_len % CDDA_SECTOR_SIZE as u64 != 0 {
             return Err("Refusing to burn invalid or misaligned CD-DA PCM image".to_owned());
         }
         if tracks.is_empty() || tracks.len() > 99 {
             return Err("Red Book Audio CD burn requires between 1 and 99 tracks".to_owned());
         }
+        let cdt_packs = match cdtext_bytes {
+            Some(bytes) if !bytes.is_empty() => Some(validate_cdtext_packs(bytes)?),
+            _ => None,
+        };
         let info = probe_device(device_path);
         if !info.accessible || info.tray_state != DriveTrayState::DiscPresent {
             return Err(format!(
@@ -1499,7 +2053,7 @@ mod platform {
                 info.current_profile_name
             ));
         }
-        let total_frames = (bin_bytes.len() / CDDA_SECTOR_SIZE) as u64;
+        let total_frames = bin_len / CDDA_SECTOR_SIZE as u64;
         if info.free_sectors > 0 && total_frames > info.free_sectors {
             return Err(format!(
                 "Audio CD requires {total_frames} frames but {} has only {} free sectors",
@@ -1507,64 +2061,50 @@ mod platform {
                 info.free_sectors
             ));
         }
-        let dev = device_volume_name(device_path)
-            .ok_or_else(|| "Invalid Windows optical device path".to_owned())?;
-        let w = wide(OsStr::new(&dev));
-        // SAFETY: w is a valid NUL-terminated UTF-16 device path.
-        let h = unsafe {
-            CreateFileW(
-                w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
+        let guard = WinVolumeGuard::open_for_write(device_path)?;
+        let h = guard.handle;
+
+        let write_kbps = speed_kbps_for_profile(info.current_profile_code, params.write_speed_x);
+        let _ = sptd_cmd(
+            h,
+            &[
+                0xBB,
+                0,
+                0xFF,
+                0xFF,
+                (write_kbps >> 8) as u8,
+                write_kbps as u8,
                 0,
                 0,
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "Cannot open {}: {}",
-                device_path.display(),
-                io::Error::last_os_error()
-            ));
-        }
-        let write_res = (|| -> Result<OpticalBurnReceipt, String> {
-            let write_kbps = speed_kbps_for_profile(info.current_profile_code, params.write_speed_x);
-            let _ = sptd_cmd(
-                h,
-                &[
-                    0xBB,
-                    0,
-                    0xFF,
-                    0xFF,
-                    (write_kbps >> 8) as u8,
-                    write_kbps as u8,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                SCSI_IOCTL_DATA_UNSPECIFIED,
-                &mut [],
-                10,
-            );
+                0,
+                0,
+                0,
+                0,
+            ],
+            SCSI_IOCTL_DATA_UNSPECIFIED,
+            &mut [],
+            10,
+        );
 
-            let mut mode_page = build_mmc_sao_mode_page_05(params.finalize);
-            let mode_len = mode_page.len() as u16;
-            sptd_cmd(
-                h,
-                &[0x55, 0x10, 0, 0, 0, 0, 0, (mode_len >> 8) as u8, mode_len as u8, 0],
-                SCSI_IOCTL_DATA_OUT,
-                &mut mode_page,
-                15,
-            )
-            .map_err(|e| format!("Configure CD-DA SAO write mode failed: {e}"))?;
+        let mut probe_caps = BurnerCapabilities::default();
+        let (_, supports_cdtext_rw) = query_mmc_profile(h, &mut probe_caps);
+        let leadin_start_lba = query_disc_info(h).and_then(|(_, _, _, lba)| lba);
+        let pregap = tracks[0].pregap_frames.max(150) as i32;
 
-            let has_cdt = cdtext_bytes.is_some_and(|b| !b.is_empty());
-            let mut cue_sheet = build_mmc_sao_cue_sheet(tracks, total_frames, has_cdt);
+        let mut mode_page = build_mmc_sao_mode_page_05(params.finalize);
+        let mode_len = mode_page.len() as u16;
+        sptd_cmd(
+            h,
+            &[0x55, 0x10, 0, 0, 0, 0, 0, (mode_len >> 8) as u8, mode_len as u8, 0],
+            SCSI_IOCTL_DATA_OUT,
+            &mut mode_page,
+            15,
+        )
+        .map_err(|e| format!("Configure CD-DA SAO write mode failed: {e}"))?;
+
+        let mut cdtext_written = false;
+        let send_cue_with_flag = |with_cdtext: bool| -> io::Result<()> {
+            let mut cue_sheet = build_mmc_sao_cue_sheet(tracks, total_frames, with_cdtext);
             let cue_len = cue_sheet.len() as u32;
             sptd_cmd(
                 h,
@@ -1584,15 +2124,36 @@ mod platform {
                 &mut cue_sheet,
                 30,
             )
-            .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+        };
 
-            const CHUNK_FRAMES: usize = 27;
-            let pregap = tracks[0].pregap_frames.max(150) as i32;
-            let mut zero_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
-            let mut pg_done = 0i32;
-            while pg_done < pregap {
-                let batch = ((pregap - pg_done) as usize).min(CHUNK_FRAMES);
-                let lba_u32 = (-pregap + pg_done) as u32;
+        let mut active_cdtext_leadin: Option<(i32, &[[u8; 18]])> = None;
+        if let (Some(packs), true, Some(li_lba)) = (
+            cdt_packs.as_deref(),
+            supports_cdtext_rw,
+            leadin_start_lba.filter(|&l| l < -pregap),
+        ) {
+            if send_cue_with_flag(true).is_ok() {
+                active_cdtext_leadin = Some((li_lba, packs));
+            } else {
+                send_cue_with_flag(false)
+                    .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+            }
+        } else {
+            send_cue_with_flag(false).map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
+        }
+
+        if let Some((li_lba, packs)) = active_cdtext_leadin {
+            const CDTEXT_CHUNK_SECTORS: usize = 256;
+            let total_li = (-pregap - li_lba) as usize;
+            let mut rw_buf = vec![0u8; CDTEXT_CHUNK_SECTORS * 96];
+            let mut done = 0usize;
+            while done < total_li {
+                let batch = (total_li - done).min(CDTEXT_CHUNK_SECTORS);
+                for i in 0..batch {
+                    let sec = build_cdtext_leadin_rw_sector(packs, done + i);
+                    rw_buf[i * 96..(i + 1) * 96].copy_from_slice(&sec);
+                }
+                let lba_u32 = (li_lba + done as i32) as u32;
                 sptd_cmd(
                     h,
                     &[
@@ -1608,111 +2169,145 @@ mod platform {
                         0,
                     ],
                     SCSI_IOCTL_DATA_OUT,
-                    &mut zero_buf[..batch * CDDA_SECTOR_SIZE],
+                    &mut rw_buf[..batch * 96],
                     60,
                 )
-                .map_err(|e| format!("CD-DA pregap write failed: {e}"))?;
-                pg_done += batch as i32;
+                .map_err(|e| format!("CD-Text Lead-In R-W write failed at LBA {lba_u32}: {e}"))?;
+                done += batch;
+                on_progress("writing_cdtext", done as u64, total_li as u64);
             }
+            cdtext_written = true;
+        }
 
-            let mut written_frames = 0u64;
-            let mut chunk_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
-            while written_frames < total_frames {
-                let batch = ((total_frames - written_frames) as usize).min(CHUNK_FRAMES);
-                let byte_start = (written_frames as usize) * CDDA_SECTOR_SIZE;
+        const CHUNK_FRAMES: usize = 27;
+        let mut zero_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
+        let mut pg_done = 0i32;
+        while pg_done < pregap {
+            let batch = ((pregap - pg_done) as usize).min(CHUNK_FRAMES);
+            let lba_u32 = (-pregap + pg_done) as u32;
+            sptd_cmd(
+                h,
+                &[
+                    0x2A,
+                    0,
+                    (lba_u32 >> 24) as u8,
+                    (lba_u32 >> 16) as u8,
+                    (lba_u32 >> 8) as u8,
+                    lba_u32 as u8,
+                    0,
+                    (batch >> 8) as u8,
+                    batch as u8,
+                    0,
+                ],
+                SCSI_IOCTL_DATA_OUT,
+                &mut zero_buf[..batch * CDDA_SECTOR_SIZE],
+                60,
+            )
+            .map_err(|e| format!("CD-DA pregap write failed: {e}"))?;
+            pg_done += batch as i32;
+        }
+
+        let mut written_frames = 0u64;
+        let mut chunk_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
+        while written_frames < total_frames {
+            let batch = ((total_frames - written_frames) as usize).min(CHUNK_FRAMES);
+            let byte_len = batch * CDDA_SECTOR_SIZE;
+            bin_file
+                .read_exact(&mut chunk_buf[..byte_len])
+                .map_err(|e| format!("Failed reading Audio CD BIN at frame {written_frames}: {e}"))?;
+            let lba = written_frames as u32;
+            sptd_cmd(
+                h,
+                &[
+                    0x2A,
+                    0,
+                    (lba >> 24) as u8,
+                    (lba >> 16) as u8,
+                    (lba >> 8) as u8,
+                    lba as u8,
+                    0,
+                    (batch >> 8) as u8,
+                    batch as u8,
+                    0,
+                ],
+                SCSI_IOCTL_DATA_OUT,
+                &mut chunk_buf[..byte_len],
+                60,
+            )
+            .map_err(|e| format!("CD-DA write failed at frame {lba}: {e}"))?;
+            written_frames += batch as u64;
+            on_progress("writing_cdda", written_frames, total_frames);
+        }
+        sptd_cmd(
+            h,
+            &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            SCSI_IOCTL_DATA_UNSPECIFIED,
+            &mut [],
+            120,
+        )
+        .map_err(|e| format!("Synchronize cache failed: {e}"))?;
+        if params.finalize {
+            sptd_cmd(
+                h,
+                &[0x5B, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+                SCSI_IOCTL_DATA_UNSPECIFIED,
+                &mut [],
+                180,
+            )
+            .map_err(|e| format!("Audio CD finalization failed: {e}"))?;
+        }
+        let mut verified_frames = 0u64;
+        if params.verify_after_burn {
+            bin_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Cannot rewind Audio CD BIN for verification: {e}"))?;
+            let mut read_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
+            while verified_frames < total_frames {
+                let batch = ((total_frames - verified_frames) as usize).min(CHUNK_FRAMES);
                 let byte_len = batch * CDDA_SECTOR_SIZE;
-                chunk_buf[..byte_len].copy_from_slice(&bin_bytes[byte_start..byte_start + byte_len]);
-                let lba = written_frames as u32;
+                let lba = verified_frames as u32;
                 sptd_cmd(
                     h,
                     &[
-                        0x2A,
-                        0,
+                        0xBE,
+                        0x04,
                         (lba >> 24) as u8,
                         (lba >> 16) as u8,
                         (lba >> 8) as u8,
                         lba as u8,
-                        0,
+                        (batch >> 16) as u8,
                         (batch >> 8) as u8,
                         batch as u8,
+                        0x10,
+                        0,
                         0,
                     ],
-                    SCSI_IOCTL_DATA_OUT,
-                    &mut chunk_buf[..byte_len],
+                    SCSI_IOCTL_DATA_IN,
+                    &mut read_buf[..byte_len],
                     60,
                 )
-                .map_err(|e| format!("CD-DA write failed at frame {lba}: {e}"))?;
-                written_frames += batch as u64;
-                on_progress("writing_cdda", written_frames, total_frames);
-            }
-            sptd_cmd(
-                h,
-                &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                SCSI_IOCTL_DATA_UNSPECIFIED,
-                &mut [],
-                120,
-            )
-            .map_err(|e| format!("Synchronize cache failed: {e}"))?;
-            if params.finalize {
-                sptd_cmd(
-                    h,
-                    &[0x5B, 0, 2, 0, 0, 0, 0, 0, 0, 0],
-                    SCSI_IOCTL_DATA_UNSPECIFIED,
-                    &mut [],
-                    180,
-                )
-                .map_err(|e| format!("Audio CD finalization failed: {e}"))?;
-            }
-            let mut verified_frames = 0u64;
-            if params.verify_after_burn {
-                let mut read_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
-                while verified_frames < total_frames {
-                    let batch = ((total_frames - verified_frames) as usize).min(CHUNK_FRAMES);
-                    let byte_len = batch * CDDA_SECTOR_SIZE;
-                    let lba = verified_frames as u32;
-                    sptd_cmd(
-                        h,
-                        &[
-                            0xBE,
-                            0x04,
-                            (lba >> 24) as u8,
-                            (lba >> 16) as u8,
-                            (lba >> 8) as u8,
-                            lba as u8,
-                            (batch >> 16) as u8,
-                            (batch >> 8) as u8,
-                            batch as u8,
-                            0x10,
-                            0,
-                            0,
-                        ],
-                        SCSI_IOCTL_DATA_IN,
-                        &mut read_buf[..byte_len],
-                        60,
-                    )
-                    .map_err(|e| format!("Audio CD verification read failed at frame {lba}: {e}"))?;
-                    let byte_start = (verified_frames as usize) * CDDA_SECTOR_SIZE;
-                    if read_buf[..byte_len] != bin_bytes[byte_start..byte_start + byte_len] {
-                        return Err(format!("Audio CD verification mismatch at frame {lba}"));
-                    }
-                    verified_frames += batch as u64;
-                    on_progress("verifying_cdda", verified_frames, total_frames);
+                .map_err(|e| format!("Audio CD verification read failed at frame {lba}: {e}"))?;
+                bin_file.read_exact(&mut chunk_buf[..byte_len]).map_err(|e| {
+                    format!("Failed reading Audio CD BIN during verify at frame {lba}: {e}")
+                })?;
+                if read_buf[..byte_len] != chunk_buf[..byte_len] {
+                    return Err(format!("Audio CD verification mismatch at frame {lba}"));
                 }
+                verified_frames += batch as u64;
+                on_progress("verifying_cdda", verified_frames, total_frames);
             }
-            Ok(OpticalBurnReceipt {
-                device_path: device_path.to_path_buf(),
-                profile_name: info.current_profile_name,
-                start_lba: 0,
-                sectors_written: written_frames,
-                bytes_written: written_frames * CDDA_SECTOR_SIZE as u64,
-                finalized: params.finalize,
-                verified: params.verify_after_burn && verified_frames == total_frames,
-                verified_sectors: verified_frames,
-            })
-        })();
-        // SAFETY: h is a valid Win32 handle opened above.
-        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
-        write_res
+        }
+        Ok(OpticalBurnReceipt {
+            device_path: device_path.to_path_buf(),
+            profile_name: info.current_profile_name,
+            start_lba: 0,
+            sectors_written: written_frames,
+            bytes_written: written_frames * CDDA_SECTOR_SIZE as u64,
+            finalized: params.finalize,
+            verified: params.verify_after_burn && verified_frames == total_frames,
+            verified_sectors: verified_frames,
+            cdtext_written,
+        })
     }
 }
 
@@ -1754,7 +2349,7 @@ mod platform {
 
     pub fn burn_image_to_device(
         _device_path: &Path,
-        _image_bytes: &[u8],
+        _image_path: &Path,
         _params: OpticalWriteParams,
         _on_progress: impl FnMut(&str, u64, u64),
     ) -> Result<OpticalBurnReceipt, String> {
@@ -1763,7 +2358,7 @@ mod platform {
 
     pub fn burn_cdda_to_device(
         _device_path: &Path,
-        _bin_bytes: &[u8],
+        _bin_path: &Path,
         _tracks: &[CddaCueTrackEntry],
         _cdtext_bytes: Option<&[u8]>,
         _params: OpticalWriteParams,
@@ -1783,22 +2378,23 @@ pub fn probe_optical_burner(device_path: &std::path::Path) -> OpticalBurnerInfo 
     platform::probe_device(device_path)
 }
 
-/// Dispatch a real sector-level optical write to a physical optical burner device.
+/// Dispatch a real sector-level streaming optical write to a physical optical burner device.
+/// Streams bounded 64 KiB buffers directly from `image_path` without loading the image into RAM.
 /// Returns a clear error without faking a burn if no device or writable media is present.
 pub fn burn_image_to_device(
     device_path: &std::path::Path,
-    image_bytes: &[u8],
+    image_path: &std::path::Path,
     params: OpticalWriteParams,
     on_progress: impl FnMut(&str, u64, u64),
 ) -> Result<OpticalBurnReceipt, String> {
-    platform::burn_image_to_device(device_path, image_bytes, params, on_progress)
+    platform::burn_image_to_device(device_path, image_path, params, on_progress)
 }
 
-/// Dispatch a real Red Book Audio CD-DA Session-At-Once (SAO) burn (2,352-byte PCM frames
-/// + MMC-6 `SEND CUE SHEET`) to a physical CD-R/CD-RW burner device.
+/// Dispatch a real streaming Red Book Audio CD-DA Session-At-Once (SAO) burn (2,352-byte PCM frames
+/// + MMC-6 `SEND CUE SHEET` + optional Lead-In Packed R-W CD-Text transmission) to a physical CD-R/CD-RW burner device.
 pub fn burn_cdda_to_device(
     device_path: &std::path::Path,
-    bin_bytes: &[u8],
+    bin_path: &std::path::Path,
     tracks: &[CddaCueTrackEntry],
     cdtext_bytes: Option<&[u8]>,
     params: OpticalWriteParams,
@@ -1806,7 +2402,7 @@ pub fn burn_cdda_to_device(
 ) -> Result<OpticalBurnReceipt, String> {
     platform::burn_cdda_to_device(
         device_path,
-        bin_bytes,
+        bin_path,
         tracks,
         cdtext_bytes,
         params,
@@ -1863,6 +2459,8 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             file_index_low: u32,
         }
 
+        type Handle = isize;
+
         extern "system" {
             fn CreateFileW(
                 name: *const u16,
@@ -1871,16 +2469,16 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
                 sec: *mut std::ffi::c_void,
                 disp: u32,
                 flags: u32,
-                tmpl: isize,
-            ) -> isize;
+                tmpl: Handle,
+            ) -> Handle;
             fn GetFileInformationByHandle(
-                file: isize,
+                file: Handle,
                 info: *mut ByHandleFileInformation,
             ) -> i32;
             fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         }
 
-        const INVALID_HANDLE: isize = -1;
+        const INVALID_HANDLE: Handle = -1;
         const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
         const OPEN_EXISTING: u32 = 3;
         const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -1958,5 +2556,130 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             .ok()
             .zip(std::fs::canonicalize(b).ok())
             .is_some_and(|(ca, cb)| ca == cb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scsi_inquiry_parses_vendor_model_revision() {
+        let mut buf = [b' '; 36];
+        buf[0] = 0x05; // CD/DVD/BD peripheral device type
+        buf[8..15].copy_from_slice(b"OPTICAL");
+        buf[16..29].copy_from_slice(b"BD-RE WRITER ");
+        buf[32..36].copy_from_slice(b"1.04");
+        let (v, m, r) = parse_scsi_inquiry(&buf);
+        assert_eq!(v, "OPTICAL");
+        assert_eq!(m, "BD-RE WRITER");
+        assert_eq!(r, "1.04");
+        assert_eq!(parse_scsi_inquiry(&buf[..10]), (String::new(), String::new(), String::new()));
+    }
+
+    #[test]
+    fn mmc_get_configuration_populates_empty_drive_profile_list_and_cd_mastering_rw() {
+        // Empty drive: current_profile = 0x0000, Feature 0x0000 lists CD-R/DVD-R/BD-R/BD-RE,
+        // Feature 0x002E sets SAO (0x20) + R-W (0x01).
+        let mut buf = vec![0u8; 64];
+        // Data length = 40 (bytes 4..44)
+        buf[0..4].copy_from_slice(&40u32.to_be_bytes());
+        // Current profile = 0x0000 (empty tray)
+        buf[6..8].copy_from_slice(&0x0000u16.to_be_bytes());
+        // Feature 0x0000 (Profile List), add_len = 16 (4 profiles)
+        buf[8..10].copy_from_slice(&0x0000u16.to_be_bytes());
+        buf[11] = 16;
+        buf[12..14].copy_from_slice(&0x0009u16.to_be_bytes()); // CD-R
+        buf[16..18].copy_from_slice(&0x0011u16.to_be_bytes()); // DVD-R
+        buf[20..22].copy_from_slice(&0x0041u16.to_be_bytes()); // BD-R SRM
+        buf[24..26].copy_from_slice(&0x0043u16.to_be_bytes()); // BD-RE
+        // Feature 0x002E (CD Mastering), add_len = 4, flags = 0x21 (SAO + R-W)
+        buf[28..30].copy_from_slice(&0x002Eu16.to_be_bytes());
+        buf[31] = 4;
+        buf[32] = 0x21;
+
+        let mut caps = BurnerCapabilities::default();
+        let (cur, rw) = parse_mmc_get_configuration(&buf, &mut caps);
+        assert_eq!(cur, 0);
+        assert!(caps.any_write(), "empty burner must report write capabilities from Feature 0x0000");
+        assert!(caps.cd_r && caps.dvd_r && caps.bd_r && caps.bd_re);
+        assert!(!caps.dvd_plus_r);
+        assert!(rw, "Feature 0x002E with SAO+R-W must report true");
+
+        // Clearing R-W bit (0x01) must report false.
+        buf[32] = 0x20;
+        let mut caps2 = BurnerCapabilities::default();
+        let (_, rw2) = parse_mmc_get_configuration(&buf, &mut caps2);
+        assert!(!rw2, "Feature 0x002E without R-W bit must report false");
+    }
+
+    #[test]
+    fn leadin_start_lba_parses_atip_msf_and_rejects_invalid() {
+        let mut disc = [0u8; 34];
+        // ATIP 97:26:66 -> ((97*60 + 26)*75 + 66) - 450150 = 438516 - 450150 = -11634
+        disc[17] = 97;
+        disc[18] = 26;
+        disc[19] = 66;
+        assert_eq!(parse_leadin_start_lba(&disc), Some(-11_634));
+
+        // Unset 0xFF MSF must return None
+        disc[17] = 0xFF;
+        disc[18] = 0xFF;
+        disc[19] = 0xFF;
+        assert_eq!(parse_leadin_start_lba(&disc), None);
+    }
+
+    #[test]
+    fn cdtext_18_to_rw24_round_trips_and_packs_96_byte_leadin_sectors() {
+        let packs: Vec<[u8; 18]> = (0..5u8)
+            .map(|k| {
+                let mut p = [0u8; 18];
+                for (i, b) in p.iter_mut().enumerate() {
+                    *b = k.wrapping_mul(37).wrapping_add((i as u8).wrapping_mul(13));
+                }
+                p
+            })
+            .collect();
+        for p in &packs {
+            let rw24 = encode_cdtext_18_to_rw24(p);
+            assert!(rw24.iter().all(|&b| b <= 0x3F), "R-W symbols must stay in 6-bit range");
+            assert_eq!(decode_cdtext_rw24_to_18(&rw24), *p);
+        }
+        let sec0 = build_cdtext_leadin_rw_sector(&packs, 0);
+        let sec1 = build_cdtext_leadin_rw_sector(&packs, 1);
+        assert_eq!(decode_cdtext_rw24_to_18(sec0[0..24].try_into().unwrap()), packs[0]);
+        assert_eq!(decode_cdtext_rw24_to_18(sec0[72..96].try_into().unwrap()), packs[3]);
+        assert_eq!(decode_cdtext_rw24_to_18(sec1[0..24].try_into().unwrap()), packs[4]);
+        assert_eq!(decode_cdtext_rw24_to_18(sec1[24..48].try_into().unwrap()), packs[0]);
+    }
+
+    #[test]
+    fn data_mode_page_05_and_sao_cue_sheet_forms_match_mmc6() {
+        let cdr_final = build_mmc_data_mode_page_05(0x0009, true).expect("CD-R Mode Page 0x05");
+        assert_eq!(cdr_final[8], 0x05);
+        assert_eq!(cdr_final[10], 0x41); // BUFE=1, TAO
+        assert_eq!(cdr_final[11], 0x04); // finalized data track
+        assert_eq!(cdr_final[12], 0x08); // Mode 1 2048 bytes
+
+        let cdr_open = build_mmc_data_mode_page_05(0x0009, false).expect("CD-R open Mode Page 0x05");
+        assert_eq!(cdr_open[11], 0xC4); // multi-session open
+
+        let dvdr = build_mmc_data_mode_page_05(0x0011, true).expect("DVD-R Mode Page 0x05");
+        assert_eq!(dvdr[10], 0x40); // BUFE=1, Incremental
+        assert_eq!(dvdr[13], 0x10); // 16-sector ECC link size
+
+        assert!(build_mmc_data_mode_page_05(0x001B, true).is_none()); // DVD+R
+        assert!(build_mmc_data_mode_page_05(0x0041, true).is_none()); // BD-R
+
+        let tracks = [CddaCueTrackEntry {
+            track_number: 1,
+            index00_frame: None,
+            index01_frame: 0,
+            pregap_frames: 150,
+        }];
+        let cue_with = build_mmc_sao_cue_sheet(&tracks, 300, true);
+        let cue_without = build_mmc_sao_cue_sheet(&tracks, 300, false);
+        assert_eq!(cue_with[3], 0x41);
+        assert_eq!(cue_without[3], 0x01);
     }
 }

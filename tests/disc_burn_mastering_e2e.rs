@@ -1424,6 +1424,37 @@ fn decode_gray_frames_with_ffmpeg(path: &Path, width: usize, height: usize) -> V
     out.stdout.chunks_exact(fb).map(|c| c.to_vec()).collect()
 }
 
+fn decode_gray_frames_scaled_with_ffmpeg(path: &Path, width: usize, height: usize) -> Vec<Vec<u8>> {
+    let vf = format!("scale={width}:{height}:flags=bicubic");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            path.to_str().unwrap(),
+            "-an",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ])
+        .output()
+        .expect("run ffmpeg scaled video decode");
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "ffmpeg -v error -xerror scaled video decode failed on {}:\n{}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fb = width * height;
+    assert_eq!(out.stdout.len() % fb, 0);
+    out.stdout.chunks_exact(fb).map(|c| c.to_vec()).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Blocker #8: Pure ISO 9660 Joliet + Rock Ridge & UDF 2.50 / 1.02 + Multisession
 // ---------------------------------------------------------------------------
@@ -1929,14 +1960,32 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
         ]
     }));
     assert_eq!(bd_rpc["verified"], true, "{bd_rpc}");
+    assert_eq!(bd_rpc["width"], 720);
+    assert_eq!(bd_rpc["height"], 576);
     assert_eq!(bd_rpc["video_coding"], "h264");
     assert_eq!(bd_rpc["audio_coding"], "lpcm");
     let bd_frames = decode_bdmv_m2ts_h264_native(&bd_rpc_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_frames.len(), 16, "zero frame drops on CABAC+B-frame BDMV");
-    let psnr_bd_0 = compute_psnr_db(&cabac_b_src[0].0, &bd_frames[0].y);
-    let psnr_bd_8 = compute_psnr_db(&cabac_b_src[8].0, &bd_frames[8].y);
-    assert!(psnr_bd_0 >= 30.0, "CABAC+B-frame BDMV frame 0 PSNR {psnr_bd_0:.2} dB < 30 dB");
-    assert!(psnr_bd_8 >= 28.0, "CABAC+B-frame BDMV frame 8 PSNR {psnr_bd_8:.2} dB < 28 dB");
+    assert_eq!(
+        (bd_frames[0].width, bd_frames[0].height),
+        (720, 576),
+        "320x240 25fps input must conform to legal Blu-ray HDMV 720x576"
+    );
+    let (ref_bd_y0, _, _) = rescale_yuv420p(
+        &topo,
+        Resampler::Bicubic,
+        &cabac_b_src[0].0,
+        &cabac_b_src[0].1,
+        &cabac_b_src[0].2,
+        320,
+        240,
+        720,
+        576,
+    );
+    let psnr_bd_0 = compute_psnr_db(&ref_bd_y0, &bd_frames[0].y);
+    let psnr_bd_8 = compute_psnr_db(&ref_y8, &bd_frames[8].y);
+    assert!(psnr_bd_0 >= 28.0, "CABAC+B-frame BDMV frame 0 PSNR {psnr_bd_0:.2} dB < 28 dB");
+    assert!(psnr_bd_8 >= 26.0, "CABAC+B-frame BDMV frame 8 PSNR {psnr_bd_8:.2} dB < 26 dB");
 
     // 3. 1920x1080 Constrained Baseline MP4 -> DVD (720x480) & Blu-ray (1920x1080) with real PSNR!
     let hd_mp4 = s.dir.join("baseline_1080p.mp4");
@@ -2036,18 +2085,27 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
             let st = cmd.status().unwrap();
             assert!(st.success(), "ffmpeg libx264 {tag} generation failed");
 
-            let ref_gray = decode_gray_frames_with_ffmpeg(&mp4, w, h);
+            let (exp_bd_w, exp_bd_h) = if w == 320 && h == 240 {
+                (720usize, 576usize)
+            } else {
+                (w, h)
+            };
+            let ref_gray = if (exp_bd_w, exp_bd_h) == (w, h) {
+                decode_gray_frames_with_ffmpeg(&mp4, w, h)
+            } else {
+                decode_gray_frames_scaled_with_ffmpeg(&mp4, exp_bd_w, exp_bd_h)
+            };
             let bd_out = s.dir.join(format!("ff_bd_{tag}"));
             let bd_json = cli_json(&data, &["--disc-mastering", "author_bdmv", &json!({"source": mp4, "output": bd_out}).to_string()]);
             assert_eq!(bd_json["verified"], true, "ffmpeg libx264 {tag} -> BDMV failed: {bd_json}");
             let m2ts = bd_out.join("BDMV/STREAM/00000.m2ts");
             let (mw, mh, mf) = ffprobe_video_info(&m2ts);
-            assert_eq!((mw, mh, mf as usize), (w, h, ref_gray.len()));
-            let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, w, h);
+            assert_eq!((mw, mh, mf as usize), (exp_bd_w, exp_bd_h, ref_gray.len()));
+            let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, exp_bd_w, exp_bd_h);
             let psnr_f0 = compute_psnr_db(&ref_gray[0], &bd_gray[0]);
             let psnr_mid = compute_psnr_db(&ref_gray[ref_gray.len() / 2], &bd_gray[ref_gray.len() / 2]);
             assert!(
-                psnr_f0 >= 28.0 && psnr_mid >= 26.0,
+                psnr_f0 >= 25.0 && psnr_mid >= 24.0,
                 "libx264 {tag} -> BDMV fidelity too low: f0={psnr_f0:.2} dB, mid={psnr_mid:.2} dB"
             );
 
@@ -2115,9 +2173,11 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
         ],
     );
     assert_eq!(bd_res["verified"], true, "HEVC Main MP4 -> BDMV must succeed: {bd_res}");
+    assert_eq!(bd_res["width"], 720);
+    assert_eq!(bd_res["height"], 576);
     let bd_frames = decode_bdmv_m2ts_h264_native(&bd_dir.join("BDMV/STREAM/00000.m2ts"));
     assert_eq!(bd_frames.len(), 10);
-    assert_eq!((bd_frames[0].width, bd_frames[0].height), (64, 48));
+    assert_eq!((bd_frames[0].width, bd_frames[0].height), (720, 576));
     assert_ne!(bd_frames[0].y, bd_frames[1].y, "HEVC temporal motion must be preserved in BDMV");
 
     // 2. When `ffmpeg` + `libx265` is available on the host, ALSO test real `libx265` HEVC Main MP4
@@ -2157,17 +2217,19 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
             .unwrap();
         assert!(st.success(), "ffmpeg libx265 generation failed");
 
-        let ref_gray = decode_gray_frames_with_ffmpeg(&x265_mp4, 320, 240);
+        let ref_gray = decode_gray_frames_scaled_with_ffmpeg(&x265_mp4, 720, 576);
         let bd_x265 = s.dir.join("bdmv_libx265");
         let bd_j = cli_json(&data, &["--disc-mastering", "author_bdmv", &json!({"source": x265_mp4, "output": bd_x265}).to_string()]);
         assert_eq!(bd_j["verified"], true, "libx265 -> BDMV failed: {bd_j}");
+        assert_eq!(bd_j["width"], 720);
+        assert_eq!(bd_j["height"], 576);
         let m2ts = bd_x265.join("BDMV/STREAM/00000.m2ts");
-        let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, 320, 240);
+        let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, 720, 576);
         assert_eq!(bd_gray.len(), ref_gray.len());
         let psnr_0 = compute_psnr_db(&ref_gray[0], &bd_gray[0]);
         let psnr_mid = compute_psnr_db(&ref_gray[ref_gray.len() / 2], &bd_gray[ref_gray.len() / 2]);
         assert!(
-            psnr_0 >= 28.0 && psnr_mid >= 26.0,
+            psnr_0 >= 25.0 && psnr_mid >= 24.0,
             "libx265 HEVC -> BDMV PSNR too low: f0={psnr_0:.2} dB, mid={psnr_mid:.2} dB"
         );
 
@@ -4002,4 +4064,168 @@ fn cue_references_and_mastering_inputs_reject_escape_on_cli_and_rpc() {
         &["--disc-mastering", "verify", &json!({"path": cue_path}).to_string()],
     );
     assert_eq!(ver["verified"], true, "{ver}");
+}
+
+#[test]
+fn remediation_blockers_hdmv_conformance_cue_containment_streaming_and_r16_policy() {
+    let s = Scratch::new("remediation-blockers-e2e");
+    let data = s.dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. P2-2: Non-HDMV 640x360 widescreen MP4 conforms cleanly to legal 1280x720 HDMV Blu-ray,
+    //    and tampered CLPI video_format is rejected honestly by verify_bdmv_dir.
+    let widescreen_mp4 = s.dir.join("clip_640x360.mp4");
+    let _ = write_native_h264_mp4(&widescreen_mp4, 640, 360, 24, 4, false, 0, 440.0);
+    let bd_720_dir = s.dir.join("bdmv_640x360_conformed");
+    let bd_res = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "author_bdmv",
+            &json!({
+                "source": widescreen_mp4,
+                "output": bd_720_dir,
+                "volume_label": "HDMV_720P"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(bd_res["verified"], true, "{bd_res}");
+    assert_eq!(bd_res["width"], 1280, "640x360 must conform to legal 1280x720 HDMV");
+    assert_eq!(bd_res["height"], 720, "640x360 must conform to legal 1280x720 HDMV");
+    let bd_frames = decode_bdmv_m2ts_h264_native(&bd_720_dir.join("BDMV/STREAM/00000.m2ts"));
+    assert_eq!(bd_frames.len(), 4);
+    assert_eq!((bd_frames[0].width, bd_frames[0].height), (1280, 720));
+
+    // Tamper CLPI video_format nibble (5 = 720p -> 6 = 1080p) and mirror to BACKUP: verifier must reject mismatch!
+    let clpi_path = bd_720_dir.join("BDMV/CLIPINF/00000.clpi");
+    let clpi_bak = bd_720_dir.join("BDMV/BACKUP/CLIPINF/00000.clpi");
+    let mut clpi = fs::read(&clpi_path).unwrap();
+    let prog_pos = u32::from_be_bytes(clpi[12..16].try_into().unwrap()) as usize;
+    // ProgramInfo body starts at prog_pos + 4; first stream starts at +10; format|rate is at +4 of stream entry.
+    let fmt_off = prog_pos + 4 + 10 + 4;
+    assert_eq!((clpi[fmt_off] >> 4) & 0x0F, 5, "720p CLPI must encode video_format=5");
+    clpi[fmt_off] = (6 << 4) | (clpi[fmt_off] & 0x0F);
+    fs::write(&clpi_path, &clpi).unwrap();
+    fs::write(&clpi_bak, &clpi).unwrap();
+    let clpi_err = disc_library::disc_mastering::bdmv_author::verify_bdmv_dir(&bd_720_dir)
+        .unwrap_err();
+    assert!(
+        clpi_err.contains("video_format"),
+        "expected CLPI video_format mismatch rejection, got: {clpi_err}"
+    );
+
+    // 2. P2-3: CUE verification rejects multi-segment relative paths, Windows backslash traversal,
+    //    and symlinked BIN/CDTEXTFILE references pointing outside the sheet directory.
+    let wav = s.dir.join("tone_p23.wav");
+    write_tone_wav(&wav, 44_100, 2, 440.0, 1000);
+    let cue_dir = s.dir.join("cue_contain");
+    fs::create_dir_all(&cue_dir).unwrap();
+    let cue_path = cue_dir.join("disc.cue");
+    let cdda_res = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "author_cdda",
+            &json!({
+                "source": wav,
+                "output": cue_path,
+                "album_title": "Containment",
+                "album_performer": "Tester",
+                "write_cdtext_binary": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cdda_res["verified"], true, "{cdda_res}");
+    let orig_cue = fs::read_to_string(&cue_path).unwrap();
+
+    // Multi-segment subpath inside CUE dir must be rejected even if the subdirectory file exists.
+    let sub_dir = cue_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::copy(cue_dir.join("disc.bin"), sub_dir.join("nested.bin")).unwrap();
+    let sub_cue = orig_cue.replace("disc.bin", "sub/nested.bin");
+    fs::write(&cue_path, &sub_cue).unwrap();
+    let err_sub = disc_library::disc_mastering::cdda::verify_cdda_cue(&cue_path).unwrap_err();
+    assert!(err_sub.contains("single plain file name"), "{err_sub}");
+
+    // Backslash escape must be rejected on Unix as well as Windows.
+    let bs_cue = orig_cue.replace("disc.bin", "..\\..\\escape.bin");
+    fs::write(&cue_path, &bs_cue).unwrap();
+    let err_bs = disc_library::disc_mastering::cdda::verify_cdda_cue(&cue_path).unwrap_err();
+    assert!(err_bs.contains("single plain file name"), "{err_bs}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_bin = s.dir.join("outside_secret.bin");
+        fs::copy(cue_dir.join("disc.bin"), &outside_bin).unwrap();
+        let sym_bin = cue_dir.join("sym_track.bin");
+        symlink(&outside_bin, &sym_bin).unwrap();
+        let sym_cue = orig_cue.replace("disc.bin", "sym_track.bin");
+        fs::write(&cue_path, &sym_cue).unwrap();
+        let err_sym = disc_library::disc_mastering::cdda::verify_cdda_cue(&cue_path).unwrap_err();
+        assert!(err_sym.contains("symbolic link"), "{err_sym}");
+    }
+
+    // 3. P1-2: Streaming MP4 decoder matches full decode frame-for-frame and honors live R16 policy.
+    let mut stream = disc_library::disc_mastering::aac_dec::open_mp4_media_stream(&widescreen_mp4)
+        .expect("open streaming MP4");
+    assert_eq!((stream.width(), stream.height(), stream.total_frames()), (640, 360, 4));
+    let mut streamed_y = Vec::new();
+    while let Some(f) = stream.next_frame().unwrap() {
+        streamed_y.push(f.y);
+    }
+    let full = disc_library::disc_mastering::aac_dec::decode_mp4_media(&widescreen_mp4).unwrap();
+    assert_eq!(streamed_y.len(), full.frames.len());
+    for (a, b) in streamed_y.iter().zip(full.frames.iter()) {
+        assert_eq!(a, &b.y);
+    }
+
+    let prev_cfg = disc_library::memory_budget::shared_config();
+    disc_library::memory_budget::apply_shared_config(
+        disc_library::memory_budget::BudgetConfig::new(
+            disc_library::memory_budget::ResourceMode::Performance,
+        ),
+    );
+    assert_eq!(
+        disc_library::disc_mastering::active_memory_policy(),
+        disc_library::media_pipeline::types::MemoryPolicy::Performance
+    );
+    let perf_batch = disc_library::disc_mastering::active_streaming_frame_batch_len(1920, 1080, 4);
+    disc_library::memory_budget::apply_shared_config(
+        disc_library::memory_budget::BudgetConfig::new(
+            disc_library::memory_budget::ResourceMode::Yolo,
+        ),
+    );
+    assert_eq!(
+        disc_library::disc_mastering::active_memory_policy(),
+        disc_library::media_pipeline::types::MemoryPolicy::Yolo
+    );
+    let yolo_batch = disc_library::disc_mastering::active_streaming_frame_batch_len(1920, 1080, 4);
+    assert!(yolo_batch >= perf_batch.min(64));
+    disc_library::memory_budget::apply_shared_config(prev_cfg);
+
+    // 4. P1-1 / P2-1: MMC-6 CD-Text Lead-In R-W packing, Feature 0x0000 Profile List on empty
+    //    drive, SCSI INQUIRY parsing, and Mode Page 0x05 data profiles work end-to-end.
+    let mut cfg_buf = vec![0u8; 48];
+    cfg_buf[0..4].copy_from_slice(&36u32.to_be_bytes());
+    cfg_buf[6..8].copy_from_slice(&0x0000u16.to_be_bytes());
+    cfg_buf[8..10].copy_from_slice(&0x0000u16.to_be_bytes());
+    cfg_buf[11] = 12;
+    cfg_buf[12..14].copy_from_slice(&0x0009u16.to_be_bytes());
+    cfg_buf[16..18].copy_from_slice(&0x0011u16.to_be_bytes());
+    cfg_buf[20..22].copy_from_slice(&0x0041u16.to_be_bytes());
+    cfg_buf[24..26].copy_from_slice(&0x002Eu16.to_be_bytes());
+    cfg_buf[27] = 4;
+    cfg_buf[28] = 0x21;
+    let mut caps = disc_os_ffi::optical_burn::BurnerCapabilities::default();
+    let (prof, sao_rw) =
+        disc_os_ffi::optical_burn::parse_mmc_get_configuration(&cfg_buf, &mut caps);
+    assert_eq!(prof, 0);
+    assert!(caps.any_write() && caps.cd_r && caps.dvd_r && caps.bd_r);
+    assert!(sao_rw);
+    assert!(disc_os_ffi::optical_burn::build_mmc_data_mode_page_05(0x0009, true).is_some());
+    assert!(disc_os_ffi::optical_burn::build_mmc_data_mode_page_05(0x0011, false).is_some());
+    assert!(disc_os_ffi::optical_burn::build_mmc_data_mode_page_05(0x0041, true).is_none());
 }

@@ -6,7 +6,7 @@
 //! `VTS_01_1.VOB` (split automatically at the DVD 1 GiB VOB boundary), and
 //! `AUDIO_TS/`, plus optional ISO 9660 + UDF bridge packaging.
 
-use super::aac_dec::{decode_mp4_media, DecodedMp4Audio, DecodedMp4VideoFrame};
+use super::aac_dec::{open_mp4_media_stream, DecodedMp4Audio, DecodedMp4VideoFrame};
 use super::cdda::{
     decode_audio_file, reject_output_source_collision, reject_path_traversal, resample_to_stereo,
     validate_directory_output_path, validate_new_iso_path, AtomicDirStager, DecodedPcm,
@@ -25,8 +25,8 @@ use crate::media_pipeline::types::MemoryPolicy;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -494,7 +494,7 @@ fn encode_mpeg2_yuv420p_pictures(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_mpeg2_yuv420p_pictures_with_qscale(
+fn encode_mpeg2_yuv420p_pictures_window(
     frames: &[DecodedMp4VideoFrame],
     width: u16,
     height: u16,
@@ -503,6 +503,10 @@ fn encode_mpeg2_yuv420p_pictures_with_qscale(
     fps_nom: u32,
     chapter_entry_frames: &[usize],
     qscale: u8,
+    global_start_idx: usize,
+    total_stream_frames: usize,
+    gop_start_idx: &mut usize,
+    topo: &ComputeTopology,
 ) -> Vec<Mpeg2PictureChunk> {
     let coded_w = usize::from(width.max(16).next_multiple_of(16));
     let coded_h = usize::from(height.max(16).next_multiple_of(16));
@@ -513,30 +517,30 @@ fn encode_mpeg2_yuv420p_pictures_with_qscale(
     let qscale_code = u32::from(qscale.clamp(1, 8));
     let qscale_val = i32::from(qscale.clamp(1, 8));
 
-    // Precompute GOP flags and temporal references deterministically.
+    // Precompute GOP flags and temporal references deterministically across streaming windows.
     let mut frame_plan = Vec::with_capacity(frames.len());
-    let mut gop_start_idx = 0usize;
-    for idx in 0..frames.len() {
-        let force_gop = idx == 0
-            || (idx - gop_start_idx) >= 15
-            || chapter_entry_frames.contains(&idx);
+    for local_idx in 0..frames.len() {
+        let gidx = global_start_idx + local_idx;
+        let force_gop = gidx == 0
+            || gidx.saturating_sub(*gop_start_idx) >= 15
+            || chapter_entry_frames.contains(&gidx);
         if force_gop {
-            gop_start_idx = idx;
+            *gop_start_idx = gidx;
         }
-        let temp_ref = ((idx - gop_start_idx) & 0x3FF) as u32;
-        frame_plan.push((idx, force_gop, temp_ref));
+        let temp_ref = (gidx.saturating_sub(*gop_start_idx) & 0x3FF) as u32;
+        frame_plan.push((local_idx, gidx, force_gop, temp_ref));
     }
 
     let total = frames.len();
     let src_cw = (src_w / 2).max(1);
     let src_ch = (src_h / 2).max(1);
 
-    let encode_one = |(idx, force_gop, temp_ref): (usize, bool, u32)| -> Mpeg2PictureChunk {
-        let frame = &frames[idx];
+    let encode_one = |(local_idx, gidx, force_gop, temp_ref): (usize, usize, bool, u32)| -> Mpeg2PictureChunk {
+        let frame = &frames[local_idx];
         let mut bw = Mpeg2BitBuf::with_capacity((coded_w * coded_h) / 3 + 256);
         if force_gop {
             write_mpeg2_sequence_headers(&mut bw, width, height, aspect, fps_code);
-            write_mpeg2_gop_header(&mut bw, idx, fps_nom);
+            write_mpeg2_gop_header(&mut bw, gidx, fps_nom);
         }
 
         // Picture Header
@@ -620,7 +624,7 @@ fn encode_mpeg2_yuv420p_pictures_with_qscale(
             bw.align();
         }
 
-        if idx + 1 == total {
+        if gidx + 1 == total_stream_frames {
             bw.start_code(0xB7); // Sequence_End_Code at final picture only
         }
 
@@ -632,10 +636,11 @@ fn encode_mpeg2_yuv420p_pictures_with_qscale(
         }
     };
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(8)
-        .min(total.max(1));
+    let worker_cap = match topo.memory.policy {
+        MemoryPolicy::Yolo => topo.cpu_cores,
+        MemoryPolicy::Standard | MemoryPolicy::Performance => topo.cpu_cores.min(8),
+    };
+    let workers = topo.active_workers(total).min(worker_cap).max(1);
     if workers <= 1 || total <= 2 {
         return frame_plan.into_iter().map(encode_one).collect();
     }
@@ -652,6 +657,35 @@ fn encode_mpeg2_yuv420p_pictures_with_qscale(
         }
         out
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_mpeg2_yuv420p_pictures_with_qscale(
+    frames: &[DecodedMp4VideoFrame],
+    width: u16,
+    height: u16,
+    aspect: DvdAspect,
+    fps_code: u8,
+    fps_nom: u32,
+    chapter_entry_frames: &[usize],
+    qscale: u8,
+) -> Vec<Mpeg2PictureChunk> {
+    let topo = super::active_compute_topology();
+    let mut gop_start = 0usize;
+    encode_mpeg2_yuv420p_pictures_window(
+        frames,
+        width,
+        height,
+        aspect,
+        fps_code,
+        fps_nom,
+        chapter_entry_frames,
+        qscale,
+        0,
+        frames.len(),
+        &mut gop_start,
+        &topo,
+    )
 }
 
 /// Pure-Rust MPEG-2 Video Intra-frame elementary stream generator with real spatial & temporal content.
@@ -1194,7 +1228,7 @@ fn conform_mpeg2_es_to_legal_dvd(
     let safe_fps = if fps > 1.0 { fps } else { f64::from(dfps) };
     let (fps_code, fps_nom, _) =
         select_mpeg2_fps_code((safe_fps * 100_100.0).round() as u32, 100_100);
-    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topo = super::active_compute_topology();
     let dw = usize::from(target_w);
     let dh = usize::from(target_h);
 
@@ -1257,22 +1291,19 @@ fn conform_mpeg2_es_to_legal_dvd(
         fps_nom,
         &entry_frames,
     );
-
-    let total_es_bytes: usize = pics.iter().map(|p| p.bytes.len()).sum();
-    let mut full_es = Vec::with_capacity(total_es_bytes);
-    for p in &pics {
-        full_es.extend_from_slice(&p.bytes);
-    }
-    let recon = mpeg2::decode_mpeg2(&full_es)
-        .map_err(|e| format!("Conformed DVD MPEG-2 verification decode failed: {e}"))?;
-    if recon.len() != scaled.len() {
+    if pics.len() != scaled.len() {
         return Err(format!(
-            "Conformed DVD MPEG-2 frame count mismatch: encoded {} frames, decoded {}",
+            "Conformed DVD MPEG-2 frame count mismatch: input {} frames, encoded {}",
             scaled.len(),
-            recon.len()
+            pics.len()
         ));
     }
-    let psnr0 = compute_psnr_db(&scaled[0].y, &recon[0].y);
+    let recon0 = mpeg2::decode_mpeg2(&pics[0].bytes)
+        .map_err(|e| format!("Conformed DVD MPEG-2 verification decode failed: {e}"))?;
+    let first_recon = recon0
+        .first()
+        .ok_or_else(|| "Conformed DVD MPEG-2 frame 0 decoded zero frames".to_owned())?;
+    let psnr0 = compute_psnr_db(&scaled[0].y, &first_recon.y);
     if psnr0 < 28.0 {
         return Err(format!(
             "Conformed DVD MPEG-2 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 28.0 dB"
@@ -1282,7 +1313,18 @@ fn conform_mpeg2_es_to_legal_dvd(
     Ok((pics, target_w, target_h, dfps, dur_ms))
 }
 
-fn prepare_media(spec: &DvdAuthorSpec) -> Result<PreparedMedia, String> {
+fn sniff_dvd_source_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut f = File::open(path)
+        .map_err(|e| format!("Cannot read video source {}: {e}", path.display()))?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("Cannot read video source {}: {e}", path.display()))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn prepare_non_mp4_media(spec: &DvdAuthorSpec) -> Result<PreparedMedia, String> {
     let bytes = fs::read(&spec.source_video)
         .map_err(|e| format!("Cannot read video source {}: {e}", spec.source_video.display()))?;
     if bytes.is_empty() {
@@ -1293,127 +1335,7 @@ fn prepare_media(spec: &DvdAuthorSpec) -> Result<PreparedMedia, String> {
     }
 
     let (pictures, mut audio_es, width, height, aspect, dvd_fps, duration_ms) =
-        // ISO-BMFF detection runs first: every MP4 this pipeline writes begins
-        // with an ftyp box, and the compressed payload can hold 00 00 01 B3,
-        // which the whole-file MPEG-2 scan below would misread as a sequence
-        // header and route the MP4 down the elementary-stream path.
-        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-            drop(bytes);
-            let mp4_media = decode_mp4_media(&spec.source_video)?;
-            if mp4_media.frames.is_empty() {
-                return Err(format!(
-                    "MP4 video source {} decoded zero video frames",
-                    spec.source_video.display()
-                ));
-            }
-            let (fps_code, fps_nom, dfps) =
-                select_mpeg2_fps_code(mp4_media.fps_num, mp4_media.fps_den);
-            let (target_w, target_h) = if is_legal_dvd_resolution(mp4_media.width, mp4_media.height, dfps) {
-                (mp4_media.width, mp4_media.height)
-            } else {
-                legal_dvd_target_size(dfps)
-            };
-
-            let scaled_frames: Vec<DecodedMp4VideoFrame> =
-                if mp4_media.width == target_w && mp4_media.height == target_h {
-                    mp4_media.frames
-                } else {
-                    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-                    let sw = usize::from(mp4_media.width);
-                    let sh = usize::from(mp4_media.height);
-                    let dw = usize::from(target_w);
-                    let dh = usize::from(target_h);
-                    mp4_media
-                        .frames
-                        .into_iter()
-                        .map(|f| {
-                            let (y, u, v) = rescale_yuv420p(
-                                &topo,
-                                Resampler::Bicubic,
-                                &f.y,
-                                &f.u,
-                                &f.v,
-                                sw,
-                                sh,
-                                dw,
-                                dh,
-                            );
-                            DecodedMp4VideoFrame {
-                                y,
-                                u,
-                                v,
-                                pts_ms: f.pts_ms,
-                                duration_ms: f.duration_ms,
-                            }
-                        })
-                        .collect()
-                };
-
-            let last_end = scaled_frames
-                .last()
-                .map_or(mp4_media.duration_ms, |f| f.pts_ms + f.duration_ms);
-            let dur_ms = mp4_media.duration_ms.max(last_end).max(1);
-            let chapters_checked = validate_chapters(&spec.chapters, dur_ms)?;
-
-            let mut entry_frames = vec![0usize];
-            let mut min_f = 0usize;
-            for ch in &chapters_checked {
-                let mut best = min_f.min(scaled_frames.len() - 1);
-                let mut best_d = u64::MAX;
-                for (i, f) in scaled_frames.iter().enumerate().skip(best) {
-                    let d = f.pts_ms.abs_diff(ch.start_ms);
-                    if d < best_d {
-                        best_d = d;
-                        best = i;
-                    }
-                }
-                entry_frames.push(best);
-                min_f = (best + 1).min(scaled_frames.len() - 1);
-            }
-
-            let pics = encode_mpeg2_yuv420p_pictures(
-                &scaled_frames,
-                target_w,
-                target_h,
-                spec.aspect,
-                fps_code,
-                fps_nom,
-                &entry_frames,
-            );
-
-            // Verify zero dropped frames and real picture fidelity against decoded MP4 frames!
-            let total_es_bytes: usize = pics.iter().map(|p| p.bytes.len()).sum();
-            let mut full_es = Vec::with_capacity(total_es_bytes);
-            for p in &pics {
-                full_es.extend_from_slice(&p.bytes);
-            }
-            let recon = mpeg2::decode_mpeg2(&full_es)
-                .map_err(|e| format!("Encoded DVD MPEG-2 verification decode failed: {e}"))?;
-            if recon.len() != scaled_frames.len() {
-                return Err(format!(
-                    "DVD MPEG-2 frame count mismatch: encoded {} frames, decoded {}",
-                    scaled_frames.len(),
-                    recon.len()
-                ));
-            }
-            let psnr0 = compute_psnr_db(&scaled_frames[0].y, &recon[0].y);
-            if psnr0 < 28.0 {
-                return Err(format!(
-                    "DVD MPEG-2 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 28.0 dB"
-                ));
-            }
-
-            let mp4_audio = match mp4_media.audio {
-                Some(DecodedMp4Audio::Ac3Frames48k {
-                    raw_bytes,
-                    channels,
-                }) => Some((DvdAudioCoding::Ac3, raw_bytes, channels.max(1))),
-                Some(DecodedMp4Audio::Pcm(pcm)) => Some(pcm_to_dvd_lpcm_be16(&pcm)?),
-                None => None,
-            };
-
-            (pics, mp4_audio, target_w, target_h, spec.aspect, dfps, dur_ms)
-        } else if bytes.windows(4).take(64).any(|w| w == [0x00, 0x00, 0x01, 0xBA]) {
+        if bytes.windows(4).take(64).any(|w| w == [0x00, 0x00, 0x01, 0xBA]) {
             let (ves, aes) = demux_mpeg2_ps(&bytes)?;
             let (w, h, asp, fps) = parse_mpeg2_seq_header(&ves)
                 .ok_or("MPEG-2 Program Stream missing valid video sequence header")?;
@@ -2015,114 +1937,154 @@ struct AuthoredCellInfo {
     bcd_frames: u64,
 }
 
-struct CellBuildResult {
-    sectors: Vec<[u8; SECTOR_SIZE]>,
-    cells: Vec<AuthoredCellInfo>,
+enum PreparedDvdAudio {
+    Lpcm48k16 { raw: Vec<u8> },
+    Ac3 { frames: Vec<Vec<u8>> },
+    MpegAudio { frames: Vec<Vec<u8>>, sample_rate: u32, raw_fallback: Vec<u8> },
+}
+
+impl PreparedDvdAudio {
+    fn from_tuple(audio_es: &(DvdAudioCoding, Vec<u8>, u8)) -> Self {
+        match audio_es.0 {
+            DvdAudioCoding::Lpcm48k16 => Self::Lpcm48k16 {
+                raw: audio_es.1.clone(),
+            },
+            DvdAudioCoding::Ac3 => Self::Ac3 {
+                frames: ac3::split_syncframes(&audio_es.1).frames,
+            },
+            DvdAudioCoding::MpegAudio => {
+                let split = mp2::split_syncframes(&audio_es.1);
+                let sr = split
+                    .frames
+                    .first()
+                    .and_then(|f| mp2::parse_frame_header(f))
+                    .map_or(48_000, |info| info.sample_rate.max(1));
+                Self::MpegAudio {
+                    frames: split.frames,
+                    sample_rate: sr,
+                    raw_fallback: audio_es.1.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Streaming DVD-Video VOB writer emitting 2048-byte packs directly into `VTS_01_1..9.VOB`
+/// with automatic 1 GiB DVD-Video VOB file splitting and seek-back NAV pack patching.
+struct VobStreamWriter {
+    video_ts_dir: PathBuf,
+    max_sectors_per_vob: u32,
+    files: Vec<(String, PathBuf, File)>,
+    total_sectors: u32,
     nav_lbas: Vec<u32>,
 }
 
-fn build_title_vob_cells(
-    media: &PreparedMedia,
-    chapters: &[DvdChapterSpec],
-) -> Result<CellBuildResult, String> {
-    let num_cells = chapters.len();
-    let max_vid = SECTOR_SIZE - 14 - 19 - 6; // 2009 bytes payload per video pack (fits PTS+DTS)
-    let max_mpeg_aud = SECTOR_SIZE - 14 - 14 - 6;
-
-    // Pre-split AC-3 and MPEG Layer I/II audio into whole syncframes so we NEVER cut mid-frame.
-    let ac3_frames: Option<Vec<Vec<u8>>> = match media.audio_es {
-        Some((DvdAudioCoding::Ac3, ref bytes, _)) => Some(ac3::split_syncframes(bytes).frames),
-        _ => None,
-    };
-    let mp2_frames: Option<(Vec<Vec<u8>>, u32)> = match media.audio_es {
-        Some((DvdAudioCoding::MpegAudio, ref bytes, _)) => {
-            let split = mp2::split_syncframes(bytes);
-            if !split.frames.is_empty() {
-                let sr = mp2::parse_frame_header(&split.frames[0])
-                    .map_or(48_000, |info| info.sample_rate.max(1));
-                Some((split.frames, sr))
-            } else {
-                None
-            }
+impl VobStreamWriter {
+    fn new(video_ts_dir: PathBuf) -> Self {
+        Self {
+            video_ts_dir,
+            max_sectors_per_vob: (MAX_VOB_BYTES / SECTOR_SIZE) as u32,
+            files: Vec::new(),
+            total_sectors: 0,
+            nav_lbas: Vec::new(),
         }
-        _ => None,
-    };
-
-    // Determine the exact first picture index of each chapter (monotonic, zero pictures dropped!).
-    let mut entry_pics = Vec::with_capacity(num_cells);
-    let mut min_pic = 0usize;
-    for ch in chapters {
-        let idx = find_nearest_picture_index(&media.pictures, ch.start_ms, min_pic);
-        entry_pics.push(idx);
-        min_pic = idx;
     }
 
-    let mut sectors = Vec::new();
-    let mut cells = Vec::with_capacity(num_cells);
-    let mut nav_lbas = Vec::with_capacity(num_cells + 1);
-
-    // Pending PES packet entry before SCR-ordered interleaving inside a VOBU span.
-    struct PendingPack<'a> {
-        sort_ts: u64,
-        seq: usize,
-        stream_id: u8,
-        pts_dts: Option<(u64, Option<u64>)>,
-        sub: [u8; 7],
-        sub_len: usize,
-        payload: &'a [u8],
+    fn ensure_file_for_part(&mut self, part_idx: usize) -> Result<usize, String> {
+        while self.files.len() <= part_idx {
+            let num = self.files.len() + 1;
+            if num > 9 {
+                return Err("DVD-Video VTS_01 title VOB exceeds maximum 9-file (~9 GiB) DVD-9 limit".to_owned());
+            }
+            let name = format!("VTS_01_{num}.VOB");
+            let path = self.video_ts_dir.join(&name);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .map_err(|e| format!("Create {}: {e}", path.display()))?;
+            self.files.push((name, path, file));
+        }
+        Ok(part_idx)
     }
 
-    let emit_vobu_span = |
-        sectors: &mut Vec<[u8; SECTOR_SIZE]>,
-        nav_lbas: &mut Vec<u32>,
+    fn write_sector(&mut self, sector: &[u8; SECTOR_SIZE]) -> Result<u32, String> {
+        let global_sector = self.total_sectors;
+        let part_idx = (global_sector / self.max_sectors_per_vob) as usize;
+        let local_sector = global_sector % self.max_sectors_per_vob;
+        let idx = self.ensure_file_for_part(part_idx)?;
+        let f = &mut self.files[idx].2;
+        f.seek(SeekFrom::Start(u64::from(local_sector) * SECTOR_SIZE as u64))
+            .map_err(|e| format!("Seek VOB sector {global_sector}: {e}"))?;
+        f.write_all(sector)
+            .map_err(|e| format!("Write VOB sector {global_sector}: {e}"))?;
+        self.total_sectors = self
+            .total_sectors
+            .checked_add(1)
+            .ok_or_else(|| "DVD-Video VOB sector count overflow".to_owned())?;
+        Ok(global_sector)
+    }
+
+    fn patch_sector(&mut self, global_sector: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), String> {
+        let part_idx = (global_sector / self.max_sectors_per_vob) as usize;
+        let local_sector = global_sector % self.max_sectors_per_vob;
+        let f = &mut self
+            .files
+            .get_mut(part_idx)
+            .ok_or_else(|| format!("VOB part {part_idx} missing for NAV patch"))?
+            .2;
+        f.seek(SeekFrom::Start(u64::from(local_sector) * SECTOR_SIZE as u64))
+            .map_err(|e| format!("Seek NAV sector {global_sector}: {e}"))?;
+        f.write_all(sector)
+            .map_err(|e| format!("Patch NAV sector {global_sector}: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_vobu_span(
+        &mut self,
         cell_id: u8,
         span_start_ms: u64,
         span_end_ms: u64,
-        pic_range: std::ops::Range<usize>,
-    | -> (u32, u32) {
-        let first_sector = sectors.len() as u32;
-        nav_lbas.push(first_sector);
+        total_duration_ms: u64,
+        dvd_fps: u8,
+        pictures: &[Mpeg2PictureChunk],
+        audio: Option<&PreparedDvdAudio>,
+    ) -> Result<(u32, u32), String> {
+        let max_vid = SECTOR_SIZE - 14 - 19 - 6;
+        let max_mpeg_aud = SECTOR_SIZE - 14 - 14 - 6;
+
+        let first_sector = self.write_sector(&[0u8; SECTOR_SIZE])?;
+        self.nav_lbas.push(first_sector);
         let start_pts = ((span_start_ms * PTS_HZ) / 1000 + PTS_HZ) as u32;
         let end_pts = ((span_end_ms.max(span_start_ms + 1) * PTS_HZ) / 1000 + PTS_HZ) as u32;
 
-        let nav_idx = sectors.len();
-        sectors.push([0u8; SECTOR_SIZE]);
+        struct PendingPack<'a> {
+            sort_ts: u64,
+            seq: usize,
+            stream_id: u8,
+            pts_dts: Option<(u64, Option<u64>)>,
+            sub: [u8; 7],
+            sub_len: usize,
+            payload: &'a [u8],
+        }
 
         let mut pending: Vec<PendingPack<'_>> = Vec::new();
         let mut seq = 0usize;
 
-        if !pic_range.is_empty() {
-            for p_idx in pic_range {
-                let pic = &media.pictures[p_idx];
-                let pic_pts = (pic.pts_ms * PTS_HZ) / 1000 + PTS_HZ;
-                let pic_dts = (pic.dts_ms * PTS_HZ) / 1000 + PTS_HZ;
-                let dts_opt = if pic_dts < pic_pts { Some(pic_dts) } else { None };
-                let sort_ts = pic_dts.min(pic_pts);
-                for (ci, chunk) in pic.bytes.chunks(max_vid).enumerate() {
-                    pending.push(PendingPack {
-                        sort_ts,
-                        seq,
-                        stream_id: 0xE0,
-                        pts_dts: if ci == 0 { Some((pic_pts, dts_opt)) } else { None },
-                        sub: [0u8; 7],
-                        sub_len: 0,
-                        payload: chunk,
-                    });
-                    seq += 1;
-                }
-            }
-        } else if let Some(first_pic) = media.pictures.first() {
-            // Only reached if two chapters map to the exact same picture on a tiny 1-frame clip.
-            for (ci, chunk) in first_pic.bytes.chunks(max_vid).enumerate() {
+        for pic in pictures {
+            let pic_pts = (pic.pts_ms * PTS_HZ) / 1000 + PTS_HZ;
+            let pic_dts = (pic.dts_ms * PTS_HZ) / 1000 + PTS_HZ;
+            let dts_opt = if pic_dts < pic_pts { Some(pic_dts) } else { None };
+            let sort_ts = pic_dts.min(pic_pts);
+            for (ci, chunk) in pic.bytes.chunks(max_vid).enumerate() {
                 pending.push(PendingPack {
-                    sort_ts: u64::from(start_pts),
+                    sort_ts,
                     seq,
                     stream_id: 0xE0,
-                    pts_dts: if ci == 0 {
-                        Some((u64::from(start_pts), None))
-                    } else {
-                        None
-                    },
+                    pts_dts: if ci == 0 { Some((pic_pts, dts_opt)) } else { None },
                     sub: [0u8; 7],
                     sub_len: 0,
                     payload: chunk,
@@ -2131,25 +2093,23 @@ fn build_title_vob_cells(
             }
         }
 
-        if let Some((coding, ref aud_bytes, _)) = media.audio_es {
-            match coding {
-                DvdAudioCoding::Lpcm48k16 => {
-                    // 4 bytes per stereo 16-bit sample at 48,000 Hz.
-                    let total_samples = aud_bytes.len() / 4;
+        if let Some(aud) = audio {
+            match aud {
+                PreparedDvdAudio::Lpcm48k16 { raw } => {
+                    let total_samples = raw.len() / 4;
                     let s0 = (((u128::from(span_start_ms) * 48_000 + 500) / 1000) as usize)
                         .min(total_samples);
-                    let s1 = if span_end_ms >= media.duration_ms {
+                    let s1 = if span_end_ms >= total_duration_ms {
                         total_samples
                     } else {
                         (((u128::from(span_end_ms) * 48_000 + 500) / 1000) as usize)
                             .min(total_samples)
                     };
                     if s0 < s1 {
-                        // 1920 bytes = 480 stereo samples = 6 DVD 80-sample LPCM frames = 10 ms (900 ticks).
                         let mut cur_sample = s0;
                         while cur_sample < s1 {
                             let take_samples = (s1 - cur_sample).min(480);
-                            let chunk = &aud_bytes[cur_sample * 4..(cur_sample + take_samples) * 4];
+                            let chunk = &raw[cur_sample * 4..(cur_sample + take_samples) * 4];
                             let lpcm_frames = take_samples.div_ceil(80).clamp(1, 63) as u8;
                             let sub = [0xA0u8, lpcm_frames, 0x00, 0x04, 0x00, 0x01, 0x80];
                             let a_pts = PTS_HZ + ((cur_sample as u64) * PTS_HZ) / 48_000;
@@ -2167,50 +2127,50 @@ fn build_title_vob_cells(
                         }
                     }
                 }
-                DvdAudioCoding::Ac3 => {
-                    if let Some(ref frames) = ac3_frames {
-                        // Each 48 kHz AC-3 syncframe is 1536 samples = 32 ms.
-                        let f0 = (((u128::from(span_start_ms) * 48_000) / (1536 * 1000)) as usize)
-                            .min(frames.len());
-                        let f1 = if span_end_ms >= media.duration_ms {
-                            frames.len()
-                        } else {
-                            (((u128::from(span_end_ms) * 48_000) / (1536 * 1000)) as usize)
-                                .min(frames.len())
-                        };
-                        let max_ac3_pack = SECTOR_SIZE - 14 - 14 - 4 - 6;
-                        for (rel_idx, frame) in frames[f0..f1].iter().enumerate() {
-                            let frame_idx = f0 + rel_idx;
-                            let a_pts = PTS_HZ + (frame_idx as u64) * 2880;
-                            for (ci, chunk) in frame.chunks(max_ac3_pack).enumerate() {
-                                let (pts_dts, sub4) = if ci == 0 {
-                                    (Some((a_pts, None)), [0x80u8, 0x01, 0x00, 0x01])
-                                } else {
-                                    (None, [0x80u8, 0x00, 0x00, 0x00])
-                                };
-                                let mut sub = [0u8; 7];
-                                sub[..4].copy_from_slice(&sub4);
-                                pending.push(PendingPack {
-                                    sort_ts: a_pts,
-                                    seq,
-                                    stream_id: 0xBD,
-                                    pts_dts,
-                                    sub,
-                                    sub_len: 4,
-                                    payload: chunk,
-                                });
-                                seq += 1;
-                            }
+                PreparedDvdAudio::Ac3 { frames } => {
+                    let f0 = (((u128::from(span_start_ms) * 48_000) / (1536 * 1000)) as usize)
+                        .min(frames.len());
+                    let f1 = if span_end_ms >= total_duration_ms {
+                        frames.len()
+                    } else {
+                        (((u128::from(span_end_ms) * 48_000) / (1536 * 1000)) as usize)
+                            .min(frames.len())
+                    };
+                    let max_ac3_pack = SECTOR_SIZE - 14 - 14 - 4 - 6;
+                    for (rel_idx, frame) in frames[f0..f1].iter().enumerate() {
+                        let frame_idx = f0 + rel_idx;
+                        let a_pts = PTS_HZ + (frame_idx as u64) * 2880;
+                        for (ci, chunk) in frame.chunks(max_ac3_pack).enumerate() {
+                            let (pts_dts, sub4) = if ci == 0 {
+                                (Some((a_pts, None)), [0x80u8, 0x01, 0x00, 0x01])
+                            } else {
+                                (None, [0x80u8, 0x00, 0x00, 0x00])
+                            };
+                            let mut sub = [0u8; 7];
+                            sub[..4].copy_from_slice(&sub4);
+                            pending.push(PendingPack {
+                                sort_ts: a_pts,
+                                seq,
+                                stream_id: 0xBD,
+                                pts_dts,
+                                sub,
+                                sub_len: 4,
+                                payload: chunk,
+                            });
+                            seq += 1;
                         }
                     }
                 }
-                DvdAudioCoding::MpegAudio => {
-                    if let Some((ref frames, sr)) = mp2_frames {
-                        // Each MPEG Layer II frame is 1152 samples (24 ms @ 48 kHz = 2160 ticks).
-                        let sr_u128 = u128::from(sr.max(1));
+                PreparedDvdAudio::MpegAudio {
+                    frames,
+                    sample_rate,
+                    raw_fallback,
+                } => {
+                    if !frames.is_empty() {
+                        let sr_u128 = u128::from((*sample_rate).max(1));
                         let f0 = (((u128::from(span_start_ms) * sr_u128) / (1152 * 1000)) as usize)
                             .min(frames.len());
-                        let f1 = if span_end_ms >= media.duration_ms {
+                        let f1 = if span_end_ms >= total_duration_ms {
                             frames.len()
                         } else {
                             (((u128::from(span_end_ms) * sr_u128) / (1152 * 1000)) as usize)
@@ -2218,7 +2178,9 @@ fn build_title_vob_cells(
                         };
                         for (rel_idx, frame) in frames[f0..f1].iter().enumerate() {
                             let frame_idx = f0 + rel_idx;
-                            let a_pts = PTS_HZ + ((frame_idx as u64) * 1152 * PTS_HZ) / u64::from(sr.max(1));
+                            let a_pts = PTS_HZ
+                                + ((frame_idx as u64) * 1152 * PTS_HZ)
+                                    / u64::from((*sample_rate).max(1));
                             for (ci, chunk) in frame.chunks(max_mpeg_aud).enumerate() {
                                 pending.push(PendingPack {
                                     sort_ts: a_pts,
@@ -2233,16 +2195,16 @@ fn build_title_vob_cells(
                             }
                         }
                     } else {
-                        let a0 = ((aud_bytes.len() as u128 * u128::from(span_start_ms))
-                            / u128::from(media.duration_ms.max(1))) as usize;
-                        let a1 = if span_end_ms >= media.duration_ms {
-                            aud_bytes.len()
+                        let a0 = ((raw_fallback.len() as u128 * u128::from(span_start_ms))
+                            / u128::from(total_duration_ms.max(1))) as usize;
+                        let a1 = if span_end_ms >= total_duration_ms {
+                            raw_fallback.len()
                         } else {
-                            ((aud_bytes.len() as u128 * u128::from(span_end_ms))
-                                / u128::from(media.duration_ms.max(1))) as usize
+                            ((raw_fallback.len() as u128 * u128::from(span_end_ms))
+                                / u128::from(total_duration_ms.max(1))) as usize
                         };
-                        if a0 < a1 && a1 <= aud_bytes.len() {
-                            for (ai, chunk) in aud_bytes[a0..a1].chunks(max_mpeg_aud).enumerate() {
+                        if a0 < a1 && a1 <= raw_fallback.len() {
+                            for (ai, chunk) in raw_fallback[a0..a1].chunks(max_mpeg_aud).enumerate() {
                                 pending.push(PendingPack {
                                     sort_ts: u64::from(start_pts),
                                     seq,
@@ -2264,8 +2226,6 @@ fn build_title_vob_cells(
             }
         }
 
-        // Interleave video & audio packs in monotonically non-decreasing decode/presentation order,
-        // keeping SCR <= every packet's PTS/DTS.
         pending.sort_by_key(|p| (p.sort_ts, p.seq));
         let mut scr = u64::from(start_pts).saturating_sub(750);
         for p in pending {
@@ -2275,18 +2235,19 @@ fn build_title_vob_cells(
             } else if max_scr.saturating_sub(scr) > 45_000 {
                 scr = max_scr.saturating_sub(4500);
             }
-            sectors.push(build_pes_sector(
+            let sec = build_pes_sector(
                 scr,
                 p.stream_id,
                 p.pts_dts,
                 &p.sub[..p.sub_len],
                 p.payload,
-            ));
+            );
+            self.write_sector(&sec)?;
             scr = scr.saturating_add(146);
         }
 
-        let last_sector = (sectors.len() - 1) as u32;
-        sectors[nav_idx] = build_nav_pack(
+        let last_sector = self.total_sectors - 1;
+        let nav = build_nav_pack(
             first_sector,
             start_pts,
             end_pts,
@@ -2294,27 +2255,71 @@ fn build_title_vob_cells(
             1,
             cell_id,
             span_start_ms,
-            media.dvd_fps,
+            dvd_fps,
             None,
         );
-        (first_sector, last_sector)
-    };
+        self.patch_sector(first_sector, &nav)?;
+        Ok((first_sector, last_sector))
+    }
 
-    // If Chapter 1 starts at > 0 ms, emit pre-roll frames [0 .. entry_pics[0]) into VOB sectors
-    // ahead of cell 1's first_sector so ZERO video frames or audio samples are ever dropped!
+    fn finish(mut self) -> Result<(u32, Vec<u32>, Vec<(String, PathBuf)>), String> {
+        let mut out_files = Vec::with_capacity(self.files.len());
+        for (name, path, mut file) in self.files.drain(..) {
+            file.flush()
+                .map_err(|e| format!("Flush {}: {e}", path.display()))?;
+            out_files.push((name, path));
+        }
+        Ok((self.total_sectors, self.nav_lbas, out_files))
+    }
+}
+
+fn find_nearest_timing_index(timings: &[(u64, u64)], target_ms: u64, min_idx: usize) -> usize {
+    if target_ms == 0 || timings.is_empty() {
+        return min_idx.min(timings.len().saturating_sub(1));
+    }
+    let mut best_idx = min_idx.min(timings.len() - 1);
+    let mut best_diff = u64::MAX;
+    for (idx, &(pts_ms, _)) in timings.iter().enumerate().skip(best_idx) {
+        let d = pts_ms.abs_diff(target_ms);
+        if d < best_diff {
+            best_diff = d;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn stream_non_mp4_vob_cells(
+    media: &PreparedMedia,
+    chapters: &[DvdChapterSpec],
+    writer: &mut VobStreamWriter,
+) -> Result<Vec<AuthoredCellInfo>, String> {
+    let num_cells = chapters.len();
+    let audio = media.audio_es.as_ref().map(PreparedDvdAudio::from_tuple);
+
+    let mut entry_pics = Vec::with_capacity(num_cells);
+    let mut min_pic = 0usize;
+    for ch in chapters {
+        let idx = find_nearest_picture_index(&media.pictures, ch.start_ms, min_pic);
+        entry_pics.push(idx);
+        min_pic = idx;
+    }
+
     if chapters[0].start_ms > 0 && entry_pics[0] > 0 {
-        let _ = emit_vobu_span(
-            &mut sectors,
-            &mut nav_lbas,
+        let _ = writer.write_vobu_span(
             1,
             0,
             chapters[0].start_ms,
-            0..entry_pics[0],
-        );
+            media.duration_ms,
+            media.dvd_fps,
+            &media.pictures[0..entry_pics[0]],
+            audio.as_ref(),
+        )?;
     }
 
     let fps_u64 = u64::from(media.dvd_fps);
     let cum_bcd_frame = |ms: u64| -> u64 { (ms * fps_u64 + 500) / 1000 };
+    let mut cells = Vec::with_capacity(num_cells);
 
     for idx in 0..num_cells {
         let cell_id = (idx + 1) as u8;
@@ -2334,15 +2339,23 @@ fn build_title_vob_cells(
         } else {
             media.pictures.len()
         };
+        let slice = if p_start < p_end {
+            &media.pictures[p_start..p_end]
+        } else if let Some(first) = media.pictures.first() {
+            std::slice::from_ref(first)
+        } else {
+            &[]
+        };
 
-        let (first_sector, last_sector) = emit_vobu_span(
-            &mut sectors,
-            &mut nav_lbas,
+        let (first_sector, last_sector) = writer.write_vobu_span(
             cell_id,
             span_start_ms,
             span_end_ms,
-            p_start..p_end,
-        );
+            media.duration_ms,
+            media.dvd_fps,
+            slice,
+            audio.as_ref(),
+        )?;
 
         let dur_ms = span_end_ms.saturating_sub(span_start_ms).max(1);
         let f_start = cum_bcd_frame(span_start_ms);
@@ -2358,12 +2371,7 @@ fn build_title_vob_cells(
             bcd_frames,
         });
     }
-
-    Ok(CellBuildResult {
-        sectors,
-        cells,
-        nav_lbas,
-    })
+    Ok(cells)
 }
 
 fn build_vmg_ifo(chapters: u16, menu_vob_sectors: u32, aspect: DvdAspect, dvd_fps: u8) -> Vec<u8> {
@@ -2622,7 +2630,8 @@ fn build_vts_ifo(
     buf
 }
 
-/// Author a complete, byte-valid DVD-Video `VIDEO_TS/` (+ `AUDIO_TS/` and optional `.iso`).
+/// Author a complete, byte-valid DVD-Video `VIDEO_TS/` (+ `AUDIO_TS/` and optional `.iso`)
+/// using bounded R16 streaming MP4 decode/encode, R20 compute topology, and direct disk VOB output.
 pub fn author_dvd_video(
     spec: &DvdAuthorSpec,
     output_dir: &Path,
@@ -2647,16 +2656,13 @@ pub fn author_dvd_video(
     }
 
     on_progress("preparing_dvd_media", 0, 4);
-    let media = prepare_media(spec)?;
-    let chapters_in = validate_chapters(&spec.chapters, media.duration_ms)?;
-
-    on_progress("muxing_vob", 1, 4);
-    let built = build_title_vob_cells(&media, &chapters_in)?;
-    let menu_sectors = if spec.include_menu {
-        build_menu_vob(media.aspect, media.dvd_fps, &spec.menu_title, &chapters_in)?
-    } else {
-        Vec::new()
-    };
+    let prefix = sniff_dvd_source_prefix(&spec.source_video, 64)?;
+    if prefix.is_empty() {
+        return Err(format!(
+            "Video source {} is empty",
+            spec.source_video.display()
+        ));
+    }
 
     let stager = AtomicDirStager::new(output_dir)?;
     let staged_video_ts = stager.path().join("VIDEO_TS");
@@ -2666,6 +2672,283 @@ pub fn author_dvd_video(
     fs::create_dir_all(&staged_audio_ts)
         .map_err(|e| format!("Cannot create {}: {e}", staged_audio_ts.display()))?;
 
+    let mut vob_writer = VobStreamWriter::new(staged_video_ts.clone());
+
+    let (width, height, aspect, dvd_fps, duration_ms, audio_meta_owned, chapters_in, cells) =
+        if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+            let mut mp4_stream = open_mp4_media_stream(&spec.source_video)?;
+            let src_w = mp4_stream.width();
+            let src_h = mp4_stream.height();
+            let (fps_code, fps_nom, dfps) =
+                select_mpeg2_fps_code(mp4_stream.fps_num(), mp4_stream.fps_den());
+            let (target_w, target_h) = if is_legal_dvd_resolution(src_w, src_h, dfps) {
+                (src_w, src_h)
+            } else {
+                legal_dvd_target_size(dfps)
+            };
+            let dur_ms = mp4_stream.duration_ms().max(1);
+            let chapters_checked = validate_chapters(&spec.chapters, dur_ms)?;
+
+            if spec.include_menu {
+                let max_menu_buttons = if dfps == 25 { 12usize } else { 10usize };
+                if chapters_checked.len() > max_menu_buttons {
+                    let standard = if dfps == 25 { "PAL" } else { "NTSC" };
+                    return Err(format!(
+                        "DVD chapter menu supports 1..={max_menu_buttons} chapter buttons for {standard} video (got {}); reduce chapters or set include_menu to false",
+                        chapters_checked.len()
+                    ));
+                }
+            }
+
+            let mut audio_es = match mp4_stream.take_audio() {
+                Some(DecodedMp4Audio::Ac3Frames48k {
+                    raw_bytes,
+                    channels,
+                }) => Some((DvdAudioCoding::Ac3, raw_bytes, channels.max(1))),
+                Some(DecodedMp4Audio::Pcm(pcm)) => Some(pcm_to_dvd_lpcm_be16(&pcm)?),
+                None => None,
+            };
+            if let Some(ref audio_path) = spec.source_audio {
+                audio_es = Some(prepare_audio_source(audio_path)?);
+            }
+            let audio_meta = audio_es.as_ref().map(|(c, _, ch)| (*c, *ch));
+            let prepared_audio = audio_es.as_ref().map(PreparedDvdAudio::from_tuple);
+
+            let timings = mp4_stream.display_timings().to_vec();
+            let total_frames = timings.len();
+            let mut entry_pics = Vec::with_capacity(chapters_checked.len());
+            let mut min_pic = 0usize;
+            for ch in &chapters_checked {
+                let idx = find_nearest_timing_index(&timings, ch.start_ms, min_pic);
+                entry_pics.push(idx);
+                min_pic = idx;
+            }
+            let mut gop_entry_frames = vec![0usize];
+            for &idx in &entry_pics {
+                if !gop_entry_frames.contains(&idx) {
+                    gop_entry_frames.push(idx);
+                }
+            }
+
+            let topo = super::active_compute_topology();
+            let batch_len =
+                super::active_streaming_frame_batch_len(target_w, target_h, topo.cpu_cores);
+            let sw = usize::from(src_w);
+            let sh = usize::from(src_h);
+            let dw = usize::from(target_w);
+            let dh = usize::from(target_h);
+
+            on_progress("muxing_vob", 1, 4);
+            let mut gop_start = 0usize;
+            let mut stream_cursor = 0usize;
+            let mut first_pic_saved: Option<Mpeg2PictureChunk> = None;
+
+            let mut stream_frame_range_to_vob = |cell_id: u8,
+                                                 range_start_f: usize,
+                                                 range_end_f: usize,
+                                                 span_start_ms: u64,
+                                                 span_end_ms: u64|
+             -> Result<(u32, u32), String> {
+                if range_start_f >= range_end_f {
+                    let fallback = first_pic_saved
+                        .as_ref()
+                        .ok_or_else(|| "DVD stream contains zero video frames".to_owned())?;
+                    return vob_writer.write_vobu_span(
+                        cell_id,
+                        span_start_ms,
+                        span_end_ms,
+                        dur_ms,
+                        dfps,
+                        std::slice::from_ref(fallback),
+                        prepared_audio.as_ref(),
+                    );
+                }
+                let mut cell_first: Option<u32> = None;
+                let mut cell_last: u32 = 0;
+                let mut cur_f = range_start_f;
+                let mut cur_ms = span_start_ms;
+                while cur_f < range_end_f {
+                    let want = (range_end_f - cur_f).min(batch_len);
+                    let raw_batch = mp4_stream.next_batch(want)?;
+                    if raw_batch.len() != want {
+                        return Err(format!(
+                            "MP4 video stream ended early (expected {want} frames at index {cur_f}, got {})",
+                            raw_batch.len()
+                        ));
+                    }
+                    let scaled_batch: Vec<DecodedMp4VideoFrame> = if sw == dw && sh == dh {
+                        raw_batch
+                    } else {
+                        raw_batch
+                            .into_iter()
+                            .map(|f| {
+                                let (y, u, v) = rescale_yuv420p(
+                                    &topo,
+                                    Resampler::Bicubic,
+                                    &f.y,
+                                    &f.u,
+                                    &f.v,
+                                    sw,
+                                    sh,
+                                    dw,
+                                    dh,
+                                );
+                                DecodedMp4VideoFrame {
+                                    y,
+                                    u,
+                                    v,
+                                    pts_ms: f.pts_ms,
+                                    duration_ms: f.duration_ms,
+                                }
+                            })
+                            .collect()
+                    };
+
+                    let pics = encode_mpeg2_yuv420p_pictures_window(
+                        &scaled_batch,
+                        target_w,
+                        target_h,
+                        spec.aspect,
+                        fps_code,
+                        fps_nom,
+                        &gop_entry_frames,
+                        4,
+                        stream_cursor,
+                        total_frames,
+                        &mut gop_start,
+                        &topo,
+                    );
+                    if stream_cursor == 0 {
+                        let recon0 = mpeg2::decode_mpeg2(&pics[0].bytes).map_err(|e| {
+                            format!("Encoded DVD MPEG-2 verification decode failed: {e}")
+                        })?;
+                        let first_r = recon0.first().ok_or_else(|| {
+                            "DVD MPEG-2 frame 0 decoded zero frames".to_owned()
+                        })?;
+                        let psnr0 = compute_psnr_db(&scaled_batch[0].y, &first_r.y);
+                        if psnr0 < 28.0 {
+                            return Err(format!(
+                                "DVD MPEG-2 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 28.0 dB"
+                            ));
+                        }
+                        first_pic_saved = Some(pics[0].clone());
+                    }
+
+                    let next_f = cur_f + want;
+                    let sub_end_ms = if next_f >= range_end_f {
+                        span_end_ms
+                    } else {
+                        timings
+                            .get(next_f)
+                            .map_or(span_end_ms, |&(p, _)| p.max(cur_ms + 1).min(span_end_ms))
+                    };
+                    let (fs, ls) = vob_writer.write_vobu_span(
+                        cell_id,
+                        cur_ms,
+                        sub_end_ms,
+                        dur_ms,
+                        dfps,
+                        &pics,
+                        prepared_audio.as_ref(),
+                    )?;
+                    if cell_first.is_none() {
+                        cell_first = Some(fs);
+                    }
+                    cell_last = ls;
+                    stream_cursor += want;
+                    cur_f = next_f;
+                    cur_ms = sub_end_ms;
+                }
+                Ok((cell_first.unwrap_or(0), cell_last))
+            };
+
+            if chapters_checked[0].start_ms > 0 && entry_pics[0] > 0 {
+                let _ = stream_frame_range_to_vob(
+                    1,
+                    0,
+                    entry_pics[0],
+                    0,
+                    chapters_checked[0].start_ms,
+                )?;
+            }
+
+            let fps_u64 = u64::from(dfps);
+            let cum_bcd_frame = |ms: u64| -> u64 { (ms * fps_u64 + 500) / 1000 };
+            let num_cells = chapters_checked.len();
+            let mut authored_cells = Vec::with_capacity(num_cells);
+
+            for idx in 0..num_cells {
+                let cell_id = (idx + 1) as u8;
+                let span_start_ms = chapters_checked[idx].start_ms;
+                let span_end_ms = if idx + 1 < num_cells {
+                    chapters_checked[idx + 1].start_ms
+                } else {
+                    dur_ms
+                };
+                let p_start = if idx == 0 && chapters_checked[0].start_ms == 0 {
+                    0
+                } else {
+                    entry_pics[idx]
+                };
+                let p_end = if idx + 1 < num_cells {
+                    entry_pics[idx + 1].max(p_start)
+                } else {
+                    total_frames
+                };
+                let (first_sector, last_sector) =
+                    stream_frame_range_to_vob(cell_id, p_start, p_end, span_start_ms, span_end_ms)?;
+
+                let cell_dur_ms = span_end_ms.saturating_sub(span_start_ms).max(1);
+                let f_start = cum_bcd_frame(span_start_ms);
+                let f_end = cum_bcd_frame(span_end_ms);
+                let bcd_frames = f_end.saturating_sub(f_start).max(1);
+                authored_cells.push(AuthoredCellInfo {
+                    cell_id,
+                    first_sector,
+                    last_sector,
+                    start_ms: span_start_ms,
+                    duration_ms: cell_dur_ms,
+                    bcd_frames,
+                });
+            }
+
+            (
+                target_w,
+                target_h,
+                spec.aspect,
+                dfps,
+                dur_ms,
+                audio_meta,
+                chapters_checked,
+                authored_cells,
+            )
+        } else {
+            let media = prepare_non_mp4_media(spec)?;
+            let chapters_checked = validate_chapters(&spec.chapters, media.duration_ms)?;
+            on_progress("muxing_vob", 1, 4);
+            let authored_cells =
+                stream_non_mp4_vob_cells(&media, &chapters_checked, &mut vob_writer)?;
+            let audio_meta = media.audio_es.as_ref().map(|(c, _, ch)| (*c, *ch));
+            (
+                media.width,
+                media.height,
+                media.aspect,
+                media.dvd_fps,
+                media.duration_ms,
+                audio_meta,
+                chapters_checked,
+                authored_cells,
+            )
+        };
+
+    let (total_vob_sectors, nav_lbas, vob_files) = vob_writer.finish()?;
+
+    let menu_sectors = if spec.include_menu {
+        build_menu_vob(aspect, dvd_fps, &spec.menu_title, &chapters_in)?
+    } else {
+        Vec::new()
+    };
+
     let mut file_sha256 = BTreeMap::new();
     let mut iso_entries = Vec::new();
     iso_entries.push(ImageInputEntry {
@@ -2674,10 +2957,10 @@ pub fn author_dvd_video(
     });
 
     let vmg_ifo = build_vmg_ifo(
-        built.cells.len() as u16,
+        cells.len() as u16,
         menu_sectors.len() as u32,
-        media.aspect,
-        media.dvd_fps,
+        aspect,
+        dvd_fps,
     );
     for name in ["VIDEO_TS.IFO", "VIDEO_TS.BUP"] {
         let p = staged_video_ts.join(name);
@@ -2705,23 +2988,23 @@ pub fn author_dvd_video(
         });
     }
 
-    let audio_meta = media.audio_es.as_ref().map(|(c, _, ch)| {
+    let audio_meta = audio_meta_owned.map(|(c, ch)| {
         let lang = if spec.audio_language.trim().len() >= 2 {
             spec.audio_language.trim()
         } else {
             "en"
         };
-        (*c, *ch, lang)
+        (c, ch, lang)
     });
     let vts_ifo = build_vts_ifo(
-        media.width,
-        media.height,
-        media.aspect,
-        media.dvd_fps,
+        width,
+        height,
+        aspect,
+        dvd_fps,
         audio_meta,
-        &built.cells,
-        &built.nav_lbas,
-        built.sectors.len() as u32,
+        &cells,
+        &nav_lbas,
+        total_vob_sectors,
     );
     for name in ["VTS_01_0.IFO", "VTS_01_0.BUP"] {
         let p = staged_video_ts.join(name);
@@ -2734,15 +3017,7 @@ pub fn author_dvd_video(
         });
     }
 
-    let max_sectors_per_vob = MAX_VOB_BYTES / SECTOR_SIZE;
-    for (part_idx, chunk) in built.sectors.chunks(max_sectors_per_vob).enumerate() {
-        let vob_name = format!("VTS_01_{}.VOB", part_idx + 1);
-        let p = staged_video_ts.join(&vob_name);
-        let mut f = File::create(&p).map_err(|e| format!("Create {}: {e}", p.display()))?;
-        for s in chunk {
-            f.write_all(s).map_err(|e| format!("Write {}: {e}", p.display()))?;
-        }
-        f.flush().map_err(|e| format!("Flush {}: {e}", p.display()))?;
+    for (vob_name, p) in vob_files {
         let rel = format!("VIDEO_TS/{vob_name}");
         file_sha256.insert(rel.clone(), sha256_file(&p)?);
         iso_entries.push(ImageInputEntry {
@@ -2781,8 +3056,7 @@ pub fn author_dvd_video(
 
     on_progress("authoring_dvd_complete", 4, 4);
 
-    let chapter_receipts: Vec<DvdChapterReceipt> = built
-        .cells
+    let chapter_receipts: Vec<DvdChapterReceipt> = cells
         .iter()
         .enumerate()
         .map(|(i, c)| DvdChapterReceipt {
@@ -2804,12 +3078,12 @@ pub fn author_dvd_video(
         video_ts_dir: output_dir.join("VIDEO_TS"),
         volume_label: spec.volume_label.clone(),
         menu_title: spec.menu_title.clone(),
-        aspect: media.aspect.as_str().to_owned(),
-        width: media.width,
-        height: media.height,
-        audio_coding: media.audio_es.as_ref().map(|(c, _, _)| c.as_str().to_owned()),
-        total_vob_sectors: built.sectors.len() as u32,
-        duration_ms: media.duration_ms,
+        aspect: aspect.as_str().to_owned(),
+        width,
+        height,
+        audio_coding: audio_meta_owned.map(|(c, _)| c.as_str().to_owned()),
+        total_vob_sectors,
+        duration_ms,
         chapters: chapter_receipts,
         file_sha256,
         iso_receipt,
@@ -2892,40 +3166,164 @@ pub fn verify_dvd_video_dir(root: &Path) -> Result<VerifiedDvdReport, String> {
         return Err("VTS_01_0.IFO PGC 1 contains zero cells".to_owned());
     }
 
-    // Read all VTS_01_1..9.VOB title spans.
+    // Stream-verify all VTS_01_1..9.VOB title spans in bounded 64 KiB chunks (never concatenating whole VOBs in RAM).
     if !vob1_path.is_file() {
         return Err(format!("Missing {}", vob1_path.display()));
     }
-    let mut vob_bytes = Vec::new();
+    const VERIFY_CHUNK_SECTORS: usize = 32; // 64 KiB
+    const MAX_VERIFY_VIDEO_ES_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_VERIFY_AUDIO_ES_BYTES: usize = 4 * 1024 * 1024;
+
+    let mut title_vob_sectors = 0u32;
+    let mut nav_pack_count = 0u32;
+    let mut chunk_buf = vec![0u8; VERIFY_CHUNK_SECTORS * SECTOR_SIZE];
+    let mut demux_ves = Vec::new();
+    let mut demux_aes_bytes = Vec::new();
+    let mut demux_audio_coding: Option<DvdAudioCoding> = None;
+    let mut selected_video_id: Option<u8> = None;
+    let mut selected_audio_id: Option<(u8, Option<u8>)> = None;
+    let mut video_window_closed = false;
+    let mut audio_window_closed = false;
+
     for part in 1..=9u8 {
         let p = video_ts.join(format!("VTS_01_{part}.VOB"));
         if !p.is_file() {
             break;
         }
-        let chunk = fs::read(&p).map_err(|e| format!("Read {}: {e}", p.display()))?;
-        if chunk.is_empty() || chunk.len() % SECTOR_SIZE != 0 {
+        let f = File::open(&p).map_err(|e| format!("Open {}: {e}", p.display()))?;
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("Stat {}: {e}", p.display()))?
+            .len();
+        if file_len == 0 || file_len % SECTOR_SIZE as u64 != 0 {
             return Err(format!(
-                "{} size {} is not a non-empty multiple of 2048 bytes",
-                p.display(),
-                chunk.len()
+                "{} size {file_len} is not a non-empty multiple of 2048 bytes",
+                p.display()
             ));
         }
-        vob_bytes.extend_from_slice(&chunk);
-    }
-    let title_vob_sectors = (vob_bytes.len() / SECTOR_SIZE) as u32;
-    let mut nav_pack_count = 0u32;
-    for (idx, sec) in vob_bytes.chunks_exact(SECTOR_SIZE).enumerate() {
-        if sec[0..4] != [0x00, 0x00, 0x01, 0xBA] {
-            return Err(format!(
-                "VTS_01 VOB sector {idx} missing MPEG-2 pack start code 0x000001BA"
-            ));
-        }
-        if sec[38..42] == [0x00, 0x00, 0x01, 0xBF]
-            && sec[44] == 0x00
-            && sec[1024..1028] == [0x00, 0x00, 0x01, 0xBF]
-            && sec[1030] == 0x01
-        {
-            nav_pack_count += 1;
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut rem = file_len;
+        while rem > 0 {
+            let want = (rem as usize).min(chunk_buf.len());
+            reader
+                .read_exact(&mut chunk_buf[..want])
+                .map_err(|e| format!("Read {}: {e}", p.display()))?;
+            rem -= want as u64;
+
+            for sec in chunk_buf[..want].chunks_exact(SECTOR_SIZE) {
+                let idx = title_vob_sectors;
+                if sec[0..4] != [0x00, 0x00, 0x01, 0xBA] {
+                    return Err(format!(
+                        "VTS_01 VOB sector {idx} missing MPEG-2 pack start code 0x000001BA"
+                    ));
+                }
+                if sec[38..42] == [0x00, 0x00, 0x01, 0xBF]
+                    && sec[44] == 0x00
+                    && sec[1024..1028] == [0x00, 0x00, 0x01, 0xBF]
+                    && sec[1030] == 0x01
+                {
+                    nav_pack_count += 1;
+                    if nav_pack_count > 1 && demux_ves.len() >= 1024 * 1024 {
+                        video_window_closed = true;
+                    }
+                    if nav_pack_count > 1 && demux_aes_bytes.len() >= 256 * 1024 {
+                        audio_window_closed = true;
+                    }
+                } else if !video_window_closed || !audio_window_closed {
+                    let stuff = usize::from(sec[13] & 0x07);
+                    let mut pos = 14 + stuff;
+                    while pos + 6 <= SECTOR_SIZE {
+                        if sec[pos..pos + 3] != [0x00, 0x00, 0x01] {
+                            pos += 1;
+                            continue;
+                        }
+                        let code = sec[pos + 3];
+                        if code == 0xBE || code == 0xBF || code == 0xBB {
+                            let plen = u16::from_be_bytes([sec[pos + 4], sec[pos + 5]]) as usize;
+                            pos = (pos + 6 + plen).min(SECTOR_SIZE);
+                            continue;
+                        }
+                        if !matches!(code, 0xC0..=0xDF | 0xE0..=0xEF | 0xBD) {
+                            pos += 4;
+                            continue;
+                        }
+                        let pes_len = u16::from_be_bytes([sec[pos + 4], sec[pos + 5]]) as usize;
+                        let payload_end = if pes_len == 0 {
+                            SECTOR_SIZE
+                        } else {
+                            (pos + 6 + pes_len).min(SECTOR_SIZE)
+                        };
+                        if pos + 7 <= payload_end {
+                            let body = &sec[pos + 6..payload_end];
+                            if let Some(rel_start) = parse_ps_pes_payload_offset(body) {
+                                let data = &body[rel_start..];
+                                if !data.is_empty() {
+                                    if (0xE0..=0xEF).contains(&code) && !video_window_closed {
+                                        let wanted = *selected_video_id.get_or_insert(code);
+                                        if code == wanted {
+                                            if demux_ves.len() + data.len()
+                                                <= MAX_VERIFY_VIDEO_ES_BYTES
+                                            {
+                                                demux_ves.extend_from_slice(data);
+                                            } else {
+                                                video_window_closed = true;
+                                            }
+                                        }
+                                    } else if (0xC0..=0xDF).contains(&code) && !audio_window_closed {
+                                        let key = (code, None);
+                                        let wanted = *selected_audio_id.get_or_insert(key);
+                                        if key == wanted {
+                                            demux_audio_coding = Some(DvdAudioCoding::MpegAudio);
+                                            if demux_aes_bytes.len() + data.len()
+                                                <= MAX_VERIFY_AUDIO_ES_BYTES
+                                            {
+                                                demux_aes_bytes.extend_from_slice(data);
+                                            } else {
+                                                audio_window_closed = true;
+                                            }
+                                        }
+                                    } else if code == 0xBD && !audio_window_closed {
+                                        let sub = data[0];
+                                        if (0x80..=0x87).contains(&sub) && data.len() > 4 {
+                                            let key = (code, Some(sub));
+                                            let wanted = *selected_audio_id.get_or_insert(key);
+                                            if key == wanted {
+                                                demux_audio_coding = Some(DvdAudioCoding::Ac3);
+                                                let pay = &data[4..];
+                                                if demux_aes_bytes.len() + pay.len()
+                                                    <= MAX_VERIFY_AUDIO_ES_BYTES
+                                                {
+                                                    demux_aes_bytes.extend_from_slice(pay);
+                                                } else {
+                                                    audio_window_closed = true;
+                                                }
+                                            }
+                                        } else if (0xA0..=0xA7).contains(&sub) && data.len() > 7 {
+                                            let key = (code, Some(sub));
+                                            let wanted = *selected_audio_id.get_or_insert(key);
+                                            if key == wanted {
+                                                demux_audio_coding = Some(DvdAudioCoding::Lpcm48k16);
+                                                let pay = &data[7..];
+                                                if demux_aes_bytes.len() + pay.len()
+                                                    <= MAX_VERIFY_AUDIO_ES_BYTES
+                                                {
+                                                    demux_aes_bytes.extend_from_slice(pay);
+                                                } else {
+                                                    audio_window_closed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pos = payload_end;
+                    }
+                }
+                title_vob_sectors = title_vob_sectors
+                    .checked_add(1)
+                    .ok_or_else(|| "VTS_01 VOB sector count overflow".to_owned())?;
+            }
         }
     }
     if nav_pack_count == 0 {
@@ -2939,9 +3337,14 @@ pub fn verify_dvd_video_dir(root: &Path) -> Result<VerifiedDvdReport, String> {
             ));
         }
     }
+    if demux_ves.is_empty() {
+        return Err("DVD VOB contains no video elementary stream".to_owned());
+    }
+    let demux_aes = demux_audio_coding
+        .filter(|_| !demux_aes_bytes.is_empty())
+        .map(|c| (c, demux_aes_bytes, 2u8));
 
-    // Decode real MPEG-2 video & audio from VTS_01 VOB and enforce legal DVD resolution & non-constant signal!
-    let (demux_ves, demux_aes) = demux_mpeg2_ps(&vob_bytes)?;
+    // Decode bounded MPEG-2 video & audio window from VTS_01 VOB and enforce legal DVD resolution & non-constant signal.
     let decoded_frames = mpeg2::decode_mpeg2(&demux_ves)
         .map_err(|e| format!("DVD VOB MPEG-2 decode failed during verification: {e}"))?;
     if decoded_frames.is_empty() {

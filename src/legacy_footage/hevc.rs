@@ -6,7 +6,7 @@
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
-mod dec;
+pub mod dec;
 mod dsp;
 mod syntax;
 mod tables;

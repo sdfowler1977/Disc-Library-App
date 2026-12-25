@@ -133,23 +133,28 @@ pub fn burn_cdda_image(
     }
 
     let device_path = resolve_target_burner_device(requested_device, true)?;
-    let bin_bytes = fs::read(&verified.bin_path).map_err(|e| {
-        format!(
-            "Cannot read Audio CD BIN {}: {e}",
-            verified.bin_path.display()
-        )
-    })?;
     let cdt_bytes = match &verified.cdt_path {
-        Some(p) => Some(
-            fs::read(p)
-                .map_err(|e| format!("Cannot read Audio CD CD-Text {}: {e}", p.display()))?,
-        ),
+        Some(p) => {
+            let len = fs::metadata(p)
+                .map_err(|e| format!("Cannot inspect Audio CD CD-Text {}: {e}", p.display()))?
+                .len();
+            if len > 64 * 1024 {
+                return Err(format!(
+                    "Audio CD CD-Text {} exceeds 64 KiB Red Book maximum ({len} bytes)",
+                    p.display()
+                ));
+            }
+            Some(
+                fs::read(p)
+                    .map_err(|e| format!("Cannot read Audio CD CD-Text {}: {e}", p.display()))?,
+            )
+        }
         None => None,
     };
     let track_count = cue_tracks.len();
     let receipt = burn_cdda_to_device(
         &device_path,
-        &bin_bytes,
+        &verified.bin_path,
         &cue_tracks,
         cdt_bytes.as_deref(),
         params,
@@ -195,10 +200,8 @@ pub fn burn_disc_image(
     }
 
     let device_path = resolve_target_burner_device(requested_device, false)?;
-    let image_bytes = fs::read(image_path)
-        .map_err(|e| format!("Cannot read disc image {}: {e}", image_path.display()))?;
     let image_sha = sha256_file(image_path)?;
-    let receipt = burn_image_to_device(&device_path, &image_bytes, params, |stage, done, total| {
+    let receipt = burn_image_to_device(&device_path, image_path, params, |stage, done, total| {
         on_progress(stage, done, total);
     })?;
     Ok((receipt, image_sha))

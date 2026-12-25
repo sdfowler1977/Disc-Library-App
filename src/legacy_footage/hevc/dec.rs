@@ -674,6 +674,10 @@ impl HevcMainDecoder {
         }
     }
 
+    pub(super) fn drain_ready(&mut self) -> Vec<DecodedHevcFrame> {
+        std::mem::take(&mut self.output_queue)
+    }
+
     pub(super) fn flush(&mut self) -> Vec<DecodedHevcFrame> {
         self.finalize_active_picture();
         self.drain_dpb_all();
@@ -3125,25 +3129,50 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Incremental O(DPB) streaming decoder for `hvcC`-framed HEVC Main Profile 8-bit 4:2:0 MP4 streams.
+pub struct HvccStreamDecoder {
+    dec: HevcMainDecoder,
+    len_size: usize,
+}
+
+impl HvccStreamDecoder {
+    pub fn from_hvcc(configuration: &[u8]) -> R<Self> {
+        let config = parse_hvcc(configuration)?;
+        let mut dec = HevcMainDecoder::new();
+        for arr in &config.arrays {
+            for nal in &arr.units {
+                dec.feed_nal(nal)?;
+            }
+        }
+        Ok(Self {
+            dec,
+            len_size: usize::from(config.nal_length_size),
+        })
+    }
+
+    pub fn push_sample(&mut self, sample: &[u8]) -> R<Vec<DecodedHevcFrame>> {
+        for nal in split_length_prefixed_nals(sample, self.len_size)? {
+            self.dec.feed_nal(nal)?;
+        }
+        Ok(self.dec.drain_ready())
+    }
+
+    pub fn flush(&mut self) -> Vec<DecodedHevcFrame> {
+        self.dec.flush()
+    }
+}
+
 /// Decode `hvcC`-framed HEVC Main Profile 8-bit 4:2:0 samples into display-ordered YUV420p frames.
 pub fn decode_hvcc_samples_yuv420p(
     configuration: &[u8],
     samples: &[Vec<u8>],
 ) -> R<(usize, usize, Vec<DecodedHevcFrame>)> {
-    let config = parse_hvcc(configuration)?;
-    let mut dec = HevcMainDecoder::new();
-    for arr in &config.arrays {
-        for nal in &arr.units {
-            dec.feed_nal(nal)?;
-        }
-    }
-    let len_size = usize::from(config.nal_length_size);
+    let mut stream = HvccStreamDecoder::from_hvcc(configuration)?;
+    let mut frames = Vec::with_capacity(samples.len());
     for sample in samples {
-        for nal in split_length_prefixed_nals(sample, len_size)? {
-            dec.feed_nal(nal)?;
-        }
+        frames.extend(stream.push_sample(sample)?);
     }
-    let frames = dec.flush();
+    frames.extend(stream.flush());
     let first = frames
         .first()
         .ok_or_else(|| "HEVC stream decoded zero pictures".to_owned())?;
