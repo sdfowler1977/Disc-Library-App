@@ -2,6 +2,7 @@
 pub mod capture_playbooks;
 pub mod recording_pause;
 pub mod transport_srt;
+pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
 pub mod memory_budget;

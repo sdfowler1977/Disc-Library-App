@@ -5046,6 +5046,91 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "streaming_outputs" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::streaming_outputs::ACTIONS}),
+                );
+                for (field_name, field_type) in [
+                    ("id", "string"),
+                    ("name", "string"),
+                    ("url", "string"),
+                    ("enabled", "boolean"),
+                    ("bitrate_kbps", "integer"),
+                    ("width", "integer"),
+                    ("height", "integer"),
+                    ("frame_rate", "integer"),
+                    ("frames", "integer"),
+                    ("rung", "integer"),
+                    ("rtt_ms", "integer"),
+                    ("packet_loss_percent", "number"),
+                    ("send_buffer_percent", "number"),
+                    ("now_ms", "integer"),
+                    ("pattern", "string"),
+                    ("remove", "boolean"),
+                    ("render", "boolean"),
+                    ("ext", "string"),
+                    ("buffer_frames", "integer"),
+                    ("publish", "boolean"),
+                    ("chord", "string"),
+                    ("binding", "string"),
+                    ("trigger", "boolean"),
+                ] {
+                    props.insert(field_name.into(), json!({"type": field_type}));
+                }
+                for empty_ok in ["date", "time", "scene_name", "profile", "title"] {
+                    props.insert(empty_ok.into(), json!({"type": "string", "minLength": 0}));
+                }
+                props.insert(
+                    "stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "protocol".into(),
+                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
+                );
+                props.insert(
+                    "direction".into(),
+                    json!({"type": "string", "enum": ["up", "down"]}),
+                );
+                props.insert(
+                    "outcome".into(),
+                    json!({"type": "string", "enum": ["success", "failure"]}),
+                );
+                props.insert(
+                    "preferred_format".into(),
+                    json!({"type": "string", "enum": ["rgba", "nv12", "i420"]}),
+                );
+                props.insert(
+                    "focus".into(),
+                    json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
+                );
+                props.insert(
+                    "targets".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": ["string", "object"],
+                            "additionalProperties": false,
+                            "properties": {"id": {"type": "string"}}
+                        }
+                    }),
+                );
+                props.insert(
+                    "supported_formats".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": ["string", "object"],
+                            "additionalProperties": false,
+                            "properties": {"format": {"type": "string", "enum": ["rgba", "nv12", "i420"]}}
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5193,6 +5278,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "streaming_outputs"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

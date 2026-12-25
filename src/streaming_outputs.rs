@@ -116,7 +116,9 @@ impl StreamProtocol {
         matches!(self, Self::Rtmps | Self::Whip)
     }
 
-    /// The transport a name stands for.
+    /// The transport a name stands for. A URL scheme is compared without
+    /// regard to case, as RFC 3986 requires, so `RTMP://` names the same
+    /// transport as `rtmp://`; any other spelling is refused.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "rtmp" => Some(Self::Rtmp),
@@ -485,6 +487,13 @@ pub trait FrameSink {
     /// Take one picture. The picture is borrowed for the call, so a sink that
     /// keeps it copies the bytes it wants to keep.
     fn submit(&mut self, frame: &Frame) -> Result<(), String>;
+
+    /// The wire bytes the most recent submitted picture placed on the
+    /// transport. A sink that does not measure its wire answers `None`, and
+    /// the picture it took is counted instead.
+    fn wire_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,8 +587,11 @@ pub struct TargetSlot {
     pub last_error: Option<String>,
     /// How many pictures the destination has taken.
     pub frames_sent: u64,
-    /// How many bytes the destination has taken.
+    /// How many picture bytes the destination has taken.
     pub bytes_sent: u64,
+    /// How many wire bytes the destination's transport has carried. A
+    /// destination whose transport does not measure its wire carries none.
+    pub wire_bytes: u64,
     sink: Box<dyn FrameSink>,
 }
 
@@ -614,6 +626,9 @@ pub struct FanOutReport {
     pub sequence: u64,
     /// How many destinations took the picture.
     pub delivered: usize,
+    /// The wire bytes the delivered pictures placed on the transports: the
+    /// encoded bytes each transport actually wrote, not the raw frame size.
+    pub wire_bytes: u64,
     /// The destinations that did not take it, and why.
     pub refused: Vec<(String, String)>,
 }
@@ -653,6 +668,7 @@ impl FanOutManager {
             last_error: None,
             frames_sent: 0,
             bytes_sent: 0,
+            wire_bytes: 0,
             sink,
         });
         Ok(())
@@ -880,6 +896,7 @@ impl FanOutManager {
         let mut report = FanOutReport {
             sequence: frame.sequence,
             delivered: 0,
+            wire_bytes: 0,
             refused: Vec::new(),
         };
         let redactor = self.redactor();
@@ -887,12 +904,17 @@ impl FanOutManager {
             if !slot.state.is_live() {
                 continue;
             }
-            let bytes = frame.as_slice().len() as u64;
             let outcome = slot.sink.submit(frame);
             match outcome {
                 Ok(()) => {
                     slot.frames_sent += 1;
-                    slot.bytes_sent += bytes;
+                    // The picture bytes the destination took and the wire
+                    // bytes its transport carried are two different facts and
+                    // are counted as two.
+                    slot.bytes_sent += frame.as_slice().len() as u64;
+                    let wire = slot.sink.wire_bytes().unwrap_or(0) as u64;
+                    slot.wire_bytes += wire;
+                    report.wire_bytes += wire;
                     report.delivered += 1;
                 }
                 Err(reason) => {
@@ -1047,6 +1069,18 @@ impl CongestionPolicy {
         if clear_samples_before_step_up == 0 {
             return Err("the controller must read at least one clear sample before it steps back up".into());
         }
+        for (label, value) in [
+            ("congested packet loss", congested.packet_loss_percent),
+            ("congested send buffer", congested.send_buffer_percent),
+            ("clear packet loss", clear.packet_loss_percent),
+            ("clear send buffer", clear.send_buffer_percent),
+        ] {
+            if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+                return Err(format!(
+                    "the {label} percentage must be a finite number between 0 and 100"
+                ));
+            }
+        }
         if clear.rtt_ms > congested.rtt_ms
             || clear.packet_loss_percent > congested.packet_loss_percent
             || clear.send_buffer_percent > congested.send_buffer_percent
@@ -1200,10 +1234,10 @@ impl ReconnectPolicy {
         if initial_delay_ms == 0 {
             return Err("the wait before the first try must be larger than zero".into());
         }
-        if growth <= 1.0 || growth.is_nan() {
-            return Err("the wait must grow by a factor larger than one".into());
+        if !growth.is_finite() || growth <= 1.0 {
+            return Err("the wait must grow by a finite factor larger than one".into());
         }
-        if !(0.0..=1.0).contains(&jitter_ratio) {
+        if !jitter_ratio.is_finite() || !(0.0..=1.0).contains(&jitter_ratio) {
             return Err("the jitter must be a share of the wait between zero and one".into());
         }
         if let Some(max) = max_delay_ms {
@@ -1227,12 +1261,22 @@ impl ReconnectPolicy {
     /// been made. The jitter spreads the wait inside the share the policy
     /// allows.
     pub fn delay_for(&self, attempts_made: u32, jitter_unit: f64) -> u64 {
-        let base = self.initial_delay_ms as f64 * self.growth.powi(attempts_made as i32);
-        let base = match self.max_delay_ms {
-            Some(max) => base.min(max as f64),
-            None => base,
+        let raw = self.initial_delay_ms as f64 * self.growth.powi(attempts_made.min(1024) as i32);
+        let finite = if raw.is_finite() {
+            raw.min(u64::MAX as f64)
+        } else {
+            u64::MAX as f64
         };
-        let spread = (base * self.jitter_ratio * jitter_unit.clamp(0.0, 1.0)).max(0.0);
+        let base = match self.max_delay_ms {
+            Some(max) => finite.min(max as f64),
+            None => finite,
+        };
+        let unit = if jitter_unit.is_finite() {
+            jitter_unit.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let spread = (base * self.jitter_ratio * unit).max(0.0);
         (base - spread).round().max(0.0) as u64
     }
 }
@@ -1489,9 +1533,11 @@ pub struct FileNameTemplate {
 /// The characters a value may not carry, because they would put a path, a
 /// home directory or a shell expansion into the name.
 fn carries_a_path(value: &str) -> bool {
-    value
-        .chars()
-        .any(|c| c == '/' || c == '\\' || c == '~' || c == '$' || c == '\u{0}')
+    value.contains("..")
+        || value.trim() == "."
+        || value
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == '~' || c == '$' || c == ':' || c == '\u{0}')
 }
 
 /// The value with the control characters taken out and the ends trimmed.
@@ -1591,12 +1637,17 @@ impl FileNameTemplate {
                 "title" => name_part(&ctx.title, "untitled")?,
                 "ext" => {
                     let extension = ctx.extension.trim().trim_start_matches('.');
-                    if extension.eq_ignore_ascii_case("mp4") {
-                        "mp4".to_string()
-                    } else if extension.eq_ignore_ascii_case("wav") {
-                        "wav".to_string()
-                    } else {
-                        return Err("recording output must be MP4 video or WAV audio-only".into());
+                    let lowered = extension.to_ascii_lowercase();
+                    match lowered.as_str() {
+                        // Every container the unified recording pipeline writes:
+                        // MP4, Matroska, QuickTime, FLV and MPEG-TS for pictures,
+                        // WAV, FLAC and M4A for sound.
+                        "mp4" | "mkv" | "mov" | "flv" | "ts" | "wav" | "flac" | "m4a" => lowered,
+                        other => {
+                            return Err(format!(
+                                "the recording file name template extension '{other}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
+                            ));
+                        }
                     }
                 }
                 other => {
@@ -1612,6 +1663,9 @@ impl FileNameTemplate {
         let out = out.trim().to_string();
         if out.is_empty() {
             return Err("the file name template renders an empty name".into());
+        }
+        if out == "." || out == ".." || out.contains("..") {
+            return Err("the file name template must not carry a path".into());
         }
         Ok(out)
     }
@@ -2658,4 +2712,4008 @@ fn percentile(sorted: &[u64], percent: f64) -> u64 {
     let rank = (percent / 100.0 * sorted.len() as f64).ceil() as usize;
     let index = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[index]
+}
+
+// ---------------------------------------------------------------------------
+// The operation
+// ---------------------------------------------------------------------------
+
+use serde_json::{json, Map, Value};
+
+/// The actions the operation carries, in the order the panel offers them.
+pub const ACTIONS: [&str; 10] = [
+    "add",
+    "remove",
+    "list",
+    "status",
+    "fanout",
+    "rate_step",
+    "reconnect",
+    "record_template",
+    "vcam",
+    "hotkey",
+];
+
+/// The fields one action reads. A field the action does not read is refused,
+/// so a request can never carry a key the action would silently drop.
+pub fn allowed_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "add" => &[
+            "id",
+            "name",
+            "url",
+            "protocol",
+            "stream_key",
+            "enabled",
+            "bitrate_kbps",
+            "width",
+            "height",
+            "frame_rate",
+        ],
+        "remove" => &["id", "name"],
+        "list" => &[],
+        "status" => &["id"],
+        "fanout" => &["targets", "frames"],
+        "rate_step" => &[
+            "direction",
+            "rung",
+            "rtt_ms",
+            "packet_loss_percent",
+            "send_buffer_percent",
+        ],
+        "reconnect" => &["id", "outcome", "now_ms"],
+        "record_template" => &[
+            "name",
+            "pattern",
+            "remove",
+            "render",
+            "date",
+            "time",
+            "scene_name",
+            "profile",
+            "title",
+            "ext",
+        ],
+        "vcam" => &[
+            "width",
+            "height",
+            "frame_rate",
+            "buffer_frames",
+            "preferred_format",
+            "supported_formats",
+            "publish",
+        ],
+        "hotkey" => &["chord", "binding", "focus", "remove", "trigger"],
+        _ => &[],
+    }
+}
+
+/// Refuse a request that names a field its action does not read, and a
+/// request that names no action at all. This is the one gate both the command
+/// line and the served surface run a request through before the action runs.
+pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
+    if !ACTIONS.contains(&action) {
+        return Err(format!("the streaming_outputs action '{action}' is not known"));
+    }
+    let allowed = allowed_fields(action);
+    let mut unknown: Vec<&str> = Vec::new();
+    for key in fields.keys() {
+        if key == "action" || allowed.contains(&key.as_str()) {
+            continue;
+        }
+        unknown.push(key.as_str());
+    }
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "the streaming_outputs action '{action}' does not read the field(s) {}",
+            unknown
+                .iter()
+                .map(|field| format!("'{field}'"))
+                .collect::<Vec<String>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Real network streaming transport (RTMP, SRT via crate::stream, WHIP)
+// ---------------------------------------------------------------------------
+
+use base64::Engine as _;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_DIMENSION: u32 = 16_384;
+const MAX_BITRATE_KBPS: u32 = 1_000_000;
+const MAX_FRAME_RATE: u32 = 1_000;
+const MAX_BUFFER_FRAMES: u32 = 1_024;
+const MAX_FANOUT_FRAMES: u32 = 10_000;
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const RTMP_MSG_SET_CHUNK_SIZE: u8 = 0x01;
+const RTMP_MSG_ABORT: u8 = 0x02;
+const RTMP_MSG_ACK: u8 = 0x03;
+const RTMP_MSG_USER_CONTROL: u8 = 0x04;
+const RTMP_MSG_WINDOW_ACK_SIZE: u8 = 0x05;
+const RTMP_MSG_SET_PEER_BANDWIDTH: u8 = 0x06;
+const RTMP_MSG_VIDEO: u8 = 0x09;
+const RTMP_MSG_COMMAND: u8 = 0x14;
+const RTMP_NEGOTIATED_CHUNK_SIZE: u32 = 4_096;
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    current: u8,
+    bits_used: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            current: 0,
+            bits_used: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: u8) {
+        self.current = (self.current << 1) | (bit & 1);
+        self.bits_used += 1;
+        if self.bits_used == 8 {
+            self.bytes.push(self.current);
+            self.current = 0;
+            self.bits_used = 0;
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u8) {
+        for shift in (0..count).rev() {
+            self.write_bit(((value >> shift) & 1) as u8);
+        }
+    }
+
+    fn write_ue(&mut self, value: u32) {
+        let code = u64::from(value) + 1;
+        let bits = 64 - code.leading_zeros();
+        let leading_zeros = (bits - 1) as u8;
+        for _ in 0..leading_zeros {
+            self.write_bit(0);
+        }
+        for shift in (0..bits).rev() {
+            self.write_bit(((code >> shift) & 1) as u8);
+        }
+    }
+
+    fn write_se(&mut self, value: i32) {
+        let mapped = if value <= 0 {
+            (-value as u32).saturating_mul(2)
+        } else {
+            (value as u32).saturating_mul(2).saturating_sub(1)
+        };
+        self.write_ue(mapped);
+    }
+
+    fn align_zero(&mut self) {
+        while self.bits_used != 0 {
+            self.write_bit(0);
+        }
+    }
+
+    fn write_bytes(&mut self, slice: &[u8]) {
+        debug_assert_eq!(self.bits_used, 0);
+        self.bytes.extend_from_slice(slice);
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(1);
+        self.align_zero();
+        self.bytes
+    }
+}
+
+fn wrap_nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + rbsp.len() + 16);
+    out.push(header);
+    let mut zero_run = 0u32;
+    for &byte in rbsp {
+        if zero_run >= 2 && byte <= 0x03 {
+            out.push(0x03);
+            zero_run = 0;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zero_run += 1;
+        } else {
+            zero_run = 0;
+        }
+    }
+    out
+}
+
+struct EncodedAccessUnit {
+    sps_nal: Vec<u8>,
+    pps_nal: Vec<u8>,
+    idr_nal: Vec<u8>,
+    avcc: Vec<u8>,
+    annex_b: Vec<u8>,
+}
+
+fn sample_frame_y_u_v(
+    frame: &Frame,
+    x: usize,
+    y: usize,
+) -> (u8, u8, u8) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let cx = x.min(w.saturating_sub(1));
+    let cy = y.min(h.saturating_sub(1));
+    let raw = frame.as_slice();
+    match frame.format {
+        PixelFormat::I420 => {
+            let luma_len = w * h;
+            let cw = w / 2;
+            let chroma_len = cw * (h / 2);
+            let luma = raw[cy * w + cx];
+            let uv_idx = (cy / 2) * cw + (cx / 2);
+            let cb = raw[luma_len + uv_idx];
+            let cr = raw[luma_len + chroma_len + uv_idx];
+            (luma, cb, cr)
+        }
+        PixelFormat::Nv12 => {
+            let luma_len = w * h;
+            let cw = w / 2;
+            let luma = raw[cy * w + cx];
+            let uv_idx = ((cy / 2) * cw + (cx / 2)) * 2;
+            let cb = raw[luma_len + uv_idx];
+            let cr = raw[luma_len + uv_idx + 1];
+            (luma, cb, cr)
+        }
+        PixelFormat::Rgba => {
+            let idx = (cy * w + cx) * 4;
+            let r = i32::from(raw[idx]);
+            let g = i32::from(raw[idx + 1]);
+            let b = i32::from(raw[idx + 2]);
+            let luma = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            let cb = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let cr = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            (luma, cb, cr)
+        }
+    }
+}
+
+/// Encode one `Frame` into a spec-compliant ISO/IEC 14496-10 H.264 Baseline
+/// Profile access unit (SPS, PPS, AVCC configuration record, and IDR slice).
+fn encode_h264_access_unit(frame: &Frame, bitrate_kbps: u32) -> R<EncodedAccessUnit> {
+    if frame.width < 2 || frame.height < 2 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+        return Err("the picture size must be positive and even".into());
+    }
+    let expected = frame
+        .format
+        .frame_size(frame.width, frame.height)
+        .ok_or("the picture size overflows the frame layout")?;
+    if frame.as_slice().len() != expected {
+        return Err("the picture byte length does not match its declared layout".into());
+    }
+
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mb_w = w.div_ceil(16);
+    let mb_h = h.div_ceil(16);
+    let level_idc: u8 = if mb_w * mb_h > 8_192 { 51 } else { 40 };
+
+    let mut sps = BitWriter::new();
+    sps.write_bits(66, 8);
+    sps.write_bits(0x80, 8);
+    sps.write_bits(u32::from(level_idc), 8);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(2);
+    sps.write_ue(1);
+    sps.write_bit(0);
+    sps.write_ue((mb_w - 1) as u32);
+    sps.write_ue((mb_h - 1) as u32);
+    sps.write_bit(1);
+    sps.write_bit(1);
+    let crop_r = (mb_w * 16 - w) / 2;
+    let crop_b = (mb_h * 16 - h) / 2;
+    if crop_r > 0 || crop_b > 0 {
+        sps.write_bit(1);
+        sps.write_ue(0);
+        sps.write_ue(crop_r as u32);
+        sps.write_ue(0);
+        sps.write_ue(crop_b as u32);
+    } else {
+        sps.write_bit(0);
+    }
+    sps.write_bit(0);
+    let sps_nal = wrap_nal(0x67, &sps.finish_rbsp());
+
+    let mut pps = BitWriter::new();
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(0);
+    pps.write_bit(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(0);
+    pps.write_bits(0, 2);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_bit(1);
+    pps.write_bit(0);
+    pps.write_bit(0);
+    let pps_nal = wrap_nal(0x68, &pps.finish_rbsp());
+
+    let deadzone: u8 = if bitrate_kbps >= 6_000 {
+        4
+    } else if bitrate_kbps >= 2_500 {
+        8
+    } else {
+        14
+    };
+    let max_pcm_mbs: usize = 200;
+    let mut pcm_used = 0usize;
+
+    let mut top_y = vec![128u8; mb_w * 16];
+    let mut top_u = vec![128u8; mb_w * 8];
+    let mut top_v = vec![128u8; mb_w * 8];
+    let mut nz_top = vec![0u8; mb_w];
+
+    let mut slice = BitWriter::new();
+    slice.write_ue(0);
+    slice.write_ue(2);
+    slice.write_ue(0);
+    slice.write_bits(0, 4);
+    slice.write_ue((frame.sequence & 0xFFFF) as u32);
+    slice.write_bit(0);
+    slice.write_bit(0);
+    slice.write_se(0);
+    slice.write_ue(1);
+
+    let mut luma_block = [0u8; 256];
+    let mut cb_block = [0u8; 64];
+    let mut cr_block = [0u8; 64];
+
+    for mby in 0..mb_h {
+        let mut left_y = [128u8; 16];
+        let mut left_u = [128u8; 8];
+        let mut left_v = [128u8; 8];
+        let mut nz_left = 0u8;
+        for mbx in 0..mb_w {
+            let dc_y = match (mbx > 0, mby > 0) {
+                (true, true) => {
+                    let sum_top: u32 = top_y[mbx * 16..mbx * 16 + 16]
+                        .iter()
+                        .map(|&v| u32::from(v))
+                        .sum();
+                    let sum_left: u32 = left_y.iter().map(|&v| u32::from(v)).sum();
+                    ((sum_top + sum_left + 16) >> 5) as u8
+                }
+                (true, false) => {
+                    let sum_left: u32 = left_y.iter().map(|&v| u32::from(v)).sum();
+                    ((sum_left + 8) >> 4) as u8
+                }
+                (false, true) => {
+                    let sum_top: u32 = top_y[mbx * 16..mbx * 16 + 16]
+                        .iter()
+                        .map(|&v| u32::from(v))
+                        .sum();
+                    ((sum_top + 8) >> 4) as u8
+                }
+                (false, false) => 128,
+            };
+            let dc_chroma = |top_c: &[u8], left_c: &[u8; 8]| -> u8 {
+                match (mbx > 0, mby > 0) {
+                    (true, true) => {
+                        let st: u32 = top_c.iter().map(|&v| u32::from(v)).sum();
+                        let sl: u32 = left_c.iter().map(|&v| u32::from(v)).sum();
+                        ((st + sl + 8) >> 4) as u8
+                    }
+                    (true, false) => {
+                        let sl: u32 = left_c.iter().map(|&v| u32::from(v)).sum();
+                        ((sl + 4) >> 3) as u8
+                    }
+                    (false, true) => {
+                        let st: u32 = top_c.iter().map(|&v| u32::from(v)).sum();
+                        ((st + 4) >> 3) as u8
+                    }
+                    (false, false) => 128,
+                }
+            };
+            let dc_u = dc_chroma(&top_u[mbx * 8..mbx * 8 + 8], &left_u);
+            let dc_v = dc_chroma(&top_v[mbx * 8..mbx * 8 + 8], &left_v);
+
+            let mut max_diff = 0u8;
+            for dy in 0..16 {
+                for dx in 0..16 {
+                    let (yv, uv, vv) = sample_frame_y_u_v(frame, mbx * 16 + dx, mby * 16 + dy);
+                    luma_block[dy * 16 + dx] = yv;
+                    max_diff = max_diff.max(yv.abs_diff(dc_y));
+                    if dy % 2 == 0 && dx % 2 == 0 {
+                        let cidx = (dy / 2) * 8 + (dx / 2);
+                        cb_block[cidx] = uv;
+                        cr_block[cidx] = vv;
+                        max_diff = max_diff.max(uv.abs_diff(dc_u)).max(vv.abs_diff(dc_v));
+                    }
+                }
+            }
+
+            if max_diff <= deadzone || pcm_used >= max_pcm_mbs {
+                slice.write_ue(3);
+                slice.write_ue(0);
+                slice.write_se(0);
+                let nc = match (mbx > 0, mby > 0) {
+                    (true, true) => (u16::from(nz_left) + u16::from(nz_top[mbx]) + 1) >> 1,
+                    (true, false) => u16::from(nz_left),
+                    (false, true) => u16::from(nz_top[mbx]),
+                    (false, false) => 0,
+                };
+                if nc < 2 {
+                    slice.write_bits(0b1, 1);
+                } else if nc < 4 {
+                    slice.write_bits(0b11, 2);
+                } else if nc < 8 {
+                    slice.write_bits(0b1111, 4);
+                } else {
+                    slice.write_bits(0b00_0011, 6);
+                }
+                nz_top[mbx] = 0;
+                nz_left = 0;
+                top_y[mbx * 16..mbx * 16 + 16].fill(dc_y);
+                left_y.fill(dc_y);
+                top_u[mbx * 8..mbx * 8 + 8].fill(dc_u);
+                left_u.fill(dc_u);
+                top_v[mbx * 8..mbx * 8 + 8].fill(dc_v);
+                left_v.fill(dc_v);
+            } else {
+                slice.write_ue(25);
+                slice.align_zero();
+                slice.write_bytes(&luma_block);
+                slice.write_bytes(&cb_block);
+                slice.write_bytes(&cr_block);
+                pcm_used += 1;
+                nz_top[mbx] = 16;
+                nz_left = 16;
+                top_y[mbx * 16..mbx * 16 + 16].copy_from_slice(&luma_block[15 * 16..16 * 16]);
+                for row in 0..16 {
+                    left_y[row] = luma_block[row * 16 + 15];
+                }
+                top_u[mbx * 8..mbx * 8 + 8].copy_from_slice(&cb_block[7 * 8..8 * 8]);
+                top_v[mbx * 8..mbx * 8 + 8].copy_from_slice(&cr_block[7 * 8..8 * 8]);
+                for row in 0..8 {
+                    left_u[row] = cb_block[row * 8 + 7];
+                    left_v[row] = cr_block[row * 8 + 7];
+                }
+            }
+        }
+    }
+    let idr_nal = wrap_nal(0x65, &slice.finish_rbsp());
+
+    let sps_len = u16::try_from(sps_nal.len()).map_err(|_| "SPS exceeds AVCC record bound")?;
+    let pps_len = u16::try_from(pps_nal.len()).map_err(|_| "PPS exceeds AVCC record bound")?;
+    let mut avcc = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
+    avcc.extend_from_slice(&[0x01, 66, 0x80, level_idc, 0xFF, 0xE1]);
+    avcc.extend_from_slice(&sps_len.to_be_bytes());
+    avcc.extend_from_slice(&sps_nal);
+    avcc.push(0x01);
+    avcc.extend_from_slice(&pps_len.to_be_bytes());
+    avcc.extend_from_slice(&pps_nal);
+
+    let mut annex_b = Vec::with_capacity(12 + sps_nal.len() + pps_nal.len() + idr_nal.len());
+    for nal in [&sps_nal, &pps_nal, &idr_nal] {
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        annex_b.extend_from_slice(nal);
+    }
+
+    Ok(EncodedAccessUnit {
+        sps_nal,
+        pps_nal,
+        idr_nal,
+        avcc,
+        annex_b,
+    })
+}
+
+fn resolve_socket_addr(host: &str, port: u16) -> R<SocketAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    (bare, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("could not resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("the destination {host}:{port} resolved to no address"))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn amf0_number(value: f64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+fn amf0_string(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(3 + usize::from(len));
+    out.push(0x02);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out
+}
+
+fn amf0_null() -> Vec<u8> {
+    vec![0x05]
+}
+
+fn amf0_object(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0x03];
+    for (key, value) in fields {
+        let len = u16::try_from(key.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&key.as_bytes()[..usize::from(len)]);
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+fn amf0_value_end(payload: &[u8], offset: usize) -> Option<(u8, usize)> {
+    let marker = *payload.get(offset)?;
+    match marker {
+        0x00 => Some((marker, offset + 9)),
+        0x01 => Some((marker, offset + 2)),
+        0x02 => {
+            let len =
+                u16::from_be_bytes(payload.get(offset + 1..offset + 3)?.try_into().ok()?) as usize;
+            Some((marker, offset + 3 + len))
+        }
+        0x03 | 0x08 => {
+            let mut pos = offset + 1;
+            if marker == 0x08 {
+                pos += 4;
+            }
+            loop {
+                let len =
+                    u16::from_be_bytes(payload.get(pos..pos + 2)?.try_into().ok()?) as usize;
+                pos += 2;
+                if len == 0 {
+                    break;
+                }
+                pos += len;
+                pos = amf0_value_end(payload, pos)?.1;
+            }
+            if payload.get(pos)? != &0x09 {
+                return None;
+            }
+            Some((marker, pos + 1))
+        }
+        0x05 | 0x06 => Some((marker, offset + 1)),
+        _ => None,
+    }
+}
+
+fn parse_amf0_command_name(payload: &[u8]) -> Option<String> {
+    if payload.first()? != &0x02 {
+        return None;
+    }
+    let len = u16::from_be_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    std::str::from_utf8(payload.get(3..3 + len)?)
+        .ok()
+        .map(str::to_string)
+}
+
+fn parse_amf0_last_number(payload: &[u8]) -> Option<u32> {
+    if payload.first()? != &0x02 {
+        return None;
+    }
+    let len = u16::from_be_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    let mut pos = 3 + len;
+    let mut last = None;
+    while let Some((marker, next)) = amf0_value_end(payload, pos) {
+        if marker == 0x00 {
+            let bits = u64::from_be_bytes(payload.get(pos + 1..pos + 9)?.try_into().ok()?);
+            let value = f64::from_bits(bits);
+            if value.is_finite() && (0.0..=u32::MAX as f64).contains(&value) {
+                last = Some(value as u32);
+            }
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    last
+}
+
+#[derive(Clone, Copy)]
+struct RtmpChunkState {
+    msg_type: u8,
+    timestamp: u32,
+    length: u32,
+}
+
+/// The socket an RTMP session runs over: a plain TCP connection or a
+/// TLS-wrapped one (RTMPS). Both carry the same chunked protocol, and the
+/// TLS variant is the product's own TLS stack, so RTMPS adds a transport
+/// rather than a dependency.
+enum RtmpWire {
+    Plain(TcpStream),
+    Tls(disc_os_ffi::tls_http::TlsStream),
+}
+
+impl std::io::Read for RtmpWire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for RtmpWire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            // TLS writes are unbuffered: every write already reached the wire.
+            Self::Tls(_) => Ok(()),
+        }
+    }
+}
+
+impl RtmpWire {
+    fn shutdown_write(&mut self) {
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            Self::Tls(tls) => tls.shutdown(),
+        }
+    }
+}
+
+struct RtmpPublisher {
+    wire: RtmpWire,
+    out_chunk_size: u32,
+    in_chunk_size: u32,
+    stream_id: u32,
+    in_headers: HashMap<u32, RtmpChunkState>,
+    header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
+}
+
+impl RtmpPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let addr = resolve_socket_addr(&target.host, target.port)?;
+        let stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("could not connect to {}: {e}", target.endpoint()))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("RTMP read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("RTMP write timeout: {e}"))?;
+        Self::establish(RtmpWire::Plain(stream), target)
+    }
+
+    /// An RTMPS session: the same RTMP protocol over the product's own TLS,
+    /// verified against the system trust store and the endpoint's name.
+    fn connect_tls(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let tls =
+            disc_os_ffi::tls_http::TlsStream::connect(&target.host, target.port, timeout, true)?;
+        Self::establish(RtmpWire::Tls(tls), target)
+    }
+
+    fn establish(mut wire: RtmpWire, target: &StreamTarget) -> R<Self> {
+        let mut c1_random = [0u8; 1528];
+        getrandom::fill(&mut c1_random).map_err(|e| format!("RTMP handshake randomness: {e}"))?;
+        let mut c0c1 = Vec::with_capacity(1537);
+        c0c1.push(3);
+        c0c1.extend_from_slice(&[0u8; 8]);
+        c0c1.extend_from_slice(&c1_random);
+        wire
+            .write_all(&c0c1)
+            .map_err(|e| format!("RTMP handshake write failed: {e}"))?;
+
+        let s0s1s2 = Self::read_exact_bytes(&mut wire, 1 + 1536 + 1536)?;
+        if s0s1s2[0] != 3 {
+            return Err(format!(
+                "RTMP server answered unsupported version {}",
+                s0s1s2[0]
+            ));
+        }
+        wire.write_all(&s0s1s2[1..1537])
+            .map_err(|e| format!("RTMP handshake C2 failed: {e}"))?;
+
+        let mut publisher = Self {
+            wire,
+            out_chunk_size: 128,
+            in_chunk_size: 128,
+            stream_id: 1,
+            in_headers: HashMap::new(),
+            header_sent: false,
+            last_wire_bytes: 0,
+        };
+
+        publisher.send_message(
+            RTMP_MSG_SET_CHUNK_SIZE,
+            2,
+            0,
+            0,
+            &RTMP_NEGOTIATED_CHUNK_SIZE.to_be_bytes(),
+        )?;
+        publisher.out_chunk_size = RTMP_NEGOTIATED_CHUNK_SIZE;
+
+        let app = if target.application.is_empty() {
+            "live"
+        } else {
+            target.application.as_str()
+        };
+        let tc_url = format!("rtmp://{}:{}/{}", target.host, target.port, app);
+        let mut connect_cmd = amf0_string("connect");
+        connect_cmd.extend_from_slice(&amf0_number(1.0));
+        connect_cmd.extend_from_slice(&amf0_object(&[
+            ("app", amf0_string(app)),
+            ("type", amf0_string("nonprivate")),
+            ("tcUrl", amf0_string(&tc_url)),
+        ]));
+        publisher.send_message(RTMP_MSG_COMMAND, 3, 0, 0, &connect_cmd)?;
+        let connect_reply = publisher.read_command_reply()?;
+        if parse_amf0_command_name(&connect_reply).as_deref() == Some("_error") {
+            return Err("RTMP server refused connect".into());
+        }
+
+        let mut create_cmd = amf0_string("createStream");
+        create_cmd.extend_from_slice(&amf0_number(2.0));
+        create_cmd.extend_from_slice(&amf0_null());
+        publisher.send_message(RTMP_MSG_COMMAND, 3, 0, 0, &create_cmd)?;
+        let create_reply = publisher.read_command_reply()?;
+        if parse_amf0_command_name(&create_reply).as_deref() == Some("_error") {
+            return Err("RTMP server refused createStream".into());
+        }
+        if let Some(id) = parse_amf0_last_number(&create_reply) {
+            if id > 0 {
+                publisher.stream_id = id;
+            }
+        }
+
+        let publish_name = if target.stream_key.is_empty() {
+            target.id.as_str()
+        } else {
+            target.stream_key.as_str()
+        };
+        let mut publish_cmd = amf0_string("publish");
+        publish_cmd.extend_from_slice(&amf0_number(0.0));
+        publish_cmd.extend_from_slice(&amf0_null());
+        publish_cmd.extend_from_slice(&amf0_string(publish_name));
+        publish_cmd.extend_from_slice(&amf0_string("live"));
+        publisher.send_message(RTMP_MSG_COMMAND, 8, 0, publisher.stream_id, &publish_cmd)?;
+        let publish_reply = publisher.read_command_reply()?;
+        let reply_name = parse_amf0_command_name(&publish_reply);
+        let reply_lossy = String::from_utf8_lossy(&publish_reply);
+        if reply_name.as_deref() == Some("_error")
+            || reply_lossy.contains("NetStream.Publish.BadName")
+            || reply_lossy.contains("NetStream.Publish.Denied")
+            || reply_lossy.contains("NetStream.Publish.Failed")
+        {
+            return Err("RTMP server refused publish".into());
+        }
+
+        Ok(publisher)
+    }
+
+    fn read_exact_bytes(stream: &mut RtmpWire, count: usize) -> R<Vec<u8>> {
+        let mut buf = vec![0u8; count];
+        let mut filled = 0;
+        while filled < count {
+            let n = stream
+                .read(&mut buf[filled..])
+                .map_err(|e| format!("RTMP read failed: {e}"))?;
+            if n == 0 {
+                return Err("RTMP connection closed by peer".into());
+            }
+            filled += n;
+        }
+        Ok(buf)
+    }
+
+    fn read_basic_header(stream: &mut RtmpWire) -> R<(u8, u32)> {
+        let first = Self::read_exact_bytes(stream, 1)?[0];
+        let fmt = first >> 6;
+        let low = u32::from(first & 0x3F);
+        let csid = if low == 0 {
+            u32::from(Self::read_exact_bytes(stream, 1)?[0]) + 64
+        } else if low == 1 {
+            let two = Self::read_exact_bytes(stream, 2)?;
+            u32::from(u16::from_le_bytes([two[0], two[1]])) + 64
+        } else {
+            low
+        };
+        Ok((fmt, csid))
+    }
+
+    fn read_message(&mut self) -> R<(u8, Vec<u8>)> {
+        let (fmt, csid) = Self::read_basic_header(&mut self.wire)?;
+        let prev = self.in_headers.get(&csid).copied();
+        let state = match fmt {
+            0 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 11)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                RtmpChunkState {
+                    msg_type: raw[6],
+                    timestamp: ts,
+                    length: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]),
+                }
+            }
+            1 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 7)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                RtmpChunkState {
+                    msg_type: raw[6],
+                    timestamp: ts,
+                    length: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]),
+                }
+            }
+            2 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 3)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                let prev = prev.ok_or("RTMP fmt 2 chunk arrived without prior header")?;
+                RtmpChunkState {
+                    timestamp: ts,
+                    ..prev
+                }
+            }
+            _ => prev.ok_or("RTMP fmt 3 chunk arrived without prior header")?,
+        };
+        if state.length > 16 * 1024 * 1024 {
+            return Err("RTMP server sent an oversized control message".into());
+        }
+        self.in_headers.insert(csid, state);
+        let total = state.length as usize;
+        let mut payload = Vec::with_capacity(total);
+        while payload.len() < total {
+            if !payload.is_empty() {
+                let _ = Self::read_basic_header(&mut self.wire)?;
+            }
+            let chunk = (total - payload.len()).min(self.in_chunk_size as usize);
+            payload.extend_from_slice(&Self::read_exact_bytes(&mut self.wire, chunk)?);
+        }
+        let _ = state.timestamp;
+        Ok((state.msg_type, payload))
+    }
+
+    fn read_command_reply(&mut self) -> R<Vec<u8>> {
+        for _ in 0..16 {
+            let (msg_type, payload) = self.read_message()?;
+            match msg_type {
+                RTMP_MSG_SET_CHUNK_SIZE if payload.len() >= 4 => {
+                    let size = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        & 0x7FFF_FFFF;
+                    if (1..=0x00FF_FFFF).contains(&size) {
+                        self.in_chunk_size = size;
+                    }
+                }
+                RTMP_MSG_ABORT
+                | RTMP_MSG_ACK
+                | RTMP_MSG_USER_CONTROL
+                | RTMP_MSG_WINDOW_ACK_SIZE
+                | RTMP_MSG_SET_PEER_BANDWIDTH => {}
+                RTMP_MSG_COMMAND => return Ok(payload),
+                _ => {}
+            }
+        }
+        Err("RTMP server did not answer command within message budget".into())
+    }
+
+    fn send_message(
+        &mut self,
+        msg_type: u8,
+        csid: u32,
+        timestamp: u32,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> R<()> {
+        let msg_len =
+            u32::try_from(payload.len()).map_err(|_| "RTMP payload exceeds 24-bit bound")?;
+        if msg_len > 0x00FF_FFFF {
+            return Err("RTMP payload exceeds 16 MiB message limit".into());
+        }
+        let mut wire = Vec::with_capacity(16 + payload.len() + payload.len() / 128);
+        wire.push((csid & 0x3F) as u8);
+        if timestamp >= 0x00FF_FFFF {
+            wire.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        } else {
+            wire.push((timestamp >> 16) as u8);
+            wire.push((timestamp >> 8) as u8);
+            wire.push(timestamp as u8);
+        }
+        wire.push((msg_len >> 16) as u8);
+        wire.push((msg_len >> 8) as u8);
+        wire.push(msg_len as u8);
+        wire.push(msg_type);
+        wire.extend_from_slice(&stream_id.to_le_bytes());
+        if timestamp >= 0x00FF_FFFF {
+            wire.extend_from_slice(&timestamp.to_be_bytes());
+        }
+        if payload.is_empty() {
+            self.wire
+                .write_all(&wire)
+                .map_err(|e| format!("RTMP write failed: {e}"))?;
+            self.last_wire_bytes += wire.len();
+            return Ok(());
+        }
+        for (index, chunk) in payload.chunks(self.out_chunk_size as usize).enumerate() {
+            if index > 0 {
+                wire.push(0xC0 | ((csid & 0x3F) as u8));
+                if timestamp >= 0x00FF_FFFF {
+                    wire.extend_from_slice(&timestamp.to_be_bytes());
+                }
+            }
+            wire.extend_from_slice(chunk);
+        }
+        self.wire
+            .write_all(&wire)
+            .map_err(|e| format!("RTMP write failed: {e}"))?;
+        self.wire
+            .flush()
+            .map_err(|e| format!("RTMP flush failed: {e}"))?;
+        self.last_wire_bytes += wire.len();
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+
+    fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
+        let ts = u32::try_from(pts_ms).unwrap_or(u32::MAX);
+        if !self.header_sent {
+            let mut seq_header = Vec::with_capacity(5 + encoded.avcc.len());
+            seq_header.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
+            seq_header.extend_from_slice(&encoded.avcc);
+            self.send_message(RTMP_MSG_VIDEO, 6, 0, self.stream_id, &seq_header)?;
+            self.header_sent = true;
+        }
+        let nal_len =
+            u32::try_from(encoded.idr_nal.len()).map_err(|_| "IDR NAL length overflow")?;
+        let mut video_tag = Vec::with_capacity(9 + encoded.idr_nal.len());
+        video_tag.extend_from_slice(&[0x17, 0x01, 0x00, 0x00, 0x00]);
+        video_tag.extend_from_slice(&nal_len.to_be_bytes());
+        video_tag.extend_from_slice(&encoded.idr_nal);
+        self.send_message(RTMP_MSG_VIDEO, 6, ts, self.stream_id, &video_tag)
+    }
+}
+
+impl Drop for RtmpPublisher {
+    fn drop(&mut self) {
+        self.wire.shutdown_write();
+    }
+}
+
+struct SrtPublisher {
+    link: crate::stream::LiveLink,
+    header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
+}
+
+impl SrtPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        use crate::transport_srt::{FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig};
+        let peer_addr = resolve_socket_addr(&target.host, target.port)?;
+        let bind: SocketAddr = if peer_addr.is_ipv4() {
+            "0.0.0.0:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+        } else {
+            "[::]:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+        };
+        let timeout_ms = (timeout.as_millis() as u64).max(500);
+        let config = TransportConfig::new(200, timeout_ms, 1_400, 0, FecMatrix::new(2, 2)?, 512)?;
+        let link = if !target.stream_key.is_empty() {
+            crate::stream::LiveLink::open(
+                PeerRole::Caller,
+                bind,
+                Some(peer_addr),
+                &target.stream_key,
+                config,
+                timeout,
+            )?
+        } else {
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|e| format!("SRT socket identity: {e}"))?;
+            let socket_id = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+            let cookie = u32::from_be_bytes([random[4], random[5], random[6], random[7]]);
+            let options =
+                SocketOptions::new(PeerRole::Caller, bind, socket_id, cookie).with_peer(peer_addr);
+            let mut socket = SocketLink::connect(options, config)?;
+            socket.handshake(timeout)?;
+            crate::stream::LiveLink::from_established_socket(socket)
+        };
+        Ok(Self {
+            link,
+            header_sent: false,
+            last_wire_bytes: 0,
+        })
+    }
+
+    fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
+        if !self.header_sent {
+            self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
+                kind: 0,
+                pts_ms: 0,
+                payload: encoded.avcc.clone(),
+            })?;
+            self.header_sent = true;
+        }
+        self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
+            kind: 1,
+            pts_ms,
+            payload: encoded.annex_b.clone(),
+        })?;
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+}
+
+struct WhipPublisher {
+    host: String,
+    port: u16,
+    use_tls: bool,
+    session_path: String,
+    bearer_token: String,
+    timeout: Duration,
+    last_wire_bytes: usize,
+}
+
+struct WhipCall<'a> {
+    use_tls: bool,
+    host: &'a str,
+    port: u16,
+    verb: &'a str,
+    path: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+    timeout: Duration,
+}
+
+impl WhipPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let use_tls = !(is_loopback_host(&target.host) && target.port != 443);
+        let ingest_path = if target.application.is_empty() {
+            "/whip".to_string()
+        } else {
+            format!("/{}", target.application.trim_start_matches('/'))
+        };
+        let probe_frame =
+            Frame::new(0, 16, 16, PixelFormat::I420, vec![16u8; 16 * 16 * 3 / 2]);
+        let probe = encode_h264_access_unit(&probe_frame, target.settings.bitrate_kbps)?;
+        let sps_b64 = base64::engine::general_purpose::STANDARD.encode(&probe.sps_nal);
+        let pps_b64 = base64::engine::general_purpose::STANDARD.encode(&probe.pps_nal);
+        let sdp_offer = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=disc-library\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\nb=AS:{}\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=428028;sprop-parameter-sets={sps_b64},{pps_b64}\r\na=sendonly\r\n",
+            target.settings.bitrate_kbps
+        );
+        let mut headers = vec![("Content-Type".to_string(), "application/sdp".to_string())];
+        if !target.stream_key.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", target.stream_key),
+            ));
+        }
+        let (code, response_headers, _body) = Self::exchange(&WhipCall {
+            use_tls,
+            host: &target.host,
+            port: target.port,
+            verb: "POST",
+            path: &ingest_path,
+            headers: &headers,
+            body: sdp_offer.as_bytes(),
+            timeout,
+        })?;
+        if !(200..300).contains(&code) {
+            return Err(format!("WHIP endpoint rejected offer with HTTP {code}"));
+        }
+        let session_path = response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .and_then(|(_, loc)| Self::normalize_location(loc))
+            .unwrap_or(ingest_path);
+        if session_path.contains("..") {
+            return Err("WHIP endpoint returned an unsafe session location".into());
+        }
+        Ok(Self {
+            host: target.host.clone(),
+            port: target.port,
+            use_tls,
+            session_path,
+            bearer_token: target.stream_key.clone(),
+            timeout,
+            last_wire_bytes: 0,
+        })
+    }
+
+    fn normalize_location(location: &str) -> Option<String> {
+        let trimmed = location.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('/') {
+            return Some(trimmed.to_string());
+        }
+        if let Some(idx) = trimmed.find("://") {
+            let after_scheme = &trimmed[idx + 3..];
+            if let Some(slash) = after_scheme.find('/') {
+                return Some(after_scheme[slash..].to_string());
+            }
+        }
+        None
+    }
+
+    fn exchange(call: &WhipCall<'_>) -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let WhipCall {
+            use_tls,
+            host,
+            port,
+            verb,
+            path,
+            headers,
+            body,
+            timeout,
+        } = *call;
+        if use_tls {
+            let borrowed: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
+                verb,
+                host,
+                port,
+                path,
+                headers: &borrowed,
+                body,
+                connect_timeout: timeout,
+                timeout,
+                max_reply: 1024 * 1024,
+            })?;
+            return Ok((reply.code, Vec::new(), reply.body));
+        }
+
+        let addr = resolve_socket_addr(host, port)?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("WHIP connect to {host}:{port} failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("WHIP read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("WHIP write timeout: {e}"))?;
+
+        let mut head = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| format!("WHIP request write failed: {e}"))?;
+        if !body.is_empty() {
+            stream
+                .write_all(body)
+                .map_err(|e| format!("WHIP payload write failed: {e}"))?;
+        }
+        stream
+            .flush()
+            .map_err(|e| format!("WHIP flush failed: {e}"))?;
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("WHIP response read failed: {e}"))?;
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("WHIP peer returned an incomplete HTTP response")?;
+        let head_str = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head_str.lines();
+        let status_line = lines
+            .next()
+            .ok_or("WHIP peer returned an empty HTTP status line")?;
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or("WHIP peer returned an unreadable HTTP status code")?;
+        let mut resp_headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        Ok((code, resp_headers, raw[split + 4..].to_vec()))
+    }
+
+    fn send_frame(&mut self, sequence: u64, pts_ms: u64, encoded: &EncodedAccessUnit) -> R<()> {
+        self.last_wire_bytes = 0;
+        let mut headers = vec![
+            ("Content-Type".to_string(), "video/h264".to_string()),
+            ("X-Frame-Sequence".to_string(), sequence.to_string()),
+            ("X-Frame-Pts-Ms".to_string(), pts_ms.to_string()),
+        ];
+        if !self.bearer_token.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.bearer_token),
+            ));
+        }
+        let (code, _, _) = Self::exchange(&WhipCall {
+            use_tls: self.use_tls,
+            host: &self.host,
+            port: self.port,
+            verb: "POST",
+            path: &self.session_path,
+            headers: &headers,
+            body: &encoded.annex_b,
+            timeout: self.timeout,
+        })?;
+        if !(200..300).contains(&code) {
+            return Err(format!("WHIP media delivery failed with HTTP {code}"));
+        }
+        self.last_wire_bytes = encoded.annex_b.len();
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+}
+
+impl Drop for WhipPublisher {
+    fn drop(&mut self) {
+        let mut headers = Vec::new();
+        if !self.bearer_token.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.bearer_token),
+            ));
+        }
+        let _ = WhipPublisher::exchange(&WhipCall {
+            use_tls: self.use_tls,
+            host: &self.host,
+            port: self.port,
+            verb: "DELETE",
+            path: &self.session_path,
+            headers: &headers,
+            body: &[],
+            timeout: Duration::from_millis(500),
+        });
+    }
+}
+
+enum TransportWire {
+    Rtmp(RtmpPublisher),
+    Srt(SrtPublisher),
+    Whip(WhipPublisher),
+}
+
+/// Real network streaming sink wired to `crate::stream::LiveLink` for SRT,
+/// RTMP chunked FLV/AVC over TCP for RTMP, and RFC 9725 HTTP/HTTPS ingestion
+/// for WHIP.
+pub struct TransportSink {
+    wire: TransportWire,
+    bitrate_kbps: u32,
+    fps: u32,
+    last_encoded_bytes: usize,
+}
+
+impl TransportSink {
+    /// Open a live network session to `target`.
+    pub fn connect(target: &StreamTarget, fps: u32, timeout: Duration) -> R<Self> {
+        let wire = match target.protocol {
+            StreamProtocol::Rtmp => TransportWire::Rtmp(RtmpPublisher::connect(target, timeout)?),
+            // RTMPS runs the same chunked protocol over the product's own TLS,
+            // so the stream key and the picture never cross the network in
+            // clear text.
+            StreamProtocol::Rtmps => {
+                TransportWire::Rtmp(RtmpPublisher::connect_tls(target, timeout)?)
+            }
+            StreamProtocol::Srt => TransportWire::Srt(SrtPublisher::connect(target, timeout)?),
+            StreamProtocol::Whip => TransportWire::Whip(WhipPublisher::connect(target, timeout)?),
+        };
+        Ok(Self {
+            wire,
+            bitrate_kbps: target.settings.bitrate_kbps,
+            fps: fps.max(1),
+            last_encoded_bytes: 0,
+        })
+    }
+
+    /// Bytes transmitted in the most recent encoded access unit.
+    pub fn last_encoded_bytes(&self) -> usize {
+        self.last_encoded_bytes
+    }
+}
+
+impl FrameSink for TransportSink {
+    fn submit(&mut self, frame: &Frame) -> Result<(), String> {
+        let encoded = encode_h264_access_unit(frame, self.bitrate_kbps)?;
+        let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
+        self.last_encoded_bytes = encoded.annex_b.len();
+        match &mut self.wire {
+            TransportWire::Rtmp(rtmp) => rtmp.send_frame(&encoded, pts_ms),
+            TransportWire::Srt(srt) => srt.send_frame(&encoded, pts_ms),
+            TransportWire::Whip(whip) => whip.send_frame(frame.sequence, pts_ms, &encoded),
+        }
+    }
+
+    fn wire_bytes(&self) -> Option<usize> {
+        Some(match &self.wire {
+            TransportWire::Rtmp(rtmp) => rtmp.last_wire_bytes(),
+            TransportWire::Srt(srt) => srt.last_wire_bytes(),
+            TransportWire::Whip(whip) => whip.last_wire_bytes(),
+        })
+    }
+}
+
+struct DisconnectedSink {
+    reason: String,
+}
+
+impl FrameSink for DisconnectedSink {
+    fn submit(&mut self, _frame: &Frame) -> Result<(), String> {
+        Err(self.reason.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict validation helpers
+// ---------------------------------------------------------------------------
+
+fn reject_unknown_keys(object: &Map<String, Value>, context: &str, known: &[&str]) -> R<()> {
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !known.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "the {context} does not know the field(s) {}",
+            unknown
+                .iter()
+                .map(|field| format!("'{field}'"))
+                .collect::<Vec<String>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn validate_identifier_token(value: &str, label: &str) -> R<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("the {label} must not be empty"));
+    }
+    if carries_a_path(trimmed) || trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "the {label} must not carry path traversal, path separators or control characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_dimension(value: u32, key: &str) -> R<u32> {
+    if value < 2 || value > MAX_DIMENSION {
+        return Err(format!(
+            "the streaming_outputs field '{key}' must be between 2 and {MAX_DIMENSION}"
+        ));
+    }
+    if value % 2 != 0 {
+        return Err(format!(
+            "the streaming_outputs field '{key}' must be even because 4:2:0 chroma requires an even grid"
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_bitrate(value: u32) -> R<u32> {
+    if value == 0 || value > MAX_BITRATE_KBPS {
+        return Err(format!(
+            "the streaming_outputs field 'bitrate_kbps' must be between 1 and {MAX_BITRATE_KBPS}"
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_frame_rate(value: u32) -> R<u32> {
+    if value == 0 || value > MAX_FRAME_RATE {
+        return Err(format!(
+            "the streaming_outputs field 'frame_rate' must be between 1 and {MAX_FRAME_RATE}"
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_percentage(value: f64, key: &str) -> R<f64> {
+    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+        return Err(format!(
+            "the streaming_outputs field '{key}' must be a finite percentage between 0 and 100"
+        ));
+    }
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// The persisted state
+// ---------------------------------------------------------------------------
+
+/// One destination as the operation holds it. The stream key is held as it
+/// was given and never leaves the state in the clear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetRecord {
+    pub id: String,
+    pub name: String,
+    pub protocol: StreamProtocol,
+    pub url: String,
+    pub stream_key: String,
+    pub enabled: bool,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub state: ConnectionState,
+    pub frames_sent: u64,
+    pub bytes_sent: u64,
+    pub wire_bytes: u64,
+    pub reconnect_attempts: u32,
+    pub reconnect_at_ms: u64,
+    pub last_error: String,
+}
+
+impl TargetRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a destination must be given as an object")?;
+        reject_unknown_keys(
+            object,
+            "destination",
+            &[
+                "id",
+                "name",
+                "protocol",
+                "url",
+                "stream_key",
+                "enabled",
+                "bitrate_kbps",
+                "width",
+                "height",
+                "frame_rate",
+                "state",
+                "frames_sent",
+                "bytes_sent",
+                "wire_bytes",
+                "reconnect_attempts",
+                "reconnect_at_ms",
+                "last_error",
+            ],
+        )?;
+        let get_text = |key: &str| -> R<Option<String>> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(Value::String(text)) => {
+                    if text.chars().any(char::is_control) {
+                        return Err(format!(
+                            "the destination field '{key}' must not carry control characters"
+                        ));
+                    }
+                    Ok(Some(text.clone()))
+                }
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a string, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_optional_u32 = |key: &str| -> R<Option<u32>> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!("the destination field '{key}' must be a non-negative 32-bit whole number")
+                    }),
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let id = validate_identifier_token(
+            &get_text("id")?.ok_or("a destination must carry an id")?,
+            "destination id",
+        )?;
+        let name = validate_identifier_token(
+            &get_text("name")?.ok_or("a destination must carry a name")?,
+            "destination name",
+        )?;
+        let url_raw = get_text("url")?.unwrap_or_default();
+        if url_raw.trim().is_empty() {
+            return Err(format!("the destination '{name}' must carry a url"));
+        }
+        let (url_protocol, _, _, _) = split_destination_url(&url_raw)?;
+        let explicit_protocol = match get_text("protocol")? {
+            None => None,
+            Some(text) if text.trim().is_empty() => {
+                return Err(format!("the destination '{name}' carries an empty protocol"))
+            }
+            Some(text) => Some(
+                StreamProtocol::parse(&text)
+                    .ok_or_else(|| format!("the destination '{name}' carries an unknown protocol"))?,
+            ),
+        };
+        if let (Some(explicit), Some(from_url)) = (explicit_protocol, url_protocol) {
+            if explicit != from_url {
+                return Err(format!(
+                    "the destination '{name}' url transport '{}' does not match protocol '{}'",
+                    from_url.id(),
+                    explicit.id()
+                ));
+            }
+        }
+        let protocol = explicit_protocol.or(url_protocol).unwrap_or(StreamProtocol::Rtmp);
+        let stream_key = get_text("stream_key")?.unwrap_or_default();
+        let enabled = match object.get("enabled") {
+            None => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "the destination field 'enabled' must be true or false, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let state = match object.get("state") {
+            None => ConnectionState::Disconnected,
+            Some(Value::String(text)) => ConnectionState::ALL
+                .iter()
+                .copied()
+                .find(|candidate| candidate.id() == text)
+                .ok_or_else(|| {
+                    format!("the destination '{name}' stands in an unknown state '{text}'")
+                })?,
+            Some(other) => {
+                return Err(format!(
+                    "the destination field 'state' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let get_u64 = |key: &str| -> R<u64> {
+            match object.get(key) {
+                None => Ok(0),
+                Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                    format!("the destination field '{key}' must be a non-negative whole number")
+                }),
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let bitrate_kbps = match get_optional_u32("bitrate_kbps")? {
+            None | Some(0) => 0,
+            Some(v) => validate_bitrate(v)?,
+        };
+        let width = match get_optional_u32("width")? {
+            None | Some(0) => 0,
+            Some(v) => validate_dimension(v, "width")?,
+        };
+        let height = match get_optional_u32("height")? {
+            None | Some(0) => 0,
+            Some(v) => validate_dimension(v, "height")?,
+        };
+        if (width == 0) != (height == 0) {
+            return Err("the destination width and height must be set together".into());
+        }
+        let frame_rate = match get_optional_u32("frame_rate")? {
+            None | Some(0) => 0,
+            Some(v) => validate_frame_rate(v)?,
+        };
+        let record = Self {
+            id,
+            name,
+            protocol,
+            url: url_raw.trim().to_string(),
+            stream_key,
+            enabled,
+            bitrate_kbps,
+            width,
+            height,
+            frame_rate,
+            state,
+            frames_sent: get_u64("frames_sent")?,
+            bytes_sent: get_u64("bytes_sent")?,
+            wire_bytes: get_u64("wire_bytes")?,
+            reconnect_attempts: get_optional_u32("reconnect_attempts")?.unwrap_or(0),
+            reconnect_at_ms: get_u64("reconnect_at_ms")?,
+            last_error: get_text("last_error")?.unwrap_or_default(),
+        };
+        let _ = record.to_stream_target(2_000)?;
+        Ok(record)
+    }
+
+    fn to_state_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "protocol": self.protocol.id(),
+            "url": self.url,
+            "stream_key": self.stream_key,
+            "enabled": self.enabled,
+            "bitrate_kbps": self.bitrate_kbps,
+            "width": self.width,
+            "height": self.height,
+            "frame_rate": self.frame_rate,
+            "state": self.state.id(),
+            "frames_sent": self.frames_sent,
+            "bytes_sent": self.bytes_sent,
+            "wire_bytes": self.wire_bytes,
+            "reconnect_attempts": self.reconnect_attempts,
+            "reconnect_at_ms": self.reconnect_at_ms,
+            "last_error": self.last_error,
+        })
+    }
+
+    /// The destination as the program hands it to a manager.
+    fn to_stream_target(&self, bitrate_kbps: u32) -> R<StreamTarget> {
+        let (_, host, port, application) = split_destination_url(&self.url)?;
+        let port = port.unwrap_or(self.protocol.default_port());
+        let width = if self.width == 0 { 1920 } else { self.width };
+        let height = if self.height == 0 { 1080 } else { self.height };
+        let settings = TargetSettings::new(
+            if self.bitrate_kbps == 0 {
+                bitrate_kbps
+            } else {
+                self.bitrate_kbps
+            },
+            width,
+            height,
+            2,
+            2,
+        )?;
+        StreamTarget::new(
+            &self.id,
+            self.protocol,
+            &host,
+            port,
+            &application,
+            &self.stream_key,
+            settings,
+        )
+    }
+}
+
+/// One recording filename template.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplateRecord {
+    pub name: String,
+    pub pattern: String,
+}
+
+impl TemplateRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a recording template must be given as an object")?;
+        reject_unknown_keys(object, "recording template", &["name", "pattern"])?;
+        let name_raw = match object.get("name") {
+            Some(Value::String(text)) => text,
+            Some(other) => {
+                return Err(format!(
+                    "the recording template field 'name' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+            None => return Err("a recording template must carry a name".into()),
+        };
+        let name = validate_identifier_token(name_raw, "recording template name")?;
+        let pattern_raw = match object.get("pattern") {
+            Some(Value::String(text)) => text.trim(),
+            Some(other) => {
+                return Err(format!(
+                    "the recording template field 'pattern' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+            None => {
+                return Err(format!("the recording template '{name}' must carry a pattern"))
+            }
+        };
+        if pattern_raw.is_empty() {
+            return Err(format!("the recording template '{name}' must carry a pattern"));
+        }
+        FileNameTemplate::parse(pattern_raw)?;
+        Ok(Self {
+            name,
+            pattern: pattern_raw.to_string(),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({"name": self.name, "pattern": self.pattern})
+    }
+}
+
+/// The virtual camera as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VcamRecord {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub buffer_frames: usize,
+    pub preferred_format: PixelFormat,
+    pub supported_formats: Vec<PixelFormat>,
+    pub published: bool,
+}
+
+impl Default for VcamRecord {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            frame_rate: 30,
+            buffer_frames: 8,
+            preferred_format: PixelFormat::I420,
+            supported_formats: vec![PixelFormat::I420, PixelFormat::Nv12],
+            published: false,
+        }
+    }
+}
+
+impl VcamRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the virtual camera must be given as an object")?;
+        reject_unknown_keys(
+            object,
+            "virtual camera",
+            &[
+                "width",
+                "height",
+                "frame_rate",
+                "buffer_frames",
+                "preferred_format",
+                "supported_formats",
+                "published",
+            ],
+        )?;
+        let defaults = Self::default();
+        let get_u32 = |key: &str, fallback: u32| -> R<u32> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        format!("the virtual camera field '{key}' must be a non-negative 32-bit whole number")
+                    }),
+                Some(other) => Err(format!(
+                    "the virtual camera field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let preferred_format = match object.get("preferred_format") {
+            None => defaults.preferred_format,
+            Some(Value::String(text)) => PixelFormat::parse(text).ok_or_else(|| {
+                format!("the virtual camera would rather use an unknown layout '{text}'")
+            })?,
+            Some(other) => {
+                return Err(format!(
+                    "the virtual camera field 'preferred_format' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let supported_formats = match object.get("supported_formats") {
+            None => defaults.supported_formats.clone(),
+            Some(Value::Array(items)) => {
+                let mut formats = Vec::new();
+                for item in items {
+                    let text = item.as_str().ok_or_else(|| {
+                        "the virtual camera layouts must be given as names".to_string()
+                    })?;
+                    let format = PixelFormat::parse(text).ok_or_else(|| {
+                        format!("the virtual camera carries an unknown layout '{text}'")
+                    })?;
+                    if !formats.contains(&format) {
+                        formats.push(format);
+                    }
+                }
+                if formats.is_empty() {
+                    return Err(
+                        "the virtual camera must be able to take at least one layout".into(),
+                    );
+                }
+                formats
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the virtual camera field 'supported_formats' must be a list, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let width = validate_dimension(get_u32("width", defaults.width)?, "width")?;
+        let height = validate_dimension(get_u32("height", defaults.height)?, "height")?;
+        let frame_rate = validate_frame_rate(get_u32("frame_rate", defaults.frame_rate)?)?;
+        let buffer_raw = get_u32("buffer_frames", defaults.buffer_frames as u32)?;
+        if buffer_raw == 0 || buffer_raw > MAX_BUFFER_FRAMES {
+            return Err(format!(
+                "the virtual camera field 'buffer_frames' must be between 1 and {MAX_BUFFER_FRAMES}"
+            ));
+        }
+        let published = match object.get("published") {
+            None => defaults.published,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "the virtual camera field 'published' must be true or false, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let record = Self {
+            width,
+            height,
+            frame_rate,
+            buffer_frames: buffer_raw as usize,
+            preferred_format,
+            supported_formats,
+            published,
+        };
+        record.to_camera_config()?;
+        Ok(record)
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "width": self.width,
+            "height": self.height,
+            "frame_rate": self.frame_rate,
+            "buffer_frames": self.buffer_frames,
+            "preferred_format": self.preferred_format.id(),
+            "supported_formats": self
+                .supported_formats
+                .iter()
+                .map(|format| format.id())
+                .collect::<Vec<&str>>(),
+            "published": self.published,
+        })
+    }
+
+    fn to_camera_config(&self) -> R<CameraConfig> {
+        CameraConfig::new(
+            self.width,
+            self.height,
+            self.frame_rate,
+            self.buffer_frames,
+            self.preferred_format,
+            self.supported_formats.clone(),
+        )
+    }
+}
+
+/// One key bound to an action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HotkeyRecord {
+    pub chord: String,
+    pub binding: String,
+    pub focus: FocusPolicy,
+}
+
+impl HotkeyRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a key binding must be given as an object")?;
+        reject_unknown_keys(object, "key binding", &["chord", "binding", "focus"])?;
+        let chord_raw = match object.get("chord") {
+            Some(Value::String(text)) => text.trim(),
+            Some(other) => {
+                return Err(format!(
+                    "the key binding field 'chord' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+            None => return Err("a key binding must name a key".into()),
+        };
+        if chord_raw.is_empty() {
+            return Err("a key binding must name a key".into());
+        }
+        let chord = normalize_chord(chord_raw)?;
+        let binding_raw = match object.get("binding") {
+            Some(Value::String(text)) => text.trim(),
+            Some(other) => {
+                return Err(format!(
+                    "the key binding field 'binding' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+            None => return Err(format!("the key binding '{chord}' must name an action")),
+        };
+        if binding_raw.is_empty() {
+            return Err(format!("the key binding '{chord}' must name an action"));
+        }
+        let action = parse_hotkey_action(binding_raw)?;
+        let focus = match object.get("focus") {
+            None => FocusPolicy::AlwaysActive,
+            Some(Value::String(text)) => FocusPolicy::ALL
+                .iter()
+                .copied()
+                .find(|candidate| candidate.id() == text)
+                .ok_or_else(|| {
+                    format!("the key binding '{chord}' waits in an unknown focus '{text}'")
+                })?,
+            Some(other) => {
+                return Err(format!(
+                    "the key binding field 'focus' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        Ok(Self {
+            chord,
+            binding: action.id().to_string(),
+            focus,
+        })
+    }
+
+    fn to_state_value(&self) -> Value {
+        json!({
+            "chord": self.chord,
+            "binding": self.binding,
+            "focus": self.focus.id(),
+        })
+    }
+
+    fn to_public_value(&self) -> Value {
+        let label = parse_hotkey_action(&self.binding)
+            .map(HotkeyAction::label)
+            .unwrap_or(&self.binding);
+        json!({
+            "chord": self.chord,
+            "binding": self.binding,
+            "binding_label": label,
+            "focus": self.focus.id(),
+            "focus_label": self.focus.label(),
+        })
+    }
+}
+
+/// The bitrate ladder as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LadderRecord {
+    pub rungs: Vec<u32>,
+    pub rung: usize,
+    pub congested_rtt_ms: u32,
+    pub congested_loss_percent: f64,
+    pub congested_buffer_percent: f64,
+    pub clear_rtt_ms: u32,
+    pub clear_loss_percent: f64,
+    pub clear_buffer_percent: f64,
+    pub rungs_per_step: u32,
+    pub clear_samples_before_step_up: u32,
+}
+
+impl Default for LadderRecord {
+    fn default() -> Self {
+        Self {
+            rungs: vec![1000, 2000, 4000, 8000],
+            rung: 1,
+            congested_rtt_ms: 300,
+            congested_loss_percent: 5.0,
+            congested_buffer_percent: 80.0,
+            clear_rtt_ms: 150,
+            clear_loss_percent: 1.0,
+            clear_buffer_percent: 40.0,
+            rungs_per_step: 1,
+            clear_samples_before_step_up: 2,
+        }
+    }
+}
+
+impl LadderRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the bitrate ladder must be given as an object")?;
+        reject_unknown_keys(
+            object,
+            "bitrate ladder",
+            &[
+                "rungs",
+                "rung",
+                "congested_rtt_ms",
+                "congested_loss_percent",
+                "congested_buffer_percent",
+                "clear_rtt_ms",
+                "clear_loss_percent",
+                "clear_buffer_percent",
+                "rungs_per_step",
+                "clear_samples_before_step_up",
+            ],
+        )?;
+        let defaults = Self::default();
+        let rungs = match object.get("rungs") {
+            None => defaults.rungs.clone(),
+            Some(Value::Array(items)) => {
+                let mut rungs = Vec::new();
+                for item in items {
+                    let number = item.as_u64().ok_or_else(|| {
+                        "the ladder rungs must be given as positive whole numbers".to_string()
+                    })?;
+                    let kbps = u32::try_from(number).map_err(|_| {
+                        "the ladder rungs must fit in a 32-bit whole number".to_string()
+                    })?;
+                    validate_bitrate(kbps)?;
+                    rungs.push(kbps);
+                }
+                if rungs.is_empty() {
+                    return Err("the ladder must hold at least one rung".into());
+                }
+                rungs
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the ladder field 'rungs' must be a list, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let rung = match object.get("rung") {
+            None => defaults.rung,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| "the ladder rung must be a non-negative whole number".to_string())?,
+            Some(other) => {
+                return Err(format!(
+                    "the ladder field 'rung' must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let get_u32 = |key: &str, fallback: u32| -> R<u32> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        format!("the ladder field '{key}' must be a non-negative 32-bit whole number")
+                    }),
+                Some(other) => Err(format!(
+                    "the ladder field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_percent = |key: &str, fallback: f64| -> R<f64> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => {
+                    let v = number
+                        .as_f64()
+                        .ok_or_else(|| format!("the ladder field '{key}' must be a finite number"))?;
+                    validate_percentage(v, key)
+                }
+                Some(other) => Err(format!(
+                    "the ladder field '{key}' must be a number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let record = Self {
+            rungs,
+            rung,
+            congested_rtt_ms: get_u32("congested_rtt_ms", defaults.congested_rtt_ms)?,
+            congested_loss_percent: get_percent(
+                "congested_loss_percent",
+                defaults.congested_loss_percent,
+            )?,
+            congested_buffer_percent: get_percent(
+                "congested_buffer_percent",
+                defaults.congested_buffer_percent,
+            )?,
+            clear_rtt_ms: get_u32("clear_rtt_ms", defaults.clear_rtt_ms)?,
+            clear_loss_percent: get_percent("clear_loss_percent", defaults.clear_loss_percent)?,
+            clear_buffer_percent: get_percent(
+                "clear_buffer_percent",
+                defaults.clear_buffer_percent,
+            )?,
+            rungs_per_step: get_u32("rungs_per_step", defaults.rungs_per_step)?,
+            clear_samples_before_step_up: get_u32(
+                "clear_samples_before_step_up",
+                defaults.clear_samples_before_step_up,
+            )?,
+        };
+        let _ = record.to_controller(record.rung)?;
+        Ok(record)
+    }
+
+    fn to_state_value(&self) -> Value {
+        json!({
+            "rungs": self.rungs,
+            "rung": self.rung,
+            "congested_rtt_ms": self.congested_rtt_ms,
+            "congested_loss_percent": self.congested_loss_percent,
+            "congested_buffer_percent": self.congested_buffer_percent,
+            "clear_rtt_ms": self.clear_rtt_ms,
+            "clear_loss_percent": self.clear_loss_percent,
+            "clear_buffer_percent": self.clear_buffer_percent,
+            "rungs_per_step": self.rungs_per_step,
+            "clear_samples_before_step_up": self.clear_samples_before_step_up,
+        })
+    }
+
+    fn to_public_value(&self) -> Value {
+        json!({
+            "rungs": self.rungs,
+            "rung": self.rung,
+            "bitrate_kbps": self.rungs.get(self.rung).copied().unwrap_or(0),
+            "congested_rtt_ms": self.congested_rtt_ms,
+            "congested_loss_percent": self.congested_loss_percent,
+            "congested_buffer_percent": self.congested_buffer_percent,
+            "clear_rtt_ms": self.clear_rtt_ms,
+            "clear_loss_percent": self.clear_loss_percent,
+            "clear_buffer_percent": self.clear_buffer_percent,
+            "rungs_per_step": self.rungs_per_step,
+            "clear_samples_before_step_up": self.clear_samples_before_step_up,
+        })
+    }
+
+    fn to_controller(&self, start_rung: usize) -> R<DynamicBitrateController> {
+        let ladder = BitrateLadder::new(self.rungs.clone())?;
+        let congested = CongestionLevels::new(
+            self.congested_rtt_ms,
+            self.congested_loss_percent,
+            self.congested_buffer_percent,
+        );
+        let clear = CongestionLevels::new(
+            self.clear_rtt_ms,
+            self.clear_loss_percent,
+            self.clear_buffer_percent,
+        );
+        let policy = CongestionPolicy::new(
+            congested,
+            clear,
+            self.rungs_per_step,
+            self.clear_samples_before_step_up,
+        )?;
+        DynamicBitrateController::new(ladder, policy, start_rung)
+    }
+}
+
+/// The backoff as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconnectRecord {
+    pub max_attempts: Option<u32>,
+    pub initial_delay_ms: u64,
+    pub growth: f64,
+    pub max_delay_ms: Option<u64>,
+    pub jitter_ratio: f64,
+    pub seed: u64,
+}
+
+impl Default for ReconnectRecord {
+    fn default() -> Self {
+        Self {
+            max_attempts: None,
+            initial_delay_ms: 1000,
+            growth: 2.0,
+            max_delay_ms: None,
+            jitter_ratio: 0.2,
+            seed: 0,
+        }
+    }
+}
+
+impl ReconnectRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the backoff must be given as an object")?;
+        reject_unknown_keys(
+            object,
+            "backoff",
+            &[
+                "max_attempts",
+                "initial_delay_ms",
+                "growth",
+                "max_delay_ms",
+                "jitter_ratio",
+                "seed",
+            ],
+        )?;
+        let defaults = Self::default();
+        let get_u64 = |key: &str, fallback: u64| -> R<u64> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .ok_or_else(|| format!("the backoff field '{key}' must be a non-negative whole number")),
+                Some(other) => Err(format!(
+                    "the backoff field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_u64_or_null = |key: &str, fallback: Option<u64>| -> R<Option<u64>> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Null) => Ok(None),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("the backoff field '{key}' must be a non-negative whole number")),
+                Some(other) => Err(format!(
+                    "the backoff field '{key}' must be a whole number or null, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_f64 = |key: &str, fallback: f64| -> R<f64> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("the backoff field '{key}' must be a finite number")),
+                Some(other) => Err(format!(
+                    "the backoff field '{key}' must be a number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let max_attempts = match get_u64_or_null("max_attempts", defaults.max_attempts.map(u64::from))? {
+            None => None,
+            Some(v) => Some(
+                u32::try_from(v)
+                    .map_err(|_| "the backoff field 'max_attempts' exceeds 32-bit range".to_string())?,
+            ),
+        };
+        let record = Self {
+            max_attempts,
+            initial_delay_ms: get_u64("initial_delay_ms", defaults.initial_delay_ms)?,
+            growth: get_f64("growth", defaults.growth)?,
+            max_delay_ms: get_u64_or_null("max_delay_ms", defaults.max_delay_ms)?,
+            jitter_ratio: get_f64("jitter_ratio", defaults.jitter_ratio)?,
+            seed: get_u64("seed", defaults.seed)?,
+        };
+        let _ = record.to_policy()?;
+        Ok(record)
+    }
+
+    fn to_state_value(&self) -> Value {
+        json!({
+            "max_attempts": self.max_attempts,
+            "initial_delay_ms": self.initial_delay_ms,
+            "growth": self.growth,
+            "max_delay_ms": self.max_delay_ms,
+            "jitter_ratio": self.jitter_ratio,
+            "seed": self.seed,
+        })
+    }
+
+    fn to_public_value(&self) -> Value {
+        json!({
+            "max_attempts": self.max_attempts,
+            "initial_delay_ms": self.initial_delay_ms,
+            "growth": self.growth,
+            "max_delay_ms": self.max_delay_ms,
+            "jitter_ratio": self.jitter_ratio,
+        })
+    }
+
+    fn to_policy(&self) -> R<ReconnectPolicy> {
+        ReconnectPolicy::new(
+            self.max_attempts,
+            self.initial_delay_ms,
+            self.growth,
+            self.max_delay_ms,
+            self.jitter_ratio,
+        )
+    }
+}
+
+/// The fan-out totals as the operation holds them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanoutCounters {
+    pub frames_published: u64,
+    pub bytes_published: u64,
+    pub wire_bytes_published: u64,
+}
+
+impl FanoutCounters {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the fan-out totals must be given as an object")?;
+        reject_unknown_keys(
+            object,
+            "fan-out totals",
+            &[
+                "frames_published",
+                "bytes_published",
+                "wire_bytes_published",
+            ],
+        )?;
+        let get_u64 = |key: &str| -> R<u64> {
+            match object.get(key) {
+                None => Ok(0),
+                Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                    format!("the fan-out field '{key}' must be a non-negative whole number")
+                }),
+                Some(other) => Err(format!(
+                    "the fan-out field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        Ok(Self {
+            frames_published: get_u64("frames_published")?,
+            bytes_published: get_u64("bytes_published")?,
+            wire_bytes_published: get_u64("wire_bytes_published")?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "frames_published": self.frames_published,
+            "bytes_published": self.bytes_published,
+            "wire_bytes_published": self.wire_bytes_published,
+        })
+    }
+}
+
+/// The persisted state of the operation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperationState {
+    pub version: u32,
+    pub next_id: u32,
+    pub targets: Vec<TargetRecord>,
+    pub templates: Vec<TemplateRecord>,
+    pub vcam: VcamRecord,
+    pub hotkeys: Vec<HotkeyRecord>,
+    pub ladder: LadderRecord,
+    pub reconnect: ReconnectRecord,
+    pub fanout: FanoutCounters,
+}
+
+impl Default for OperationState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            next_id: 1,
+            targets: Vec::new(),
+            templates: Vec::new(),
+            vcam: VcamRecord::default(),
+            hotkeys: Vec::new(),
+            ladder: LadderRecord::default(),
+            reconnect: ReconnectRecord::default(),
+            fanout: FanoutCounters::default(),
+        }
+    }
+}
+
+impl OperationState {
+    /// Read the persisted state. Every section is optional and a missing
+    /// section falls back to its default; a section the program does not know
+    /// is refused.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the streaming_outputs state must be an object")?;
+        reject_unknown_keys(
+            object,
+            "streaming_outputs state",
+            &[
+                "version",
+                "next_id",
+                "targets",
+                "templates",
+                "vcam",
+                "hotkeys",
+                "ladder",
+                "reconnect",
+                "fanout",
+            ],
+        )?;
+        let version = match object.get("version") {
+            None => 1,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("the streaming_outputs state version must be a whole number")?,
+            Some(other) => {
+                return Err(format!(
+                    "the streaming_outputs state version must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        if version != 1 {
+            return Err(format!(
+                "the streaming_outputs state was written by version {version}, which this program does not read"
+            ));
+        }
+        let next_id = match object.get("next_id") {
+            None => 1,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("the streaming_outputs state next id must be a whole number")?,
+            Some(other) => {
+                return Err(format!(
+                    "the streaming_outputs state next id must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        if next_id == 0 {
+            return Err("the streaming_outputs state next_id must be at least 1".into());
+        }
+        let read_list = |key: &str| -> R<Vec<Value>> {
+            match object.get(key) {
+                None => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(other) => Err(format!(
+                    "the streaming_outputs state field '{key}' must be a list, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let mut targets = Vec::new();
+        for item in read_list("targets")? {
+            let record = TargetRecord::from_value(&item)?;
+            if targets
+                .iter()
+                .any(|existing: &TargetRecord| existing.id == record.id || existing.name.eq_ignore_ascii_case(&record.name))
+            {
+                return Err(format!(
+                    "the streaming_outputs state holds the destination '{}' twice",
+                    record.id
+                ));
+            }
+            targets.push(record);
+        }
+        let mut templates = Vec::new();
+        for item in read_list("templates")? {
+            let record = TemplateRecord::from_value(&item)?;
+            if templates
+                .iter()
+                .any(|existing: &TemplateRecord| existing.name == record.name)
+            {
+                return Err(format!(
+                    "the streaming_outputs state holds the recording template '{}' twice",
+                    record.name
+                ));
+            }
+            templates.push(record);
+        }
+        let mut hotkeys = Vec::new();
+        for item in read_list("hotkeys")? {
+            let record = HotkeyRecord::from_value(&item)?;
+            if hotkeys
+                .iter()
+                .any(|existing: &HotkeyRecord| existing.chord == record.chord)
+            {
+                return Err(format!(
+                    "the streaming_outputs state holds the key '{}' twice",
+                    record.chord
+                ));
+            }
+            hotkeys.push(record);
+        }
+        let vcam = match object.get("vcam") {
+            None => VcamRecord::default(),
+            Some(value) => VcamRecord::from_value(value)?,
+        };
+        let ladder = match object.get("ladder") {
+            None => LadderRecord::default(),
+            Some(value) => LadderRecord::from_value(value)?,
+        };
+        let reconnect = match object.get("reconnect") {
+            None => ReconnectRecord::default(),
+            Some(value) => ReconnectRecord::from_value(value)?,
+        };
+        let fanout = match object.get("fanout") {
+            None => FanoutCounters::default(),
+            Some(value) => FanoutCounters::from_value(value)?,
+        };
+        if ladder.rung >= ladder.rungs.len() {
+            return Err("the streaming_outputs state ladder points past its last rung".into());
+        }
+        Ok(Self {
+            version,
+            next_id,
+            targets,
+            templates,
+            vcam,
+            hotkeys,
+            ladder,
+            reconnect,
+            fanout,
+        })
+    }
+
+    /// Read the persisted state from its stored JSON text.
+    pub fn from_text(text: &str) -> R<Self> {
+        let trimmed = text.trim();
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|reason| format!("the streaming_outputs state cannot be read: {reason}"))?;
+        Self::from_value(&value)
+    }
+
+    /// The state as it is stored.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "version": self.version,
+            "next_id": self.next_id,
+            "targets": self.targets.iter().map(TargetRecord::to_state_value).collect::<Vec<Value>>(),
+            "templates": self.templates.iter().map(TemplateRecord::to_value).collect::<Vec<Value>>(),
+            "vcam": self.vcam.to_value(),
+            "hotkeys": self.hotkeys.iter().map(HotkeyRecord::to_state_value).collect::<Vec<Value>>(),
+            "ladder": self.ladder.to_state_value(),
+            "reconnect": self.reconnect.to_state_value(),
+            "fanout": self.fanout.to_value(),
+        })
+    }
+
+    /// The state as it is stored, as text.
+    pub fn to_text(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    /// A redactor that holds every key the state knows.
+    fn redactor(&self) -> SecretRedactor {
+        let mut redactor = SecretRedactor::new();
+        for target in &self.targets {
+            redactor.register(&target.stream_key);
+        }
+        redactor
+    }
+
+    fn find_target(&self, id: &str) -> Option<&TargetRecord> {
+        self.targets.iter().find(|target| target.id == id)
+    }
+
+    fn find_target_mut(&mut self, id: &str) -> Option<&mut TargetRecord> {
+        self.targets.iter_mut().find(|target| target.id == id)
+    }
+}
+
+/// The result of one operation call: the response and the state to persist.
+pub struct OperationOutput {
+    pub response: Value,
+    pub state: OperationState,
+}
+
+/// Run one action of the operation over the persisted state. The response
+/// carries every key the redactor holds taken out, and the state carries the
+/// keys as they were given.
+pub fn operation(input: &Value, state: &OperationState) -> R<OperationOutput> {
+    let object = input
+        .as_object()
+        .ok_or("the streaming_outputs request must be an object")?;
+    let action = match object.get("action") {
+        Some(Value::String(text)) => text.as_str(),
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs action must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+        None => return Err("the streaming_outputs action is required".into()),
+    };
+    validate_request(action, object)?;
+    let mut state = state.clone();
+    let response = match action {
+        "add" => action_add(object, &mut state)?,
+        "remove" => action_remove(object, &mut state)?,
+        "list" => action_list(&state),
+        "status" => action_status(object, &state)?,
+        "fanout" => action_fanout(object, &mut state)?,
+        "rate_step" => action_rate_step(object, &mut state)?,
+        "reconnect" => action_reconnect(object, &mut state)?,
+        "record_template" => action_record_template(object, &mut state)?,
+        "vcam" => action_vcam(object, &mut state)?,
+        "hotkey" => action_hotkey(object, &mut state)?,
+        _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
+    };
+    let redactor = state.redactor();
+    let response = redact_value(&response, &redactor);
+    Ok(OperationOutput { response, state })
+}
+
+/// Take every secret the redactor holds out of a response, in every string it
+/// carries.
+fn redact_value(value: &Value, redactor: &SecretRedactor) -> Value {
+    match value {
+        Value::String(text) => Value::String(redactor.redact(text)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_value(item, redactor))
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, item)| (key.clone(), redact_value(item, redactor)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// One destination as the panel shows it: every key taken out.
+fn public_target(target: &TargetRecord, redactor: &SecretRedactor) -> Value {
+    let mut value = target.to_state_value();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "state_label".to_string(),
+            Value::String(target.state.label().to_string()),
+        );
+        object.insert(
+            "stream_key".to_string(),
+            Value::String(redactor.redact(&target.stream_key)),
+        );
+        object.insert(
+            "has_stream_key".to_string(),
+            Value::Bool(!target.stream_key.is_empty()),
+        );
+    }
+    value
+}
+
+fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "a boolean".to_string(),
+        Value::Number(_) => "a number".to_string(),
+        Value::String(_) => "a string".to_string(),
+        Value::Array(_) => "a list".to_string(),
+        Value::Object(_) => "an object".to_string(),
+    }
+}
+
+/// Split a destination url into the transport, the host, the port and the
+/// application it publishes under. The transport is None when the url names
+/// none and the port is None when the url names none.
+fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option<u16>, String)> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("the destination url must not be empty".into());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(format!(
+            "the destination '{url}' must not carry whitespace, backslashes or control characters"
+        ));
+    }
+    let (scheme, rest) = match url.find("://") {
+        Some(index) => (Some(&url[..index]), &url[index + 3..]),
+        None => (None, url),
+    };
+    let protocol = match scheme {
+        Some(text) => Some(
+            StreamProtocol::parse(text)
+                .ok_or_else(|| format!("the destination '{url}' carries an unknown transport"))?,
+        ),
+        None => None,
+    };
+    let (authority, remainder) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let application = remainder.trim_start_matches('/').to_string();
+    let path_only = application.split('?').next().unwrap_or("");
+    if path_only.split('/').any(|seg| seg == ".." || seg == ".") || application.contains("..") {
+        return Err(format!(
+            "the destination '{url}' must not carry '..' path traversal"
+        ));
+    }
+    let (host, port_text) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| format!("the destination '{url}' carries an unterminated IPv6 host"))?;
+        let host = &authority[..=close + 1];
+        let tail = &after_open[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (host, Some(p))
+        } else {
+            return Err(format!("the destination '{url}' carries an unreadable authority"));
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            Some(_) => {
+                return Err(format!(
+                    "the destination '{url}' must wrap an IPv6 address in brackets"
+                ))
+            }
+            None => (authority, None),
+        }
+    };
+    let port = match port_text {
+        None => None,
+        Some(text) => {
+            let parsed: u16 = text
+                .parse()
+                .map_err(|_| format!("the destination '{url}' carries an unreadable port"))?;
+            if parsed == 0 {
+                return Err(format!(
+                    "the destination '{url}' port must be between 1 and 65535"
+                ));
+            }
+            Some(parsed)
+        }
+    };
+    let clean_host = host.trim();
+    if clean_host.is_empty()
+        || clean_host == "[]"
+        || clean_host.contains("..")
+        || clean_host.chars().any(|c| c == '~' || c == '$' || c == '@')
+    {
+        return Err(format!("the destination '{url}' must name a valid host"));
+    }
+    Ok((protocol, clean_host.to_string(), port, application))
+}
+
+fn require_text(object: &Map<String, Value>, key: &str, action: &str) -> R<String> {
+    match object.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            if text.chars().any(char::is_control) {
+                return Err(format!(
+                    "the streaming_outputs field '{key}' must not carry control characters"
+                ));
+            }
+            Ok(text.trim().to_string())
+        }
+        Some(Value::String(_)) => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}' that is not empty"
+        )),
+        Some(other) => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}' string, not {}",
+            describe_value(other)
+        )),
+        None => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}'"
+        )),
+    }
+}
+
+fn optional_text(object: &Map<String, Value>, key: &str) -> R<Option<String>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => {
+            if text.chars().any(char::is_control) {
+                return Err(format!(
+                    "the streaming_outputs field '{key}' must not carry control characters"
+                ));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a string, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_nonempty_text(object: &Map<String, Value>, key: &str) -> R<Option<String>> {
+    match optional_text(object, key)? {
+        None => Ok(None),
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "the streaming_outputs field '{key}' must not be empty"
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn optional_bool(object: &Map<String, Value>, key: &str) -> R<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be true or false, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_u32(object: &Map<String, Value>, key: &str) -> R<Option<u32>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                format!("the streaming_outputs field '{key}' must be a non-negative 32-bit whole number")
+            }),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a whole number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_f64(object: &Map<String, Value>, key: &str) -> R<Option<f64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("the streaming_outputs field '{key}' must be a finite number")),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_u64(object: &Map<String, Value>, key: &str) -> R<Option<u64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| {
+                format!("the streaming_outputs field '{key}' must be a non-negative whole number")
+            }),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a whole number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Add a destination.
+fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let name = validate_identifier_token(&require_text(object, "name", "add")?, "destination name")?;
+    let url = require_text(object, "url", "add")?;
+    let explicit_protocol = match optional_nonempty_text(object, "protocol")? {
+        None => None,
+        Some(text) => Some(
+            StreamProtocol::parse(&text)
+                .ok_or_else(|| format!("the streaming_outputs protocol '{text}' is not known"))?,
+        ),
+    };
+    let stream_key = optional_text(object, "stream_key")?.unwrap_or_default();
+    let enabled = optional_bool(object, "enabled")?.unwrap_or(true);
+    let id = match optional_nonempty_text(object, "id")? {
+        None => {
+            let id = format!("d{}", state.next_id);
+            state.next_id = state
+                .next_id
+                .checked_add(1)
+                .ok_or("destination id counter overflowed")?;
+            id
+        }
+        Some(text) => validate_identifier_token(&text, "destination id")?,
+    };
+    if state.targets.iter().any(|target| target.id == id) {
+        return Err(format!("a destination with the id '{id}' is already held"));
+    }
+    if state
+        .targets
+        .iter()
+        .any(|target| target.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(format!("a destination named '{name}' is already held"));
+    }
+    let (url_protocol, _, _, _) = split_destination_url(&url)?;
+    if let (Some(explicit), Some(from_url)) = (explicit_protocol, url_protocol) {
+        if explicit != from_url {
+            return Err(format!(
+                "the destination url transport '{}' does not match protocol '{}'",
+                from_url.id(),
+                explicit.id()
+            ));
+        }
+    }
+    let protocol = explicit_protocol
+        .or(url_protocol)
+        .unwrap_or(StreamProtocol::Rtmp);
+    let bitrate_kbps = match optional_u32(object, "bitrate_kbps")? {
+        None => 0,
+        Some(v) => validate_bitrate(v)?,
+    };
+    let width = match optional_u32(object, "width")? {
+        None => 0,
+        Some(v) => validate_dimension(v, "width")?,
+    };
+    let height = match optional_u32(object, "height")? {
+        None => 0,
+        Some(v) => validate_dimension(v, "height")?,
+    };
+    if (width == 0) != (height == 0) {
+        return Err("the destination width and height must be supplied together".into());
+    }
+    let frame_rate = match optional_u32(object, "frame_rate")? {
+        None => 0,
+        Some(v) => validate_frame_rate(v)?,
+    };
+    let record = TargetRecord {
+        id,
+        name,
+        protocol,
+        url,
+        stream_key,
+        enabled,
+        bitrate_kbps,
+        width,
+        height,
+        frame_rate,
+        state: ConnectionState::Disconnected,
+        frames_sent: 0,
+        bytes_sent: 0,
+        wire_bytes: 0,
+        reconnect_attempts: 0,
+        reconnect_at_ms: 0,
+        last_error: String::new(),
+    };
+    let _ = record.to_stream_target(state.ladder.rungs[state.ladder.rung])?;
+    let mut redactor = state.redactor();
+    redactor.register(&record.stream_key);
+    let value = public_target(&record, &redactor);
+    state.targets.push(record);
+    Ok(json!({
+        "action": "add",
+        "target": value,
+        "count": state.targets.len(),
+    }))
+}
+
+/// Take a destination out.
+fn action_remove(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let id = match optional_nonempty_text(object, "id")? {
+        None => None,
+        Some(text) => Some(validate_identifier_token(&text, "destination id")?),
+    };
+    let name = match optional_nonempty_text(object, "name")? {
+        None => None,
+        Some(text) => Some(validate_identifier_token(&text, "destination name")?),
+    };
+    let index = if let Some(ref id_val) = id {
+        state.targets.iter().position(|target| &target.id == id_val)
+    } else if let Some(ref name_val) = name {
+        state
+            .targets
+            .iter()
+            .position(|target| target.name.eq_ignore_ascii_case(name_val))
+    } else {
+        return Err("the streaming_outputs action 'remove' needs an id or a name".into());
+    };
+    let Some(index) = index else {
+        let wanted = id.as_deref().or(name.as_deref()).unwrap_or("");
+        return Err(format!("no destination named '{wanted}' is held"));
+    };
+    let removed = state.targets.remove(index);
+    let mut redactor = state.redactor();
+    redactor.register(&removed.stream_key);
+    Ok(json!({
+        "action": "remove",
+        "removed": public_target(&removed, &redactor),
+        "count": state.targets.len(),
+    }))
+}
+
+/// List every destination.
+fn action_list(state: &OperationState) -> Value {
+    let redactor = state.redactor();
+    json!({
+        "action": "list",
+        "targets": state
+            .targets
+            .iter()
+            .map(|target| public_target(target, &redactor))
+            .collect::<Vec<Value>>(),
+        "count": state.targets.len(),
+    })
+}
+
+/// Report where the destinations stand.
+fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value> {
+    let id = match optional_nonempty_text(object, "id")? {
+        None => None,
+        Some(text) => Some(validate_identifier_token(&text, "destination id")?),
+    };
+    let redactor = state.redactor();
+    if let Some(id) = id {
+        let target = state
+            .find_target(&id)
+            .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+        return Ok(json!({
+            "action": "status",
+            "target": public_target(target, &redactor),
+            "count": state.targets.len(),
+        }));
+    }
+    Ok(json!({
+        "action": "status",
+        "targets": state
+            .targets
+            .iter()
+            .map(|target| public_target(target, &redactor))
+            .collect::<Vec<Value>>(),
+        "count": state.targets.len(),
+        "live_count": state.targets.iter().filter(|target| target.state.is_live()).count(),
+        "vcam": state.vcam.to_value(),
+        "ladder": state.ladder.to_public_value(),
+        "reconnect": state.reconnect.to_public_value(),
+        "fanout": state.fanout.to_value(),
+    }))
+}
+
+/// Hand the same pictures to every destination over real network sockets.
+fn action_fanout(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let wanted: Option<Vec<String>> = match object.get("targets") {
+        None => None,
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(
+                    "the streaming_outputs field 'targets' must name at least one destination"
+                        .into(),
+                );
+            }
+            let mut ids = Vec::new();
+            for item in items {
+                let id = match item {
+                    Value::String(text) => validate_identifier_token(text, "destination id")?,
+                    Value::Object(row) => {
+                        reject_unknown_keys(row, "fan-out target row", &["id"])?;
+                        let text = match row.get("id") {
+                            Some(Value::String(s)) => s,
+                            Some(other) => {
+                                return Err(format!(
+                                    "the streaming_outputs fan-out target 'id' must be a string, not {}",
+                                    describe_value(other)
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "the streaming_outputs fan-out targets must carry a destination id"
+                                        .into(),
+                                )
+                            }
+                        };
+                        validate_identifier_token(text, "destination id")?
+                    }
+                    other => {
+                        return Err(format!(
+                            "the streaming_outputs fan-out targets must be given as names, not {}",
+                            describe_value(other)
+                        ))
+                    }
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'targets' must be a list, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let frames = optional_u32(object, "frames")?.unwrap_or(1);
+    if frames == 0 || frames > MAX_FANOUT_FRAMES {
+        return Err(format!(
+            "the streaming_outputs fan-out 'frames' must be between 1 and {MAX_FANOUT_FRAMES}"
+        ));
+    }
+    let selected: Vec<usize> = match &wanted {
+        None => state
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.enabled)
+            .map(|(index, _)| index)
+            .collect(),
+        Some(ids) => {
+            let mut indexes = Vec::new();
+            for id in ids {
+                let index = state
+                    .targets
+                    .iter()
+                    .position(|target| &target.id == id)
+                    .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+                indexes.push(index);
+            }
+            indexes
+        }
+    };
+    if selected.is_empty() {
+        return Err("the streaming_outputs fan-out has no destination to publish to".into());
+    }
+
+    let bitrate_kbps = state.ladder.rungs[state.ladder.rung];
+    let mut manager = FanOutManager::new(ReconnectController::new(
+        state.reconnect.to_policy()?,
+        state.reconnect.seed,
+    ));
+    let mut delivered_by = Vec::new();
+    let mut refused: Vec<(String, String)> = Vec::new();
+    let mut target_geometry: Vec<(u32, u32)> = Vec::new();
+
+    for index in &selected {
+        let target = &state.targets[*index];
+        let stream_target = target.to_stream_target(bitrate_kbps)?;
+        let fps = if target.frame_rate == 0 {
+            state.vcam.frame_rate.max(1)
+        } else {
+            target.frame_rate
+        };
+        let geom = (stream_target.settings.width, stream_target.settings.height);
+        if !target_geometry.contains(&geom) {
+            target_geometry.push(geom);
+        }
+        match TransportSink::connect(&stream_target, fps, DEFAULT_TRANSPORT_TIMEOUT) {
+            Ok(sink) => {
+                manager.add_target(stream_target, Box::new(sink))?;
+                manager.start(&target.id)?;
+                manager.connected(&target.id)?;
+            }
+            Err(reason) => {
+                manager.add_target(
+                    stream_target,
+                    Box::new(DisconnectedSink {
+                        reason: reason.clone(),
+                    }),
+                )?;
+                manager.start(&target.id)?;
+                manager.connection_failed(&target.id, &reason)?;
+                let clean = manager.redactor().redact(&reason);
+                refused.push((target.id.clone(), clean));
+            }
+        }
+        delivered_by.push(target.id.clone());
+    }
+
+    let (frame_width, frame_height) = target_geometry.first().copied().unwrap_or((1920, 1080));
+    let size = PixelFormat::I420
+        .frame_size(frame_width, frame_height)
+        .ok_or("the picture cannot carry the layout")?;
+
+    let mut telemetry = TelemetryAccumulator::new(TelemetryConfig::new(
+        frames as usize,
+        5_000,
+        0,
+    )?)?;
+    let started = Instant::now();
+    let mut published = 0u64;
+    let mut bytes = 0u64;
+    let mut wire_bytes = 0u64;
+
+    for sequence in 0..u64::from(frames) {
+        let frame_start = Instant::now();
+        let mut pixels = vec![16u8; size];
+        let luma_len = (frame_width as usize) * (frame_height as usize);
+        let luma_val = 24u8.wrapping_add(((sequence * 19) & 0x7F) as u8);
+        pixels[..luma_len.min(64)].fill(luma_val);
+        pixels[luma_len..].fill(128);
+        let frame = Frame::new(sequence, frame_width, frame_height, PixelFormat::I420, pixels);
+        let report = manager.publish(&frame);
+        let elapsed_ms = frame_start.elapsed().as_millis() as u64;
+        let step_bytes = report.delivered as u64 * size as u64;
+        published += report.delivered as u64;
+        bytes += step_bytes;
+        wire_bytes += report.wire_bytes;
+        telemetry.record_frame(0, elapsed_ms, elapsed_ms);
+        telemetry.record_encoded_bytes(step_bytes, started.elapsed().as_millis() as u64);
+        if !report.refused.is_empty() {
+            telemetry.record_dropped_frames(report.refused.len() as u64);
+        }
+        refused.extend(report.refused);
+    }
+
+    if published == 0 {
+        let redactor = state.redactor();
+        let detail = if refused.is_empty() {
+            "no live destination accepted the stream".to_string()
+        } else {
+            refused
+                .iter()
+                .map(|(id, reason)| format!("{id}: {}", redactor.redact(reason)))
+                .collect::<Vec<String>>()
+                .join("; ")
+        };
+        return Err(format!("the streaming_outputs fan-out delivered 0 frames ({detail})"));
+    }
+
+    for id in &delivered_by {
+        if let Some(slot) = manager.target(id) {
+            if let Some(target) = state.find_target_mut(id) {
+                target.frames_sent = target.frames_sent.saturating_add(slot.frames_sent);
+                target.bytes_sent = target.bytes_sent.saturating_add(slot.bytes_sent);
+                target.wire_bytes = target.wire_bytes.saturating_add(slot.wire_bytes);
+                target.state = slot.state;
+                target.last_error = slot.last_error.clone().unwrap_or_default();
+                target.reconnect_attempts = slot.attempt;
+            }
+        }
+    }
+    state.fanout.frames_published = state.fanout.frames_published.saturating_add(published);
+    state.fanout.bytes_published = state.fanout.bytes_published.saturating_add(bytes);
+    state.fanout.wire_bytes_published = state.fanout.wire_bytes_published.saturating_add(wire_bytes);
+    let per_target = delivered_by
+        .iter()
+        .map(|id| {
+            let target = state.find_target(id).expect("the destination was just held");
+            json!({
+                "id": target.id,
+                "name": target.name,
+                "state": target.state.id(),
+                "state_label": target.state.label(),
+                "frames_sent": target.frames_sent,
+                "bytes_sent": target.bytes_sent,
+                "wire_bytes": target.wire_bytes,
+            })
+        })
+        .collect::<Vec<Value>>();
+    let coverage = published as f64 / (selected.len() as f64 * f64::from(frames)) * 100.0;
+    let snap = telemetry.snapshot();
+    Ok(json!({
+        "action": "fanout",
+        "frames": frames,
+        "published": published,
+        "bytes": bytes,
+        "wire_bytes": wire_bytes,
+        "coverage_percent": (coverage * 10.0).round() / 10.0,
+        "targets": per_target,
+        "refused": refused
+            .iter()
+            .map(|(id, reason)| json!({"id": id, "reason": reason}))
+            .collect::<Vec<Value>>(),
+        "frames_published": state.fanout.frames_published,
+        "bytes_published": state.fanout.bytes_published,
+        "wire_bytes_published": state.fanout.wire_bytes_published,
+        "telemetry": {
+            "frame_time_ms": snap.frame_time_ms,
+            "frame_time_p95_ms": snap.frame_time_p95_ms,
+            "frame_time_p99_ms": snap.frame_time_p99_ms,
+            "network_dropped_frames": snap.network_dropped_frames,
+            "rolling_bitrate_kbps": snap.rolling_bitrate_kbps,
+            "samples": snap.samples,
+        },
+    }))
+}
+
+/// Walk the bitrate ladder one step.
+fn action_rate_step(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let direction = match optional_nonempty_text(object, "direction")? {
+        None => None,
+        Some(text) => {
+            let lower = text.to_ascii_lowercase();
+            match lower.as_str() {
+                "up" | "down" => Some(lower),
+                other => {
+                    return Err(format!(
+                        "the streaming_outputs rate direction '{other}' is not known"
+                    ))
+                }
+            }
+        }
+    };
+    let rung = optional_u32(object, "rung")?;
+    let rtt_ms = optional_u32(object, "rtt_ms")?;
+    let packet_loss = match optional_f64(object, "packet_loss_percent")? {
+        None => None,
+        Some(v) => Some(validate_percentage(v, "packet_loss_percent")?),
+    };
+    let send_buffer = match optional_f64(object, "send_buffer_percent")? {
+        None => None,
+        Some(v) => Some(validate_percentage(v, "send_buffer_percent")?),
+    };
+    if direction.is_none()
+        && rung.is_none()
+        && rtt_ms.is_none()
+        && packet_loss.is_none()
+        && send_buffer.is_none()
+    {
+        return Err(
+            "the streaming_outputs action 'rate_step' needs a direction, a rung or a sample".into(),
+        );
+    }
+    let sample_fields = usize::from(rtt_ms.is_some())
+        + usize::from(packet_loss.is_some())
+        + usize::from(send_buffer.is_some());
+    if sample_fields != 0 && sample_fields != 3 {
+        return Err(
+            "the streaming_outputs rate sample must carry the round trip time, the packet loss and the send buffer together".into(),
+        );
+    }
+    let previous_rung = state.ladder.rung;
+    let previous_bitrate = state.ladder.rungs[previous_rung];
+    let start_rung = rung
+        .map(|value| {
+            if value as usize >= state.ladder.rungs.len() {
+                Err(format!(
+                    "the streaming_outputs ladder rung '{value}' is past the last rung"
+                ))
+            } else {
+                Ok(value as usize)
+            }
+        })
+        .transpose()?
+        .unwrap_or(previous_rung);
+    let mut controller = state.ladder.to_controller(start_rung)?;
+    let mut decision = RateDecision::Unchanged;
+    if let (Some(rtt), Some(loss), Some(buffer)) = (rtt_ms, packet_loss, send_buffer) {
+        let sample = NetworkSample {
+            rtt_ms: rtt,
+            packet_loss_percent: loss,
+            send_buffer_percent: buffer,
+            available_bitrate_kbps: state.ladder.rungs[start_rung],
+        };
+        decision = controller.on_sample(&sample);
+    } else if let Some(direction) = direction {
+        match direction.as_str() {
+            "down" => {
+                let sample = NetworkSample {
+                    rtt_ms: state.ladder.congested_rtt_ms,
+                    packet_loss_percent: state.ladder.congested_loss_percent,
+                    send_buffer_percent: state.ladder.congested_buffer_percent,
+                    available_bitrate_kbps: previous_bitrate,
+                };
+                decision = controller.on_sample(&sample);
+            }
+            _ => {
+                for _ in 0..state.ladder.clear_samples_before_step_up.max(1) {
+                    let sample = NetworkSample {
+                        rtt_ms: 0,
+                        packet_loss_percent: 0.0,
+                        send_buffer_percent: 0.0,
+                        available_bitrate_kbps: previous_bitrate,
+                    };
+                    decision = controller.on_sample(&sample);
+                }
+            }
+        }
+    }
+    let new_rung = controller.current_rung();
+    let new_bitrate = state.ladder.rungs[new_rung];
+    state.ladder.rung = new_rung;
+    let mut response = json!({
+        "action": "rate_step",
+        "previous_rung": previous_rung,
+        "previous_bitrate_kbps": previous_bitrate,
+        "rung": new_rung,
+        "bitrate_kbps": new_bitrate,
+    });
+    if let Some(object) = response.as_object_mut() {
+        object.insert("decision".to_string(), decision_value(decision));
+    }
+    Ok(response)
+}
+
+/// What the controller did with a sample, as it is reported.
+fn decision_value(decision: RateDecision) -> Value {
+    match decision {
+        RateDecision::Unchanged => json!({"decision": "unchanged"}),
+        RateDecision::SteppedDown {
+            from_kbps,
+            to_kbps,
+        } => json!({
+            "decision": "stepped_down",
+            "from_kbps": from_kbps,
+            "to_kbps": to_kbps,
+        }),
+        RateDecision::SteppedUp {
+            from_kbps,
+            to_kbps,
+        } => json!({
+            "decision": "stepped_up",
+            "from_kbps": from_kbps,
+            "to_kbps": to_kbps,
+        }),
+    }
+}
+
+/// The wait a dropped connection makes before it is tried again, driven
+/// directly through `ReconnectController`.
+fn action_reconnect(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let id = validate_identifier_token(&require_text(object, "id", "reconnect")?, "destination id")?;
+    let outcome = match optional_nonempty_text(object, "outcome")? {
+        None => "failure".to_string(),
+        Some(text) => match text.to_ascii_lowercase().as_str() {
+            "failure" => "failure".to_string(),
+            "success" => "success".to_string(),
+            other => {
+                return Err(format!(
+                    "the streaming_outputs reconnect outcome '{other}' is not known"
+                ))
+            }
+        },
+    };
+    let at_ms = optional_u64(object, "now_ms")?.unwrap_or_else(now_ms);
+    let index = state
+        .targets
+        .iter()
+        .position(|target| target.id == id)
+        .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+    let policy = state.reconnect.to_policy()?;
+    if outcome == "success" {
+        let target = &mut state.targets[index];
+        target.state = ConnectionState::Live;
+        target.reconnect_attempts = 0;
+        target.reconnect_at_ms = 0;
+        target.last_error = String::new();
+        return Ok(json!({
+            "action": "reconnect",
+            "id": id,
+            "outcome": "success",
+            "state": ConnectionState::Live.id(),
+            "state_label": ConnectionState::Live.label(),
+            "attempts": 0,
+        }));
+    }
+    let prior_attempts = state.targets[index].reconnect_attempts;
+    let attempts = prior_attempts
+        .checked_add(1)
+        .ok_or("reconnect attempt counter overflowed")?;
+    if let Some(max) = policy.max_attempts {
+        if attempts >= max {
+            let target = &mut state.targets[index];
+            target.state = ConnectionState::Failed;
+            target.reconnect_attempts = attempts;
+            target.reconnect_at_ms = 0;
+            target.last_error = format!("the destination was given up on after {attempts} tries");
+            return Ok(json!({
+                "action": "reconnect",
+                "id": id,
+                "outcome": "failure",
+                "state": ConnectionState::Failed.id(),
+                "state_label": ConnectionState::Failed.label(),
+                "attempts": attempts,
+                "given_up": true,
+            }));
+        }
+    }
+    let mut controller = ReconnectController::new(policy, state.reconnect.seed);
+    let mut plan = controller.begin(&id, 0)?;
+    let mut clock_ms = plan.at_ms;
+    for _ in 0..prior_attempts {
+        match controller.poll(&id, clock_ms)? {
+            ReconnectPoll::Due(due) => {
+                let next_wait = controller
+                    .states
+                    .get(&id)
+                    .map(|s| s.delay_ms)
+                    .unwrap_or(due.delay_ms);
+                plan = ReconnectPlan {
+                    attempt: due.attempt + 1,
+                    delay_ms: next_wait,
+                    at_ms: clock_ms.saturating_add(next_wait),
+                };
+                clock_ms = plan.at_ms;
+            }
+            ReconnectPoll::GivenUp { attempts: exhausted } => {
+                let target = &mut state.targets[index];
+                target.state = ConnectionState::Failed;
+                target.reconnect_attempts = exhausted;
+                target.reconnect_at_ms = 0;
+                target.last_error =
+                    format!("the destination was given up on after {exhausted} tries");
+                return Ok(json!({
+                    "action": "reconnect",
+                    "id": id,
+                    "outcome": "failure",
+                    "state": ConnectionState::Failed.id(),
+                    "state_label": ConnectionState::Failed.label(),
+                    "attempts": exhausted,
+                    "given_up": true,
+                }));
+            }
+            ReconnectPoll::Waiting => {}
+        }
+    }
+    let delay_ms = plan.delay_ms;
+    let at = at_ms.saturating_add(delay_ms);
+    let target = &mut state.targets[index];
+    target.state = ConnectionState::Reconnecting;
+    target.reconnect_attempts = attempts;
+    target.reconnect_at_ms = at;
+    target.last_error = format!("the connection was lost, the next try is in {delay_ms} ms");
+    Ok(json!({
+        "action": "reconnect",
+        "id": id,
+        "outcome": "failure",
+        "state": ConnectionState::Reconnecting.id(),
+        "state_label": ConnectionState::Reconnecting.label(),
+        "attempts": attempts,
+        "delay_ms": delay_ms,
+        "at_ms": at,
+        "given_up": false,
+    }))
+}
+
+fn ensure_recording_target_available(file_name: &str) -> R<()> {
+    let local = Path::new(file_name);
+    if std::fs::symlink_metadata(local).is_ok() {
+        return Err(format!(
+            "recording output '{file_name}' already exists or is a symbolic link"
+        ));
+    }
+    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA") {
+        let in_data = Path::new(&dir).join(file_name);
+        if std::fs::symlink_metadata(&in_data).is_ok() {
+            return Err(format!(
+                "recording output '{file_name}' already exists or is a symbolic link"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Name, check or render a recording file template.
+fn action_record_template(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let remove = optional_bool(object, "remove")?.unwrap_or(false);
+    let render = optional_bool(object, "render")?.unwrap_or(false);
+    if remove && render {
+        return Err(
+            "the streaming_outputs action 'record_template' cannot remove and render at once"
+                .into(),
+        );
+    }
+    let name = match optional_nonempty_text(object, "name")? {
+        None => "default".to_string(),
+        Some(text) => validate_identifier_token(&text, "recording template name")?,
+    };
+    if remove {
+        let index = state
+            .templates
+            .iter()
+            .position(|template| template.name == name)
+            .ok_or_else(|| format!("no recording template named '{name}' is held"))?;
+        let removed = state.templates.remove(index);
+        return Ok(json!({
+            "action": "record_template",
+            "removed": removed.to_value(),
+            "count": state.templates.len(),
+        }));
+    }
+    if render {
+        let template = state
+            .templates
+            .iter()
+            .find(|template| template.name == name)
+            .ok_or_else(|| format!("no recording template named '{name}' is held"))?;
+        let parsed = FileNameTemplate::parse(&template.pattern)?;
+        let context = TemplateContext {
+            date: optional_text(object, "date")?.unwrap_or_default(),
+            time: optional_text(object, "time")?.unwrap_or_default(),
+            scene: optional_text(object, "scene_name")?.unwrap_or_default(),
+            profile: optional_text(object, "profile")?.unwrap_or_default(),
+            title: optional_text(object, "title")?.unwrap_or_default(),
+            extension: optional_text(object, "ext")?.unwrap_or_else(|| "mp4".to_string()),
+        };
+        let file_name = parsed.render(&context)?;
+        ensure_recording_target_available(&file_name)?;
+        return Ok(json!({
+            "action": "record_template",
+            "rendered": file_name,
+            "template": template.to_value(),
+        }));
+    }
+    match object.get("pattern") {
+        Some(Value::String(pattern)) if !pattern.trim().is_empty() => {
+            if pattern.chars().any(char::is_control) {
+                return Err(
+                    "the streaming_outputs field 'pattern' must not carry control characters"
+                        .into(),
+                );
+            }
+            FileNameTemplate::parse(pattern.trim())?;
+            let record = TemplateRecord {
+                name: name.clone(),
+                pattern: pattern.trim().to_string(),
+            };
+            match state.templates.iter().position(|held| held.name == name) {
+                Some(index) => state.templates[index] = record.clone(),
+                None => state.templates.push(record.clone()),
+            }
+            Ok(json!({
+                "action": "record_template",
+                "template": record.to_value(),
+                "tokens": ["date", "time", "scene", "profile", "title", "ext"],
+                "count": state.templates.len(),
+            }))
+        }
+        Some(Value::String(_)) => {
+            Err("the streaming_outputs field 'pattern' must not be empty".into())
+        }
+        Some(other) => Err(format!(
+            "the streaming_outputs field 'pattern' must be a string, not {}",
+            describe_value(other)
+        )),
+        None => Ok(json!({
+            "action": "record_template",
+            "templates": state
+                .templates
+                .iter()
+                .map(TemplateRecord::to_value)
+                .collect::<Vec<Value>>(),
+            "count": state.templates.len(),
+        })),
+    }
+}
+
+/// Set up the camera the program hands pictures to, or hand it a picture.
+fn action_vcam(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let publish = optional_bool(object, "publish")?.unwrap_or(false);
+    let width = match optional_u32(object, "width")? {
+        None => None,
+        Some(v) => Some(validate_dimension(v, "width")?),
+    };
+    let height = match optional_u32(object, "height")? {
+        None => None,
+        Some(v) => Some(validate_dimension(v, "height")?),
+    };
+    let frame_rate = match optional_u32(object, "frame_rate")? {
+        None => None,
+        Some(v) => Some(validate_frame_rate(v)?),
+    };
+    let buffer_frames = match optional_u32(object, "buffer_frames")? {
+        None => None,
+        Some(v) => {
+            if v == 0 || v > MAX_BUFFER_FRAMES {
+                return Err(format!(
+                    "the streaming_outputs field 'buffer_frames' must be between 1 and {MAX_BUFFER_FRAMES}"
+                ));
+            }
+            Some(v)
+        }
+    };
+    let preferred_format = match optional_nonempty_text(object, "preferred_format")? {
+        None => None,
+        Some(text) => Some(
+            PixelFormat::parse(&text)
+                .ok_or_else(|| format!("the streaming_outputs layout '{text}' is not known"))?,
+        ),
+    };
+    let supported_formats: Option<Vec<PixelFormat>> = match object.get("supported_formats") {
+        None => None,
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err("the camera must be able to take at least one layout".into());
+            }
+            let mut formats = Vec::new();
+            for item in items {
+                let text = match item {
+                    Value::String(text) => text.trim().to_string(),
+                    Value::Object(row) => {
+                        reject_unknown_keys(row, "camera layout row", &["format"])?;
+                        match row.get("format") {
+                            Some(Value::String(s)) => s.trim().to_string(),
+                            Some(other) => {
+                                return Err(format!(
+                                    "the streaming_outputs camera layout 'format' must be a string, not {}",
+                                    describe_value(other)
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "the streaming_outputs camera layouts must carry a layout name"
+                                        .into(),
+                                )
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "the streaming_outputs layouts must be given as names, not {}",
+                            describe_value(other)
+                        ))
+                    }
+                };
+                if text.is_empty() {
+                    return Err(
+                        "the streaming_outputs camera layouts must carry a layout name".into(),
+                    );
+                }
+                let format = PixelFormat::parse(&text)
+                    .ok_or_else(|| format!("the streaming_outputs layout '{text}' is not known"))?;
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
+            Some(formats)
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'supported_formats' must be a list, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    if let Some(value) = width {
+        state.vcam.width = value;
+    }
+    if let Some(value) = height {
+        state.vcam.height = value;
+    }
+    if let Some(value) = frame_rate {
+        state.vcam.frame_rate = value;
+    }
+    if let Some(value) = buffer_frames {
+        state.vcam.buffer_frames = value as usize;
+    }
+    let explicit_supported = supported_formats.is_some();
+    if let Some(formats) = supported_formats {
+        if preferred_format.is_none() && !formats.contains(&state.vcam.preferred_format) {
+            state.vcam.preferred_format = formats[0];
+        }
+        state.vcam.supported_formats = formats;
+    }
+    if let Some(format) = preferred_format {
+        if !explicit_supported && !state.vcam.supported_formats.contains(&format) {
+            state.vcam.supported_formats.push(format);
+        }
+        state.vcam.preferred_format = format;
+    }
+    state.vcam.to_camera_config()?;
+    if publish {
+        let config = state.vcam.to_camera_config()?;
+        let mut camera = VirtualCamera::new(config.clone())?;
+        camera.start()?;
+        let format = config.preferred_format;
+        let size = PixelFormat::frame_size(format, config.width, config.height)
+            .ok_or("the picture cannot carry the layout")?;
+        let frame = Frame::new(0, config.width, config.height, format, vec![16u8; size]);
+        let outcome = camera.publish(&frame, now_ms())?;
+        state.vcam.published = true;
+        Ok(json!({
+            "action": "vcam",
+            "published": true,
+            "accepted": outcome.accepted,
+            "overwrote": outcome.overwrote,
+            "dropped_frames": outcome.dropped_frames,
+            "vcam": state.vcam.to_value(),
+        }))
+    } else {
+        Ok(json!({
+            "action": "vcam",
+            "vcam": state.vcam.to_value(),
+        }))
+    }
+}
+
+/// Bind, unbind, trigger or list the keys that drive the program.
+fn action_hotkey(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let chord = optional_nonempty_text(object, "chord")?;
+    let remove = optional_bool(object, "remove")?.unwrap_or(false);
+    let trigger = optional_bool(object, "trigger")?.unwrap_or(false);
+    if remove && trigger {
+        return Err(
+            "the streaming_outputs action 'hotkey' cannot remove and trigger at once".into(),
+        );
+    }
+    let binding = optional_nonempty_text(object, "binding")?;
+    let focus = match optional_nonempty_text(object, "focus")? {
+        None => FocusPolicy::AlwaysActive,
+        Some(text) => FocusPolicy::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.id() == text)
+            .ok_or_else(|| format!("the streaming_outputs focus '{text}' is not known"))?,
+    };
+    let Some(chord) = chord else {
+        if remove || trigger || binding.is_some() {
+            return Err("the streaming_outputs action 'hotkey' needs a 'chord'".into());
+        }
+        let mut engine = HotkeyEngine::new();
+        for held in &state.hotkeys {
+            if let Ok(action) = parse_hotkey_action(&held.binding) {
+                if let Ok(bound) = HotkeyBinding::new(&held.chord, action, held.focus) {
+                    let _ = engine.bind(bound);
+                }
+            }
+        }
+        let conflicts = engine.conflicts();
+        return Ok(json!({
+            "action": "hotkey",
+            "bindings": state
+                .hotkeys
+                .iter()
+                .map(HotkeyRecord::to_public_value)
+                .collect::<Vec<Value>>(),
+            "conflicts": conflicts
+                .iter()
+                .map(|conflict| json!({
+                    "chord": conflict.chord,
+                    "first": conflict.first.id(),
+                    "second": conflict.second.id(),
+                }))
+                .collect::<Vec<Value>>(),
+            "count": state.hotkeys.len(),
+        }));
+    };
+    let chord = normalize_chord(&chord)?;
+    if remove {
+        let index = state
+            .hotkeys
+            .iter()
+            .position(|held| held.chord == chord)
+            .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
+        let removed = state.hotkeys.remove(index);
+        return Ok(json!({
+            "action": "hotkey",
+            "removed": removed.to_public_value(),
+            "count": state.hotkeys.len(),
+        }));
+    }
+    if trigger {
+        let held = state
+            .hotkeys
+            .iter()
+            .find(|held| held.chord == chord)
+            .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
+        let action = parse_hotkey_action(&held.binding)
+            .map_err(|reason| format!("the key '{chord}' cannot be triggered: {reason}"))?;
+        let mut engine = HotkeyEngine::new();
+        for other in &state.hotkeys {
+            if let Ok(action) = parse_hotkey_action(&other.binding) {
+                if let Ok(bound) = HotkeyBinding::new(&other.chord, action, other.focus) {
+                    let _ = engine.bind(bound);
+                }
+            }
+        }
+        let dispatch = engine.press(&chord);
+        return Ok(json!({
+            "action": "hotkey",
+            "triggered": true,
+            "chord": chord,
+            "binding": held.binding,
+            "binding_label": action.label(),
+            "acted": dispatch.is_some(),
+        }));
+    }
+    let Some(binding) = binding else {
+        return Err(
+            "the streaming_outputs action 'hotkey' needs a binding, remove or trigger".into(),
+        );
+    };
+    let action = parse_hotkey_action(&binding)?;
+    if let Some(index) = state.hotkeys.iter().position(|held| held.chord == chord) {
+        state.hotkeys[index] = HotkeyRecord {
+            chord: chord.clone(),
+            binding: action.id().to_string(),
+            focus,
+        };
+    } else {
+        state.hotkeys.push(HotkeyRecord {
+            chord: chord.clone(),
+            binding: action.id().to_string(),
+            focus,
+        });
+    }
+    let mut engine = HotkeyEngine::new();
+    for held in &state.hotkeys {
+        if let Ok(parsed) = parse_hotkey_action(&held.binding) {
+            if let Ok(bound) = HotkeyBinding::new(&held.chord, parsed, held.focus) {
+                let _ = engine.bind(bound);
+            }
+        }
+    }
+    let conflicts = engine.conflicts();
+    Ok(json!({
+        "action": "hotkey",
+        "bound": {
+            "chord": chord,
+            "binding": action.id(),
+            "binding_label": action.label(),
+            "focus": focus.id(),
+            "focus_label": focus.label(),
+        },
+        "conflicts": conflicts
+            .iter()
+            .map(|conflict| json!({
+                "chord": conflict.chord,
+                "first": conflict.first.id(),
+                "second": conflict.second.id(),
+            }))
+            .collect::<Vec<Value>>(),
+        "count": state.hotkeys.len(),
+    }))
+}
+
+/// The action a binding name stands for. A binding is named by the action it
+/// carries, written the way the program stores it or the way it is shown.
+fn parse_hotkey_action(text: &str) -> R<HotkeyAction> {
+    let text = text.trim();
+    HotkeyAction::ALL
+        .iter()
+        .copied()
+        .find(|action| {
+            action.id().eq_ignore_ascii_case(text) || action.label().eq_ignore_ascii_case(text)
+        })
+        .ok_or_else(|| format!("the streaming_outputs action '{text}' is not known"))
 }

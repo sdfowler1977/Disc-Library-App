@@ -3,8 +3,7 @@
 //! that runs beside them, the camera the program hands pictures to, the keys
 //! that drive them and the numbers the program reports.
 
-#[path = "../src/streaming_outputs.rs"]
-mod streaming_outputs;
+use disc_library::streaming_outputs;
 
 use std::sync::{Arc, Mutex};
 
@@ -532,8 +531,19 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     let mut audio = context.clone();
     audio.extension = "WAV".to_string();
     assert!(template.render(&audio).unwrap().ends_with(".wav"));
+    // Every container the product writes is a name it can give a recording.
+    for extension in ["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"] {
+        let mut written = context.clone();
+        written.extension = extension.to_string();
+        assert!(
+            template.render(&written).unwrap().ends_with(&format!(".{extension}")),
+            "the product writes {extension} recordings"
+        );
+    }
+    // A container the product never writes is refused, so the name can never
+    // promise a file the program will not produce.
     let mut unsupported = context.clone();
-    unsupported.extension = "mkv".to_string();
+    unsupported.extension = "avi".to_string();
     assert!(template.render(&unsupported).is_err());
     let mut missing_extension = context.clone();
     missing_extension.extension.clear();
