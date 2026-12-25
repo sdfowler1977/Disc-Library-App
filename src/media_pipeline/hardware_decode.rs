@@ -35,16 +35,24 @@ impl VideoDecoder {
                 }
                 None => disc_os_ffi::vulkan_video::h264::H264ParameterSets::default(),
             };
-            let hardware = if parameter_sets.sequence.is_empty() {
-                None
-            } else {
-                disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
-                    disc_os_ffi::media_linux::VideoCodec::H264,
-                    software.width() as u32,
-                    software.height() as u32,
-                    &parameter_sets,
-                )
-                .ok()
+            // The hardware decoder returns the coded picture. The software
+            // decoder returns the picture as it is shown, which is the coded
+            // picture without its crop. The hardware path therefore carries
+            // the streams whose picture is shown as it is coded, and the
+            // software path carries the rest.
+            let coded = parameter_sets.coded_size();
+            let shown = (software.width() as u32, software.height() as u32);
+            let hardware = match coded {
+                Some(size) if size == shown => {
+                    disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
+                        disc_os_ffi::media_linux::VideoCodec::H264,
+                        size.0,
+                        size.1,
+                        &parameter_sets,
+                    )
+                    .ok()
+                }
+                _ => None,
             };
             (hardware, parameter_sets)
         };
@@ -107,6 +115,27 @@ impl VideoDecoder {
     }
 }
 
+/// Open the machine's hardware decoder for a small stream and report it.
+///
+/// The answer comes from the driver: the decoder is opened for a small test
+/// stream and the driver either accepts the stream or refuses it.
+pub fn open_probe() -> Result<String, String> {
+    let record = configuration_record();
+    let units = configuration_parameter_sets(&record).ok_or("The record carries no parameter sets")?;
+    let borrowed: Vec<&[u8]> = units.iter().map(|unit| unit.as_slice()).collect();
+    let sets = disc_os_ffi::vulkan_video::h264::parse_parameter_sets(&borrowed)?;
+    let (width, height) = sets
+        .coded_size()
+        .ok_or("The stream carries no sequence parameter set")?;
+    disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
+        disc_os_ffi::media_linux::VideoCodec::H264,
+        width,
+        height,
+        &sets,
+    )?;
+    Ok("Vulkan Video H.264".to_owned())
+}
+
 /// The parameter sets an AVC configuration record carries.
 ///
 /// The record holds the sequence parameter sets and the picture parameter
@@ -151,6 +180,20 @@ pub fn configuration_parameter_sets(config: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(units)
 }
 
+/// The configuration record of a stream, built from the parameter sets the
+/// product's own builder writes.
+fn configuration_record() -> Vec<u8> {
+    let sps = disc_os_ffi::h264_annexb::build_vaapi_h264_sps_annex_b(320, 180, 25);
+    let pps = disc_os_ffi::h264_annexb::build_vaapi_h264_pps_annex_b(26);
+    let mut record = vec![1u8, 77, 0x40, 30, 0xFF, 0xE1];
+    record.extend_from_slice(&((sps.len() - 4) as u16).to_be_bytes());
+    record.extend_from_slice(&sps[4..]);
+    record.push(1);
+    record.extend_from_slice(&((pps.len() - 4) as u16).to_be_bytes());
+    record.extend_from_slice(&pps[4..]);
+    record
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,7 +219,7 @@ mod tests {
 
     /// The configuration record of a stream, built from the parameter sets the
     /// product's own builder writes.
-    fn configuration_record() -> Vec<u8> {
+    pub fn configuration_record() -> Vec<u8> {
         let sps = disc_os_ffi::h264_annexb::build_vaapi_h264_sps_annex_b(640, 480, 25);
         let pps = disc_os_ffi::h264_annexb::build_vaapi_h264_pps_annex_b(26);
         let mut record = vec![1u8, 77, 0x40, 30, 0xFF, 0xE1];

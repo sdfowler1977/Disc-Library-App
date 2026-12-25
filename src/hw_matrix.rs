@@ -481,13 +481,96 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
             "pure_rust_h264_smoke": h264_smoke,
             "pure_rust_aac_smoke": aac_smoke,
         },
+        "decoders": {
+            "hardware": probe_platform_decoders(quick),
+        },
         "peripherals": peripherals,
     }))
+}
+
+/// Report the video decoders the machine's driver carries.
+///
+/// The answer comes from the driver itself: the codecs it advertises on its
+/// queue families, and a decoder opened for a small test stream.
+fn probe_platform_decoders(quick: bool) -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        let support = disc_os_ffi::vulkan_video::vulkan_video_support();
+        let families: Vec<Value> = support
+            .decode
+            .iter()
+            .map(|codec| {
+                json!({
+                    "codec": match codec {
+                        disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+                        disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+                        disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+                    },
+                    "interface": "VulkanVideo",
+                })
+            })
+            .collect();
+        let live_hw_open = if quick {
+            json!({"skipped": true})
+        } else {
+            match crate::media_pipeline::hardware_decode::open_probe() {
+                Ok(decoder) => json!({
+                    "ok": true,
+                    "decoder": decoder,
+                    "interface": "VulkanVideo",
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "fallback": "pure_rust_h264",
+                    "reason": e,
+                }),
+            }
+        };
+        json!({
+            "platform": "linux_vulkan_video",
+            "families": families,
+            "live_hw_decoder_probe": live_hw_open,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = quick;
+        json!({
+            "platform": "no_hardware_video_decoder",
+            "families": [],
+            "live_hw_decoder_probe": {
+                "ok": false,
+                "fallback": "pure_rust_h264",
+                "reason": "this platform carries no hardware video decoder",
+            },
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hw_verify_reports_the_decoders_the_machine_carries() {
+        let report = run_hw_verify(true).expect("The hardware matrix runs");
+        let decoders = report
+            .get("decoders")
+            .and_then(|d| d.get("hardware"))
+            .expect("The matrix reports the decoders");
+        assert!(decoders.get("platform").is_some(), "the platform is named");
+        assert!(
+            decoders.get("families").and_then(|f| f.as_array()).is_some(),
+            "the codecs the driver carries are listed"
+        );
+        let probe = decoders
+            .get("live_hw_decoder_probe")
+            .expect("the probe answers");
+        assert!(
+            probe.get("ok").is_some() || probe.get("skipped").is_some(),
+            "the probe answers whether a decoder opens"
+        );
+    }
 
     #[test]
     fn hw_verify_simd_detection_is_non_empty() {

@@ -502,6 +502,23 @@ impl H264ParameterSets {
     pub fn picture(&self, id: u8) -> Option<&StdVideoH264PictureParameterSet> {
         self.picture.iter().find(|p| p.pic_parameter_set_id == id)
     }
+
+    /// The coded size of the picture, in pixels.
+    ///
+    /// The coded size is the size of the picture before it is cropped. A
+    /// decoder that returns the coded size gives the same picture as the
+    /// software decoder only when the stream carries no crop.
+    pub fn coded_size(&self) -> Option<(u32, u32)> {
+        let set = self.sequence(0)?;
+        let width = (set.pic_width_in_mbs_minus1 + 1) * 16;
+        let map_units = (set.pic_height_in_map_units_minus1 + 1) * 16;
+        let height = if set.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
+            map_units
+        } else {
+            map_units * 2
+        };
+        Some((width, height))
+    }
 }
 
 /// Read the sequence parameter set of an H.264 stream.
