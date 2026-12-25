@@ -29,16 +29,16 @@ pub mod ac3;
 pub mod transport;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
-#[path = "../src/media_pipeline/ps.rs"]
-pub mod ps;
 #[path = "../src/media_pipeline/source.rs"]
 pub mod source;
 #[path = "../src/media_pipeline/containers.rs"]
 pub mod containers;
-#[path = "../src/media_pipeline/profile.rs"]
-pub mod profile;
+#[path = "../src/media_pipeline/ps.rs"]
+pub mod ps;
 #[path = "../src/media_pipeline/legacy.rs"]
 pub mod legacy;
+#[path = "../src/media_pipeline/profile.rs"]
+pub mod profile;
 #[path = "../src/media_pipeline/analysis.rs"]
 pub mod analysis;
 

@@ -354,8 +354,148 @@ fn run_ffmpeg(args: &[&str]) {
     );
 }
 
+fn split_outside_parens(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn parse_channel_layout(token: &str) -> Option<u64> {
+    let base = token.split('(').next().unwrap_or(token).trim();
+    match base {
+        "mono" | "1 channels" => Some(1),
+        "stereo" | "downmix" | "2 channels" => Some(2),
+        "2.1" | "3.0" => Some(3),
+        "quad" | "4.0" | "3.1" => Some(4),
+        "5.0" | "4.1" => Some(5),
+        "5.1" | "6.0" => Some(6),
+        "6.1" | "7.0" => Some(7),
+        "7.1" | "octagonal" => Some(8),
+        other => other
+            .strip_suffix(" channels")
+            .and_then(|n| n.trim().parse::<u64>().ok()),
+    }
+}
+
+fn probe_via_ffmpeg(path: &Path) -> Value {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i", path.to_str().unwrap()])
+        .output()
+        .expect("ffprobe or ffmpeg must be available in test environment");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut streams = Vec::new();
+    let mut format_tags = serde_json::Map::new();
+    let mut in_input_meta = false;
+
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("  Metadata:") {
+            in_input_meta = true;
+            continue;
+        }
+        if in_input_meta {
+            if line.starts_with("    ") && !line.starts_with("      ") {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.strip_prefix(' ').unwrap_or(v);
+                    if !key.is_empty() {
+                        format_tags.insert(key.to_owned(), json!(val));
+                    }
+                }
+                continue;
+            }
+            in_input_meta = false;
+        }
+        if let Some((_, rest)) = line.split_once(": Video: ") {
+            let parts = split_outside_parens(rest);
+            let codec_name = parts
+                .first()
+                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
+                .unwrap_or("")
+                .to_owned();
+            let mut width = None;
+            let mut height = None;
+            for part in &parts[1..] {
+                let first_tok = part.split_whitespace().next().unwrap_or("");
+                if let Some((w_s, h_s)) = first_tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u64>(), h_s.parse::<u64>()) {
+                        if w > 0 && h > 0 {
+                            width = Some(w);
+                            height = Some(h);
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("codec_type".into(), json!("video"));
+            obj.insert("codec_name".into(), json!(codec_name));
+            if let Some(w) = width {
+                obj.insert("width".into(), json!(w));
+            }
+            if let Some(h) = height {
+                obj.insert("height".into(), json!(h));
+            }
+            streams.push(Value::Object(obj));
+        } else if let Some((_, rest)) = line.split_once(": Audio: ") {
+            let parts = split_outside_parens(rest);
+            let codec_name = parts
+                .first()
+                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
+                .unwrap_or("")
+                .to_owned();
+            let mut sample_rate = None;
+            let mut channels = None;
+            for part in &parts[1..] {
+                if let Some(rate) = part.strip_suffix(" Hz") {
+                    if rate.trim().parse::<u64>().is_ok() {
+                        sample_rate = Some(rate.trim().to_owned());
+                    }
+                } else if channels.is_none() {
+                    channels = parse_channel_layout(part);
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("codec_type".into(), json!("audio"));
+            obj.insert("codec_name".into(), json!(codec_name));
+            if let Some(rate) = sample_rate {
+                obj.insert("sample_rate".into(), json!(rate));
+            }
+            if let Some(ch) = channels {
+                obj.insert("channels".into(), json!(ch));
+            }
+            streams.push(Value::Object(obj));
+        }
+    }
+
+    assert!(
+        !streams.is_empty(),
+        "ffmpeg probe of {} found no streams:\n{stderr}",
+        path.display()
+    );
+    json!({
+        "streams": streams,
+        "format": {
+            "tags": Value::Object(format_tags)
+        }
+    })
+}
+
 fn ffprobe_streams(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
+    match Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -365,14 +505,19 @@ fn ffprobe_streams(path: &Path) -> Value {
             path.to_str().unwrap(),
         ])
         .output()
-        .expect("ffprobe must be available in test environment");
-    assert!(
-        out.status.success(),
-        "ffprobe {} failed: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("ffprobe answers with JSON")
+    {
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "ffprobe {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).expect("ffprobe answers with JSON")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => probe_via_ffmpeg(path),
+        Err(err) => panic!("ffprobe must be available in test environment: {err}"),
+    }
 }
 
 /// A real 128x96, 25 fps, one-second H.264 source with a 44.1 kHz mono AAC
@@ -529,7 +674,11 @@ fn cli_and_serve_agree_on_list_show_plan_and_status() {
             "minLength": 1,
             "maxLength": 64
         },
-        "ai_refine": {"type": "boolean"}
+        "ai_refine": {"type": "boolean"},
+        "width": {"type": "integer", "minimum": 1, "maximum": 8192},
+        "height": {"type": "integer", "minimum": 1, "maximum": 4320},
+        "target": {"type": "integer", "minimum": 1, "maximum": 4320},
+        "ask": {"type": "boolean"}
     });
     assert_eq!(
         tool["inputSchema"]["properties"],
@@ -1350,6 +1499,10 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         "container",
         "ai_refine",
         "default_preset",
+        "width",
+        "height",
+        "target",
+        "ask",
     ];
     for field in &fields {
         assert!(

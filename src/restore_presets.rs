@@ -858,6 +858,7 @@ fn describe_cleanup(cleanup: &Cleanup) -> Value {
 /// The catalog as a report document.
 pub fn report(registry: &Registry) -> Value {
     json!({
+        "count": CATALOG.len(),
         "presets": CATALOG.iter().map(describe_preset).collect::<Vec<_>>(),
         "classes": SourceClass::ALL
             .iter()
@@ -992,9 +993,22 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
     let mut idx = 2usize;
     while idx < a.len() {
         match a[idx].as_str() {
-            "--ask" => ask = true,
-            "--auto" => auto = true,
+            "--ask" => {
+                if ask {
+                    return Some(json!({"error": "Duplicate option --ask"}).to_string());
+                }
+                ask = true;
+            }
+            "--auto" => {
+                if auto {
+                    return Some(json!({"error": "Duplicate option --auto"}).to_string());
+                }
+                auto = true;
+            }
             "--class" => {
+                if class_override.is_some() {
+                    return Some(json!({"error": "Duplicate option --class"}).to_string());
+                }
                 let Some(raw) = a.get(idx + 1) else {
                     return Some(json!({"error": "Provide a material class after --class"}).to_string());
                 };
@@ -1009,6 +1023,9 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
                 idx += 1;
             }
             "--resampler" => {
+                if resampler_override.is_some() {
+                    return Some(json!({"error": "Duplicate option --resampler"}).to_string());
+                }
                 let Some(raw) = a.get(idx + 1) else {
                     return Some(json!({"error": "Provide a resampler after --resampler"}).to_string());
                 };
@@ -1023,6 +1040,9 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
                 idx += 1;
             }
             "--field-policy" => {
+                if field_policy_override.is_some() {
+                    return Some(json!({"error": "Duplicate option --field-policy"}).to_string());
+                }
                 let Some(raw) = a.get(idx + 1) else {
                     return Some(
                         json!({"error": "Provide a field policy after --field-policy"}).to_string(),
@@ -1037,6 +1057,9 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
                     }
                 }
                 idx += 1;
+            }
+            other if other.starts_with("--") => {
+                return Some(json!({"error": format!("Unknown option {other}")}).to_string());
             }
             arg => positional.push(arg),
         }
@@ -1164,30 +1187,41 @@ pub fn catalog_json() -> Value {
     })
 }
 
-/// Run one action of the restore presets operation.
+/// Run one explicit action of the restore presets operation.
 ///
 /// The action names what the operation does: `list` answers with the whole
 /// catalog; `show` answers with one preset and the AI availability beside
-/// it; `plan` builds the geometry-validated plan over the real source file;
-/// `apply` restores the real source file into the requested container and
-/// answers with the receipt of the work; `status` answers with the saved
-/// defaults the operation runs under and the containers it writes.
+/// it; `plan` builds the geometry-validated plan over a real source file or
+/// explicit dimensions; `apply` restores the real source file into the
+/// requested container and answers with the receipt of the work; `status`
+/// answers with the saved defaults the operation runs under and the
+/// containers it writes.
 ///
 /// The provider registry at `config` is read for the AI availability block.
 /// A missing registry leaves the operation working with the deterministic
 /// recipe alone, which stays the authoritative path; a registry that cannot
 /// be read is reported, because a broken configuration is a fault the caller
 /// should hear about.
-pub fn operation(action: &str, fields: &Value, config: &Path) -> R<Value> {
+pub fn operation_action(action: &str, fields: &Value, config: &Path) -> R<Value> {
     if action.len() > MAX_ACTION_LEN {
         return Err(format!(
             "The action field exceeds {MAX_ACTION_LEN} bytes"
         ));
     }
     match action {
-        "list" => Ok(catalog_json()),
+        "list" => Ok(report(&Registry::read(config)?)),
         "show" => show_operation(fields, &Registry::read(config)?),
-        "plan" => plan_operation(fields, &Registry::read(config)?),
+        "plan" => {
+            if fields.get("source").is_none()
+                && (fields.get("width").is_some()
+                    || fields.get("height").is_some()
+                    || fields.get("target").is_some())
+            {
+                geometry_plan_operation(fields, &Registry::read(config)?)
+            } else {
+                plan_operation(fields, &Registry::read(config)?)
+            }
+        }
         "apply" => apply_operation(fields, &Registry::read(config)?),
         "status" => status_operation(fields, &Registry::read(config)?),
         other => Err(format!(
@@ -1195,6 +1229,47 @@ pub fn operation(action: &str, fields: &Value, config: &Path) -> R<Value> {
 list, show, plan, apply and status"
         )),
     }
+}
+
+/// Geometry-only plan for `action: "plan"` when `width`/`height` are passed
+/// instead of a `source` file path.
+fn geometry_plan_operation(fields: &Value, registry: &Registry) -> R<Value> {
+    let sw = parse_preset_u32(fields, "width")?;
+    let sh = parse_preset_u32(fields, "height")?;
+    let target = parse_preset_u32(fields, "target")?;
+    if sw.is_some() != sh.is_some() {
+        return Err("Provide both width and height together".into());
+    }
+    let (Some(sw), Some(sh)) = (sw, sh) else {
+        return Err("target requires width and height".into());
+    };
+    let ask = if fields.get("ask").is_some() {
+        let v = &fields["ask"];
+        if v.is_null() {
+            return Err("ask must not be null".into());
+        }
+        v.as_bool().ok_or("The ask option must be true or false")?
+    } else {
+        bool_field(fields, "ai_refine")?
+    };
+    let answer = match preset_id_field(fields)? {
+        Some(id) => {
+            let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            plan_value(preset, sw, sh, target, ask, registry)
+        }
+        None => auto_plan(
+            &sw.to_string(),
+            &sh.to_string(),
+            target.map(|t| t.to_string()).as_deref(),
+            None,
+            ask,
+            registry,
+        ),
+    };
+    if let Some(err) = answer.get("error").and_then(Value::as_str) {
+        return Err(err.to_owned());
+    }
+    Ok(answer)
 }
 
 /// The `show` action: one preset in full, with the AI availability beside it.
@@ -1854,6 +1929,203 @@ fn bool_field(fields: &Value, name: &str) -> R<bool> {
     }
 }
 
+fn parse_preset_u32(x: &Value, name: &str) -> Result<Option<u32>, String> {
+    match x.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{name} must not be null")),
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                let v = u32::try_from(u)
+                    .map_err(|_| format!("The {name} exceeds the supported range"))?;
+                if v == 0 {
+                    return Err(format!("The {name} must be a positive whole number"));
+                }
+                return Ok(Some(v));
+            }
+            Err(format!("The {name} must be a positive whole number"))
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{name} must not be empty"));
+            }
+            let v = trimmed
+                .parse::<u32>()
+                .map_err(|_| format!("The {name} must be a positive whole number"))?;
+            if v == 0 {
+                return Err(format!("The {name} must be a positive whole number"));
+            }
+            Ok(Some(v))
+        }
+        Some(_) => Err(format!("The {name} must be a positive whole number")),
+    }
+}
+
+/// Validate saved default settings for `restore_presets`.
+///
+/// Accepts both the action-surface defaults (`default_preset`, `target_height`,
+/// `ai_refine`) and the geometry-plan defaults (`preset`, `width`, `height`,
+/// `target`, `ask`) while rejecting unknown keys and out-of-range values.
+pub fn validate_defaults(x: &Value) -> R<()> {
+    let obj = x
+        .as_object()
+        .ok_or("restore_presets defaults must be a JSON object")?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "default_preset"
+                | "target_height"
+                | "ai_refine"
+                | "preset"
+                | "width"
+                | "height"
+                | "target"
+                | "ask"
+        ) {
+            return Err(format!("Unknown restore_presets field {key:?}"));
+        }
+    }
+    if let Some(value) = obj.get("default_preset") {
+        let preset = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("restore_presets default_preset must be a preset name")?;
+        if preset.len() > MAX_PRESET_ID_LEN {
+            return Err(format!(
+                "The default_preset field exceeds {MAX_PRESET_ID_LEN} bytes"
+            ));
+        }
+        if by_id(preset).is_none() {
+            return Err(format!(
+                "The default preset {preset} is not in the catalog"
+            ));
+        }
+    }
+    if let Some(value) = obj.get("target_height") {
+        let height = value
+            .as_u64()
+            .ok_or("restore_presets target_height must be a non-negative integer")?;
+        if height != 0
+            && (height < u64::from(MIN_DIM) || height > u64::from(MAX_TARGET_HEIGHT))
+        {
+            return Err(format!(
+                "restore_presets target_height must be 0 or between {MIN_DIM} and {MAX_TARGET_HEIGHT}"
+            ));
+        }
+    }
+    if let Some(value) = obj.get("ai_refine") {
+        if !value.is_boolean() {
+            return Err("restore_presets ai_refine must be true or false".into());
+        }
+    }
+    let preset_obj = if let Some(value) = obj.get("preset") {
+        if value.is_null() {
+            return Err("preset must not be null".into());
+        }
+        let s = value
+            .as_str()
+            .ok_or("The preset must be a string identifier")?
+            .trim();
+        if s.is_empty() {
+            return Err("preset must not be empty".into());
+        }
+        if s.len() > MAX_PRESET_ID_LEN {
+            return Err(format!(
+                "The preset field exceeds {MAX_PRESET_ID_LEN} bytes"
+            ));
+        }
+        Some(by_id(s).ok_or_else(|| format!("The catalog has no preset {s}"))?)
+    } else {
+        None
+    };
+    let sw = parse_preset_u32(x, "width")?;
+    let sh = parse_preset_u32(x, "height")?;
+    let target = parse_preset_u32(x, "target")?;
+    if sw.is_some() != sh.is_some() {
+        return Err("Provide both width and height together".into());
+    }
+    if target.is_some() && sw.is_none() {
+        return Err("target requires width and height".into());
+    }
+    if let (Some(sw), Some(sh)) = (sw, sh) {
+        let chosen = match preset_obj {
+            Some(p) => p,
+            None => {
+                let class = match sh {
+                    0..=576 => SourceClass::Dvd,
+                    577..=1080 => SourceClass::Hd,
+                    _ => SourceClass::Uhd,
+                };
+                select(class, target)?
+            }
+        };
+        let _ = plan(chosen, (sw, sh), target)?;
+    }
+    if let Some(value) = obj.get("ask") {
+        if value.is_null() {
+            return Err("ask must not be null".into());
+        }
+        if !value.is_boolean() {
+            return Err("The ask option must be true or false".into());
+        }
+    }
+    Ok(())
+}
+
+/// The unified operation entry the command line, the bridge and the operations
+/// panel run.
+///
+/// When `action` is supplied (`list`, `show`, `plan`, `apply`, `status`), it
+/// executes the full action surface including real file decoding, container
+/// encoding, and byte-level output auditing. When `action` is omitted, it
+/// answers the restoration catalog, one preset, or a geometry-validated plan
+/// from `preset`, `width`, `height`, `target`, and `ask`.
+pub fn operation(x: &Value) -> R<Value> {
+    let config = crate::ai_providers::config_path(&crate::queue::home());
+    if let Some(action_value) = x.get("action") {
+        let action = action_value
+            .as_str()
+            .ok_or("The restore presets action must be text")?
+            .trim();
+        return operation_action(action, x, &config);
+    }
+    validate_defaults(x)?;
+    let registry = Registry::read(&config)?;
+    let ask = x.get("ask").and_then(|v| v.as_bool()).unwrap_or(false);
+    let preset_id = x
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sw = parse_preset_u32(x, "width")?;
+    let sh = parse_preset_u32(x, "height")?;
+    let target = parse_preset_u32(x, "target")?;
+    let answer = match (preset_id, sw, sh) {
+        (Some(id), Some(sw), Some(sh)) => {
+            let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            plan_value(preset, sw, sh, target, ask, &registry)
+        }
+        (Some(id), _, _) => {
+            let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            preset_report(preset, &registry)
+        }
+        (None, Some(sw), Some(sh)) => auto_plan(
+            &sw.to_string(),
+            &sh.to_string(),
+            target.map(|t| t.to_string()).as_deref(),
+            None,
+            ask,
+            &registry,
+        ),
+        (None, _, _) => report(&registry),
+    };
+    if let Some(err) = answer.get("error").and_then(Value::as_str) {
+        return Err(err.to_owned());
+    }
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2469,6 +2741,40 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         ];
         let out = cli(&args, missing).unwrap();
         assert!(out.contains("error"));
+    }
+
+    #[test]
+    fn the_operation_answers_the_catalog_preset_and_plan() {
+        let answer = operation(&json!({})).expect("the catalog answers");
+        assert_eq!(answer["presets"].as_array().unwrap().len(), CATALOG.len());
+        let answer = operation(&json!({"preset": "dvd-480-to-1080"})).expect("the preset answers");
+        assert_eq!(answer["preset"]["id"], "dvd-480-to-1080");
+        assert!(operation(&json!({"preset": "no-such-preset"})).is_err());
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": "720",
+            "height": "480",
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        assert_eq!(answer["plan"]["sw"], 720);
+        assert_eq!(answer["plan"]["sh"], 480);
+        assert_eq!(answer["ai"]["asked"], false);
+        assert!(answer["recipe"].is_object());
+        let answer = operation(&json!({"width": 720, "height": 480})).expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": 720,
+            "height": 480,
+            "target": 1080,
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["plan"]["oh"], 1080);
+        assert_eq!(answer["plan"]["ow"], 1620);
+        assert!(operation(&json!({"width": "wide", "height": 480})).is_err());
+        assert!(operation(&json!({"width": -10, "height": 480})).is_err());
+        assert!(operation(&json!({"ask": "yes"})).is_err());
     }
 
     #[test]

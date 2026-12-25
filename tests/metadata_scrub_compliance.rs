@@ -87,9 +87,9 @@ mod media_pipeline {
     pub(crate) use crate::mp4;
     pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
+    pub(crate) use crate::analysis;
     pub(crate) use crate::containers;
     pub(crate) use crate::ps;
-    pub(crate) use crate::analysis;
 
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {

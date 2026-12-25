@@ -940,25 +940,63 @@ impl App {
             if self.cap_is_tv { 2 } else { 0 },
         );
 
+        let capture_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let capture_paused = capture_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
         let status_line = if let Some(ref cap) = self.capture {
-            let secs = cap.elapsed().as_secs();
+            let secs = capture_pause
+                .as_ref()
+                .map(|status| status.recorded_duration.as_secs())
+                .unwrap_or_else(|| cap.elapsed().as_secs());
             let frames = cap.frames();
-            format!("Recording {:02}:{:02}  ({frames} frames)", secs / 60, secs % 60)
+            if capture_paused {
+                let paused = capture_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into());
+                format!(
+                    "Paused {paused}  ({frames} frames, recorded {:02}:{:02})",
+                    secs / 60,
+                    secs % 60
+                )
+            } else {
+                format!("Recording {:02}:{:02}  ({frames} frames)", secs / 60, secs % 60)
+            }
         } else {
             let target_dir = self.capture_output_dir();
             format!("Folder: {}", target_dir.display())
         };
         let start_w = 136;
         let start_x = left + lw - pad - start_w;
+        let pause_w = 84;
+        let pause_gap = 6;
+        let pause_x = if self.capture.is_some() {
+            start_x - pause_gap - pause_w
+        } else {
+            start_x
+        };
         c.txt(
             left_x + 246,
             top + 213,
-            (start_x - (left_x + 252)).max(40),
+            (pause_x - pause_gap - (left_x + 246)).max(40),
             &status_line,
             11,
             false,
             SOFT,
         );
+        if self.capture.is_some() {
+            self.cap_btn(
+                c,
+                pause_x,
+                top + 210,
+                pause_w,
+                18,
+                "capture_pause_toggle",
+                if capture_paused { "Resume" } else { "Pause" },
+                if capture_paused { 2 } else { 0 },
+            );
+        }
         self.cap_btn(
             c,
             start_x,
@@ -1102,7 +1140,13 @@ impl App {
         } else {
             "Basic Mode"
         };
-        let cs_badge = if cs_recording {
+        let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let cs_paused = cs_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
+        let cs_badge = if cs_paused {
+            "PAUSED"
+        } else if cs_recording {
             "REC"
         } else if cs_streaming {
             "STREAM"
@@ -1197,7 +1241,7 @@ impl App {
 
         // Transport row
         let ty = cs_body + 106;
-        let tbw = (cs_iw - 16) / 3;
+        let tbw = (cs_iw - 24) / 4;
         self.btn(
             c,
             cs_ix,
@@ -1208,9 +1252,30 @@ impl App {
             if cs_recording { "Stop recording" } else { "Record" },
             if cs_recording { 4 } else { 1 },
         );
+        let cs_pause_label = if cs_paused {
+            format!(
+                "Resume ({})",
+                cs_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into())
+            )
+        } else {
+            "Pause".to_string()
+        };
         self.btn(
             c,
             cs_ix + tbw + 8,
+            ty,
+            tbw,
+            28,
+            "capture_pause_toggle",
+            &cs_pause_label,
+            if cs_paused { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            cs_ix + (tbw + 8) * 2,
             ty,
             tbw,
             28,
@@ -1218,7 +1283,7 @@ impl App {
             if cs_streaming { "Stop stream" } else { "Stream" },
             if cs_streaming { 4 } else { 0 },
         );
-        self.btn(c, cs_ix + (tbw + 8) * 2, ty, tbw, 28, "cs_clip", "Save clip", 0);
+        self.btn(c, cs_ix + (tbw + 8) * 3, ty, tbw, 28, "cs_clip", "Save clip", 0);
 
         let cs_clip_note = match &cs_last_clip {
             Some(receipt) => format!("last clip {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
