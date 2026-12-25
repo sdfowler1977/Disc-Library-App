@@ -772,15 +772,31 @@ impl App {
         let scene_name = self.edit.extra.capture_scene.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:scene", &scene_name, "Active scene name");
 
-        let collection_dir = crate::engine_cli::configured_scene_collections_dir();
-        let names: Vec<String> = crate::scene_collections::list(&collection_dir)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|collection| collection.name)
-            .collect();
-        let active_collection = crate::engine_cli::runtime_settings()
+        let collection_dir = self
+            .studio_settings
+            .get_text("scene_collections.directory")
             .ok()
-            .and_then(|settings| settings.get_text("scene_collections.active_collection").ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(crate::scene_collections::COLLECTIONS_FOLDER));
+        let needs_refresh = self.pro_collections_dir.as_ref() != Some(&collection_dir)
+            || self
+                .pro_collections_synced
+                .is_none_or(|synced| synced.elapsed() >= Duration::from_secs(2));
+        if needs_refresh {
+            self.pro_collections_cache = crate::scene_collections::list(&collection_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|collection| collection.name)
+                .collect();
+            self.pro_collections_dir = Some(collection_dir);
+            self.pro_collections_synced = Some(Instant::now());
+        }
+        let names = &self.pro_collections_cache;
+        let active_collection = self
+            .studio_settings
+            .get_text("scene_collections.active_collection")
             .unwrap_or_default();
         let shown_collection = names
             .iter()
@@ -1609,6 +1625,9 @@ impl App {
                         if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
                             self.studio_settings = refreshed;
                         }
+                        self.pro_collections_cache = names;
+                        self.pro_collections_dir = Some(collection_dir);
+                        self.pro_collections_synced = Some(Instant::now());
                         let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;

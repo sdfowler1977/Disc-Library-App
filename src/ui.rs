@@ -201,6 +201,9 @@ struct App {
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
     pro_confirm_stream: bool,
     pro_confirm_stop_record: bool,
+    pro_collections_cache: Vec<String>,
+    pro_collections_dir: Option<PathBuf>,
+    pro_collections_synced: Option<Instant>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -374,6 +377,9 @@ impl App {
             pro_gui_transition: None,
             pro_confirm_stream: false,
             pro_confirm_stop_record: false,
+            pro_collections_cache: Vec::new(),
+            pro_collections_dir: None,
+            pro_collections_synced: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()

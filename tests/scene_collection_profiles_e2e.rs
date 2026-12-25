@@ -1977,3 +1977,102 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn switch_preserves_network_stream_source_and_layer_filters_in_studio_scenes() {
+    let dir = scratch("network-stream-switch");
+    let col_dir = dir.join("scene-collections");
+    fs::create_dir_all(&col_dir).unwrap();
+    let import_file = dir.join("stream-collection.json");
+    write_json(
+        &import_file,
+        &json!({
+            "name": "Stream Desk",
+            "current_program_scene": "Live Feed",
+            "scene_order": [{"name": "Live Feed"}],
+            "sources": [
+                {
+                    "id": "scene",
+                    "name": "Live Feed",
+                    "settings": {
+                        "width": 1920,
+                        "height": 1080,
+                        "items": [
+                            {
+                                "name": "Remote Camera",
+                                "visible": true,
+                                "pos": {"x": 16, "y": 24},
+                                "width": 1280,
+                                "height": 720,
+                                "fit": "fill"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "id": "network_stream",
+                    "name": "Remote Camera",
+                    "settings": {
+                        "url": "rtsp://127.0.0.1:8554/live",
+                        "fit": "fill"
+                    },
+                    "filters": [
+                        {
+                            "name": "Key Green",
+                            "id": "chroma_key_filter_v2",
+                            "enabled": true,
+                            "settings": {"similarity": 350, "smoothness": 120}
+                        },
+                        {
+                            "name": "Grade",
+                            "id": "color_correction",
+                            "enabled": true,
+                            "settings": {"brightness": 0.15, "contrast": 1.2, "gamma": 1.1, "saturation": 1.05}
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+
+    let imported = scene_op(
+        &dir,
+        json!({
+            "action": "import",
+            "directory": path_text(&col_dir),
+            "path": path_text(&import_file),
+            "name": "Stream Desk"
+        }),
+    );
+    assert_eq!(imported["unmapped_sources"].as_array().unwrap().len(), 0);
+
+    let switched = scene_op(
+        &dir,
+        json!({
+            "action": "switch",
+            "directory": path_text(&col_dir),
+            "collection": "Stream Desk"
+        }),
+    );
+    assert_eq!(switched["name"], "Stream Desk");
+
+    let capture_scenes: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("capture-scenes")).unwrap()).unwrap();
+    let layers = capture_scenes["scenes"][0]["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 1, "network_stream layer must not be dropped");
+    assert_eq!(layers[0]["source"]["kind"], "network_stream");
+    assert_eq!(layers[0]["source"]["id"], "rtsp://127.0.0.1:8554/live");
+    assert_eq!(layers[0]["fit"], "fill");
+    assert!(
+        (layers[0]["chroma_key"]["similarity"].as_f64().unwrap() - 0.35).abs() < 1e-4,
+        "{:?}",
+        layers[0]["chroma_key"]
+    );
+    assert!(
+        (layers[0]["color"]["contrast"].as_f64().unwrap() - 1.2).abs() < 1e-4,
+        "{:?}",
+        layers[0]["color"]
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}

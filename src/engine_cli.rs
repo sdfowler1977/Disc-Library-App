@@ -5738,27 +5738,162 @@ fn push_collection_item_layers(
         "sdi" => "sdi",
         "color" => "color",
         "srt" => "srt",
+        "network_stream" => "network_stream",
         _ => return Ok(()),
     };
-    let source_id = item
-        .source_id
-        .clone()
-        .filter(|id| !id.trim().is_empty())
-        .or_else(|| {
+    let setting_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
             item.settings
-                .get("path")
-                .or_else(|| item.settings.get("local_file"))
-                .or_else(|| item.settings.get("file"))
+                .get(*key)
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| match kind {
-            "screen" => "screen".to_owned(),
-            "camera" => "camera:0".to_owned(),
-            "microphone" => "microphone:0".to_owned(),
-            "color" => "color".to_owned(),
-            other => format!("{other}:0"),
-        });
+    };
+    let source_id = if kind == "network_stream" {
+        setting_str(&["url", "stream_url", "input", "path"])
+            .or_else(|| {
+                item.source_id
+                    .clone()
+                    .filter(|id| {
+                        let t = id.trim();
+                        !t.is_empty() && t != "network_stream" && t != "vlc_source" && t != "net_stream"
+                    })
+            })
+            .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else {
+        item.source_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| setting_str(&["path", "local_file", "file"]))
+            .unwrap_or_else(|| match kind {
+                "screen" => "screen".to_owned(),
+                "camera" => "camera:0".to_owned(),
+                "microphone" => "microphone:0".to_owned(),
+                "color" => "color".to_owned(),
+                other => format!("{other}:0"),
+            })
+    };
+    let fit = item
+        .settings
+        .get("fit")
+        .or_else(|| item.item_preserved.get("fit"))
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "fit" | "fill"))
+        .unwrap_or("fit");
+    let chroma_key = item
+        .item_preserved
+        .get("chroma_key")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            item.filters.iter().find_map(|filter| {
+                if !filter.enabled {
+                    return None;
+                }
+                let id = filter
+                    .filter_id
+                    .as_deref()
+                    .unwrap_or(&filter.name)
+                    .to_ascii_lowercase();
+                if !id.contains("chroma") {
+                    return None;
+                }
+                let color = filter
+                    .settings
+                    .get("color")
+                    .and_then(Value::as_array)
+                    .filter(|arr| arr.len() == 4)
+                    .map(|arr| {
+                        [
+                            arr[0].as_u64().unwrap_or(0) as u8,
+                            arr[1].as_u64().unwrap_or(255) as u8,
+                            arr[2].as_u64().unwrap_or(0) as u8,
+                            arr[3].as_u64().unwrap_or(255) as u8,
+                        ]
+                    })
+                    .unwrap_or([0, 255, 0, 255]);
+                let raw_sim = filter
+                    .settings
+                    .get("similarity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.2);
+                let similarity = if raw_sim > 1.0 {
+                    (raw_sim / 1000.0).clamp(0.0, 1.0)
+                } else {
+                    raw_sim.clamp(0.0, 1.0)
+                };
+                let raw_smooth = filter
+                    .settings
+                    .get("smoothing")
+                    .or_else(|| filter.settings.get("smoothness"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.1);
+                let smoothing = if raw_smooth > 1.0 {
+                    (raw_smooth / 1000.0).clamp(0.0, 1.0)
+                } else {
+                    raw_smooth.clamp(0.0, 1.0)
+                };
+                Some(serde_json::json!({
+                    "color": color,
+                    "similarity": similarity,
+                    "smoothing": smoothing,
+                }))
+            })
+        })
+        .unwrap_or(Value::Null);
+    let color = item
+        .item_preserved
+        .get("color")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            item.filters.iter().find_map(|filter| {
+                if !filter.enabled {
+                    return None;
+                }
+                let id = filter
+                    .filter_id
+                    .as_deref()
+                    .unwrap_or(&filter.name)
+                    .to_ascii_lowercase();
+                if !id.contains("color_correction") && !id.contains("color_filter") {
+                    return None;
+                }
+                let brightness = filter
+                    .settings
+                    .get("brightness")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(-1.0, 1.0);
+                let contrast = filter
+                    .settings
+                    .get("contrast")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0);
+                let gamma = filter
+                    .settings
+                    .get("gamma")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.1, 10.0);
+                let saturation = filter
+                    .settings
+                    .get("saturation")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0);
+                Some(serde_json::json!({
+                    "brightness": brightness,
+                    "contrast": contrast,
+                    "gamma": gamma,
+                    "saturation": saturation,
+                }))
+            })
+        })
+        .unwrap_or(Value::Null);
     layers.push(serde_json::json!({
         "name": item.name,
         "source": {"kind": kind, "id": source_id},
@@ -5767,9 +5902,9 @@ fn push_collection_item_layers(
         "width": layer_width,
         "height": layer_height,
         "visible": effective_visible,
-        "fit": "fit",
-        "chroma_key": null,
-        "color": null,
+        "fit": fit,
+        "chroma_key": chroma_key,
+        "color": color,
     }));
     Ok(())
 }

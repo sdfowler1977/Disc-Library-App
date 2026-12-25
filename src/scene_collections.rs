@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 type R<T> = Result<T, String>;
 
@@ -51,7 +52,7 @@ pub const COLLECTIONS_FOLDER: &str = "scene-collections";
 pub const EXPORT_FORMATS: [&str; 2] = ["native", "obs_json"];
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 8] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
     "screen",
     "window",
     "camera",
@@ -60,6 +61,7 @@ pub const STUDIO_SOURCE_KINDS: [&str; 8] = [
     "sdi",
     "color",
     "srt",
+    "network_stream",
 ];
 
 /// The kind a source is recorded under when the document's source type has no
@@ -100,7 +102,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 33] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -132,13 +134,16 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 33] = [
     ("image_source", "media"),
     ("color_source", "color"),
     ("color_source_v3", "color"),
+    ("network_stream", "network_stream"),
+    ("vlc_source", "network_stream"),
+    ("net_stream", "network_stream"),
     ("scene", "scene"),
     ("group", "group"),
 ];
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const OBS_IDS_FOR_KIND: [(&str, &str); 8] = [
+const OBS_IDS_FOR_KIND: [(&str, &str); 9] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
     ("camera", "video_capture_device"),
@@ -147,6 +152,7 @@ const OBS_IDS_FOR_KIND: [(&str, &str); 8] = [
     ("color", "color_source"),
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),
+    ("network_stream", "network_stream"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1109,134 +1115,13 @@ thread_local! {
 
 /// The SHA-256 of the bytes a document was written with.
 pub fn digest(bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    hash.finish_hex()
-}
-
-/// A SHA-256 accumulator, so a digest needs no external program.
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    filled: usize,
-    length: u64,
-}
-
-const ROUND_CONSTANTS: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-impl Sha256 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buffer: [0; 64],
-            filled: 0,
-            length: 0,
-        }
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        out.push_str(&format!("{byte:02x}"));
     }
-
-    fn update(&mut self, bytes: &[u8]) {
-        self.length += bytes.len() as u64;
-        let mut offset = 0;
-        if self.filled > 0 {
-            let take = (64 - self.filled).min(bytes.len());
-            self.buffer[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
-            self.filled += take;
-            offset = take;
-            if self.filled == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.filled = 0;
-            }
-        }
-        while offset + 64 <= bytes.len() {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&bytes[offset..offset + 64]);
-            self.compress(&block);
-            offset += 64;
-        }
-        if offset < bytes.len() {
-            self.buffer[..bytes.len() - offset].copy_from_slice(&bytes[offset..]);
-            self.filled = bytes.len() - offset;
-        }
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut schedule = [0u32; 64];
-        for index in 0..16 {
-            schedule[index] = u32::from_be_bytes([
-                block[index * 4],
-                block[index * 4 + 1],
-                block[index * 4 + 2],
-                block[index * 4 + 3],
-            ]);
-        }
-        for index in 16..64 {
-            let s0 = schedule[index - 15].rotate_right(7)
-                ^ schedule[index - 15].rotate_right(18)
-                ^ (schedule[index - 15] >> 3);
-            let s1 = schedule[index - 2].rotate_right(17)
-                ^ schedule[index - 2].rotate_right(19)
-                ^ (schedule[index - 2] >> 10);
-            schedule[index] = schedule[index - 16]
-                .wrapping_add(s0)
-                .wrapping_add(schedule[index - 7])
-                .wrapping_add(s1);
-        }
-        let mut h = self.state;
-        for index in 0..64 {
-            let s1 = h[4].rotate_right(6) ^ h[4].rotate_right(11) ^ h[4].rotate_right(25);
-            let ch = (h[4] & h[5]) ^ ((!h[4]) & h[6]);
-            let temp1 = h[7]
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ROUND_CONSTANTS[index])
-                .wrapping_add(schedule[index]);
-            let s0 = h[0].rotate_right(2) ^ h[0].rotate_right(13) ^ h[0].rotate_right(22);
-            let maj = (h[0] & h[1]) ^ (h[0] & h[2]) ^ (h[1] & h[2]);
-            let temp2 = s0.wrapping_add(maj);
-            h[7] = h[6];
-            h[6] = h[5];
-            h[5] = h[4];
-            h[4] = h[3].wrapping_add(temp1);
-            h[3] = h[2];
-            h[2] = h[1];
-            h[1] = h[0];
-            h[0] = temp1.wrapping_add(temp2);
-        }
-        for slot in h.iter_mut().zip(self.state.iter_mut()) {
-            *slot.1 = slot.1.wrapping_add(*slot.0);
-        }
-    }
-
-    fn finish_hex(mut self) -> String {
-        let bit_length = self.length.wrapping_mul(8);
-        let pad = if self.filled < 56 {
-            56 - self.filled
-        } else {
-            120 - self.filled
-        };
-        let mut tail = vec![0u8; pad + 8];
-        tail[0] = 0x80;
-        tail[pad..].copy_from_slice(&bit_length.to_be_bytes());
-        self.update(&tail);
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{word:08x}"));
-        }
-        out
-    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3870,7 +3755,11 @@ pub fn find_by_name(folder: &Path, path: &str) -> Option<String> {
 }
 
 fn walk_files(folder: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited_dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut stack = vec![folder.to_path_buf()];
+    if let Ok(canon) = folder.canonicalize() {
+        visited_dirs.insert(canon);
+    }
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -3881,7 +3770,11 @@ fn walk_files(folder: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             };
             if meta.is_dir() {
-                stack.push(path);
+                if let Ok(canon) = path.canonicalize() {
+                    if visited_dirs.insert(canon) {
+                        stack.push(path);
+                    }
+                }
             } else if meta.is_file() {
                 out.push(path);
             }
@@ -5526,5 +5419,58 @@ Preset=veryfast\n";
         assert!(validate_saved_defaults(json!({"format": "obs_json", "overwrite": true}).as_object().unwrap()).is_ok());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn network_stream_source_is_studio_kind_and_roundtrips() {
+        assert!(STUDIO_SOURCE_KINDS.contains(&"network_stream"));
+        let doc = json!({
+            "name": "Live Feeds",
+            "current_program_scene": "Main",
+            "scene_order": [{"name": "Main"}],
+            "sources": [
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "settings": {
+                        "items": [
+                            {"name": "HLS Feed", "visible": true, "pos": {"x": 0, "y": 0}}
+                        ]
+                    }
+                },
+                {
+                    "id": "network_stream",
+                    "name": "HLS Feed",
+                    "settings": {"url": "https://example.invalid/live/index.m3u8"}
+                }
+            ]
+        });
+        let parsed = parse_collection(doc.to_string().as_bytes()).unwrap();
+        let item = &parsed.collection.scenes[0].items[0];
+        assert_eq!(item.kind, "network_stream");
+        assert_eq!(
+            item.settings.get("url").and_then(Value::as_str),
+            Some("https://example.invalid/live/index.m3u8")
+        );
+        let exported = to_obs(&parsed.collection);
+        let reparsed = parse_collection(exported.to_string().as_bytes()).unwrap();
+        assert_eq!(reparsed.collection.scenes[0].items[0].kind, "network_stream");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_by_name_terminates_cleanly_on_cyclic_directory_symlink() {
+        let root = temp_dir("cyclic-symlink");
+        let sub = root.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        let target_file = sub.join("clip.mp4");
+        fs::write(&target_file, b"media").unwrap();
+        std::os::unix::fs::symlink(&root, sub.join("loop_back")).unwrap();
+
+        let found = find_by_name(&root, "/old/path/clip.mp4");
+        assert_eq!(found, Some(target_file.display().to_string()));
+        assert_eq!(find_by_name(&root, "/old/path/missing.mp4"), None);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

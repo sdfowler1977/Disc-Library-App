@@ -3147,6 +3147,7 @@ impl App {
                     if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
                         self.studio_settings = refreshed;
                     }
+                    self.pro_collections_synced = None;
                 }
                 if let Some(frames) = self.operation.menu_result.take() {
                     self.operation.menu_frame = frames.try_recv().ok();
