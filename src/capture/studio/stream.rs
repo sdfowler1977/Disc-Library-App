@@ -1056,6 +1056,7 @@ pub struct RtmpConnection {
     in_chunk_size: u32,
     stream_id: u32,
     headers: HashMap<u32, ChunkHeader>,
+    wire_bytes_sent: u64,
 }
 
 impl RtmpConnection {
@@ -1121,6 +1122,7 @@ impl RtmpConnection {
             in_chunk_size: 128,
             stream_id: 1,
             headers: HashMap::new(),
+            wire_bytes_sent: 0,
         };
         // RTMP spec §5.4.1: SetChunkSize payload is 4-byte BIG-ENDIAN unsigned integer (MSB=0).
         connection.send_message(
@@ -1154,7 +1156,14 @@ impl RtmpConnection {
         self.stream
             .write_all(&chunked)
             .map_err(|e| format!("The RTMP connection broke: {e}"))?;
+        let _ = self.stream.flush();
+        self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(chunked.len() as u64);
         Ok(())
+    }
+
+    /// Cumulative RTMP chunk wire bytes written on this connection.
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_sent
     }
 
     /// Send one AMF0 command on stream 0 and wait for the server's `_result` /
@@ -1348,6 +1357,7 @@ pub struct RtmpStreamSink {
     started: Instant,
     reconnect_result: Option<std::sync::mpsc::Receiver<R<RtmpConnection>>>,
     dropped_packets: u64,
+    wire_bytes_offset: u64,
 }
 
 fn rtmp_reconnect_policy() -> crate::streaming_outputs::ReconnectPolicy {
@@ -1418,6 +1428,7 @@ impl RtmpStreamSink {
             started: Instant::now(),
             reconnect_result: None,
             dropped_packets: 0,
+            wire_bytes_offset: 0,
         })
     }
 
@@ -1429,8 +1440,20 @@ impl RtmpStreamSink {
         self.dropped_packets
     }
 
+    /// Cumulative RTMP wire bytes written by this sink across the session.
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_offset.saturating_add(
+            self.connection
+                .as_ref()
+                .map_or(0, RtmpConnection::wire_bytes_sent),
+        )
+    }
+
     fn handle_send_error(&mut self, reason: String) -> String {
         if let Some(mut conn) = self.connection.take() {
+            self.wire_bytes_offset = self
+                .wire_bytes_offset
+                .saturating_add(conn.wire_bytes_sent());
             conn.shutdown();
         }
         self.aac_config_sent = false;
@@ -1750,6 +1773,7 @@ pub struct SrtStreamSink {
     config_packet: Option<Packet>,
     needs_keyframe: bool,
     dropped_packets: u64,
+    wire_bytes_sent: u64,
     reconnect_result: Option<std::sync::mpsc::Receiver<R<crate::stream::LiveLink>>>,
 }
 
@@ -1811,8 +1835,29 @@ impl SrtConnection {
     }
 
     fn open(&self, passphrase: &str) -> R<crate::stream::LiveLink> {
-        crate::stream::LiveLink::open(self.role, self.bind, self.peer, passphrase,
-            self.config.clone(), self.timeout)
+        if passphrase.is_empty() {
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|e| format!("SRT socket identity: {e}"))?;
+            let socket_id = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+            let cookie = u32::from_be_bytes([random[4], random[5], random[6], random[7]]);
+            let mut options =
+                crate::transport_srt::SocketOptions::new(self.role, self.bind, socket_id, cookie);
+            if let Some(peer) = self.peer {
+                options = options.with_peer(peer);
+            }
+            let mut socket = crate::transport_srt::SocketLink::connect(options, self.config.clone())?;
+            socket.handshake(self.timeout)?;
+            Ok(crate::stream::LiveLink::from_established_socket(socket))
+        } else {
+            crate::stream::LiveLink::open(
+                self.role,
+                self.bind,
+                self.peer,
+                passphrase,
+                self.config.clone(),
+                self.timeout,
+            )
+        }
     }
 }
 
@@ -1864,6 +1909,7 @@ impl SrtStreamSink {
             config_packet: None,
             needs_keyframe: false,
             dropped_packets: 0,
+            wire_bytes_sent: 0,
             reconnect_result: None,
         })
     }
@@ -1907,17 +1953,25 @@ impl SrtStreamSink {
             PacketKind::Config => 0, PacketKind::KeyFrame => 1,
             PacketKind::DeltaFrame => 2, PacketKind::Audio => 3,
         }, pts_ms: packet.pts_ms, payload: packet.bytes.clone() };
-        if let Err(reason) = self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
-            self.link.take();
-            let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            self.recovery.begin("srt", now_ms)?;
-            self.dropped_packets += 1;
-            return Err(format!("SRT_RETRYABLE: link lost: {reason}"));
+        match self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
+            Ok(written) => {
+                self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(written as u64);
+                Ok(())
+            }
+            Err(reason) => {
+                self.link.take();
+                let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                self.recovery.begin("srt", now_ms)?;
+                self.dropped_packets += 1;
+                Err(format!("SRT_RETRYABLE: link lost: {reason}"))
+            }
         }
-        Ok(())
     }
 
     pub fn dropped_packets(&self) -> u64 { self.dropped_packets }
+
+    /// Cumulative SRT datagram wire bytes written by this sink.
+    pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
 
     fn poll_reconnect(&mut self) -> R<()> {
         use crate::streaming_outputs::ReconnectPoll;

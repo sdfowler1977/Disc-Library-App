@@ -994,6 +994,14 @@ fn run(
                 );
                 let _ = vc.publish(&vc_frame, pts);
             }
+            crate::streaming_backend::publish_live_recorder_vcam_frame(
+                count,
+                frame.canvas.width,
+                frame.canvas.height,
+                settings.studio.fps.max(1),
+                pts,
+                &frame.canvas.bgra,
+            );
             if let Some(ref dev_path) = vcam_loopback_dev {
                 let _ = std::fs::OpenOptions::new()
                     .write(true)

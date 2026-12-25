@@ -3010,31 +3010,132 @@ fn whip_http_request(
     })
 }
 
+/// Whether HTTP response headers specify `Transfer-Encoding: chunked`.
+fn http_headers_are_chunked(head: &str) -> bool {
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Check whether `body` holds a complete RFC 9112 §7.1 chunked transfer body
+/// (including the terminating `0`-size chunk and trailing CRLF or trailer block).
+fn http_chunked_body_complete(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let line_end = pos + rel_crlf;
+        let Ok(size_line) = std::str::from_utf8(&body[pos..line_end]) else {
+            return false;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            let rest = &body[pos..];
+            if rest.starts_with(b"\r\n") {
+                return true;
+            }
+            return rest.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(after_data) = pos.checked_add(chunk_len).and_then(|n| n.checked_add(2)) else {
+            return false;
+        };
+        if after_data > body.len() {
+            return false;
+        }
+        pos = after_data;
+    }
+}
+
+/// Decode an RFC 9112 §7.1 `Transfer-Encoding: chunked` body into raw payload
+/// bytes, stripping hex chunk-size headers, chunk extensions, and trailers.
+fn decode_http_chunked_body(body: &[u8]) -> R<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rel_crlf = body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("Incomplete WHIP chunked HTTP body")?;
+        let line_end = pos + rel_crlf;
+        let size_line = std::str::from_utf8(&body[pos..line_end])
+            .map_err(|_| "Invalid WHIP HTTP chunk size line")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("Invalid WHIP HTTP chunk size '{size_hex}'"))?;
+        pos = line_end + 2;
+        if chunk_len == 0 {
+            let rest = &body[pos..];
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err("Incomplete WHIP chunked HTTP trailer".into());
+        }
+        let data_end = pos
+            .checked_add(chunk_len)
+            .ok_or("WHIP HTTP chunk length overflow")?;
+        if data_end + 2 > body.len() {
+            return Err("Truncated WHIP HTTP chunk payload".into());
+        }
+        if &body[data_end..data_end + 2] != b"\r\n" {
+            return Err("Missing CRLF after WHIP HTTP chunk payload".into());
+        }
+        out.extend_from_slice(&body[pos..data_end]);
+        pos = data_end + 2;
+    }
+}
+
 /// Read one HTTP answer from a peer: the head, the blank line and the body.
-/// The read stops once the announced body has arrived, at the size cap, or
-/// when the peer goes quiet, and whatever arrived is kept.
+/// The read stops once the announced `Content-Length` body or terminating
+/// `Transfer-Encoding: chunked` `0\r\n\r\n` block has arrived, at the size
+/// cap, or when the peer goes quiet, and whatever arrived is kept.
 fn read_whip_http_answer<Peer: Read>(peer: &mut Peer) -> R<Vec<u8>> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
+    let mut is_chunked = false;
     while raw.len() < 256 * 1024 {
         if let Some(total) = expected_total {
             if raw.len() >= total {
                 break;
             }
         }
+        if is_chunked {
+            if let Some(sep) = header_end {
+                if http_chunked_body_complete(&raw[sep + 4..]) {
+                    break;
+                }
+            }
+        }
         match peer.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
-                if expected_total.is_none() {
+                if header_end.is_none() {
                     if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(sep);
                         if let Ok(head_s) = std::str::from_utf8(&raw[..sep]) {
-                            for line in head_s.split("\r\n").skip(1) {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        if let Ok(cl) = v.trim().parse::<usize>() {
-                                            expected_total = Some(sep + 4 + cl);
+                            is_chunked = http_headers_are_chunked(head_s);
+                            if !is_chunked {
+                                for line in head_s.split("\r\n").skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            if let Ok(cl) = v.trim().parse::<usize>() {
+                                                expected_total = Some(sep + 4 + cl);
+                                            }
                                         }
                                     }
                                 }
@@ -3057,7 +3158,8 @@ fn read_whip_http_answer<Peer: Read>(peer: &mut Peer) -> R<Vec<u8>> {
     Ok(raw)
 }
 
-/// The status, the session resource and the body of one WHIP HTTP answer.
+/// The status, the session resource and the body of one WHIP HTTP answer,
+/// decoding `Transfer-Encoding: chunked` cleanly before returning the SDP body.
 fn parse_whip_http_answer(raw: &[u8]) -> R<(u16, Option<String>, String)> {
     let sep = raw
         .windows(4)
@@ -3072,14 +3174,28 @@ fn parse_whip_http_answer(raw: &[u8]) -> R<(u16, Option<String>, String)> {
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("Invalid WHIP HTTP status code")?;
     let mut location = None;
+    let mut content_length: Option<usize> = None;
+    let chunked = http_headers_are_chunked(head);
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("location") {
                 location = Some(v.trim().to_owned());
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(cl) = v.trim().parse::<usize>() {
+                    content_length = Some(cl);
+                }
             }
         }
     }
-    let text = String::from_utf8_lossy(&raw[sep + 4..]).into_owned();
+    let body_raw = &raw[sep + 4..];
+    let body_bytes = if chunked {
+        decode_http_chunked_body(body_raw)?
+    } else if let Some(cl) = content_length {
+        body_raw[..cl.min(body_raw.len())].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+    let text = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok((code, location, text))
 }
 
@@ -3139,6 +3255,7 @@ pub struct WhipStreamSink {
     last_video_ts_90khz: u32,
     video_pkts_sent: u32,
     video_octets_sent: u32,
+    wire_bytes_sent: u64,
     last_sr_sent: Instant,
     opus_encoder: OpusCeltEncoder,
     audio_ulaw_buf: Vec<u8>,
@@ -3338,6 +3455,7 @@ impl WhipStreamSink {
             last_video_ts_90khz: 0,
             video_pkts_sent: 0,
             video_octets_sent: 0,
+            wire_bytes_sent: 0,
             last_sr_sent: Instant::now(),
             opus_encoder: OpusCeltEncoder::new(audio_bitrate_kbps),
             audio_ulaw_buf: Vec::with_capacity(320),
@@ -3368,6 +3486,11 @@ impl WhipStreamSink {
         self.feedback.clone()
     }
 
+    /// Cumulative protected SRTP/SRTCP wire bytes sent over the UDP media socket.
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_sent
+    }
+
     fn next_twcc(&mut self) -> Option<(u8, u16)> {
         let id = self.twcc_ext_id?;
         let seq = self.twcc_seq;
@@ -3381,6 +3504,7 @@ impl WhipStreamSink {
         self.socket
             .send_to(&protected, self.remote)
             .map_err(|e| format!("WHIP SRTP video send failed: {e}"))?;
+        self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(protected.len() as u64);
         self.video_pkts_sent = self.video_pkts_sent.wrapping_add(1);
         self.video_octets_sent = self
             .video_octets_sent
@@ -3397,6 +3521,7 @@ impl WhipStreamSink {
         self.socket
             .send_to(&protected, self.remote)
             .map_err(|e| format!("WHIP SRTP audio send failed: {e}"))?;
+        self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(protected.len() as u64);
         Ok(())
     }
 
@@ -4887,4 +5012,385 @@ mod tests {
             "server must receive both original and NACK-retransmitted AV1 SRTP seq 1, got {seqs:?}"
         );
     }
+
+    #[test]
+    fn whip_http_reader_and_parser_decode_chunked_transfer_encoding() {
+        let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=WHIP-Chunked\r\nt=0 0\r\nm=video 5004 UDP/TLS/RTP/SAVPF 96\r\n";
+        let part1 = &sdp[..23];
+        let part2 = &sdp[23..55];
+        let part3 = &sdp[55..];
+        let raw_response = format!(
+            "HTTP/1.1 201 Created\r\n\
+             Location: /whip/chunked-7\r\n\
+             Content-Type: application/sdp\r\n\
+             Transfer-Encoding: chunked\r\n\r\n\
+             {:x};ext=1\r\n{part1}\r\n\
+             {:X}\r\n{part2}\r\n\
+             {:x}\r\n{part3}\r\n\
+             0\r\n\
+             X-Trailer: ok\r\n\r\n",
+            part1.len(),
+            part2.len(),
+            part3.len()
+        );
+        // Simulate a streaming peer that delivers 7 bytes per read and never
+        // closes early, proving `read_whip_http_answer` stops cleanly on the
+        // terminating `0\r\n...\r\n\r\n` chunk without waiting for EOF/timeout.
+        struct SlowPeer {
+            bytes: Vec<u8>,
+            pos: usize,
+            reads_after_end: usize,
+        }
+        impl Read for SlowPeer {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.bytes.len() {
+                    self.reads_after_end += 1;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "peer stays open",
+                    ));
+                }
+                let take = 7.min(buf.len()).min(self.bytes.len() - self.pos);
+                buf[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let mut peer = SlowPeer {
+            bytes: raw_response.into_bytes(),
+            pos: 0,
+            reads_after_end: 0,
+        };
+        let raw = read_whip_http_answer(&mut peer).unwrap();
+        assert_eq!(
+            peer.reads_after_end, 0,
+            "chunked reader must stop immediately on terminating chunk"
+        );
+        let (code, location, body) = parse_whip_http_answer(&raw).unwrap();
+        assert_eq!(code, 201);
+        assert_eq!(location.as_deref(), Some("/whip/chunked-7"));
+        assert_eq!(body, sdp);
+
+        // Truncated chunked response must be rejected cleanly.
+        let truncated = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\na\r\nshort";
+        assert!(parse_whip_http_answer(truncated).is_err());
+    }
+}
+
+/// Reusable RFC 9725 loopback WHIP server (HTTP `POST` with optional
+/// `Transfer-Encoding: chunked` + UDP ICE/STUN + DTLS 1.2 `use_srtp` + SRTP
+/// decrypter + HTTP `DELETE` teardown) for internal tests.
+#[cfg(test)]
+pub(crate) fn spawn_test_whip_loopback_server(
+    expected_rtp_packets: usize,
+    chunked_sdp_answer: bool,
+) -> (u16, std::thread::JoinHandle<(String, usize, bool)>) {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let srv_cert_key = P256KeyPair::generate().unwrap();
+    let srv_cert_der = srv_cert_key.build_self_signed_cert_der().unwrap();
+    let srv_fp = cert_sha256_fingerprint(&srv_cert_der);
+    let srv_ufrag = "srvufr";
+    let srv_pwd = "serverpassword1234567890";
+
+    let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_port = udp_srv.local_addr().unwrap().port();
+    let http_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_srv.local_addr().unwrap().port();
+
+    let handle = thread::spawn(move || {
+        let saw_auth = Arc::new(Mutex::new(String::new()));
+        let saw_auth_c = saw_auth.clone();
+        let saw_delete = Arc::new(Mutex::new(false));
+        let saw_delete_c = saw_delete.clone();
+        let rtp_count = Arc::new(Mutex::new(0usize));
+        let rtp_count_c = rtp_count.clone();
+
+        let srv_fp_http = srv_fp.clone();
+        let http_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = http_srv.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut need_total: Option<usize> = None;
+                while raw.len() < 64 * 1024 {
+                    if let Some(tot) = need_total {
+                        if raw.len() >= tot {
+                            break;
+                        }
+                    }
+                    match conn.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if need_total.is_none() {
+                                if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&raw[..sep]);
+                                    let cl = head
+                                        .split("\r\n")
+                                        .skip(1)
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    need_total = Some(sep + 4 + cl);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if text.starts_with("POST ") {
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("authorization") {
+                                *saw_auth_c.lock().unwrap() = v.trim().to_owned();
+                            }
+                        }
+                    }
+                    let answer_sdp = format!(
+                        "v=0\r\n\
+                         o=- 1 2 IN IP4 127.0.0.1\r\n\
+                         s=WHIP-Loopback\r\n\
+                         t=0 0\r\n\
+                         a=group:BUNDLE 0 1\r\n\
+                         m=video {udp_port} UDP/TLS/RTP/SAVPF 96\r\n\
+                         c=IN IP4 127.0.0.1\r\n\
+                         a=ice-ufrag:{srv_ufrag}\r\n\
+                         a=ice-pwd:{srv_pwd}\r\n\
+                         a=fingerprint:sha-256 {srv_fp_http}\r\n\
+                         a=setup:passive\r\n\
+                         a=mid:0\r\n\
+                         a=recvonly\r\n\
+                         a=rtcp-mux\r\n\
+                         a=rtpmap:96 H264/90000\r\n\
+                         a=candidate:1 1 udp 2122260223 127.0.0.1 {udp_port} typ host\r\n\
+                         m=audio {udp_port} UDP/TLS/RTP/SAVPF 111\r\n\
+                         c=IN IP4 127.0.0.1\r\n\
+                         a=mid:1\r\n\
+                         a=recvonly\r\n\
+                         a=rtpmap:111 opus/48000/2\r\n"
+                    );
+                    let resp = if chunked_sdp_answer {
+                        let mid = answer_sdp.len() / 2;
+                        let (a, b) = answer_sdp.split_at(mid);
+                        format!(
+                            "HTTP/1.1 201 Created\r\n\
+                             Location: /whip/session-99\r\n\
+                             Content-Type: application/sdp\r\n\
+                             Transfer-Encoding: chunked\r\n\
+                             Connection: close\r\n\r\n\
+                             {:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                            a.len(),
+                            b.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 201 Created\r\n\
+                             Location: /whip/session-99\r\n\
+                             Content-Type: application/sdp\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{answer_sdp}",
+                            answer_sdp.len()
+                        )
+                    };
+                    let _ = conn.write_all(resp.as_bytes());
+                } else if text.starts_with("DELETE /whip/session-99") {
+                    *saw_delete_c.lock().unwrap() = true;
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+            }
+        });
+
+        let _ = udp_srv.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut rx = [0u8; 4096];
+        let mut transcript = Vec::new();
+        let mut tx_seq_e0 = 0u64;
+        let mut tx_mseq = 0u16;
+        let mut srtp_rx: Option<SrtpContext> = None;
+        let mut c_key = [0u8; 16];
+        let mut s_key = [0u8; 16];
+        let mut c_iv = [0u8; 4];
+        let mut s_iv = [0u8; 4];
+        let mut master_secret = [0u8; 48];
+        let mut server_random = [0u8; 32];
+        let mut client_random = [0u8; 32];
+        let srv_ecdhe = P256KeyPair::generate().unwrap();
+        let cookie = b"whipcookie123456";
+        let mut sent_hvr = false;
+        let deadline = Instant::now() + Duration::from_secs(12);
+
+        while Instant::now() < deadline {
+            if *saw_delete.lock().unwrap() && *rtp_count_c.lock().unwrap() >= expected_rtp_packets {
+                break;
+            }
+            let Ok((n, peer)) = udp_srv.recv_from(&mut rx) else {
+                if *saw_delete.lock().unwrap() {
+                    break;
+                }
+                continue;
+            };
+            let pkt = &rx[..n];
+            if is_stun_packet(pkt) {
+                let mut tx_id = [0u8; 12];
+                tx_id.copy_from_slice(&pkt[8..20]);
+                let resp = build_stun_binding_response(&tx_id, peer, srv_pwd);
+                let _ = udp_srv.send_to(&resp, peer);
+                continue;
+            }
+            if (pkt[0] & 0xC0) == 0x80 && !is_rtcp_packet(pkt) {
+                if let Some(ref mut ctx) = srtp_rx {
+                    if ctx.unprotect_rtp(pkt).is_ok() {
+                        *rtp_count_c.lock().unwrap() += 1;
+                    }
+                }
+                continue;
+            }
+            for rec in parse_dtls_records(pkt) {
+                if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12 {
+                    let hs_type = rec.payload[0];
+                    let body = &rec.payload[12..];
+                    if hs_type == HS_CLIENT_HELLO {
+                        client_random.copy_from_slice(&body[2..34]);
+                        let cookie_len = body[35] as usize;
+                        if !sent_hvr && cookie_len == 0 {
+                            sent_hvr = true;
+                            let mut hvr = Vec::new();
+                            hvr.extend_from_slice(&DTLS12_VERSION);
+                            hvr.push(cookie.len() as u8);
+                            hvr.extend_from_slice(cookie);
+                            let msg = make_dtls_hs(HS_HELLO_VERIFY_REQUEST, tx_mseq, &hvr);
+                            tx_mseq += 1;
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &msg),
+                                peer,
+                            );
+                            tx_seq_e0 += 1;
+                            continue;
+                        }
+                        transcript = rec.payload.clone();
+                        server_random = random_bytes::<32>().unwrap();
+                        let mut sh = Vec::new();
+                        sh.extend_from_slice(&DTLS12_VERSION);
+                        sh.extend_from_slice(&server_random);
+                        sh.push(0);
+                        sh.extend_from_slice(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+                        sh.push(0);
+                        let exts = [0x00, 0x0E, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00];
+                        sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                        sh.extend_from_slice(&exts);
+                        let sh_msg = make_dtls_hs(HS_SERVER_HELLO, tx_mseq, &sh);
+                        tx_mseq += 1;
+                        transcript.extend_from_slice(&sh_msg);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg),
+                            peer,
+                        );
+                        tx_seq_e0 += 1;
+
+                        let mut cb = Vec::new();
+                        let ll = (srv_cert_der.len() + 3) as u32;
+                        cb.extend_from_slice(&[(ll >> 16) as u8, (ll >> 8) as u8, ll as u8]);
+                        let cl = srv_cert_der.len() as u32;
+                        cb.extend_from_slice(&[(cl >> 16) as u8, (cl >> 8) as u8, cl as u8]);
+                        cb.extend_from_slice(&srv_cert_der);
+                        let c_msg = make_dtls_hs(HS_CERTIFICATE, tx_mseq, &cb);
+                        tx_mseq += 1;
+                        transcript.extend_from_slice(&c_msg);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg),
+                            peer,
+                        );
+                        tx_seq_e0 += 1;
+
+                        let mut ske = vec![3, 0x00, 0x17, 65];
+                        ske.extend_from_slice(&srv_ecdhe.pub_point.to_uncompressed());
+                        let mut signed_data = Vec::new();
+                        signed_data.extend_from_slice(&client_random);
+                        signed_data.extend_from_slice(&server_random);
+                        signed_data.extend_from_slice(&ske);
+                        let sig = srv_cert_key.sign_ecdsa_sha256_der(&signed_data).unwrap();
+                        ske.extend_from_slice(&[0x04, 0x03]);
+                        ske.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+                        ske.extend_from_slice(&sig);
+                        let ske_msg = make_dtls_hs(HS_SERVER_KEY_EXCHANGE, tx_mseq, &ske);
+                        tx_mseq += 1;
+                        transcript.extend_from_slice(&ske_msg);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg),
+                            peer,
+                        );
+                        tx_seq_e0 += 1;
+
+                        let cr_msg =
+                            make_dtls_hs(HS_CERTIFICATE_REQUEST, tx_mseq, &[1, 64, 0, 2, 4, 3, 0, 0]);
+                        tx_mseq += 1;
+                        transcript.extend_from_slice(&cr_msg);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cr_msg),
+                            peer,
+                        );
+                        tx_seq_e0 += 1;
+
+                        let shd_msg = make_dtls_hs(HS_SERVER_HELLO_DONE, tx_mseq, &[]);
+                        tx_mseq += 1;
+                        transcript.extend_from_slice(&shd_msg);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg),
+                            peer,
+                        );
+                        tx_seq_e0 += 1;
+                    } else if hs_type == HS_CERTIFICATE || hs_type == HS_CERTIFICATE_VERIFY {
+                        transcript.extend_from_slice(&rec.payload);
+                    } else if hs_type == HS_CLIENT_KEY_EXCHANGE {
+                        transcript.extend_from_slice(&rec.payload);
+                        let plen = body[0] as usize;
+                        let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                        let (ms, ck, sk, civ, siv, skeys) =
+                            derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                        master_secret = ms;
+                        c_key = ck;
+                        s_key = sk;
+                        c_iv = civ;
+                        s_iv = siv;
+                        srtp_rx = Some(SrtpContext::derive(
+                            &skeys.client_write_key,
+                            &skeys.client_write_salt,
+                        ));
+                    }
+                } else if rec.content_type == CT_HANDSHAKE && rec.epoch == 1 {
+                    let pt = dtls_gcm_decrypt_record(&rec, &c_key, &c_iv).unwrap();
+                    transcript.extend_from_slice(&pt);
+                    let _ = udp_srv.send_to(
+                        &encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]),
+                        peer,
+                    );
+                    let thash: [u8; 32] = Sha256::digest(&transcript).into();
+                    let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
+                    let fin = make_dtls_hs(HS_FINISHED, tx_mseq, &sv);
+                    let enc = dtls_gcm_encrypt_record(CT_HANDSHAKE, 1, 0, &s_key, &s_iv, &fin);
+                    let _ = udp_srv.send_to(&enc, peer);
+                }
+            }
+        }
+        let _ = http_thread.join();
+        let auth = saw_auth.lock().unwrap().clone();
+        let count = *rtp_count.lock().unwrap();
+        let deleted = *saw_delete.lock().unwrap();
+        (auth, count, deleted)
+    });
+
+    (http_port, handle)
 }

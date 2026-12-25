@@ -2838,60 +2838,7 @@ impl OperationPanel {
                 }
             }
             if self.kind == "streaming_outputs" {
-                let keep = match self.action {
-                    "add" => matches!(
-                        key,
-                        "id"
-                            | "name"
-                            | "url"
-                            | "protocol"
-                            | "stream_key"
-                            | "enabled"
-                            | "bitrate_kbps"
-                            | "width"
-                            | "height"
-                            | "frame_rate"
-                    ),
-                    "remove" => matches!(key, "id" | "name"),
-                    "list" => false,
-                    "status" => key == "id",
-                    "fanout" => matches!(key, "targets" | "frames"),
-                    "rate_step" => matches!(
-                        key,
-                        "direction"
-                            | "rung"
-                            | "rtt_ms"
-                            | "packet_loss_percent"
-                            | "send_buffer_percent"
-                    ),
-                    "reconnect" => matches!(key, "id" | "outcome" | "now_ms"),
-                    "record_template" => matches!(
-                        key,
-                        "name"
-                            | "pattern"
-                            | "remove"
-                            | "render"
-                            | "date"
-                            | "time"
-                            | "scene_name"
-                            | "profile"
-                            | "title"
-                            | "ext"
-                    ),
-                    "vcam" => matches!(
-                        key,
-                        "width"
-                            | "height"
-                            | "frame_rate"
-                            | "buffer_frames"
-                            | "preferred_format"
-                            | "supported_formats"
-                            | "publish"
-                    ),
-                    "hotkey" => matches!(key, "chord" | "binding" | "focus" | "remove" | "trigger"),
-                    _ => false,
-                };
-                if !keep {
+                if !crate::streaming_outputs::allowed_fields(self.action).contains(&key) {
                     continue;
                 }
             }
@@ -7342,70 +7289,11 @@ mod operation_tests {
         let list_lines = assert_clean_lines(&app, "empty list");
         assert_eq!(list_lines[0], "No destinations held");
 
-        // 2. Spin up a real loopback WHIP listener so GUI fan-out drives a real socket.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let whip_port = listener.local_addr().unwrap().port();
+        // 2. Spin up a real RFC 9725 loopback WHIP server (HTTP chunked SDP +
+        //    UDP ICE/STUN + DTLS 1.2 use_srtp + SRTP + DELETE teardown).
         let secret = "sk_gui_secret_44c9";
-        let server_thread = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let mut frames_received = 0usize;
-            for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    break;
-                };
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = [0u8; 65_536];
-                let mut data = Vec::new();
-                loop {
-                    match sock.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            data.extend_from_slice(&buf[..n]);
-                            if let Some(split) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let head = String::from_utf8_lossy(&data[..split]);
-                                let content_len = head
-                                    .lines()
-                                    .find_map(|l| {
-                                        let (k, v) = l.split_once(':')?;
-                                        k.trim()
-                                            .eq_ignore_ascii_case("content-length")
-                                            .then(|| v.trim().parse::<usize>().ok())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(0);
-                                if data.len() >= split + 4 + content_len {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let head_end = data
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .unwrap_or(data.len());
-                let head = String::from_utf8_lossy(&data[..head_end]);
-                if head.contains("Content-Type: application/sdp") {
-                    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=ok\r\nt=0 0\r\n";
-                    let reply = format!(
-                        "HTTP/1.1 201 Created\r\nLocation: /whip/live\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sdp}",
-                        sdp.len()
-                    );
-                    let _ = sock.write_all(reply.as_bytes());
-                } else if head.starts_with("POST ") {
-                    frames_received += 1;
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                } else {
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-            }
-            frames_received
-        });
+        let (whip_port, server_thread) =
+            crate::screen_capture::studio::whip::spawn_test_whip_loopback_server(2, true);
 
         // 3. Add destination via segmented protocol choice + masked stream_key field.
         app.action("op:action:add").unwrap();
@@ -7452,7 +7340,17 @@ mod operation_tests {
             "fan-out lines {fanout_lines:?} from {}",
             app.operation.result
         );
-        assert_eq!(server_thread.join().unwrap(), 2);
+        let (whip_auth, whip_rtp_count, whip_deleted) = server_thread.join().unwrap();
+        assert_eq!(whip_auth, format!("Bearer {secret}"));
+        assert!(whip_rtp_count >= 2, "RFC 9725 WHIP server must decrypt >=2 SRTP packets, got {whip_rtp_count}");
+        assert!(whip_deleted, "RFC 9725 WHIP server must receive DELETE teardown");
+        // Verify studio.json on disk never holds the plaintext stream key!
+        let studio_on_disk =
+            std::fs::read_to_string(crate::queue::home().join("studio.json")).unwrap_or_default();
+        assert!(
+            !studio_on_disk.contains(secret),
+            "studio.json must never store plaintext stream_key"
+        );
 
         // 5. Vcam list rows do not leak into status/list payloads when switching actions.
         app.action("op:action:vcam").unwrap();

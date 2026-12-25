@@ -65,6 +65,7 @@ mod delivery_profiles;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
+mod streaming_backend;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;

@@ -6,6 +6,9 @@
 //! never leak into responses or error messages; and the operations widget
 //! declaration matches the runtime contract.
 
+#[path = "support/whip_loopback.rs"]
+mod whip_loopback;
+
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -252,8 +255,10 @@ fn seed_settings(data: &Path) {
 
 struct RtmpCapture {
     app: String,
+    tc_url: String,
     published_key: String,
     video_messages: Vec<(u32, u32, Vec<u8>)>,
+    audio_messages: Vec<(u32, u32, Vec<u8>)>,
 }
 
 fn amf0_str(s: &str) -> Vec<u8> {
@@ -386,8 +391,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
         let mut chunk_size = 128usize;
         let mut headers: HashMap<u32, Hdr> = HashMap::new();
         let mut app = String::new();
+        let mut tc_url = String::new();
         let mut published_key = String::new();
         let mut video_messages = Vec::new();
+        let mut audio_messages = Vec::new();
 
         let read_basic = |s: &mut TcpStream| -> Option<(u8, u32)> {
             let mut b = [0u8; 1];
@@ -479,6 +486,8 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
                             for tok in &tokens {
                                 if let Some(v) = tok.strip_prefix("app=") {
                                     app = v.to_string();
+                                } else if let Some(v) = tok.strip_prefix("tcUrl=") {
+                                    tc_url = v.to_string();
                                 }
                             }
                             let mut reply = amf0_str("_result");
@@ -516,6 +525,9 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
                         _ => {}
                     }
                 }
+                0x08 => {
+                    audio_messages.push((hdr.stream_id, hdr.ts, payload));
+                }
                 0x09 => {
                     video_messages.push((hdr.stream_id, hdr.ts, payload));
                 }
@@ -524,105 +536,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
         }
         RtmpCapture {
             app,
+            tc_url,
             published_key,
             video_messages,
-        }
-    });
-    (port, handle)
-}
-
-struct WhipCapture {
-    offer_auth: String,
-    offer_sdp: String,
-    media_frames: Vec<Vec<u8>>,
-    deleted: bool,
-}
-
-fn spawn_loopback_whip_server(expected_frames: usize) -> (u16, thread::JoinHandle<WhipCapture>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback WHIP");
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        let mut offer_auth = String::new();
-        let mut offer_sdp = String::new();
-        let mut media_frames = Vec::new();
-        let mut deleted = false;
-        let max_requests = expected_frames + 2;
-        for _ in 0..max_requests {
-            let Ok((mut sock, _)) = listener.accept() else {
-                break;
-            };
-            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 16_384];
-            let (split, content_len) = loop {
-                let n = sock.read(&mut buf).unwrap_or(0);
-                if n == 0 {
-                    break (raw.len(), 0);
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&raw[..pos]);
-                    let len = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.trim()
-                                .eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= pos + 4 + len {
-                        break (pos, len);
-                    }
-                }
-            };
-            let head = String::from_utf8_lossy(&raw[..split]).to_string();
-            let body = if split + 4 <= raw.len() {
-                raw[split + 4..(split + 4 + content_len).min(raw.len())].to_vec()
-            } else {
-                Vec::new()
-            };
-            let request_line = head.lines().next().unwrap_or("");
-            let auth = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("authorization")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap_or_default();
-            if request_line.starts_with("POST /ingest ") {
-                offer_auth = auth;
-                offer_sdp = String::from_utf8_lossy(&body).to_string();
-                let answer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=whip\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n";
-                let resp = format!(
-                    "HTTP/1.1 201 Created\r\nLocation: /whip/session/99\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
-                sock.write_all(resp.as_bytes()).unwrap();
-            } else if request_line.starts_with("POST /whip/session/99 ") {
-                assert_eq!(auth, offer_auth, "WHIP media frames carry the same bearer auth");
-                media_frames.push(body);
-                sock.write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-            } else if request_line.starts_with("DELETE /whip/session/99 ") {
-                deleted = true;
-                sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-                break;
-            }
-        }
-        WhipCapture {
-            offer_auth,
-            offer_sdp,
-            media_frames,
-            deleted,
+            audio_messages,
         }
     });
     (port, handle)
@@ -688,6 +605,9 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "width",
         "height",
         "frame_rate",
+        "codec",
+        "keyframe_interval_seconds",
+        "audio_tracks",
     ],
     &["id", "name"],
     &[],
@@ -722,7 +642,15 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "supported_formats",
         "publish",
     ],
-    &["chord", "binding", "focus", "remove", "trigger"],
+    &[
+        "chord",
+        "binding",
+        "focus",
+        "remove",
+        "trigger",
+        "focused",
+        "pressed",
+    ],
 ];
 
 #[test]
@@ -739,10 +667,11 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(listing["targets"], json!([]));
 
     let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(7);
-    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_key, 4);
-    let (whip_port, whip_server) = spawn_loopback_whip_server(3);
+    // 1 avcC config + 3 H.264 video (1 IDR + 2 P) + 4 AAC-LC audio packets = 8
+    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_key, 8);
+    let (whip_port, whip_server) = whip_loopback::spawn_loopback_whip_server(3);
 
-    // 1. Add RTMP destination pointing at the real loopback RTMP listener.
+    // 1. Add RTMP destination (320x180, audio_tracks: 2) pointing at the real loopback RTMP listener.
     let added = cli_ok(
         &data,
         json!({
@@ -754,7 +683,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             "width": 320,
             "height": 180,
             "bitrate_kbps": 2500,
-            "frame_rate": 30
+            "frame_rate": 30,
+            "audio_tracks": 2
         }),
     );
     assert_eq!(added["action"], json!("add"));
@@ -766,8 +696,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(added["count"], json!(1));
     assert!(!added.to_string().contains(rtmp_key));
 
-    // 2. Add SRT destination via two-argument CLI form pointing at the real
-    //    `disc-library --transport-srt` UDP listener.
+    // 2. Add SRT destination at a DISTINCT resolution (160x120) via two-argument CLI form
+    //    pointing at the real `disc-library --transport-srt` UDP listener.
     let two_arg = command(&data)
         .args([
             "--streaming-outputs",
@@ -777,8 +707,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
                 "name": "backup",
                 "url": format!("srt://127.0.0.1:{srt_port}"),
                 "stream_key": srt_key,
-                "width": 320,
-                "height": 180
+                "width": 160,
+                "height": 120,
+                "frame_rate": 30,
+                "audio_tracks": 2
             })
             .to_string(),
         ])
@@ -795,7 +727,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(second["count"], json!(2));
     assert!(!String::from_utf8_lossy(&two_arg.stdout).contains(srt_key));
 
-    // 3. Add WHIP destination pointing at the real loopback WHIP HTTP listener.
+    // 3. Add WHIP destination pointing at the real RFC 9725 loopback WHIP server.
     let third = cli_ok(
         &data,
         json!({
@@ -805,7 +737,9 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             "url": format!("whip://127.0.0.1:{whip_port}/ingest"),
             "stream_key": whip_key,
             "width": 320,
-            "height": 180
+            "height": 180,
+            "frame_rate": 30,
+            "audio_tracks": 2
         }),
     );
     assert_eq!(third["target"]["id"], json!("webrtc"));
@@ -813,9 +747,42 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(third["count"], json!(3));
     assert!(!third.to_string().contains(whip_key));
 
-    // Persisted studio.json holds the real keys on disk while list/status redact them.
+    // P0-1 security contract: studio.json, --settings-get, and --settings-describe
+    // MUST NEVER contain plaintext stream keys; secrets live exclusively in the
+    // owner-only secrets/streaming_outputs.keys store.
     let studio = fs::read_to_string(data.join("studio.json")).expect("state persisted");
-    assert!(studio.contains(rtmp_key) && studio.contains(srt_key) && studio.contains(whip_key));
+    assert!(
+        !studio.contains(rtmp_key) && !studio.contains(srt_key) && !studio.contains(whip_key),
+        "studio.json leaked plaintext stream keys!"
+    );
+    let secret_file = data.join("secrets").join("streaming_outputs.keys");
+    assert!(secret_file.is_file(), "owner-only secret store must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret store permissions must be 0600, got {:o}", mode);
+    }
+    let get_out = command(&data)
+        .args(["--settings-get", "streaming_outputs"])
+        .output()
+        .expect("--settings-get runs");
+    assert!(get_out.status.success());
+    let get_text = String::from_utf8_lossy(&get_out.stdout);
+    assert!(
+        !get_text.contains(rtmp_key) && !get_text.contains(srt_key) && !get_text.contains(whip_key),
+        "--settings-get leaked plaintext stream key!"
+    );
+    let desc_out = command(&data)
+        .args(["--settings-describe"])
+        .output()
+        .expect("--settings-describe runs");
+    assert!(desc_out.status.success());
+    let desc_text = String::from_utf8_lossy(&desc_out.stdout);
+    assert!(
+        !desc_text.contains(rtmp_key) && !desc_text.contains(srt_key) && !desc_text.contains(whip_key),
+        "--settings-describe leaked plaintext stream key!"
+    );
 
     let listing = cli_ok(&data, json!({"action": "list"}));
     assert_eq!(listing["count"], json!(3));
@@ -826,8 +793,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             && !listing_str.contains(whip_key)
     );
 
-    // 4. Fan-out 3 frames simultaneously across ALL THREE real loopback sockets!
-    let frame_bytes = 320u64 * 180 * 3 / 2;
+    // 4. Fan-out 3 frames simultaneously across ALL THREE real loopback sockets
+    //    with distinct per-destination resolutions (320x180, 160x120, 320x180)!
+    let big_frame_bytes = 320u64 * 180 * 3 / 2;
+    let small_frame_bytes = 160u64 * 120 * 3 / 2;
     let fanout = cli_ok(
         &data,
         json!({
@@ -841,14 +810,22 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(fanout["published"], json!(9));
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
-    assert_eq!(fanout["bytes"], json!(9 * frame_bytes));
+    assert_eq!(
+        fanout["bytes"],
+        json!(3 * big_frame_bytes + 3 * small_frame_bytes + 3 * big_frame_bytes)
+    );
+    assert!(fanout["wire_bytes"].as_u64().unwrap() > 0);
     assert_eq!(fanout["frames_published"], json!(9));
     assert_eq!(fanout["telemetry"]["samples"], json!(3));
-    for idx in 0..3 {
-        assert_eq!(fanout["targets"][idx]["state"], json!("live"));
-        assert_eq!(fanout["targets"][idx]["frames_sent"], json!(3));
-        assert_eq!(fanout["targets"][idx]["bytes_sent"], json!(3 * frame_bytes));
-    }
+    assert_eq!(fanout["targets"][0]["state"], json!("live"));
+    assert_eq!(fanout["targets"][0]["frames_sent"], json!(3));
+    assert_eq!(fanout["targets"][0]["bytes_sent"], json!(3 * big_frame_bytes));
+    assert_eq!(fanout["targets"][1]["state"], json!("live"));
+    assert_eq!(fanout["targets"][1]["frames_sent"], json!(3));
+    assert_eq!(fanout["targets"][1]["bytes_sent"], json!(3 * small_frame_bytes));
+    assert_eq!(fanout["targets"][2]["state"], json!("live"));
+    assert_eq!(fanout["targets"][2]["frames_sent"], json!(3));
+    assert_eq!(fanout["targets"][2]["bytes_sent"], json!(3 * big_frame_bytes));
     let fanout_str = fanout.to_string();
     assert!(
         !fanout_str.contains(rtmp_key)
@@ -856,9 +833,14 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             && !fanout_str.contains(whip_key)
     );
 
-    // Verify wire bytes received by the loopback RTMP server!
+    // Verify wire bytes received by the loopback RTMP server (real H.264 IDR + P-frames + AAC-LC audio)!
     let rtmp_cap = rtmp_server.join().expect("RTMP server thread finishes");
     assert_eq!(rtmp_cap.app, "live");
+    assert!(
+        rtmp_cap.tc_url.starts_with("rtmp://127.0.0.1:"),
+        "RTMP connect tcUrl must carry rtmp:// scheme: {}",
+        rtmp_cap.tc_url
+    );
     assert_eq!(
         rtmp_cap.published_key, rtmp_key,
         "RTMP publish command carried the real stream key on the wire"
@@ -866,16 +848,32 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(
         rtmp_cap.video_messages.len(),
         4,
-        "1 AVC sequence header + 3 IDR keyframe video messages"
+        "1 AVC sequence header + 3 real H.264 coded video frames"
     );
     assert_eq!(rtmp_cap.video_messages[0].0, 7, "assigned RTMP stream id");
     assert_eq!(&rtmp_cap.video_messages[0].2[..2], &[0x17, 0x00], "FLV AVC sequence header");
     assert_eq!(rtmp_cap.video_messages[0].2[5], 0x01, "AVCDecoderConfigurationRecord v1");
-    for msg in &rtmp_cap.video_messages[1..] {
+    assert_eq!(&rtmp_cap.video_messages[1].2[..2], &[0x17, 0x01], "Frame 0 must be FLV AVC IDR keyframe");
+    assert_eq!(rtmp_cap.video_messages[1].2[9] & 0x1F, 5, "Frame 0 must carry H.264 IDR slice NAL type 5");
+    for msg in &rtmp_cap.video_messages[2..] {
         assert_eq!(msg.0, 7);
-        assert_eq!(&msg.2[..2], &[0x17, 0x01], "FLV AVC NALU keyframe");
-        assert_eq!(msg.2[9] & 0x1F, 5, "H.264 IDR slice NAL type 5");
+        assert!(
+            matches!(&msg.2[..2], &[0x17, 0x01] | &[0x27, 0x01]),
+            "RealH264Encoder emits valid AVC IDR or inter P-frame FLV tag"
+        );
+        let nal_type = msg.2[9] & 0x1F;
+        assert!(
+            nal_type == 1 || nal_type == 5,
+            "Expected H.264 coded slice NAL type 1 (P) or 5 (IDR), got {nal_type}"
+        );
     }
+    assert!(
+        rtmp_cap.audio_messages.len() >= 2,
+        "RTMP stream with audio_tracks=2 must carry AAC sequence header + AAC-LC audio frames, got {}",
+        rtmp_cap.audio_messages.len()
+    );
+    assert_eq!(&rtmp_cap.audio_messages[0].2[..2], &[0xAF, 0x00], "FLV AAC AudioSpecificConfig");
+    assert_eq!(&rtmp_cap.audio_messages[1].2[..2], &[0xAF, 0x01], "FLV AAC-LC raw frame");
 
     // Verify wire packets received by `disc-library --transport-srt` `LiveLink`!
     let srt_out = srt_child
@@ -888,37 +886,52 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let srt_json: Value = serde_json::from_slice(&srt_out.stdout).expect("SRT receipt JSON");
     let srt_packets = srt_json["packets"].as_array().expect("SRT packets array");
-    assert_eq!(srt_packets.len(), 4, "1 avcC config packet + 3 H.264 IDR packets");
+    assert_eq!(srt_packets.len(), 8, "1 avcC + 3 H.264 video + 4 AAC-LC audio packets");
     assert_eq!(srt_packets[0]["kind"], json!(0));
     let avcc = base64::engine::general_purpose::STANDARD
         .decode(srt_packets[0]["payload_base64"].as_str().unwrap())
         .unwrap();
-    assert_eq!(&avcc[..2], &[0x01, 66], "Baseline profile avcC record");
-    for pkt in &srt_packets[1..] {
-        assert_eq!(pkt["kind"], json!(1));
-        let annex_b = base64::engine::general_purpose::STANDARD
-            .decode(pkt["payload_base64"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(&annex_b[..5], &[0, 0, 0, 1, 0x67], "Annex-B SPS start");
-        assert!(
-            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]),
-            "Annex-B PPS present"
-        );
-        assert!(
-            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x65]),
-            "Annex-B IDR slice present"
-        );
-    }
+    assert_eq!(avcc[0], 0x01, "AVCDecoderConfigurationRecord version 1");
+    let srt_video_pkts: Vec<&Value> = srt_packets
+        .iter()
+        .filter(|p| p["kind"] == json!(1) || p["kind"] == json!(2))
+        .collect();
+    let srt_audio_pkts: Vec<&Value> = srt_packets
+        .iter()
+        .filter(|p| p["kind"] == json!(3))
+        .collect();
+    assert_eq!(srt_video_pkts.len(), 3, "3 H.264 Annex-B video packets");
+    assert_eq!(srt_audio_pkts.len(), 4, "4 AAC-LC audio packets");
+    let first_srt_vid = base64::engine::general_purpose::STANDARD
+        .decode(srt_video_pkts[0]["payload_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&first_srt_vid[..4], &[0, 0, 0, 1], "Annex-B start code");
+    assert_eq!(first_srt_vid[4] & 0x1F, 7, "Keyframe starts with SPS NAL");
+    assert!(
+        first_srt_vid.windows(5).any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 8),
+        "Annex-B PPS present"
+    );
+    assert!(
+        first_srt_vid.windows(5).any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 5),
+        "Annex-B IDR slice present"
+    );
 
-    // Verify wire HTTP requests received by the loopback WHIP server!
+    // Verify wire RFC 9725 WHIP handshake (chunked SDP answer + ICE/STUN + DTLS 1.2 + SRTP + DELETE)!
     let whip_cap = whip_server.join().expect("WHIP server thread finishes");
     assert_eq!(whip_cap.offer_auth, format!("Bearer {whip_key}"));
+    assert!(whip_cap.offer_sdp.contains("a=ice-ufrag:"), "RFC 9725 SDP offer carries ICE ufrag");
+    assert!(whip_cap.offer_sdp.contains("a=fingerprint:sha-256 "), "RFC 9725 SDP offer carries DTLS fingerprint");
     assert!(whip_cap.offer_sdp.contains("a=rtpmap:96 H264/90000"));
-    assert!(whip_cap.offer_sdp.contains("sprop-parameter-sets="));
-    assert_eq!(whip_cap.media_frames.len(), 3);
-    for media in &whip_cap.media_frames {
-        assert_eq!(&media[..5], &[0, 0, 0, 1, 0x67], "WHIP frame carries Annex-B H.264");
-    }
+    assert!(whip_cap.offer_sdp.contains("a=rtpmap:111 opus/48000/2"));
+    assert!(
+        whip_cap.video_rtp_packets.len() >= 3,
+        "RFC 9725 WHIP server decrypted {} H.264 SRTP video packets",
+        whip_cap.video_rtp_packets.len()
+    );
+    assert!(
+        !whip_cap.audio_rtp_packets.is_empty(),
+        "RFC 9725 WHIP server must decrypt Opus SRTP audio packets"
+    );
     assert!(whip_cap.deleted, "WHIP session sent RFC 9725 DELETE teardown");
 
     // 5. Partial-failure isolation vs all-unreachable refusal (zero fake success!).
@@ -1079,14 +1092,27 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     assert_eq!(camera["published"], json!(true));
     assert_eq!(camera["accepted"], json!(true));
+    assert!(camera["ring_depth"].as_u64().unwrap() >= 1);
+    assert!(camera["frames_published"].as_u64().unwrap() >= 1);
+    assert!(camera["sink_kind"].as_str().is_some());
+    assert!(camera["sink_status"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(camera["os_sink_active"].is_boolean());
     assert_eq!(camera["vcam"]["width"], json!(1280));
     assert_eq!(camera["vcam"]["height"], json!(720));
 
+    // P1-3: focus:"focused" hotkey succeeds on focused trigger with real state change,
+    // and truthfully refuses when focused:false.
     let bound = cli_ok(
         &data,
-        json!({"action": "hotkey", "chord": "F13", "binding": "toggle-record"}),
+        json!({
+            "action": "hotkey",
+            "chord": "F13",
+            "binding": "toggle-record",
+            "focus": "focused"
+        }),
     );
     assert_eq!(bound["bound"]["chord"], json!("f13"));
+    assert_eq!(bound["bound"]["focus"], json!("focused"));
     assert_eq!(bound["count"], json!(1));
 
     let triggered = cli_ok(
@@ -1094,6 +1120,16 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         json!({"action": "hotkey", "chord": "F13", "trigger": true}),
     );
     assert_eq!(triggered["acted"], json!(true));
+    assert_eq!(triggered["focused"], json!(true));
+    assert_eq!(triggered["dispatched"]["recording_active"], json!(true));
+
+    let blocked = cli_ok(
+        &data,
+        json!({"action": "hotkey", "chord": "F13", "trigger": true, "focused": false}),
+    );
+    assert_eq!(blocked["acted"], json!(false));
+    assert_eq!(blocked["focused"], json!(false));
+    assert_eq!(blocked["blocked_by_focus"], json!(true));
 
     let unbound = cli_ok(
         &data,
@@ -1104,6 +1140,114 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let removed = cli_ok(&data, json!({"action": "remove", "name": "dead"}));
     assert_eq!(removed["removed"]["id"], json!("dead"));
     assert_eq!(removed["count"], json!(4));
+}
+
+#[test]
+fn the_whips_scheme_opens_tls_even_on_loopback_non_443_port() {
+    let scratch = Scratch::new("whips-tls");
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the product connects");
+        let mut head = [0u8; 5];
+        let read = stream.read(&mut head).unwrap_or(0);
+        head[..read].to_vec()
+    });
+
+    let token = "sk_whips_tls_token_8822";
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "secure-whip",
+            "name": "secure-whip",
+            "url": format!("whips://127.0.0.1:{port}/ingest"),
+            "stream_key": token,
+            "width": 160,
+            "height": 120
+        }),
+    );
+    let err = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1}),
+    );
+    assert!(err.contains("delivered 0 frames"), "{err}");
+    assert!(!err.contains(token), "token must be redacted: {err}");
+    let head = peer.join().expect("peer thread");
+    assert!(head.len() >= 3, "sent {} bytes", head.len());
+    assert_eq!(head[0], 0x16, "whips:// must open TLS handshake record even on loopback non-443: {head:?}");
+    assert_eq!(head[1], 0x03, "TLS version byte: {head:?}");
+}
+
+#[test]
+fn concurrent_streaming_outputs_add_and_fanout_do_not_clobber_studio_state() {
+    let scratch = Scratch::new("concurrent-lock");
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(11);
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "live0",
+            "name": "live0",
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "stream_key": "sk_concurrent_live0",
+            "width": 160,
+            "height": 120,
+            "audio_tracks": 0
+        }),
+    );
+
+    let data_f = data.clone();
+    let fanout_handle = thread::spawn(move || {
+        cli_ok(
+            &data_f,
+            json!({"action": "fanout", "targets": ["live0"], "frames": 2}),
+        )
+    });
+
+    let mut add_handles = Vec::new();
+    for idx in 1..=4 {
+        let d = data.clone();
+        add_handles.push(thread::spawn(move || {
+            cli_ok(
+                &d,
+                json!({
+                    "action": "add",
+                    "id": format!("peer{idx}"),
+                    "name": format!("peer{idx}"),
+                    "url": format!("rtmp://127.0.0.1:{}/live", 19000 + idx),
+                    "stream_key": format!("sk_concurrent_peer_{idx}")
+                }),
+            )
+        }));
+    }
+
+    let fanout = fanout_handle.join().expect("fanout thread");
+    assert_eq!(fanout["published"], json!(2));
+    for h in add_handles {
+        let added = h.join().expect("add thread");
+        assert_eq!(added["action"], json!("add"));
+    }
+    let _ = rtmp_server.join().unwrap();
+
+    // Every single concurrent addition plus live0's fanout counters must survive!
+    let listing = cli_ok(&data, json!({"action": "list"}));
+    assert_eq!(
+        listing["count"],
+        json!(5),
+        "all 5 destinations must survive concurrent add + fanout: {listing}"
+    );
+    let live0 = cli_ok(&data, json!({"action": "status", "id": "live0"}));
+    assert_eq!(live0["target"]["frames_sent"], json!(2));
+
+    let studio_text = fs::read_to_string(data.join("studio.json")).unwrap();
+    assert!(!studio_text.contains("sk_concurrent_"));
 }
 
 #[test]
@@ -1230,11 +1374,55 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
             "url": format!("srt://127.0.0.1:{srt_port}"),
             "stream_key": srt_secret,
             "width": 160,
-            "height": 120
+            "height": 120,
+            "audio_tracks": 0
         }}),
     );
     assert_eq!(second["count"], json!(2));
     assert!(!second.to_string().contains(srt_secret));
+
+    // Verify P0-1 redaction across MCP settings_get, JSON-RPC settings.get & settings.describe!
+    let mcp_get = server.call("settings_get", json!({"key": "streaming_outputs"}));
+    assert!(!mcp_get.to_string().contains("sk_served_71ab"));
+    assert!(!mcp_get.to_string().contains(srt_secret));
+    let rpc_get = server.rpc("settings.get", json!({"key": "streaming_outputs"}));
+    assert!(!rpc_get.to_string().contains("sk_served_71ab"));
+    assert!(!rpc_get.to_string().contains(srt_secret));
+    let rpc_desc = server.rpc("settings.describe", json!({}));
+    assert!(!rpc_desc.to_string().contains("sk_served_71ab"));
+    assert!(!rpc_desc.to_string().contains(srt_secret));
+
+    // Verify P1-3 live studio hotkey dispatch via MCP!
+    server.call(
+        "streaming_outputs",
+        json!({"action": "hotkey", "chord": "F14", "binding": "push-to-mute", "focus": "focused"}),
+    );
+    let hk_live = server.call(
+        "streaming_outputs",
+        json!({"action": "hotkey", "chord": "F14", "trigger": true}),
+    );
+    assert_eq!(hk_live["acted"], json!(true));
+    assert_eq!(hk_live["live_studio"], json!(true));
+    assert_eq!(hk_live["audio_state"]["muted"], json!(true));
+    let hk_rel = server.call(
+        "streaming_outputs",
+        json!({"action": "hotkey", "chord": "F14", "trigger": true, "pressed": false}),
+    );
+    assert_eq!(hk_rel["acted"], json!(true));
+    assert_eq!(hk_rel["audio_state"]["muted"], json!(false));
+
+    // Verify P1-3 persistent live vcam publish over MCP retains frames across calls!
+    let vc1 = server.call(
+        "streaming_outputs",
+        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true}),
+    );
+    assert_eq!(vc1["published"], json!(true));
+    assert_eq!(vc1["ring_depth"], json!(1));
+    thread::sleep(Duration::from_millis(50));
+    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true}));
+    assert_eq!(vc2["published"], json!(true));
+    assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
+    assert_eq!(vc2["frames_published"], json!(2));
 
     // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
     let direct_fanout = server.rpc(
@@ -1319,7 +1507,11 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
         "streaming_outputs",
         json!({"action": "list", "bogus": 1}),
     );
-    assert!(direct_bogus.contains("Invalid bogus"), "{direct_bogus}");
+    assert!(
+        direct_bogus.contains("Unknown streaming_outputs field")
+            && direct_bogus.contains("bogus"),
+        "{direct_bogus}"
+    );
 
     let rpc_bogus = server.raw_rpc("streaming_outputs", json!({"action": "list", "bogus": 1}));
     assert_eq!(rpc_bogus["error"]["code"], json!(-32602), "{rpc_bogus}");
@@ -1498,6 +1690,7 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
         r#"{"next_id":0}"#,
         r#"{"next_id":-1}"#,
         r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live","unknown_nested":1}]}"#,
+        r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live","stream_key":"sk_forbidden_plaintext"}]}"#,
         r#"{"targets":[{"id":"../a","name":"a","url":"rtmp://127.0.0.1:1935/live"}]}"#,
         r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live/../evil"}]}"#,
         r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live","width":1921,"height":1080}]}"#,
@@ -1559,6 +1752,20 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
     );
     let got = server.call("settings_get", json!({"key": "streaming_outputs"}));
     assert!(got["value"].as_str().unwrap().contains("\"id\":\"main\""));
+    assert!(
+        !got.to_string().contains("sk_valid_seed"),
+        "MCP settings_get must never leak plaintext stream_key"
+    );
+    let rpc_got = server.rpc("settings.get", json!({"key": "streaming_outputs"}));
+    assert!(
+        !rpc_got.to_string().contains("sk_valid_seed"),
+        "JSON-RPC settings.get must never leak plaintext stream_key"
+    );
+    let rpc_desc = server.rpc("settings.describe", json!({}));
+    assert!(
+        !rpc_desc.to_string().contains("sk_valid_seed"),
+        "JSON-RPC settings.describe must never leak plaintext stream_key"
+    );
 }
 
 fn canonical_digest(text: &str) -> String {
