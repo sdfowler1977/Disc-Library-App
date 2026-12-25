@@ -62,6 +62,8 @@ pub mod media_pipeline {
     pub mod mpeg2;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/picture_clock.rs"]
+    pub mod picture_clock;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
@@ -1429,8 +1431,8 @@ fn operations_ui_formatter_and_widget_control() {
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 46,
-        "44 existing controls plus recording_pause and scene_collections, got {}",
+        controls.len() >= 47,
+        "44 existing controls plus recording_pause, scene_collections, and whep_studio, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1441,6 +1443,7 @@ fn operations_ui_formatter_and_widget_control() {
         "legacy_intake",
         "restore_presets",
         "scene_collections",
+        "whep_studio",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
