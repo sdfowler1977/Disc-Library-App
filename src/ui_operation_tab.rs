@@ -774,6 +774,83 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let endpoint = response["endpoint"].as_str().unwrap_or("default");
+    let state = response["state"].as_str().unwrap_or("active");
+    let role = response["role"].as_str();
+    let header = match role {
+        Some("viewer") => format!("WHEP studio viewer client: {state}  ·  Name: {endpoint}"),
+        _ => format!("WHEP studio viewer: {state}  ·  Endpoint: {endpoint}"),
+    };
+    push_wrapped(&mut lines, header);
+    if let Some(url) = response["url"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Stream URL: {url}"));
+    }
+    if let Some(loc) = response["location"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Session location: {loc}"));
+    }
+    if let Some(port) = response["http_port"].as_u64() {
+        push_wrapped(&mut lines, format!("Signaling port: {port}"));
+    }
+    if let (Some(whip), Some(whep)) = (
+        response["whip_path"].as_str(),
+        response["whep_path"].as_str(),
+    ) {
+        push_wrapped(&mut lines, format!("Routes: WHIP {whip}  ·  WHEP {whep}"));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(fingerprint) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("DTLS fingerprint: {fingerprint}"));
+    }
+    let sessions = response["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let viewers = response["viewers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if sessions.is_empty() && viewers.is_empty() {
+        push_wrapped(&mut lines, "Active streams: none connected".to_owned());
+        return lines;
+    }
+    for session in sessions {
+        if let Some(resource) = session.as_str() {
+            push_wrapped(&mut lines, format!("Stream: {resource}"));
+            continue;
+        }
+        let resource = session["resource"].as_str().unwrap_or("unknown");
+        let role_tag = session["role"].as_str().unwrap_or("stream");
+        let packets = session["packets"].as_u64().unwrap_or(0);
+        let lost = session["lost"].as_u64().unwrap_or(0);
+        let nacks = session["nacks"].as_u64().unwrap_or(0);
+        let plis = session["plis"].as_u64().unwrap_or(0);
+        let frames = session["frames"].as_u64().unwrap_or(0);
+        let audio = session["audio_chunks"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stream ({role_tag}): {resource}  ·  Frames: {frames}  ·  Audio: {audio}  ·  Packets: {packets}  ·  Lost: {lost}  ·  NACKs: {nacks}  ·  PLIs: {plis}"
+            ),
+        );
+    }
+    for viewer in viewers {
+        if let Some(id) = viewer.as_str() {
+            push_wrapped(&mut lines, format!("WHEP egress viewer: {id}"));
+            continue;
+        }
+        let vid = viewer["viewer_id"].as_str().unwrap_or("unknown");
+        let res = viewer["resource"].as_str().unwrap_or("unknown");
+        let vpkts = viewer["video_packets"].as_u64().unwrap_or(0);
+        let apkts = viewer["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("WHEP egress viewer: {res}/{vid}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"),
+        );
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -1823,6 +1900,53 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn video_filters_targets_ppm(source: &str, output: &str) -> bool {
+    let has_ppm_ext = |path: &str| {
+        !path.trim().is_empty()
+            && std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ppm"))
+    };
+    has_ppm_ext(source) || has_ppm_ext(output)
+}
+
+fn format_video_filters_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let format = response["format"].as_str().unwrap_or("video");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    if format == "ppm" {
+        push_wrapped(
+            &mut lines,
+            format!("Video filters: rendered picture ({width}x{height})  ·  Format: PPM"),
+        );
+    } else {
+        let container = response["container"].as_str().unwrap_or("mp4");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Video filters: rendered {frames} frame{} ({width}x{height})  ·  Container: {container}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+        let tracks = response["audio_tracks"].as_u64().unwrap_or(0);
+        let audio = if response["audio_preserved"].as_bool().unwrap_or(false) && tracks > 0 {
+            format!(
+                "Audio: {tracks} track{} preserved",
+                if tracks == 1 { "" } else { "s" }
+            )
+        } else {
+            "Audio: none".to_owned()
+        };
+        push_wrapped(&mut lines, audio);
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1876,6 +2000,12 @@ fn operation_result_lines(
         }
         if kind == "workload_scheduler" {
             let lines = format_workload_scheduler_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "whep_studio" {
+            let lines = format_whep_studio_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1934,6 +2064,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "video_filters" {
+            let lines = format_video_filters_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1983,6 +2119,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "scene_collections"
+                | "video_filters"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2031,6 +2168,8 @@ struct OperationPanel {
     fields: BTreeMap<String, String>,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
+    video_filters_saved_single_effect: Option<(String, bool)>,
+    video_filters_container_from_saved: bool,
     steps: Vec<OperationValue>,
     selected_step: usize,
     steps_page: usize,
@@ -2073,6 +2212,8 @@ impl Default for OperationPanel {
             fields: BTreeMap::new(),
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
+            video_filters_saved_single_effect: None,
+            video_filters_container_from_saved: false,
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
             selected_step: 0,
             steps_page: 0,
@@ -2119,9 +2260,13 @@ impl OperationPanel {
                 "" => "sharpen",
                 other => other,
             };
+            let ppm_target = video_filters_targets_ppm(&self.source, &self.output);
             let allowed = crate::engine_cli::video_filter_effect_fields(effect).unwrap_or(&[]);
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
+                if ppm_target && key == "container" {
+                    return false;
+                }
                 matches!(
                     key,
                     "source" | "output" | "container" | "bitrate_kbps" | "effect" | "enabled" | "effects"
@@ -2209,12 +2354,27 @@ impl OperationPanel {
             self.dynamic_editing.clone()
         };
         if let Some(field) = self.field_mut(&editing) {
+            let mut changed = false;
             for ch in s.chars() {
                 if ch == '\u{8}' {
-                    field.pop();
+                    if field.pop().is_some() {
+                        changed = true;
+                    }
                 } else if !ch.is_control() {
                     field.push(ch);
+                    changed = true;
                 }
+            }
+            if changed
+                && self.kind == "video_filters"
+                && !editing.is_empty()
+                && !editing.starts_with("cell.")
+                && !matches!(
+                    editing.as_str(),
+                    "source" | "output" | "container" | "bitrate_kbps"
+                )
+            {
+                self.rows.remove("effects");
             }
         }
     }
@@ -2222,7 +2382,15 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "scene_collections"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "recording_pause"
+                | "scene_collections"
+                | "whep_studio"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2237,6 +2405,14 @@ impl OperationPanel {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
                     "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "whep_studio" {
+                match self.action {
+                    "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
+                    "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
+                    "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
                     _ => {}
                 }
             }
@@ -2377,6 +2553,27 @@ impl OperationPanel {
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "video_filters" {
+            if video_filters_targets_ppm(&self.source, &self.output) {
+                values.remove("container");
+            } else if self.video_filters_container_from_saved && !self.output.trim().is_empty() {
+                if let Some(saved_container) =
+                    values.get("container").and_then(OperationValue::as_str)
+                {
+                    let matches_output = std::path::Path::new(&self.output)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|ext| {
+                            crate::picture::VideoContainer::parse(saved_container)
+                                .is_some_and(|c| c.matches_extension(&ext))
+                        });
+                    if !matches_output {
+                        values.remove("container");
+                    }
+                }
             }
         }
         if self.kind == "video_filters" && values.contains_key("effects") {
@@ -2714,6 +2911,8 @@ impl App {
                     .push(OperationValue::Object(row));
             } else if key == "op:row-undo" {
                 self.operation.rows.entry(field).or_default().pop();
+            } else if key == "op:row-clear" {
+                self.operation.rows.remove(&field);
             } else if key == "op:row-close" {
                 self.operation.list = None;
             } else {
@@ -2753,6 +2952,8 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            self.operation.video_filters_saved_single_effect = None;
+            self.operation.video_filters_container_from_saved = false;
             if value == "audio_restoration" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -2841,17 +3042,23 @@ impl App {
                 self.operation
                     .fields
                     .insert("effect".into(), initial_effect.to_owned());
-                self.operation.bool_defaults.insert(
-                    "enabled".into(),
-                    configured["enabled"].as_bool().unwrap_or(true),
-                );
+                if let Some(list) = configured["effects"].as_array() {
+                    saved_filter_rows = Some(list.clone());
+                    self.operation.bool_defaults.insert("enabled".into(), true);
+                    self.operation.video_filters_saved_single_effect = None;
+                } else {
+                    let saved_enabled = configured["enabled"].as_bool().unwrap_or(true);
+                    self.operation
+                        .bool_defaults
+                        .insert("enabled".into(), saved_enabled);
+                    self.operation.video_filters_saved_single_effect =
+                        Some((initial_effect.to_owned(), saved_enabled));
+                }
                 if let Some(container) = configured["container"].as_str() {
                     self.operation
                         .fields
                         .insert("container".into(), container.to_owned());
-                }
-                if let Some(list) = configured["effects"].as_array() {
-                    saved_filter_rows = Some(list.clone());
+                    self.operation.video_filters_container_from_saved = true;
                 }
             }
             self.operation.rows.clear();
@@ -2906,11 +3113,35 @@ impl App {
             {
                 return Err("Unknown choice".into());
             }
+            let previous_effect = if self.operation.kind == "video_filters" && field == "effect" {
+                Some(self.operation.field("effect").to_owned())
+            } else {
+                None
+            };
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
-            if self.operation.kind == "video_filters" && field == "effect" {
-                self.operation.field_page = 0;
+            if self.operation.kind == "video_filters" {
+                if field == "container" {
+                    self.operation.video_filters_container_from_saved = false;
+                } else {
+                    self.operation.rows.remove("effects");
+                }
+                if field == "effect" {
+                    self.operation.field_page = 0;
+                    let default_enabled = match &self.operation.video_filters_saved_single_effect {
+                        Some((saved_effect, saved_enabled)) if saved_effect == choice => {
+                            *saved_enabled
+                        }
+                        _ => true,
+                    };
+                    self.operation
+                        .bool_defaults
+                        .insert("enabled".into(), default_enabled);
+                    if previous_effect.as_deref() != Some(choice) {
+                        self.operation.fields.remove("enabled");
+                    }
+                }
             }
             return Ok(());
         }
@@ -2934,6 +3165,9 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), next.to_owned());
+            if self.operation.kind == "video_filters" {
+                self.operation.rows.remove("effects");
+            }
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
@@ -2977,6 +3211,14 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "scan" => "scan",
+                "report" => "report",
+                "save" => "save",
+                "start" => "start",
+                "stop" => "stop",
+                "sessions" => "sessions",
+                "connect" => "connect",
+                "disconnect" => "disconnect",
                 _ => match widget_list(self.operation.kind, "actions")
                     .into_iter()
                     .find(|action| *action == value)
@@ -3041,6 +3283,11 @@ impl App {
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {
                     *target = path.to_string_lossy().into_owned();
+                }
+                if self.operation.kind == "video_filters"
+                    && !matches!(field, "source" | "output")
+                {
+                    self.operation.rows.remove("effects");
                 }
             }
             return Ok(());
@@ -3415,7 +3662,8 @@ impl App {
             let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
             self.btn(c, x + 24, y, 152, 38, "op:row", "Add row", 1);
             self.btn(c, x + 184, y, 152, 38, "op:row-undo", "Undo last row", 0);
-            self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
+            self.btn(c, x + 344, y, 152, 38, "op:row-clear", "Clear rows", 0);
+            self.btn(c, x + 504, y, 152, 38, "op:row-close", "Done", 2);
             if let Some(rows) = self.operation.rows.get(&field) {
                 for (i, row) in rows
                     .iter()
@@ -3642,6 +3890,15 @@ impl App {
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let (label, style) = if self.operation.kind == "video_filters" && key == "effects" {
+                    if rows > 0 {
+                        (format!("Edit chain (active)   ·   {rows} rows"), 2)
+                    } else {
+                        ("Edit chain   ·   0 rows".to_owned(), 0)
+                    }
+                } else {
+                    (format!("Edit list   ·   {rows} rows"), 0)
+                };
                 self.btn(
                     c,
                     fx,
@@ -3649,8 +3906,8 @@ impl App {
                     col,
                     35,
                     &format!("op:list:{key}"),
-                    &format!("Edit list   ·   {rows} rows"),
-                    0,
+                    &label,
+                    style,
                 );
             } else if kind == "bool" {
                 self.btn(
@@ -6750,6 +7007,8 @@ mod operation_tests {
 
     #[test]
     fn video_filters_panel_filters_visible_fields_and_builds_chain_payload() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("video-filters-panel");
         let mut app = App::new(start(true));
         app.page = Page::Operations;
         app.action("op:kind:video_filters").unwrap();
@@ -6988,6 +7247,203 @@ mod operation_tests {
             "explicit sharpen param without effect must clear saved color_correction: {sharpen_override}"
         );
         assert_eq!(sharpen_override["amount"], 0.5);
+    }
+
+    #[test]
+    fn video_filters_gui_keeps_enabled_in_sync_clears_saved_chain_on_edit_and_supports_ppm_with_saved_container() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("video-filters-gui-sync");
+
+        // Build a real tiny PPM and MP4 fixture for live GUI execution checks.
+        let src_ppm = data.path.join("still.ppm");
+        {
+            let mut bytes = b"P6\n4 4\n255\n".to_vec();
+            for _ in 0..16 {
+                bytes.extend_from_slice(&[120, 140, 160]);
+            }
+            fs::write(&src_ppm, bytes).unwrap();
+        }
+        let src_mp4 = data.path.join("clip.mp4");
+        {
+            use crate::media_pipeline::{
+                compute::ComputeTopology,
+                h264::{H264EncoderConfig, RealH264Encoder},
+                mp4::Mp4Writer,
+                types::{MediaTags, MemoryPolicy},
+            };
+            let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            let (w, h) = (32usize, 32usize);
+            let mut encoder =
+                RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 400));
+            let mut writer = Mp4Writer::create(
+                &src_mp4,
+                w as u32,
+                h as u32,
+                25,
+                &MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_config(encoder.avcc_record());
+            let y = vec![128u8; w * h];
+            let u = vec![128u8; (w / 2) * (h / 2)];
+            let v = vec![128u8; (w / 2) * (h / 2)];
+            for frame in 0..2u64 {
+                let (sample, _) =
+                    encoder.encode_yuv420p(&topo, &y, &u, &v, frame * 40_000, frame == 0);
+                writer
+                    .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        // 1. Saved single effect with `enabled: false` and `container: "mkv"`.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            r#"video_filters={"container":"mkv","effect":"color_correction","brightness":0.2,"enabled":false}"#.to_owned(),
+        ])
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.page = Page::Operations;
+        app.action("op:kind:video_filters").unwrap();
+        assert_eq!(app.operation.field("effect"), "color_correction");
+        assert!(
+            !app.operation.effective_bool("enabled"),
+            "saved disabled state must initially display as false"
+        );
+
+        // Switching to a different effect WITHOUT toggling `enabled` must immediately
+        // reset displayed `enabled` to true so UI display and backend execution match.
+        app.action("op:choice:effect:sharpen").unwrap();
+        assert!(
+            app.operation.effective_bool("enabled"),
+            "switching away from saved disabled effect must display enabled=true"
+        );
+        let switched_payload = app.operation.payload().unwrap();
+        let switched_merged =
+            crate::engine_cli::operation_input("video_filters", &switched_payload, true).unwrap();
+        assert_eq!(switched_merged["effect"], "sharpen");
+        assert!(
+            switched_merged
+                .get("enabled")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(true),
+            "backend execution must match displayed enabled=true: {switched_merged}"
+        );
+
+        // Switching back to the saved single effect restores its saved `enabled: false` display.
+        app.action("op:choice:effect:color_correction").unwrap();
+        assert!(
+            !app.operation.effective_bool("enabled"),
+            "switching back to saved disabled effect must display enabled=false"
+        );
+        let back_payload = app.operation.payload().unwrap();
+        let back_merged =
+            crate::engine_cli::operation_input("video_filters", &back_payload, true).unwrap();
+        assert_eq!(back_merged["enabled"], false);
+
+        // PPM still execution succeeds from the GUI even with saved `container: "mkv"`.
+        let out_ppm = data.path.join("out.ppm");
+        app.operation.source = src_ppm.display().to_string();
+        app.operation.output = out_ppm.display().to_string();
+        assert!(
+            !app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("container:")),
+            "PPM target must hide video-only container field in UI"
+        );
+        let ppm_payload = app.operation.payload().unwrap();
+        let ppm_payload_val: OperationValue = serde_json::from_str(&ppm_payload).unwrap();
+        assert!(
+            ppm_payload_val.get("container").is_none(),
+            "PPM GUI payload must omit container: {ppm_payload_val}"
+        );
+        let ppm_res = crate::engine_cli::gui_operation("video_filters", &ppm_payload).unwrap();
+        assert_eq!(ppm_res["format"], "ppm");
+        assert!(out_ppm.is_file());
+        let (ppm_lines, _) = operation_result_lines("video_filters", Some(&ppm_res), "").unwrap();
+        assert!(ppm_lines[0].contains("PPM"), "{ppm_lines:?}");
+
+        // Cross-extension video output (.mp4) with untouched saved `container: "mkv"` succeeds.
+        let out_mp4 = data.path.join("cross-ext.mp4");
+        app.operation.source = src_mp4.display().to_string();
+        app.operation.output = out_mp4.display().to_string();
+        let mp4_payload = app.operation.payload().unwrap();
+        let mp4_res = crate::engine_cli::gui_operation("video_filters", &mp4_payload).unwrap();
+        assert_eq!(mp4_res["container"], "mp4");
+        assert!(out_mp4.is_file());
+        let (vid_lines, _) = operation_result_lines("video_filters", Some(&mp4_res), "").unwrap();
+        assert!(vid_lines[0].contains("Container: mp4"), "{vid_lines:?}");
+
+        // 2. Saved `effects` chain in studio.json must NOT silently discard main-panel edits.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            r#"video_filters={"container":"mkv","effects":[{"effect":"color_correction","brightness":0.25},{"effect":"sharpen","amount":0.4}]}"#.to_owned(),
+        ])
+        .unwrap();
+
+        // 2a. Switching effect on main panel clears preloaded `effects` rows.
+        app.action("op:kind:video_filters").unwrap();
+        assert_eq!(
+            app.operation.rows.get("effects").map_or(0, Vec::len),
+            2,
+            "opening video_filters loads persisted effects chain"
+        );
+        app.action("op:choice:effect:scroll").unwrap();
+        assert!(
+            app.operation.rows.get("effects").is_none_or(Vec::is_empty),
+            "switching effect must exit saved chain mode"
+        );
+        app.action("op:field:offset_x").unwrap();
+        app.input("2");
+        app.operation.source = src_ppm.display().to_string();
+        let scroll_ppm = data.path.join("scroll.ppm");
+        app.operation.output = scroll_ppm.display().to_string();
+        let scroll_payload = app.operation.payload().unwrap();
+        let scroll_val: OperationValue = serde_json::from_str(&scroll_payload).unwrap();
+        assert_eq!(scroll_val["effect"], "scroll");
+        assert_eq!(scroll_val["offset_x"], 2);
+        assert!(scroll_val.get("effects").is_none());
+        let scroll_merged =
+            crate::engine_cli::operation_input("video_filters", &scroll_payload, true).unwrap();
+        assert_eq!(scroll_merged["effect"], "scroll");
+        assert!(scroll_merged.get("effects").is_none());
+        let scroll_res =
+            crate::engine_cli::gui_operation("video_filters", &scroll_payload).unwrap();
+        assert_eq!(scroll_res["format"], "ppm");
+
+        // 2b. Typing into a single-effect field clears preloaded `effects` rows.
+        app.action("op:kind:video_filters").unwrap();
+        assert_eq!(app.operation.rows.get("effects").map_or(0, Vec::len), 2);
+        app.action("op:field:amount").unwrap();
+        app.input("0.8");
+        assert!(
+            app.operation.rows.get("effects").is_none_or(Vec::is_empty),
+            "editing single-effect field must exit saved chain mode"
+        );
+        let typed_val: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(typed_val["effect"], "sharpen");
+        assert_eq!(typed_val["amount"], 0.8);
+        assert!(typed_val.get("effects").is_none());
+
+        // 2c. Explicit `op:row-clear` inside the effects list editor clears all rows at once.
+        app.action("op:kind:video_filters").unwrap();
+        assert_eq!(app.operation.rows.get("effects").map_or(0, Vec::len), 2);
+        app.action("op:list:effects").unwrap();
+        app.action("op:row-clear").unwrap();
+        app.action("op:row-close").unwrap();
+        assert!(
+            app.operation.rows.get("effects").is_none_or(Vec::is_empty),
+            "op:row-clear must empty the effects chain"
+        );
+        let cleared_val: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(cleared_val.get("effects").is_none());
+        assert_eq!(cleared_val["effect"], "sharpen");
     }
 
     #[test]
@@ -7330,6 +7786,137 @@ mod operation_tests {
         assert!(
             active_after == "Alpha Show" || active_after == "Beta Show",
             "Pro workspace switched to unexpected collection: {active_after:?}"
+        );
+    }
+
+    #[test]
+    fn whep_studio_viewer_control_starts_the_endpoint_and_reads_back_its_state() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("whep-studio-viewer");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. The operations page offers the WHEP studio viewer control.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:whep_studio").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:start",
+            "op:action:stop",
+            "op:action:status",
+            "op:action:sessions",
+            "op:action:connect",
+            "op:action:disconnect",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "the WHEP control offers {action}"
+            );
+        }
+        for field in [
+            "op:field:name",
+            "op:field:url",
+            "op:field:http_port",
+            "op:field:bind",
+            "op:field:token",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == field),
+                "the WHEP control offers {field}"
+            );
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:yolo"),
+            "the WHEP control offers the yolo toggle"
+        );
+
+        // 2. Populate ALL start fields (including bind, http_port, token, yolo)
+        //    and start the endpoint; later status/sessions/stop actions must
+        //    filter out start-only fields automatically (P2-3).
+        app.action("op:field:name").unwrap();
+        app.operation.input("ui-ep");
+        app.action("op:field:http_port").unwrap();
+        app.operation.input("0");
+        app.action("op:field:bind").unwrap();
+        app.operation.input("127.0.0.1");
+        app.action("op:field:token").unwrap();
+        app.operation.input("ui-secret");
+        app.action("op:toggle:yolo").unwrap();
+
+        app.action("op:action:start").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "start failed: {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP result formats human-readable lines");
+        assert!(lines[0].starts_with("WHEP studio viewer:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Signaling port:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // 3. Status works with start fields still populated and reports YOLO mode.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "status failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP status formats human-readable lines");
+        assert!(lines[0].contains("listening"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+
+        // 4. Sessions works with start fields still populated.
+        app.action("op:action:sessions").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "sessions failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+
+        // 5. Stop works with start fields still populated and restores standard mode.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "stop failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP stop formats human-readable lines");
+        assert!(lines[0].contains("stopped"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
+            "{lines:?}"
         );
     }
 }

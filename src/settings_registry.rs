@@ -3278,6 +3278,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "whep_studio",
+        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,

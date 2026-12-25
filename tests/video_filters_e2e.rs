@@ -1701,3 +1701,187 @@ fn settings_persistence_validation_and_scoped_failure_isolation() {
     let unrelated = server.call_arguments("memory_budget", json!({"action": "status"}));
     assert_eq!(unrelated["isError"], false, "unrelated tool must remain healthy: {unrelated}");
 }
+
+#[test]
+fn persisted_container_does_not_brick_ppm_or_cross_extension_and_ppm_enforces_path_safety() {
+    let work = WorkDir::new("persisted-container-and-ppm-safety");
+    let source_mp4 = source_fixture(&work, "src");
+    let source_ppm = work.path("still.ppm");
+    {
+        let mut ppm = b"P6\n4 4\n255\n".to_vec();
+        for i in 0..16u8 {
+            ppm.extend_from_slice(&[80 + i * 5, 110, 140]);
+        }
+        fs::write(&source_ppm, ppm).unwrap();
+    }
+
+    // Persist container="mkv" default in studio.json.
+    work.run_cli(&[
+        "--settings-set",
+        r#"video_filters={"container":"mkv","effect":"sharpen","amount":0.5}"#,
+    ]);
+
+    // 1. CLI PPM invocation without explicit container succeeds (inherits effect, ignores saved container).
+    let cli_ppm = work.path("cli-out.ppm");
+    let cli_ppm_ans = work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source_ppm.to_string_lossy(),
+            "output": cli_ppm.to_string_lossy()
+        })
+        .to_string(),
+    ]);
+    assert_eq!(cli_ppm_ans["format"], "ppm");
+    assert!(cli_ppm.is_file());
+
+    // 2. Explicit container on PPM is STILL refused (anti-spoofing preserved).
+    let bad_ppm_container = work.bin().args([
+        "--video-filters",
+        &json!({
+            "source": source_ppm.to_string_lossy(),
+            "output": work.path("bad-container.ppm").to_string_lossy(),
+            "container": "mkv"
+        })
+        .to_string(),
+    ]).output().unwrap();
+    assert!(!bad_ppm_container.status.success());
+    let bad_ppm_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_ppm_container.stdout),
+        String::from_utf8_lossy(&bad_ppm_container.stderr)
+    );
+    assert!(
+        bad_ppm_msg.contains("container selection only applies to video outputs"),
+        "unexpected error: {bad_ppm_msg}"
+    );
+
+    // 3. Cross-extension CLI video output (.mp4 when studio.json has container="mkv") succeeds.
+    let cross_mp4 = work.path("cross-ext.mp4");
+    let cross_mp4_ans = work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source_mp4.to_string_lossy(),
+            "output": cross_mp4.to_string_lossy()
+        })
+        .to_string(),
+    ]);
+    assert_eq!(cross_mp4_ans["container"], "mp4");
+    assert!(cross_mp4.is_file());
+
+    // 4. Explicit mismatched container on video is STILL refused (anti-spoofing preserved).
+    let bad_vid_mismatch = work.bin().args([
+        "--video-filters",
+        &json!({
+            "source": source_mp4.to_string_lossy(),
+            "output": work.path("mismatch.mp4").to_string_lossy(),
+            "container": "mkv"
+        })
+        .to_string(),
+    ]).output().unwrap();
+    assert!(!bad_vid_mismatch.status.success());
+
+    // 5. Matching ambiguous saved container (`hybrid_mp4` on `.mp4`) IS still inherited.
+    work.run_cli(&[
+        "--settings-set",
+        r#"video_filters={"container":"hybrid_mp4","effect":"sharpen","amount":0.5}"#,
+    ]);
+    let hybrid_out = work.path("inherited-hybrid.mp4");
+    let hybrid_ans = work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source_mp4.to_string_lossy(),
+            "output": hybrid_out.to_string_lossy()
+        })
+        .to_string(),
+    ]);
+    assert_eq!(hybrid_ans["container"], "hybrid_mp4");
+
+    // 6. Live MCP server obeys the exact same rules for PPM & cross-extension video.
+    work.run_cli(&[
+        "--settings-set",
+        r#"video_filters={"container":"mkv","effect":"sharpen","amount":0.5}"#,
+    ]);
+    let server = RpcServer::start(&work);
+    let mcp_ppm = work.path("mcp-out.ppm");
+    let mcp_ppm_res = server.call_arguments(
+        "video_filters",
+        json!({
+            "source": source_ppm.to_string_lossy(),
+            "output": mcp_ppm.to_string_lossy()
+        }),
+    );
+    assert_eq!(mcp_ppm_res["isError"], false, "MCP PPM with saved container must succeed: {mcp_ppm_res}");
+    assert_eq!(fs::read(&mcp_ppm).unwrap(), fs::read(&cli_ppm).unwrap());
+
+    let mcp_mp4 = work.path("mcp-cross.mp4");
+    let mcp_mp4_res = server.call_arguments(
+        "video_filters",
+        json!({
+            "source": source_mp4.to_string_lossy(),
+            "output": mcp_mp4.to_string_lossy()
+        }),
+    );
+    assert_eq!(mcp_mp4_res["isError"], false, "MCP cross-ext video with saved container must succeed: {mcp_mp4_res}");
+    assert_eq!(mcp_mp4_res["structuredContent"]["container"], "mp4");
+
+    // 7. PPM output path safety parity: reject `..` traversal, control characters, and symlinks.
+    let sub = work.path("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let trav_ppm = sub.join("..").join("escaped.ppm");
+    let trav_out = work.bin().args([
+        "--video-filters",
+        &json!({
+            "source": source_ppm.to_string_lossy(),
+            "output": trav_ppm.to_string_lossy()
+        })
+        .to_string(),
+    ]).output().unwrap();
+    assert!(!trav_out.status.success(), "PPM parent directory traversal must be rejected");
+    let trav_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&trav_out.stdout),
+        String::from_utf8_lossy(&trav_out.stderr)
+    );
+    assert!(
+        trav_msg.contains("parent directory traversal"),
+        "expected traversal error, got: {trav_msg}"
+    );
+    assert!(!work.path("escaped.ppm").exists());
+
+    let ctrl_ppm = work.path("bad\nname.ppm");
+    let ctrl_out = work.bin().args([
+        "--video-filters",
+        &json!({
+            "source": source_ppm.to_string_lossy(),
+            "output": ctrl_ppm.to_string_lossy()
+        })
+        .to_string(),
+    ]).output().unwrap();
+    assert!(!ctrl_out.status.success(), "PPM control character output path must be rejected");
+
+    #[cfg(unix)]
+    {
+        let target = work.path("real-target.ppm");
+        let sym = work.path("sym-out.ppm");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let sym_out = work.bin().args([
+            "--video-filters",
+            &json!({
+                "source": source_ppm.to_string_lossy(),
+                "output": sym.to_string_lossy()
+            })
+            .to_string(),
+        ]).output().unwrap();
+        assert!(!sym_out.status.success(), "PPM symlink output path must be rejected");
+        let sym_msg = format!(
+            "{}{}",
+            String::from_utf8_lossy(&sym_out.stdout),
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        assert!(
+            sym_msg.contains("symbolic link"),
+            "expected symlink error, got: {sym_msg}"
+        );
+        assert!(!target.exists());
+    }
+}

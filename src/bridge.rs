@@ -5229,6 +5229,21 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "whep_studio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "status", "sessions", "connect", "disconnect"]
+                    },
+                    "name": {"type": "string", "minLength": 1},
+                    "url": {"type": "string", "minLength": 1},
+                    "http_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "bind": {"type": "string", "minLength": 1},
+                    "token": {"type": "string"},
+                    "yolo": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5378,6 +5393,7 @@ impl App for Desktop {
                     | "recording_pause"
                     | "video_filters"
                     | "scene_collections"
+                    | "whep_studio"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5396,6 +5412,7 @@ impl App for Desktop {
                             | "layout_scaling"
                             | "video_filters"
                             | "scene_collections"
+                            | "whep_studio"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

@@ -1316,6 +1316,69 @@ fn validate_strict_operation_fields(
         "video_filters" => {
             validate_video_filters_fields(fields)?;
         }
+        "whep_studio" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The WHEP studio action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "start" => &["action", "name", "http_port", "bind", "token", "yolo"],
+                "connect" => &["action", "name", "url", "token", "yolo"],
+                "stop" | "status" | "sessions" | "disconnect" => &["action", "name"],
+                _ => {
+                    return Err(format!(
+                        "The WHEP studio operation has no {action} action: start, stop, status, sessions, connect or disconnect."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "whep_studio", allowed)?;
+            if let Some(name) = fields.get("name") {
+                name.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid name: the WHEP endpoint name must be non-empty text")?;
+            }
+            if let Some(url) = fields.get("url") {
+                let text = url
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid url: the WHEP viewer URL must be non-empty text")?;
+                crate::screen_capture::studio::whep::parse_whep_url(text)
+                    .map_err(|e| format!("Invalid url: {e}"))?;
+            } else if action == "connect" {
+                return Err("Invalid url: connect requires a WHEP viewer URL".into());
+            }
+            if let Some(port) = fields.get("http_port") {
+                let port = port
+                    .as_u64()
+                    .ok_or("Invalid http_port: the WHEP signaling port must be a whole number")?;
+                if port > u16::from(u16::MAX) as u64 {
+                    return Err("Invalid http_port: the WHEP signaling port must fit 16 bits".into());
+                }
+            }
+            if let Some(bind) = fields.get("bind") {
+                bind.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid bind: the WHEP signaling address must be non-empty text")?;
+            }
+            if let Some(token) = fields.get("token") {
+                if !token.is_null() && token.as_str().is_none() {
+                    return Err("Invalid token: the WHEP bearer token must be text".into());
+                }
+            }
+            if let Some(yolo) = fields.get("yolo") {
+                if !yolo.is_null() && yolo.as_bool().is_none() {
+                    return Err("Invalid yolo: the WHEP resource mode must be true or false".into());
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4727,7 +4790,13 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause" | "scene_collections"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "recording_pause"
+            | "scene_collections"
+            | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5213,12 +5282,60 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true)
 }
 
+fn should_inherit_saved_video_filter_container(
+    saved: &serde_json::Map<String, Value>,
+    explicit: &serde_json::Map<String, Value>,
+) -> bool {
+    if explicit.contains_key("container") {
+        return false;
+    }
+    let Some(saved_container) = saved.get("container").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(parsed) = crate::picture::VideoContainer::parse(saved_container) else {
+        return false;
+    };
+    if let Some(src) = explicit
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if std::path::Path::new(src)
+            .extension()
+            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"))
+        {
+            return false;
+        }
+    }
+    if let Some(out) = explicit
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let Some(ext) = std::path::Path::new(out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            return false;
+        };
+        if ext == "ppm" {
+            return false;
+        }
+        return parsed.matches_extension(&ext);
+    }
+    true
+}
+
 fn merge_video_filters_layers(
     built_in: serde_json::Map<String, Value>,
     saved_map: Option<serde_json::Map<String, Value>>,
     explicit: serde_json::Map<String, Value>,
 ) -> serde_json::Map<String, Value> {
-    let saved = saved_map.unwrap_or_default();
+    let mut saved = saved_map.unwrap_or_default();
+    if !should_inherit_saved_video_filter_container(&saved, &explicit) {
+        saved.remove("container");
+    }
     let explicit_has_effects = explicit.contains_key("effects");
     let explicit_has_effect = explicit.contains_key("effect");
     let explicit_has_effect_param = !explicit_has_effects
@@ -5336,6 +5453,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "recording_pause"
             | "video_filters"
             | "scene_collections"
+            | "whep_studio"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5828,6 +5946,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
+        "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

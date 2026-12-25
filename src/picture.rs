@@ -616,16 +616,23 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     if name == "interchange_atoms" && output.extension().is_none_or(|e| e != "mp4") {
         return Err("Interchange output must be an MP4 file".into());
     }
-    let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
+    let source_is_ppm = source
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
     if name != "interchange_atoms" && !source_is_ppm {
         return video_operation(name, source, output, x);
     }
-    if name != "interchange_atoms" && output.extension().is_none_or(|e| e != "ppm") {
+    if name != "interchange_atoms"
+        && output
+            .extension()
+            .is_none_or(|e| !e.eq_ignore_ascii_case("ppm"))
+    {
         return Err("Picture output must be a PPM file".into());
     }
     if name == "video_filters" && x.get("container").is_some() {
         return Err("container selection only applies to video outputs".into());
     }
+    validate_output_path(output)?;
     match name {
         "video_filters" => {
             let (w, h, rgb) = read_ppm(source)?;
@@ -1030,6 +1037,32 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     }))
 }
 
+fn validate_output_path(output: &Path) -> R<()> {
+    let text = output
+        .to_str()
+        .ok_or("Output path must be valid UTF-8")?;
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        return Err("Output path contains invalid characters".into());
+    }
+    if output
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Output path must not contain parent directory traversal".into());
+    }
+    match fs::symlink_metadata(output) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to write through a symbolic link output path".into());
+            }
+            return Err("The output already exists".into());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect output path: {e}")),
+    }
+    Ok(())
+}
+
 /// Supported video output containers across the unified container set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoContainer {
@@ -1095,7 +1128,7 @@ impl VideoContainer {
         !matches!(self, Self::Webm | Self::Avi)
     }
 
-    fn matches_extension(self, ext: &str) -> bool {
+    pub(crate) fn matches_extension(self, ext: &str) -> bool {
         match self {
             Self::Mp4 | Self::HybridMp4 => matches!(ext, "mp4" | "m4v"),
             Self::FragmentedMp4 => matches!(ext, "mp4" | "fmp4" | "m4s"),
@@ -1110,28 +1143,7 @@ impl VideoContainer {
     }
 
     fn resolve(output: &Path, explicit: Option<&str>) -> R<Self> {
-        let text = output
-            .to_str()
-            .ok_or("Output path must be valid UTF-8")?;
-        if text.trim().is_empty() || text.chars().any(char::is_control) {
-            return Err("Output path contains invalid characters".into());
-        }
-        if output
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err("Output path must not contain parent directory traversal".into());
-        }
-        match fs::symlink_metadata(output) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err("Refusing to write through a symbolic link output path".into());
-                }
-                return Err("The output already exists".into());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Cannot inspect output path: {e}")),
-        }
+        validate_output_path(output)?;
         let ext = output
             .extension()
             .and_then(|e| e.to_str())

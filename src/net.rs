@@ -173,6 +173,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "recording_pause"
                 | "video_filters"
                 | "scene_collections"
+                | "whep_studio"
         ) {
             continue;
         }
