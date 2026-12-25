@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7f3c3d700037a86c6109c99693554d9be39fc18859bb42e7e24cb0271f7ebae5",
+  "content_digest": "sha256:a27b2d37416921e589446592b34e1a877dae864ec8f18cd6c10c8f9de5e65ec8",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -76,6 +76,7 @@
     "legacy_intake": {"label":"Legacy intake","fields":["source:path","sources:text"]},
     "restore_presets": {"label":"Restoration presets","fields":["preset:choice:dvd-480-to-1080|dvd-480-to-2160|hd-1080-to-2160|uhd-8k-ready|tape-interlaced|film-grain|animation","width:uint","height:uint","target:uint","ask:bool"]},
     "recording_pause": {"label":"Recording pause","actions":["pause","resume","toggle","status"],"fields":["connection:path"]},
+    "captions": {"label":"Closed captions","actions":["report","convert","conform","shift","fix_overlaps","layout","decode_cea"],"fields":["source:path","output:path","format:choice:srt|vtt|ass|ttml|scc|mcc","source_frame_rate:text","target_frame_rate:text","timing_offset_ms:int","overlap_policy:choice:report|trim|merge|drop","max_chars_per_line:uint","max_lines:uint","cea_channel:choice:cc1|cc2|cc3|cc4|708","overwrite:bool"]},
     "live_chapter_markers": {
       "label": "Chapter markers",
       "actions": ["status", "add_marker", "list_markers", "rename_marker", "remove_marker", "split_now", "pause", "resume", "embed_chapters", "recover"],

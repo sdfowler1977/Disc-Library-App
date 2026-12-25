@@ -558,6 +558,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "legacy_intake"
                 | "restore_presets"
                 | "recording_pause"
+                | "captions"
                 | "scene_collections"
                 | "audio_loudness"
                 | "audio_mastering"

@@ -5233,6 +5233,13 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "captions" {
+                // The captions tool is strict on the wire: the shipped DZV3
+                // widget injects its typed field properties into this schema
+                // and the engine refuses fields and actions it does not
+                // declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5503,6 +5510,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "captions"
                     | "live_chapter_markers"
                     | "scene_collections"
                     | "whep_studio"
@@ -5525,6 +5533,7 @@ impl App for Desktop {
                         "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"
+                            | "captions"
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"

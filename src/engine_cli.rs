@@ -1341,6 +1341,67 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "captions" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "report",
+                Some(v) => v.as_str().ok_or("The captions action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "report" => &[
+                    "action",
+                    "source",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "max_chars_per_line",
+                    "max_lines",
+                ],
+                "convert" => &["action", "source", "output", "format", "overwrite"],
+                "conform" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "overwrite",
+                ],
+                "shift" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "timing_offset_ms",
+                    "overwrite",
+                ],
+                "fix_overlaps" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "overlap_policy",
+                    "overwrite",
+                ],
+                "layout" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "max_chars_per_line",
+                    "max_lines",
+                    "overwrite",
+                ],
+                "decode_cea" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "cea_channel",
+                    "overwrite",
+                ],
+                other => return Err(format!("Unknown captions action {other}")),
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -4612,10 +4673,14 @@ pub fn help() -> String {
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
+--captions report       '{"source":"captions.srt"}'
+--captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
+--captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
+--captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4645,6 +4710,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "recording_pause"
+            | "captions"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -5207,6 +5273,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "memory_budget"
             | "library_catalog"
             | "recording_pause"
+            | "captions"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -5245,6 +5312,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if name == "captions" {
+            // The captions panel outranks the saved captions.* settings: the
+            // request is kept alongside the built fields instead of being
+            // moved into them, so the saved settings below only fill what the
+            // panel left out and the panel's own values are re-applied over
+            // them at the end of the merge.
+            fields.extend(explicit.clone());
         } else if name == "scene_collections" {
             fields.append(&mut explicit.clone());
         } else {
@@ -5305,6 +5379,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "captions" => Some("captions."),
         "scene_collections" => Some("scene_collections."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
@@ -5790,6 +5865,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
