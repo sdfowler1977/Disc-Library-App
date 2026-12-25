@@ -1288,6 +1288,383 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "studio_audio_mixer" | "mixer_widgets" => {
+            const ALL_FIELDS: &[&str] = &[
+                "source",
+                "tracks",
+                "output",
+                "monitor_output",
+                "media",
+                "bitrate_kbps",
+                "name",
+                "gain_db",
+                "pan",
+                "mute",
+                "solo",
+                "offset_seconds",
+                "offset_ms",
+                "sync_offset_ms",
+                "preset",
+                "eq",
+                "eq_bands",
+                "eq_high_pass_hz",
+                "eq_high_pass_slope",
+                "eq_low_pass_hz",
+                "eq_low_pass_slope",
+                "high_pass_hz",
+                "high_pass_slope",
+                "low_pass_hz",
+                "low_pass_slope",
+                "gate",
+                "compressor",
+                "sidechain",
+                "de_esser",
+                "limiter",
+                "monitor_limiter",
+                "output_limiter",
+                "buses",
+                "routes",
+                "bus",
+                "bus_level_db",
+                "resource_mode",
+                "resource_policy",
+                "yolo",
+                "minimum_gain_db",
+                "maximum_gain_db",
+                "gate_threshold_db",
+                "gate_hysteresis_db",
+                "gate_hold_ms",
+                "gate_attack_ms",
+                "gate_release_ms",
+                "gate_range_db",
+                "gate_lookahead_ms",
+                "gate_enabled",
+                "compressor_threshold_db",
+                "compressor_ratio",
+                "compressor_knee_db",
+                "compressor_attack_ms",
+                "compressor_release_ms",
+                "compressor_makeup_db",
+                "compressor_rms_ms",
+                "compressor_mix",
+                "compressor_auto_makeup",
+                "compressor_sidechain_hpf_hz",
+                "compressor_enabled",
+                "sidechain_source_track",
+                "sidechain_threshold_db",
+                "sidechain_ratio",
+                "sidechain_depth_db",
+                "sidechain_attack_ms",
+                "sidechain_release_ms",
+                "sidechain_key_hpf_hz",
+                "sidechain_enabled",
+                "de_esser_frequency_hz",
+                "de_esser_q",
+                "de_esser_threshold_db",
+                "de_esser_ratio",
+                "de_esser_attack_ms",
+                "de_esser_release_ms",
+                "de_esser_max_reduction_db",
+                "de_esser_split_hz",
+                "de_esser_listen",
+                "de_esser_wideband",
+                "de_esser_enabled",
+                "limiter_ceiling_db",
+                "limiter_lookahead_ms",
+                "limiter_attack_ms",
+                "limiter_release_ms",
+                "limiter_enabled",
+                "monitor_limiter_ceiling_db",
+                "monitor_limiter_lookahead_ms",
+                "monitor_limiter_attack_ms",
+                "monitor_limiter_release_ms",
+                "monitor_limiter_enabled",
+            ];
+            const BAND_FIELDS: &[&str] = &["kind", "frequency_hz", "gain_db", "q"];
+            const EQ_FIELDS: &[&str] = &[
+                "bands",
+                "high_pass_hz",
+                "high_pass_slope",
+                "low_pass_hz",
+                "low_pass_slope",
+            ];
+            const GATE_FIELDS: &[&str] = &[
+                "enabled",
+                "threshold_db",
+                "hysteresis_db",
+                "hold_ms",
+                "attack_ms",
+                "release_ms",
+                "range_db",
+                "lookahead_ms",
+            ];
+            const SIDECHAIN_FIELDS: &[&str] = &[
+                "enabled",
+                "source_track",
+                "key_track",
+                "threshold_db",
+                "ratio",
+                "depth_db",
+                "duck_db",
+                "attack_ms",
+                "release_ms",
+                "key_hpf_hz",
+            ];
+            const COMPRESSOR_FIELDS: &[&str] = &[
+                "enabled",
+                "threshold_db",
+                "ratio",
+                "knee_db",
+                "attack_ms",
+                "release_ms",
+                "makeup_db",
+                "rms_ms",
+                "mix",
+                "auto_makeup",
+                "sidechain_hpf_hz",
+                "sidechain",
+            ];
+            const DE_ESSER_FIELDS: &[&str] = &[
+                "enabled",
+                "frequency_hz",
+                "q",
+                "threshold_db",
+                "ratio",
+                "attack_ms",
+                "release_ms",
+                "max_reduction_db",
+                "split_hz",
+                "listen",
+                "wideband",
+            ];
+            const LIMITER_FIELDS: &[&str] = &[
+                "enabled",
+                "ceiling_db",
+                "lookahead_ms",
+                "attack_ms",
+                "release_ms",
+            ];
+            const ROUTE_FIELDS: &[&str] = &["bus", "level_db", "tap"];
+            const BUS_FIELDS: &[&str] = &[
+                "name",
+                "destination",
+                "channels",
+                "gain_db",
+                "mute",
+                "eq",
+                "compressor",
+                "limiter",
+            ];
+            const TRACK_FIELDS: &[&str] = &[
+                "source",
+                "name",
+                "gain_db",
+                "pan",
+                "mute",
+                "solo",
+                "offset_seconds",
+                "offset_ms",
+                "sync_offset_ms",
+                "preset",
+                "eq",
+                "eq_bands",
+                "eq_high_pass_hz",
+                "eq_high_pass_slope",
+                "eq_low_pass_hz",
+                "eq_low_pass_slope",
+                "high_pass_hz",
+                "high_pass_slope",
+                "low_pass_hz",
+                "low_pass_slope",
+                "gate",
+                "compressor",
+                "sidechain",
+                "de_esser",
+                "routes",
+                "bus",
+                "bus_level_db",
+                "gate_threshold_db",
+                "gate_hysteresis_db",
+                "gate_hold_ms",
+                "gate_attack_ms",
+                "gate_release_ms",
+                "gate_range_db",
+                "gate_lookahead_ms",
+                "gate_enabled",
+                "compressor_threshold_db",
+                "compressor_ratio",
+                "compressor_knee_db",
+                "compressor_attack_ms",
+                "compressor_release_ms",
+                "compressor_makeup_db",
+                "compressor_rms_ms",
+                "compressor_mix",
+                "compressor_auto_makeup",
+                "compressor_sidechain_hpf_hz",
+                "compressor_enabled",
+                "sidechain_source_track",
+                "sidechain_threshold_db",
+                "sidechain_ratio",
+                "sidechain_depth_db",
+                "sidechain_attack_ms",
+                "sidechain_release_ms",
+                "sidechain_key_hpf_hz",
+                "sidechain_enabled",
+                "de_esser_frequency_hz",
+                "de_esser_q",
+                "de_esser_threshold_db",
+                "de_esser_ratio",
+                "de_esser_attack_ms",
+                "de_esser_release_ms",
+                "de_esser_max_reduction_db",
+                "de_esser_split_hz",
+                "de_esser_listen",
+                "de_esser_wideband",
+                "de_esser_enabled",
+            ];
+
+            let check_bands = |bands: &Value| -> R<()> {
+                if let Some(arr) = bands.as_array() {
+                    for b in arr {
+                        reject_unknown_fields(b, "studio_audio_mixer eq band", BAND_FIELDS)?;
+                    }
+                }
+                Ok(())
+            };
+            let check_eq = |eq: &Value| -> R<()> {
+                if eq.is_array() {
+                    check_bands(eq)?;
+                } else if eq.is_object() {
+                    reject_unknown_fields(eq, "studio_audio_mixer eq", EQ_FIELDS)?;
+                    if let Some(bands) = eq.get("bands") {
+                        check_bands(bands)?;
+                    }
+                }
+                Ok(())
+            };
+            let check_sidechain = |sc: &Value| -> R<()> {
+                if sc.is_object() {
+                    reject_unknown_fields(sc, "studio_audio_mixer sidechain", SIDECHAIN_FIELDS)?;
+                }
+                Ok(())
+            };
+            let check_compressor = |comp: &Value| -> R<()> {
+                if comp.is_object() {
+                    reject_unknown_fields(comp, "studio_audio_mixer compressor", COMPRESSOR_FIELDS)?;
+                    if let Some(sc) = comp.get("sidechain") {
+                        check_sidechain(sc)?;
+                    }
+                }
+                Ok(())
+            };
+            let check_nested_rack = |obj: &Value| -> R<()> {
+                if let Some(eq) = obj.get("eq") {
+                    check_eq(eq)?;
+                }
+                if let Some(bands) = obj.get("eq_bands") {
+                    check_bands(bands)?;
+                }
+                if let Some(gate) = obj.get("gate") {
+                    if gate.is_object() {
+                        reject_unknown_fields(gate, "studio_audio_mixer gate", GATE_FIELDS)?;
+                    }
+                }
+                if let Some(comp) = obj.get("compressor") {
+                    check_compressor(comp)?;
+                }
+                if let Some(sc) = obj.get("sidechain") {
+                    check_sidechain(sc)?;
+                }
+                if let Some(ds) = obj.get("de_esser") {
+                    if ds.is_object() {
+                        reject_unknown_fields(ds, "studio_audio_mixer de_esser", DE_ESSER_FIELDS)?;
+                    }
+                }
+                if let Some(routes) = obj.get("routes").and_then(Value::as_array) {
+                    for route in routes {
+                        reject_unknown_fields(route, "studio_audio_mixer route", ROUTE_FIELDS)?;
+                    }
+                }
+                Ok(())
+            };
+
+            let root = Value::Object(fields.clone());
+            reject_unknown_fields(&root, "studio_audio_mixer", ALL_FIELDS)?;
+            check_nested_rack(&root)?;
+            for lim_key in ["limiter", "output_limiter", "monitor_limiter"] {
+                if let Some(lim) = fields.get(lim_key) {
+                    if lim.is_object() {
+                        reject_unknown_fields(lim, "studio_audio_mixer limiter", LIMITER_FIELDS)?;
+                    }
+                }
+            }
+            if let Some(buses) = fields.get("buses").and_then(Value::as_array) {
+                for bus in buses {
+                    reject_unknown_fields(bus, "studio_audio_mixer bus", BUS_FIELDS)?;
+                    if let Some(eq) = bus.get("eq") {
+                        check_eq(eq)?;
+                    }
+                    if let Some(comp) = bus.get("compressor") {
+                        check_compressor(comp)?;
+                    }
+                    if let Some(lim) = bus.get("limiter") {
+                        if lim.is_object() {
+                            reject_unknown_fields(lim, "studio_audio_mixer bus limiter", LIMITER_FIELDS)?;
+                        }
+                    }
+                }
+            }
+            let check_preset = |value: &Value| -> R<()> {
+                if let Some(name) = value.as_str() {
+                    if crate::studio_audio_mixer::preset_chain(name).is_none() {
+                        return Err(format!("Unknown preset chain {name:?}"));
+                    }
+                }
+                Ok(())
+            };
+            if let Some(value) = fields.get("preset") {
+                check_preset(value)?;
+            }
+            for mode_key in ["resource_mode", "resource_policy"] {
+                if let Some(mode) = fields.get(mode_key) {
+                    if !mode.is_null() {
+                        let text = mode
+                            .as_str()
+                            .ok_or_else(|| format!("Invalid {mode_key}: expected standard, performance, or yolo"))?;
+                        if crate::memory_budget::ResourceMode::parse_strict(text).is_none() {
+                            return Err(format!("Unknown resource mode {text:?}"));
+                        }
+                    }
+                }
+            }
+            if let Some(tracks) = fields.get("tracks") {
+                for track in tracks.as_array().into_iter().flatten() {
+                    reject_unknown_fields(track, "studio_audio_mixer track", TRACK_FIELDS)?;
+                    check_nested_rack(track)?;
+                    if let Some(value) = track.get("preset") {
+                        check_preset(value)?;
+                    }
+                }
+            }
+        }
+        "mixer_presets" => {
+            for key in fields.keys() {
+                if key != "preset" {
+                    return Err(format!("Unknown mixer_presets field {key:?}"));
+                }
+            }
+            if let Some(value) = fields.get("preset") {
+                match value.as_str() {
+                    Some(name) => {
+                        if crate::studio_audio_mixer::preset_chain(name).is_none() {
+                            return Err(format!("Unknown preset chain {name:?}"));
+                        }
+                    }
+                    None if value.is_null() => {}
+                    None => return Err("The preset chain name must be text".into()),
+                }
+            }
+        }
         "recording_pause" => {
             for key in fields.keys() {
                 if !matches!(key.as_str(), "action" | "connection") {
@@ -4890,6 +5267,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if matches!(
         name,
         "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "scene_collections"
+            | "studio_audio_mixer" | "mixer_widgets" | "mixer_presets"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5350,6 +5728,23 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         "scene_collections" => scene_collections_operation(&x),
+        "mixer_presets" => {
+            let presets = crate::studio_audio_mixer::preset_chains_json();
+            match x.get("preset").and_then(Value::as_str) {
+                None | Some("") => Ok(json!({ "presets": presets })),
+                Some(name) => {
+                    if crate::studio_audio_mixer::preset_chain(name).is_none() {
+                        return Err(format!("Unknown preset chain {name:?}"));
+                    }
+                    Ok(json!({
+                        "presets": presets
+                            .into_iter()
+                            .filter(|preset| preset["name"].as_str() == Some(name))
+                            .collect::<Vec<_>>()
+                    }))
+                }
+            }
+        }
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

@@ -237,11 +237,8 @@ impl Server {
         let key = fs::read_to_string(work.file("harness-v2.key")).unwrap();
         Self { child, addr, key }
     }
-    fn tool(&self, name: &str, input: Value) -> Value {
-        self.call(name, json!({"input":input.to_string()}))
-    }
-    fn call(&self, name: &str, arguments: Value) -> Value {
-        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
@@ -252,7 +249,13 @@ impl Server {
         let envelope: Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(envelope.get("error").is_none(), "{envelope}");
-        let result = &envelope["result"];
+        envelope["result"].clone()
+    }
+    fn tool(&self, name: &str, input: Value) -> Value {
+        self.call(name, json!({"input":input.to_string()}))
+    }
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.rpc("tools/call", json!({"name":name,"arguments":arguments}));
         assert_eq!(result["isError"], false, "{name}: {result}");
         result["structuredContent"].clone()
     }
@@ -694,4 +697,180 @@ fn proxy_copy_title_and_aperture_survive_public_readback() {
         serde_json::from_slice(&fs::read(work.file("recordings.json")).unwrap()).unwrap();
     assert_eq!(catalog["entries"][0]["file_name"], "Excerpt.mp4");
     assert!(!catalog.to_string().contains("disc-media-catalog"));
+}
+
+#[test]
+fn the_audio_mixer_presets_and_desk_options_reach_the_cli_and_mcp() {
+    let work = Work::new();
+    let source = work.file("voice.wav");
+    let music = work.file("music.wav");
+    wave(&source, 0);
+    wave(&music, 1);
+    let output = work.file("voice-mixed.wav");
+    let monitor_out = work.file("voice-monitor.wav");
+    let request = json!({
+        "tracks": [
+            {
+                "source": source,
+                "name": "Dialogue",
+                "preset": "voice_dialogue",
+                "de_esser_enabled": true,
+                "routes": [{"bus": 0, "level_db": 0.0, "tap": "post_fader"}, {"bus": 1, "level_db": 0.0, "tap": "pre_fader"}]
+            },
+            {
+                "source": music,
+                "name": "MusicBed",
+                "eq": {
+                    "high_pass_hz": 40.0,
+                    "high_pass_slope": 24,
+                    "bands": [{"kind": "tilt_shelf", "frequency_hz": 1200.0, "gain_db": 2.0, "q": 0.707}]
+                },
+                "compressor": {
+                    "threshold_db": -18.0,
+                    "ratio": 3.0,
+                    "rms_ms": 10.0,
+                    "mix": 0.8,
+                    "sidechain": {
+                        "source_track": 0,
+                        "threshold_db": -26.0,
+                        "ratio": 4.0,
+                        "depth_db": 10.0,
+                        "key_hpf_hz": 100.0
+                    }
+                },
+                "routes": "0:-3.0:post_fader"
+            }
+        ],
+        "output": output,
+        "monitor_output": monitor_out,
+        "buses": [
+            {
+                "name": "Program",
+                "destination": "output",
+                "channels": 2,
+                "gain_db": 0.0,
+                "compressor": {"threshold_db": -14.0, "ratio": 2.0},
+                "limiter": {"ceiling_db": -1.0, "lookahead_ms": 5.0}
+            },
+            {
+                "name": "Cue",
+                "destination": "monitor",
+                "channels": 2,
+                "gain_db": 0.0
+            }
+        ],
+        "resource_mode": "yolo"
+    });
+    let result = work.cli("studio_audio_mixer", request.clone());
+    assert_eq!(result["output"], json!(output));
+    assert!(monitor_out.is_file(), "monitor_output WAV must be written");
+    let detail = &result["detail"];
+    assert_eq!(detail["policy"]["resource_mode"], "yolo");
+    assert_eq!(detail["policy"]["software_caps_lifted"], true);
+    assert_eq!(detail["policy"]["accelerators_uncapped"], true);
+    assert!(detail["policy"]["cores"].as_u64().unwrap() >= 1);
+    assert_eq!(detail["bus_levels"][0]["name"], "Program");
+    assert_eq!(detail["bus_levels"][1]["name"], "Cue");
+    assert!(detail["bus_levels"][0]["rms_db"].as_f64().unwrap().is_finite());
+    assert_eq!(detail["track_reductions"][0]["name"], "Dialogue");
+    assert_eq!(detail["track_reductions"][1]["name"], "MusicBed");
+    assert!(detail["track_reductions"][0]["de_esser_reduction_db"].is_number());
+    assert!(detail["track_reductions"][1]["sidechain_reduction_db"].is_number());
+    assert!(detail["true_peak"].as_f64().unwrap().is_finite());
+    assert!(detail["true_peak_db"].as_f64().unwrap().is_finite());
+    assert!(detail["rms_db"].as_f64().unwrap().is_finite());
+    assert!(detail["output_loudness"].is_object());
+
+    let presets = work.cli("mixer_presets", json!({}));
+    let names: Vec<&str> = presets["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|preset| preset["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "voice_dialogue",
+            "music_master",
+            "program_loudness",
+            "film_stereo",
+            "podcast_broadcast",
+            "live_stream_master"
+        ]
+    );
+    let one = work.cli("mixer_presets", json!({"preset":"podcast_broadcast"}));
+    assert_eq!(one["presets"].as_array().unwrap().len(), 1);
+    assert_eq!(one["presets"][0]["name"], "podcast_broadcast");
+
+    // Strict rejection of top-level unknown field, nested unknown fields, and invalid resource_mode.
+    for (bad_payload, needle) in [
+        (json!({"source":source,"output":work.file("bad1.wav"),"bogus":1}), "bogus"),
+        (json!({"source":source,"output":work.file("bad2.wav"),"gate":{"threshold_db":-40,"bogus_gate":1}}), "bogus_gate"),
+        (json!({"source":source,"output":work.file("bad3.wav"),"eq":{"bands":[{"kind":"peaking","frequency_hz":1000,"bogus_band":1}]}}), "bogus_band"),
+        (json!({"source":source,"output":work.file("bad4.wav"),"buses":[{"name":"P","bogus_bus":1}]}), "bogus_bus"),
+        (json!({"source":source,"output":work.file("bad5.wav"),"resource_mode":"YOLO"}), "resource mode"),
+    ] {
+        let rejected = work
+            .command()
+            .args(["--studio-audio-mixer", &bad_payload.to_string()])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success(), "expected rejection for {bad_payload}");
+        let reason = String::from_utf8_lossy(&rejected.stderr);
+        assert!(reason.contains(needle), "expected {needle:?} in {reason:?}");
+    }
+
+    let server = Server::start(&work);
+    // Verify strict MCP tools/list schemas (additionalProperties: false on root and nested objects).
+    let list = server.rpc("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    for tool_name in ["studio_audio_mixer", "mixer_widgets", "mixer_presets"] {
+        let schema = &tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing MCP tool {tool_name}"))["inputSchema"];
+        assert_eq!(schema["additionalProperties"], json!(false), "{tool_name} root additionalProperties");
+        if tool_name != "mixer_presets" {
+            for nested in ["eq", "gate", "compressor", "sidechain", "de_esser", "limiter"] {
+                assert_eq!(
+                    schema["properties"][nested]["additionalProperties"],
+                    json!(false),
+                    "{tool_name}.{nested} additionalProperties"
+                );
+            }
+            assert_eq!(
+                schema["properties"]["tracks"]["items"]["additionalProperties"],
+                json!(false),
+                "{tool_name}.tracks[] additionalProperties"
+            );
+            assert_eq!(
+                schema["properties"]["buses"]["items"]["additionalProperties"],
+                json!(false),
+                "{tool_name}.buses[] additionalProperties"
+            );
+        }
+    }
+
+    let mcp_output = work.file("voice-mcp.wav");
+    let mcp_monitor = work.file("voice-mcp-monitor.wav");
+    let mut mcp_request = request;
+    mcp_request["output"] = json!(mcp_output);
+    mcp_request["monitor_output"] = json!(mcp_monitor);
+    let mcp = server.tool("studio_audio_mixer", mcp_request);
+    assert_eq!(mcp["output"], json!(mcp_output));
+    assert!(mcp_monitor.is_file());
+    assert_eq!(mcp["detail"]["policy"]["resource_mode"], "yolo");
+    assert_eq!(mcp["detail"]["policy"]["software_caps_lifted"], true);
+    let listed = server.tool("mixer_presets", json!({}));
+    assert_eq!(listed["presets"].as_array().unwrap().len(), 6);
+
+    // MCP must strictly reject input: null and unknown nested properties.
+    let null_err = server.rpc("tools/call", json!({"name": "studio_audio_mixer", "arguments": {"input": null}}));
+    assert_eq!(null_err["isError"], json!(true), "{null_err}");
+    let bad_nested = server.rpc(
+        "tools/call",
+        json!({"name": "studio_audio_mixer", "arguments": {"source": source, "output": work.file("mcp-bad.wav"), "de_esser": {"bogus_ds": 1}}}),
+    );
+    assert_eq!(bad_nested["isError"], json!(true), "{bad_nested}");
 }

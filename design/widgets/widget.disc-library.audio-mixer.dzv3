@@ -150,14 +150,14 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:fce57cf5bc4a11a08f66e4a39ba207e5412192537f1f266416739979595eab15",
+  "content_digest": "sha256:d44dd037a7d4958d65bdcc14b6bbbffc6644c2b5f322a365a0e058e97f5c0310",
   "data_contracts": [
     "mixer.track.levels",
     "mixer.track.dynamics",
     "mixer.loudness"
   ],
   "declaration_kind": "widget",
-  "description": "The studio audio mixer controls: the track faders, the mute and solo states, the sync offset, the equalizer, the gate, the compressor, the limiter and the loudness the mix reads.",
+  "description": "The studio audio mixer controls: the track faders, the mute and solo states, the sync offset, the equalizer, the gate, the compressor, the sidechain ducking, the de-esser, the limiter and the loudness the mix reads.",
   "evidence_contract": {
     "closure_effect": "NONE",
     "content_bound_receipts": true,
@@ -570,12 +570,86 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.audio-mixer.content.limiter",
+            "id": "widget.disc-library.audio-mixer.content.sidechain",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 34,
               "minimum_width_dip": 220,
               "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "sidechain",
+              "label": "Sidechain",
+              "off_state": "Sidechain off",
+              "on_state": "Sidechain on",
+              "summary": "Ducks this track from a key track.",
+              "title": "Sidechain"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Ducks this track from a key track while it is on.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Sidechain",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a7d93e14-2b8c-4f10-8a5e-6c31f920d4b7",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.audio-mixer.content.de_esser",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 9,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "de_esser",
+              "label": "De-esser",
+              "off_state": "De-esser off",
+              "on_state": "De-esser on",
+              "summary": "Softens the loud sibilance.",
+              "title": "De-esser"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Softens the loud sibilance while it is on.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "De-esser",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "fcf0e463-51e2-4379-98e3-9b210ff55fec",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.audio-mixer.content.limiter",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 10,
               "overflow": "clip",
               "placement": "fill",
               "slot": "content",
@@ -612,7 +686,7 @@
               "container_queries": "required",
               "minimum_height_dip": 34,
               "minimum_width_dip": 120,
-              "order": 9,
+              "order": 11,
               "overflow": "clip",
               "placement": "fill",
               "slot": "content",
@@ -1039,6 +1113,8 @@
       "track_solo",
       "sync_offset",
       "dynamics_toggles",
+      "sidechain_toggle",
+      "de_esser_toggle",
       "loudness_samples",
       "monitoring_request",
       "controls_reset"

@@ -1620,6 +1620,10 @@ pub struct MixerTrack {
     pub noise_gate: bool,
     /// Whether the compressor is in the track's path.
     pub compressor: bool,
+    /// Whether sidechain ducking is active in the track's path.
+    pub sidechain: bool,
+    /// Whether the de-esser is in the track's path.
+    pub de_esser: bool,
     /// Whether the limiter is in the track's path.
     pub limiter: bool,
 }
@@ -1636,6 +1640,8 @@ impl MixerTrack {
             equalizer: false,
             noise_gate: false,
             compressor: false,
+            sidechain: false,
+            de_esser: false,
             limiter: false,
         }
     }
@@ -1645,8 +1651,8 @@ impl MixerTrack {
 ///
 /// The controls hold the values in force and measure the loudness of the
 /// samples they are handed: the fader, the mute and solo state and the sync
-/// offset of every track, the equalizer, the gate, the compressor and the
-/// limiter of every track in the professional mode, and the gated loudness
+/// offset of every track, the equalizer, the gate, the compressor, the
+/// de-esser and the limiter of every track in the professional mode, and the gated loudness
 /// the mix reads. The state travels as the canonical document the product's
 /// serialiser writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -1791,6 +1797,26 @@ impl StudioAudioMixer {
         Ok(())
     }
 
+    /// Put sidechain ducking in or out of a track's path. The control is shown
+    /// in the professional mode only.
+    pub fn set_sidechain(
+        &mut self,
+        index: usize,
+        enabled: bool,
+    ) -> Result<(), MixerError> {
+        Self::require_professional(self.mode, "sidechain")?;
+        self.track_mut(index)?.sidechain = enabled;
+        Ok(())
+    }
+
+    /// Put the de-esser in or out of a track's path. The control is shown in
+    /// the professional mode only.
+    pub fn set_de_esser(&mut self, index: usize, enabled: bool) -> Result<(), MixerError> {
+        Self::require_professional(self.mode, "de-esser")?;
+        self.track_mut(index)?.de_esser = enabled;
+        Ok(())
+    }
+
     /// Put the limiter in or out of a track's path. The control is shown in
     /// the professional mode only.
     pub fn set_limiter(&mut self, index: usize, enabled: bool) -> Result<(), MixerError> {
@@ -1862,11 +1888,13 @@ impl StudioAudioMixer {
         for track in &self.tracks {
             let mut entry: BTreeMap<String, Json> = BTreeMap::new();
             put(&mut entry, "compressor", Json::Bool(track.compressor));
+            put(&mut entry, "de_esser", Json::Bool(track.de_esser));
             put(&mut entry, "equalizer", Json::Bool(track.equalizer));
             put(&mut entry, "fader_db", Json::Float(track.fader_db));
             put(&mut entry, "limiter", Json::Bool(track.limiter));
             put(&mut entry, "muted", Json::Bool(track.muted));
             put(&mut entry, "noise_gate", Json::Bool(track.noise_gate));
+            put(&mut entry, "sidechain", Json::Bool(track.sidechain));
             put(&mut entry, "solo", Json::Bool(track.solo));
             put(&mut entry, "sync_offset_ms", Json::Float(track.sync_offset_ms));
             tracks.push(Json::Object(entry));
@@ -1929,6 +1957,8 @@ fn read_track(entry: &Json) -> Option<MixerTrack> {
         equalizer: json_bool(entry, "equalizer")?,
         noise_gate: json_bool(entry, "noise_gate")?,
         compressor: json_bool(entry, "compressor")?,
+        sidechain: json_bool(entry, "sidechain").unwrap_or(false),
+        de_esser: json_bool(entry, "de_esser")?,
         limiter: json_bool(entry, "limiter")?,
     };
     if track.fader_db.is_finite() && track.sync_offset_ms.is_finite() {

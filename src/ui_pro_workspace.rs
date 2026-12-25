@@ -1050,7 +1050,24 @@ impl App {
 
         let fy = y + h - foot_h + 2;
         let eq = self.studio_settings.get_bool("audio.eq_enabled").unwrap_or(false);
+        let gate = self.studio_settings.get_bool("audio.noise_gate_enabled").unwrap_or(false);
+        let comp = self.studio_settings.get_bool("audio.compressor_enabled").unwrap_or(false);
+        let de_ess = self.studio_settings.get_bool("audio.de_esser_enabled").unwrap_or(false);
+        let sc = self.studio_settings.get_bool("audio.sidechain_enabled").unwrap_or(false);
         let lim = self.studio_settings.get_bool("audio.limiter_enabled").unwrap_or(true);
+        let preset = self
+            .studio_settings
+            .get_text("audio.mixer_preset")
+            .unwrap_or_else(|_| "none".into());
+        let preset_lbl = match preset.as_str() {
+            "voice_dialogue" => "DSP:Voice",
+            "music_master" => "DSP:Music",
+            "program_loudness" => "DSP:Prog",
+            "film_stereo" => "DSP:Film",
+            "podcast_broadcast" => "DSP:Pod",
+            "live_stream_master" => "DSP:Live",
+            _ => "DSP:Flat",
+        };
         let ar = self
             .studio_settings
             .get_text("audio.restoration_preset")
@@ -1062,15 +1079,28 @@ impl App {
             "aggressive" => "FX:Max",
             _ => "FX:Off",
         };
+        let mut active_stages: Vec<&str> = Vec::new();
+        if eq { active_stages.push("EQ"); }
+        if gate { active_stages.push("Gate"); }
+        if comp { active_stages.push("Comp"); }
+        if de_ess { active_stages.push("DS"); }
+        if sc { active_stages.push("SC"); }
+        if lim { active_stages.push("Lim"); }
+        let rack_summary = if active_stages.is_empty() {
+            format!("{track_count}ch · Bypass")
+        } else {
+            format!("{track_count}ch · {}", active_stages.join(" "))
+        };
         c.txt(
             ix,
             fy + 6,
-            (iw - 208).max(36),
-            &format!("{track_count}ch · EQ{} · Lim{}", if eq { "+" } else { "-" }, if lim { "+" } else { "-" }),
+            (iw - 278).max(32),
+            &rack_summary,
             11,
             false,
             MUTED,
         );
+        self.btn(c, ix + iw - 274, fy, 68, 24, "pro:cycle_mixer_preset", preset_lbl, if preset != "none" { 2 } else { 0 });
         self.btn(c, ix + iw - 202, fy, 74, 24, "pro:cycle_audio_restore", ar_lbl, if ar != "off" { 2 } else { 0 });
         self.btn(c, ix + iw - 124, fy, 64, 24, "cfg:open_audio", "Audio", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
@@ -1698,6 +1728,22 @@ impl App {
                     };
                 }
                 Some(res)
+            }
+            "pro:cycle_mixer_preset" => {
+                let cur = self
+                    .studio_settings
+                    .get_text("audio.mixer_preset")
+                    .unwrap_or_else(|_| "none".into());
+                let next = match cur.as_str() {
+                    "none" => "voice_dialogue",
+                    "voice_dialogue" => "music_master",
+                    "music_master" => "program_loudness",
+                    "program_loudness" => "film_stereo",
+                    "film_stereo" => "podcast_broadcast",
+                    "podcast_broadcast" => "live_stream_master",
+                    _ => "none",
+                };
+                Some(self.apply_studio_json_setting("audio.mixer_preset", next))
             }
             "pro:cycle_audio_restore" => {
                 let cur = self

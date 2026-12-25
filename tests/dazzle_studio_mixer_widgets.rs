@@ -501,6 +501,8 @@ fn the_mixer_state_round_trips_in_the_professional_mode() {
     mixer.set_equalizer(first, true).expect("the equalizer takes");
     mixer.set_noise_gate(first, true).expect("the gate takes");
     mixer.set_compressor(second, true).expect("the compressor takes");
+    mixer.set_sidechain(second, true).expect("the sidechain takes");
+    mixer.set_de_esser(first, true).expect("the de-esser takes");
     mixer.set_limiter(second, true).expect("the limiter takes");
     let reading = mixer
         .measure_loudness(&sine(1000.0, 1.0, 2.0, 48000), 48000)
@@ -580,6 +582,12 @@ fn a_professional_control_is_refused_in_the_basic_mode() {
             .set_compressor(first, true)
             .expect_err("the compressor is refused in the basic mode"),
         mixer
+            .set_sidechain(first, true)
+            .expect_err("the sidechain is refused in the basic mode"),
+        mixer
+            .set_de_esser(first, true)
+            .expect_err("the de-esser is refused in the basic mode"),
+        mixer
             .set_limiter(first, true)
             .expect_err("the limiter is refused in the basic mode"),
     ];
@@ -594,6 +602,8 @@ fn a_professional_control_is_refused_in_the_basic_mode() {
     mixer.set_equalizer(first, true).expect("the equalizer takes");
     mixer.set_noise_gate(first, true).expect("the gate takes");
     mixer.set_compressor(first, true).expect("the compressor takes");
+    mixer.set_sidechain(first, true).expect("the sidechain takes");
+    mixer.set_de_esser(first, true).expect("the de-esser takes");
     mixer.set_limiter(first, true).expect("the limiter takes");
 }
 

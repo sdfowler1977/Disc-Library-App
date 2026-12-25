@@ -1234,7 +1234,7 @@ fn redact_stream_url(url: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct AudioMixDspConfig {
     enabled_tracks: Option<std::collections::BTreeSet<u64>>,
     desktop_capture_enabled: bool,
@@ -1243,14 +1243,30 @@ struct AudioMixDspConfig {
     stream_audio_track: u64,
     vod_track_enabled: bool,
     vod_track_index: u64,
+    mixer_preset: String,
     noise_gate_enabled: bool,
-    noise_gate_close_lin: f64,
-    noise_gate_open_lin: f64,
+    noise_gate_close_db: f64,
+    noise_gate_open_db: f64,
     compressor_enabled: bool,
-    compressor_thresh_lin: f64,
+    compressor_threshold_db: f64,
     compressor_ratio: f64,
+    compressor_knee_db: f64,
+    compressor_makeup_db: f64,
+    de_esser_enabled: bool,
+    de_esser_frequency_hz: f64,
+    de_esser_threshold_db: f64,
+    de_esser_max_reduction_db: f64,
+    sidechain_enabled: bool,
+    sidechain_threshold_db: f64,
+    sidechain_depth_db: f64,
     limiter_enabled: bool,
+    limiter_ceiling_db: f64,
+    limiter_lookahead_ms: f64,
+    limiter_attack_ms: f64,
+    limiter_release_ms: f64,
     eq_enabled: bool,
+    eq_high_pass_hz: f64,
+    eq_low_pass_hz: f64,
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
@@ -1267,14 +1283,30 @@ impl AudioMixDspConfig {
                 stream_audio_track: 1,
                 vod_track_enabled: false,
                 vod_track_index: 2,
+                mixer_preset: "none".into(),
                 noise_gate_enabled: false,
-                noise_gate_close_lin: 10.0_f64.powf(-45.0 / 20.0),
-                noise_gate_open_lin: 10.0_f64.powf(-32.0 / 20.0),
+                noise_gate_close_db: -45.0,
+                noise_gate_open_db: -32.0,
                 compressor_enabled: false,
-                compressor_thresh_lin: 10.0_f64.powf(-18.0 / 20.0),
+                compressor_threshold_db: -18.0,
                 compressor_ratio: 4.0,
+                compressor_knee_db: 6.0,
+                compressor_makeup_db: 0.0,
+                de_esser_enabled: false,
+                de_esser_frequency_hz: 6500.0,
+                de_esser_threshold_db: -30.0,
+                de_esser_max_reduction_db: 12.0,
+                sidechain_enabled: false,
+                sidechain_threshold_db: -20.0,
+                sidechain_depth_db: 12.0,
                 limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+                limiter_lookahead_ms: 5.0,
+                limiter_attack_ms: 0.5,
+                limiter_release_ms: 80.0,
                 eq_enabled: false,
+                eq_high_pass_hz: 0.0,
+                eq_low_pass_hz: 0.0,
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
@@ -1336,14 +1368,30 @@ impl AudioMixDspConfig {
             stream_audio_track,
             vod_track_enabled,
             vod_track_index,
+            mixer_preset: r.get_text("audio.mixer_preset").unwrap_or_else(|_| "none".into()),
             noise_gate_enabled: r.get_bool("audio.noise_gate_enabled").unwrap_or(false),
-            noise_gate_close_lin: 10.0_f64.powf(close_db / 20.0),
-            noise_gate_open_lin: 10.0_f64.powf(open_db / 20.0),
+            noise_gate_close_db: close_db,
+            noise_gate_open_db: open_db,
             compressor_enabled: r.get_bool("audio.compressor_enabled").unwrap_or(false),
-            compressor_thresh_lin: 10.0_f64.powf(thresh_db / 20.0),
+            compressor_threshold_db: thresh_db,
             compressor_ratio: ratio,
+            compressor_knee_db: r.get_float("audio.compressor_knee_db").unwrap_or(6.0).max(0.0),
+            compressor_makeup_db: r.get_float("audio.compressor_makeup_db").unwrap_or(0.0).max(0.0),
+            de_esser_enabled: r.get_bool("audio.de_esser_enabled").unwrap_or(false),
+            de_esser_frequency_hz: r.get_float("audio.de_esser_frequency_hz").unwrap_or(6500.0).max(1000.0),
+            de_esser_threshold_db: r.get_float("audio.de_esser_threshold_db").unwrap_or(-30.0),
+            de_esser_max_reduction_db: r.get_float("audio.de_esser_max_reduction_db").unwrap_or(12.0).max(0.0),
+            sidechain_enabled: r.get_bool("audio.sidechain_enabled").unwrap_or(false),
+            sidechain_threshold_db: r.get_float("audio.sidechain_threshold_db").unwrap_or(-20.0),
+            sidechain_depth_db: r.get_float("audio.sidechain_depth_db").unwrap_or(12.0).max(0.0),
             limiter_enabled: r.get_bool("audio.limiter_enabled").unwrap_or(true),
+            limiter_ceiling_db: r.get_float("audio.ceiling_db").unwrap_or(-1.0).min(0.0),
+            limiter_lookahead_ms: r.get_float("audio.lookahead_ms").unwrap_or(5.0).max(0.0),
+            limiter_attack_ms: r.get_float("audio.attack_ms").unwrap_or(0.5).max(0.0),
+            limiter_release_ms: r.get_float("audio.release_ms").unwrap_or(80.0).max(1.0),
             eq_enabled: r.get_bool("audio.eq_enabled").unwrap_or(false),
+            eq_high_pass_hz: r.get_float("audio.eq_high_pass_hz").unwrap_or(0.0).max(0.0),
+            eq_low_pass_hz: r.get_float("audio.eq_low_pass_hz").unwrap_or(0.0).max(0.0),
             restoration_preset: r
                 .get_text("audio.restoration_preset")
                 .unwrap_or_else(|_| "off".into()),
@@ -1351,13 +1399,103 @@ impl AudioMixDspConfig {
             meter_decay_factor: decay_factor,
         }
     }
+
+    fn needs_rack(&self) -> bool {
+        self.mixer_preset != "none"
+            || self.noise_gate_enabled
+            || self.eq_enabled
+            || self.eq_high_pass_hz > 0.0
+            || self.eq_low_pass_hz > 0.0
+            || self.compressor_enabled
+            || self.de_esser_enabled
+            || self.sidechain_enabled
+    }
+
+    fn build_realtime_strip(&self) -> disc_library::studio_audio_mixer::RealTimeStrip {
+        use disc_library::studio_audio_mixer::{
+            preset_chain, CompressorSettings, EqBand, LimiterSettings, RealTimeStrip,
+            SidechainSettings, TrackSettings,
+        };
+        let mut settings = TrackSettings {
+            channels: 2,
+            ..TrackSettings::default()
+        };
+        let mut limiter = if self.limiter_enabled {
+            Some(LimiterSettings {
+                ceiling_db: self.limiter_ceiling_db,
+                lookahead_ms: self.limiter_lookahead_ms,
+                attack_ms: self.limiter_attack_ms,
+                release_ms: self.limiter_release_ms,
+            })
+        } else {
+            None
+        };
+        if self.mixer_preset != "none" {
+            if let Some(chain) = preset_chain(&self.mixer_preset) {
+                settings.eq = chain.eq;
+                settings.gate = chain.gate;
+                settings.compressor = chain.compressor;
+                settings.de_esser = chain.de_esser;
+                if self.limiter_enabled {
+                    limiter = chain.output_limiter.or(limiter);
+                }
+            }
+        }
+        if self.eq_enabled && settings.eq.high_pass_hz.is_none() && self.eq_high_pass_hz == 0.0 {
+            settings.eq.high_pass_hz = Some(80.0);
+            if settings.eq.bands.iter().all(|b| b.gain_db == 0.0) {
+                settings.eq.bands = vec![EqBand::peaking(3000.0, 1.5, 1.0)];
+            }
+        }
+        if self.eq_high_pass_hz > 0.0 {
+            settings.eq.high_pass_hz = Some(self.eq_high_pass_hz);
+        }
+        if self.eq_low_pass_hz > 0.0 {
+            settings.eq.low_pass_hz = Some(self.eq_low_pass_hz);
+        }
+        if self.noise_gate_enabled {
+            let mut gate = settings.gate.unwrap_or_default();
+            gate.threshold_db = self.noise_gate_open_db;
+            gate.hysteresis_db = (self.noise_gate_open_db - self.noise_gate_close_db).max(0.0);
+            settings.gate = Some(gate);
+        }
+        if self.compressor_enabled {
+            let mut comp = settings.compressor.unwrap_or_default();
+            comp.threshold_db = self.compressor_threshold_db;
+            comp.ratio = self.compressor_ratio;
+            comp.knee_db = self.compressor_knee_db;
+            comp.makeup_db = self.compressor_makeup_db;
+            settings.compressor = Some(comp);
+        }
+        if self.sidechain_enabled {
+            let mut comp = settings.compressor.unwrap_or(CompressorSettings {
+                threshold_db: 0.0,
+                ratio: 1.0,
+                ..CompressorSettings::default()
+            });
+            comp.sidechain = Some(SidechainSettings {
+                source_track: 0,
+                threshold_db: self.sidechain_threshold_db,
+                depth_db: self.sidechain_depth_db,
+                ..SidechainSettings::default()
+            });
+            settings.compressor = Some(comp);
+        }
+        if self.de_esser_enabled {
+            let mut ds = settings.de_esser.unwrap_or_default();
+            ds.frequency_hz = self.de_esser_frequency_hz;
+            ds.threshold_db = self.de_esser_threshold_db;
+            ds.max_reduction_db = self.de_esser_max_reduction_db;
+            settings.de_esser = Some(ds);
+        }
+        RealTimeStrip::new(&settings, limiter, 48_000)
+    }
 }
 
 #[derive(Default)]
 struct AudioMixDspState {
-    gate_open: bool,
-    hp_prev_in: [f64; 2],
-    hp_prev_out: [f64; 2],
+    cached_config: Option<AudioMixDspConfig>,
+    strip: Option<disc_library::studio_audio_mixer::RealTimeStrip>,
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -1689,51 +1827,30 @@ fn mix_scene_audio(
     // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics.
     apply_live_audio_restoration(&mut samples, &dsp.restoration_preset);
 
-    // Apply live Studio Audio DSP chain (`noise_gate`, `eq`, `compressor`, `limiter`).
-    if dsp.noise_gate_enabled && !samples.is_empty() {
-        let peak_norm = samples
-            .iter()
-            .fold(0.0f64, |m, &s| m.max(s.abs() / 32768.0));
-        if dsp_state.gate_open {
-            if peak_norm < dsp.noise_gate_close_lin {
-                dsp_state.gate_open = false;
-            }
-        } else if peak_norm >= dsp.noise_gate_open_lin {
-            dsp_state.gate_open = true;
+    // Apply live pure-Rust Studio Audio DSP Rack (`studio_audio_mixer::RealTimeStrip`)
+    // when any EQ, gate, compressor, de-esser, sidechain, or preset chain is active.
+    if dsp.needs_rack() {
+        if dsp_state.cached_config.as_ref() != Some(dsp) || dsp_state.strip.is_none() {
+            dsp_state.strip = Some(dsp.build_realtime_strip());
+            dsp_state.cached_config = Some(dsp.clone());
         }
-        if !dsp_state.gate_open {
-            for s in &mut samples {
-                *s = 0.0;
-            }
+        let mut norm: Vec<f64> = samples.iter().map(|&s| s / 32768.0).collect();
+        let mic_key: Option<Vec<f64>> = if dsp.sidechain_enabled {
+            isolated_mic
+                .as_ref()
+                .map(|m| m.samples.iter().map(|&s| f64::from(s) / 32768.0).collect())
+        } else {
+            None
+        };
+        if let Some(strip) = dsp_state.strip.as_mut() {
+            strip.process_interleaved(&mut norm, mic_key.as_deref());
         }
-    }
-    if dsp.eq_enabled {
-        // 80 Hz rumble high-pass (`alpha = 0.9896` at 48 kHz) + gentle presence lift.
-        let alpha = 0.9896f64;
-        for pair in samples.chunks_exact_mut(2) {
-            for ch in 0..2 {
-                let x = pair[ch];
-                let hp = alpha * (dsp_state.hp_prev_out[ch] + x - dsp_state.hp_prev_in[ch]);
-                let diff = x - dsp_state.hp_prev_in[ch];
-                dsp_state.hp_prev_in[ch] = x;
-                dsp_state.hp_prev_out[ch] = hp;
-                pair[ch] = hp + diff * 0.12;
-            }
-        }
-    }
-    if dsp.compressor_enabled {
-        let thresh = dsp.compressor_thresh_lin * 32768.0;
-        let inv_ratio = 1.0 / dsp.compressor_ratio.max(1.0);
-        for s in &mut samples {
-            let av = s.abs();
-            if av > thresh && thresh > 0.0 {
-                let compressed = thresh + (av - thresh) * inv_ratio;
-                *s = compressed.copysign(*s);
-            }
+        for (dst, src) in samples.iter_mut().zip(norm) {
+            *dst = (src * 32768.0).clamp(-32768.0, 32767.0);
         }
     }
     let ceiling = if dsp.limiter_enabled {
-        29_204.0 // -1.0 dBFS true-peak brickwall ceiling
+        (10.0_f64.powf(dsp.limiter_ceiling_db / 20.0) * 32768.0).clamp(1.0, f64::from(i16::MAX))
     } else {
         f64::from(i16::MAX)
     };

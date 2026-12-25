@@ -172,6 +172,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "recording_pause"
                 | "scene_collections"
+                | "studio_audio_mixer"
+                | "mixer_widgets"
+                | "mixer_presets"
         ) {
             continue;
         }
@@ -372,6 +375,9 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "scene_collections"
+                | "studio_audio_mixer"
+                | "mixer_widgets"
+                | "mixer_presets"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -606,6 +612,9 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "restore_presets"
                             | "recording_pause"
                             | "scene_collections"
+                            | "studio_audio_mixer"
+                            | "mixer_widgets"
+                            | "mixer_presets"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

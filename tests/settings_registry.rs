@@ -1176,3 +1176,60 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
 }
+
+#[test]
+fn audio_dsp_rack_settings_validate_persist_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    assert!(reg.audit().is_empty(), "audit must remain clean");
+
+    // Verify all new DSP rack defaults.
+    assert_eq!(reg.get_text("audio.mixer_preset").unwrap(), "none");
+    assert!(!reg.get_bool("audio.de_esser_enabled").unwrap());
+    assert_eq!(reg.get_float("audio.de_esser_frequency_hz").unwrap(), 6500.0);
+    assert_eq!(reg.get_float("audio.de_esser_threshold_db").unwrap(), -30.0);
+    assert_eq!(reg.get_float("audio.de_esser_max_reduction_db").unwrap(), 12.0);
+    assert!(!reg.get_bool("audio.sidechain_enabled").unwrap());
+    assert_eq!(reg.get_float("audio.sidechain_threshold_db").unwrap(), -20.0);
+    assert_eq!(reg.get_float("audio.sidechain_depth_db").unwrap(), 12.0);
+    assert_eq!(reg.get_float("audio.eq_high_pass_hz").unwrap(), 0.0);
+    assert_eq!(reg.get_float("audio.eq_low_pass_hz").unwrap(), 0.0);
+    assert_eq!(reg.get_float("audio.compressor_knee_db").unwrap(), 6.0);
+    assert_eq!(reg.get_float("audio.compressor_makeup_db").unwrap(), 0.0);
+
+    // Valid DSP rack overrides round-trip through JSON.
+    for preset in [
+        "voice_dialogue",
+        "music_master",
+        "program_loudness",
+        "film_stereo",
+        "podcast_broadcast",
+        "live_stream_master",
+    ] {
+        reg.set_user("audio.mixer_preset", SettingValue::Text(preset.to_owned()))
+            .unwrap();
+        assert_eq!(reg.get_text("audio.mixer_preset").unwrap(), preset);
+    }
+    reg.set_user("audio.de_esser_enabled", SettingValue::Bool(true)).unwrap();
+    reg.set_user("audio.sidechain_enabled", SettingValue::Bool(true)).unwrap();
+    reg.set_user("audio.eq_high_pass_hz", SettingValue::Float(80.0)).unwrap();
+    let saved = reg.to_json();
+    let reloaded = SettingsRegistry::from_json_value(&saved).unwrap();
+    assert_eq!(reloaded.get_text("audio.mixer_preset").unwrap(), "live_stream_master");
+    assert!(reloaded.get_bool("audio.de_esser_enabled").unwrap());
+    assert!(reloaded.get_bool("audio.sidechain_enabled").unwrap());
+    assert_eq!(reloaded.get_float("audio.eq_high_pass_hz").unwrap(), 80.0);
+
+    // Invalid choices and out-of-domain levels are rejected cleanly.
+    assert!(reg
+        .set_user("audio.mixer_preset", SettingValue::Text("unknown".to_owned()))
+        .is_err());
+    assert!(reg
+        .set_user("audio.de_esser_threshold_db", SettingValue::Float(3.0))
+        .is_err());
+    assert!(reg
+        .set_user("audio.de_esser_frequency_hz", SettingValue::Float(0.0))
+        .is_err());
+    assert!(reg
+        .set_user("audio.sidechain_depth_db", SettingValue::Float(-5.0))
+        .is_err());
+}

@@ -3212,7 +3212,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "studio_audio_mixer",
-        "Track mixing (gain_db, eq_bands)",
+        "Multi-track mixer and DSP effects rack (tracks, buses with per-bus EQ/compressor/limiter, routes, parametric EQ, noise gate, compressor, sidechain ducking, de-esser, lookahead true-peak limiters, preset chains, per-bus/master metering, R16 resource_mode)",
+        r#"{}"#,
+    ),
+    (
+        "mixer_presets",
+        "Mixer preset chains (preset: voice_dialogue, music_master, program_loudness, film_stereo, podcast_broadcast, live_stream_master; omit for every chain)",
         r#"{}"#,
     ),
     ("hotkey_macros", "Studio shortcuts (stroke, bindings or profile, macros, live connection)", "{}"),
@@ -3254,7 +3259,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "mixer_widgets",
-        "WAV gain, EQ and loudness measurement",
+        "Studio audio mixer widget workflow (gain, pan, mute, solo, parametric EQ, gate, compressor, sidechain, de-esser, limiter, preset chains, metering, R16 resource_mode)",
         r#"{}"#,
     ),
     (
@@ -3901,6 +3906,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["off", "voice", "broadcast", "vinyl_tape", "aggressive"],
         ),
         (
+            "audio.mixer_preset",
+            "Live studio mixer DSP preset chain",
+            "none",
+            &[
+                "none",
+                "voice_dialogue",
+                "music_master",
+                "program_loudness",
+                "film_stereo",
+                "podcast_broadcast",
+                "live_stream_master",
+            ],
+        ),
+        (
             "video.filter_preset",
             "Live 16-bit broadcast video filter grade",
             "none",
@@ -4141,6 +4160,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
         ("audio.noise_gate_enabled", "Audio noise gate filter", false),
         ("audio.compressor_enabled", "Audio downward compressor", false),
+        ("audio.de_esser_enabled", "Audio sibilance de-esser", false),
+        ("audio.sidechain_enabled", "Audio sidechain ducking (mic ducks desktop)", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
@@ -4231,6 +4252,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+        ("audio.compressor_knee_db", "Compressor soft knee width", 6.0, Unit::Decibels, Rule::NonNegative),
+        ("audio.compressor_makeup_db", "Compressor makeup gain", 0.0, Unit::Decibels, Rule::NonNegative),
+        ("audio.eq_high_pass_hz", "Parametric EQ high-pass corner (zero off)", 0.0, Unit::Hertz, Rule::NonNegative),
+        ("audio.eq_low_pass_hz", "Parametric EQ low-pass corner (zero off)", 0.0, Unit::Hertz, Rule::NonNegative),
+        ("audio.de_esser_frequency_hz", "De-esser sibilance centre frequency", 6500.0, Unit::Hertz, Rule::Positive),
+        ("audio.de_esser_threshold_db", "De-esser detection threshold", -30.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.de_esser_max_reduction_db", "De-esser maximum reduction", 12.0, Unit::Decibels, Rule::NonNegative),
+        ("audio.sidechain_threshold_db", "Sidechain ducking key threshold", -20.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.sidechain_depth_db", "Sidechain ducking depth", 12.0, Unit::Decibels, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(

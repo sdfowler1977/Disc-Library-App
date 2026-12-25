@@ -2,7 +2,9 @@
 //! decoder and signal engines; inputs and results are explicit media files.
 use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
 use crate::studio_audio_mixer::{
-    Block, BusSettings, EqBand, EqKind, EqSettings, Mixer, Route, TrackSettings,
+    Block, BusSettings, CompressorSettings, DeEsserSettings, Destination, EqBand, EqKind,
+    EqSettings, EqSlope, GateSettings, LimiterSettings, LoudnessReading, MixReport, Mixer,
+    MixerTopology, Route, SidechainSettings, Tap, TrackSettings,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -82,12 +84,8 @@ fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
     )
 }
 fn band(x: &Value) -> Result<EqBand, String> {
-    let kind = match x.get("kind").and_then(Value::as_str).unwrap_or("peaking") {
-        "peaking" => EqKind::Peaking,
-        "low_shelf" => EqKind::LowShelf,
-        "high_shelf" => EqKind::HighShelf,
-        _ => return Err("Unknown EQ kind".into()),
-    };
+    let kind_str = x.get("kind").and_then(Value::as_str).unwrap_or("peaking");
+    let kind = EqKind::parse(kind_str).ok_or("Unknown EQ kind")?;
     let frequency_hz = number(x, "frequency_hz", 1000.0)?;
     let gain_db = number(x, "gain_db", 0.0)?;
     let q = number(x, "q", 1.0)?;
@@ -101,6 +99,919 @@ fn band(x: &Value) -> Result<EqBand, String> {
         q,
     })
 }
+
+fn parse_slope(value: &Value, key: &str) -> Result<EqSlope, String> {
+    if let Some(n) = value.as_u64() {
+        return EqSlope::from_db_per_octave(n)
+            .ok_or_else(|| format!("Invalid {key}: expected 12, 24, or 48"));
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim().to_ascii_lowercase();
+        let trimmed = trimmed.strip_suffix("db").unwrap_or(&trimmed);
+        if let Ok(n) = trimmed.parse::<u64>() {
+            if let Some(slope) = EqSlope::from_db_per_octave(n) {
+                return Ok(slope);
+            }
+        }
+    }
+    Err(format!("Invalid {key}: expected 12, 24, or 48"))
+}
+
+fn map_number(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: f64,
+) -> Result<f64, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn map_bool(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn parse_bands(value: &Value) -> Result<Vec<EqBand>, String> {
+    value
+        .as_array()
+        .ok_or("eq_bands must be an array")?
+        .iter()
+        .map(band)
+        .collect()
+}
+
+fn optional_hz(value: &Value, key: &str) -> Result<Option<f64>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        _ => {
+            let hz = value.as_f64().ok_or_else(|| format!("Invalid {key}"))?;
+            if !hz.is_finite() || hz < 0.0 {
+                return Err(format!("Invalid {key}"));
+            }
+            if hz == 0.0 {
+                Ok(None)
+            } else {
+                Ok(Some(hz))
+            }
+        }
+    }
+}
+
+fn apply_eq_value(value: &Value, eq: &mut EqSettings) -> Result<(), String> {
+    if value.is_array() {
+        eq.bands = parse_bands(value)?;
+        return Ok(());
+    }
+    let map = value.as_object().ok_or("eq must be an object or an array")?;
+    if let Some(bands) = map.get("bands") {
+        eq.bands = parse_bands(bands)?;
+    }
+    for key in ["high_pass_hz", "highpass_hz", "high_pass"] {
+        if let Some(value) = map.get(key) {
+            eq.high_pass_hz = optional_hz(value, key)?;
+            break;
+        }
+    }
+    if let Some(value) = map.get("high_pass_slope") {
+        if !value.is_null() {
+            eq.high_pass_slope = parse_slope(value, "high_pass_slope")?;
+        }
+    }
+    for key in ["low_pass_hz", "lowpass_hz", "low_pass"] {
+        if let Some(value) = map.get(key) {
+            eq.low_pass_hz = optional_hz(value, key)?;
+            break;
+        }
+    }
+    if let Some(value) = map.get("low_pass_slope") {
+        if !value.is_null() {
+            eq.low_pass_slope = parse_slope(value, "low_pass_slope")?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_eq_fields(x: &Value, eq: &mut EqSettings) -> Result<(), String> {
+    if let Some(value) = x.get("eq") {
+        if !value.is_null() {
+            apply_eq_value(value, eq)?;
+        }
+    }
+    if let Some(value) = x.get("eq_bands") {
+        eq.bands = parse_bands(value)?;
+    }
+    for key in ["eq_high_pass_hz", "high_pass_hz", "highpass_hz", "high_pass"] {
+        if let Some(value) = x.get(key) {
+            eq.high_pass_hz = optional_hz(value, key)?;
+            break;
+        }
+    }
+    for key in ["eq_high_pass_slope", "high_pass_slope"] {
+        if let Some(value) = x.get(key) {
+            if !value.is_null() {
+                eq.high_pass_slope = parse_slope(value, key)?;
+            }
+            break;
+        }
+    }
+    for key in ["eq_low_pass_hz", "low_pass_hz", "lowpass_hz", "low_pass"] {
+        if let Some(value) = x.get(key) {
+            eq.low_pass_hz = optional_hz(value, key)?;
+            break;
+        }
+    }
+    for key in ["eq_low_pass_slope", "low_pass_slope"] {
+        if let Some(value) = x.get(key) {
+            if !value.is_null() {
+                eq.low_pass_slope = parse_slope(value, key)?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn merge_gate(
+    value: &Value,
+    base: Option<GateSettings>,
+) -> Result<Option<GateSettings>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(base.unwrap_or_default())),
+        Value::Object(map) => {
+            if !map_bool(map, "enabled", true)? {
+                return Ok(None);
+            }
+            let mut settings = base.unwrap_or_default();
+            settings.threshold_db = map_number(map, "threshold_db", settings.threshold_db)?;
+            settings.hysteresis_db = map_number(map, "hysteresis_db", settings.hysteresis_db)?;
+            settings.hold_ms = map_number(map, "hold_ms", settings.hold_ms)?;
+            settings.attack_ms = map_number(map, "attack_ms", settings.attack_ms)?;
+            settings.release_ms = map_number(map, "release_ms", settings.release_ms)?;
+            if let Some(range) = map.get("range_db") {
+                settings.range_db = if range.is_null() {
+                    f64::NEG_INFINITY
+                } else {
+                    let db = range
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .ok_or("Invalid range_db")?;
+                    -db.abs()
+                };
+            }
+            let lookahead = map_number(map, "lookahead_ms", settings.lookahead_ms)?;
+            if lookahead < 0.0 {
+                return Err("Invalid lookahead_ms".into());
+            }
+            settings.lookahead_ms = lookahead;
+            Ok(Some(settings))
+        }
+        _ => Err("Invalid gate".into()),
+    }
+}
+
+fn merge_sidechain(
+    value: &Value,
+    base: Option<SidechainSettings>,
+) -> Result<Option<SidechainSettings>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(base.unwrap_or_default())),
+        Value::Object(map) => {
+            if !map_bool(map, "enabled", true)? {
+                return Ok(None);
+            }
+            let mut settings = base.unwrap_or_default();
+            if let Some(track) = map.get("source_track").or_else(|| map.get("key_track")) {
+                settings.source_track = track
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .ok_or("Invalid source_track")?;
+            }
+            settings.threshold_db = map_number(map, "threshold_db", settings.threshold_db)?;
+            settings.ratio = map_number(map, "ratio", settings.ratio)?;
+            let depth = map
+                .get("depth_db")
+                .or_else(|| map.get("duck_db"))
+                .map(|value| {
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .ok_or("Invalid depth_db")
+                })
+                .transpose()?;
+            if let Some(depth) = depth {
+                settings.depth_db = depth;
+            }
+            settings.attack_ms = map_number(map, "attack_ms", settings.attack_ms)?;
+            settings.release_ms = map_number(map, "release_ms", settings.release_ms)?;
+            if let Some(hpf) = map.get("key_hpf_hz") {
+                settings.key_hpf_hz = optional_hz(hpf, "key_hpf_hz")?;
+            }
+            Ok(Some(settings))
+        }
+        _ => Err("Invalid sidechain".into()),
+    }
+}
+
+fn merge_compressor(
+    value: &Value,
+    base: Option<CompressorSettings>,
+) -> Result<Option<CompressorSettings>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(base.unwrap_or_default())),
+        Value::Object(map) => {
+            if !map_bool(map, "enabled", true)? {
+                return Ok(None);
+            }
+            let mut settings = base.unwrap_or_default();
+            settings.threshold_db = map_number(map, "threshold_db", settings.threshold_db)?;
+            settings.ratio = map_number(map, "ratio", settings.ratio)?;
+            settings.attack_ms = map_number(map, "attack_ms", settings.attack_ms)?;
+            settings.release_ms = map_number(map, "release_ms", settings.release_ms)?;
+            settings.makeup_db = map_number(map, "makeup_db", settings.makeup_db)?;
+            settings.knee_db = map_number(map, "knee_db", settings.knee_db)?;
+            let rms_ms = map_number(map, "rms_ms", settings.rms_ms)?;
+            if rms_ms < 0.0 {
+                return Err("Invalid rms_ms".into());
+            }
+            settings.rms_ms = rms_ms;
+            let mix = map_number(map, "mix", settings.mix)?;
+            if !(0.0..=1.0).contains(&mix) {
+                return Err("compressor mix must be between 0 and 1".into());
+            }
+            settings.mix = mix;
+            settings.auto_makeup = map_bool(map, "auto_makeup", settings.auto_makeup)?;
+            if let Some(hpf) = map.get("sidechain_hpf_hz") {
+                settings.sidechain_hpf_hz = optional_hz(hpf, "sidechain_hpf_hz")?;
+            }
+            if let Some(sidechain) = map.get("sidechain") {
+                settings.sidechain = merge_sidechain(sidechain, settings.sidechain)?;
+            }
+            Ok(Some(settings))
+        }
+        _ => Err("Invalid compressor".into()),
+    }
+}
+
+fn merge_de_esser(
+    value: &Value,
+    base: Option<DeEsserSettings>,
+) -> Result<Option<DeEsserSettings>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(base.unwrap_or_default())),
+        Value::Object(map) => {
+            if !map_bool(map, "enabled", true)? {
+                return Ok(None);
+            }
+            let mut settings = base.unwrap_or_default();
+            settings.frequency_hz = map_number(map, "frequency_hz", settings.frequency_hz)?;
+            settings.q = map_number(map, "q", settings.q)?;
+            settings.threshold_db = map_number(map, "threshold_db", settings.threshold_db)?;
+            settings.ratio = map_number(map, "ratio", settings.ratio)?;
+            settings.attack_ms = map_number(map, "attack_ms", settings.attack_ms)?;
+            settings.release_ms = map_number(map, "release_ms", settings.release_ms)?;
+            settings.max_reduction_db =
+                map_number(map, "max_reduction_db", settings.max_reduction_db)?;
+            settings.split_hz = map_number(map, "split_hz", settings.split_hz)?;
+            settings.listen = map_bool(map, "listen", settings.listen)?;
+            settings.wideband = map_bool(map, "wideband", settings.wideband)?;
+            Ok(Some(settings))
+        }
+        _ => Err("Invalid de_esser".into()),
+    }
+}
+
+fn merge_limiter(
+    value: &Value,
+    base: Option<LimiterSettings>,
+) -> Result<Option<LimiterSettings>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(base.unwrap_or_default())),
+        Value::Object(map) => {
+            if !map_bool(map, "enabled", true)? {
+                return Ok(None);
+            }
+            let mut settings = base.unwrap_or_default();
+            settings.ceiling_db = map_number(map, "ceiling_db", settings.ceiling_db)?;
+            settings.lookahead_ms = map_number(map, "lookahead_ms", settings.lookahead_ms)?;
+            settings.attack_ms = map_number(map, "attack_ms", settings.attack_ms)?;
+            settings.release_ms = map_number(map, "release_ms", settings.release_ms)?;
+            Ok(Some(settings))
+        }
+        _ => Err("Invalid limiter".into()),
+    }
+}
+
+fn parse_buses(x: &Value, channels: usize) -> Result<Vec<BusSettings>, String> {
+    let Some(value) = x.get("buses") else {
+        return Ok(vec![BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            channels,
+            gain_db: 0.0,
+            mute: false,
+            eq: None,
+            compressor: None,
+            limiter: None,
+        }]);
+    };
+    let entries = value.as_array().ok_or("buses must be an array")?;
+    if entries.is_empty() {
+        return Err("buses must name at least one bus".into());
+    }
+    let mut buses = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let map = entry
+            .as_object()
+            .ok_or_else(|| format!("Bus {index} must be an object"))?;
+        let name = match map.get("name") {
+            None | Some(Value::Null) => format!("Bus {}", index + 1),
+            Some(value) => value.as_str().ok_or("Invalid bus name")?.to_owned(),
+        };
+        let destination = match map.get("destination").and_then(Value::as_str).unwrap_or("output") {
+            "output" | "program" | "main" | "master" => Destination::Output,
+            "monitor" | "cue" => Destination::Monitor,
+            _ => return Err("Unknown bus destination".into()),
+        };
+        let bus_channels = match map.get("channels") {
+            None | Some(Value::Null) => channels,
+            Some(value) => value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count > 0)
+                .ok_or("Invalid bus channels")?,
+        };
+        let gain_db = map_number(map, "gain_db", 0.0)?;
+        check_gain(x, gain_db)?;
+        let mute = map_bool(map, "mute", false)?;
+        let eq = match map.get("eq") {
+            None | Some(Value::Null) => None,
+            Some(eq_val) => {
+                let mut settings = EqSettings::default();
+                apply_eq_value(eq_val, &mut settings)?;
+                Some(settings)
+            }
+        };
+        let compressor = match map.get("compressor") {
+            None | Some(Value::Null) => None,
+            Some(comp_val) => merge_compressor(comp_val, None)?,
+        };
+        let limiter = match map.get("limiter") {
+            None | Some(Value::Null) => None,
+            Some(lim_val) => merge_limiter(lim_val, None)?,
+        };
+        buses.push(BusSettings {
+            name,
+            destination,
+            channels: bus_channels,
+            gain_db,
+            mute,
+            eq,
+            compressor,
+            limiter,
+        });
+    }
+    if !buses
+        .iter()
+        .any(|bus| bus.destination == Destination::Output)
+    {
+        return Err("Mixer requires an output bus".into());
+    }
+    Ok(buses)
+}
+
+fn parse_routes(
+    spec: &Value,
+    default_bus: usize,
+) -> Result<Vec<Route>, String> {
+    let Some(value) = spec.get("routes") else {
+        let bus = match spec.get("bus") {
+            None | Some(Value::Null) => default_bus,
+            Some(value) => value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or("Invalid bus")?,
+        };
+        let level_db = match spec.get("bus_level_db") {
+            None | Some(Value::Null) => 0.0,
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or("Invalid bus_level_db")?,
+        };
+        return Ok(vec![Route::post_fader(bus, level_db)]);
+    };
+    if let Some(raw_text) = value.as_str() {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![Route::post_fader(default_bus, 0.0)]);
+        }
+        if trimmed.starts_with('[') {
+            let parsed: Value = serde_json::from_str(trimmed).map_err(|_| "Invalid routes text")?;
+            return parse_routes(&json!({"routes": parsed}), default_bus);
+        }
+        let mut routes = Vec::new();
+        for token in trimmed.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = token.split(':').map(str::trim).collect();
+            let bus = parts
+                .first()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("Invalid route bus")?;
+            let level_db = match parts.get(1).filter(|s| !s.is_empty()) {
+                Some(s) => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or("Invalid route level_db")?,
+                None => 0.0,
+            };
+            let tap = match parts.get(2).copied().unwrap_or("post_fader") {
+                "" | "post_fader" => Tap::PostFader,
+                "pre_fader" => Tap::PreFader,
+                _ => return Err("Unknown route tap".into()),
+            };
+            routes.push(Route { bus, level_db, tap });
+        }
+        return Ok(routes);
+    }
+    let entries = value.as_array().ok_or("routes must be an array")?;
+    let mut routes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let map = entry.as_object().ok_or("Route must be an object")?;
+        let bus = match map.get("bus") {
+            None | Some(Value::Null) => default_bus,
+            Some(value) => value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or("Invalid route bus")?,
+        };
+        let level_db = map_number(map, "level_db", 0.0)?;
+        let tap = match map.get("tap").and_then(Value::as_str).unwrap_or("post_fader") {
+            "pre_fader" => Tap::PreFader,
+            "post_fader" => Tap::PostFader,
+            _ => return Err("Unknown route tap".into()),
+        };
+        routes.push(Route {
+            bus,
+            level_db,
+            tap,
+        });
+    }
+    Ok(routes)
+}
+
+
+fn flat_effect(spec: &Value, mapping: &[(&str, &str)], enabled_key: &str) -> Option<Value> {
+    let mut object = serde_json::Map::new();
+    let mut found = false;
+    for (target, source) in mapping {
+        if let Some(value) = spec.get(*source) {
+            object.insert((*target).to_owned(), value.clone());
+            found = true;
+        }
+    }
+    if let Some(enabled) = spec.get(enabled_key) {
+        object.insert("enabled".to_owned(), enabled.clone());
+        found = true;
+    }
+    found.then_some(Value::Object(object))
+}
+struct ParsedTrack {
+    settings: TrackSettings,
+    preset_limiter: Option<LimiterSettings>,
+}
+
+fn parse_track(
+    spec: &Value,
+    channels: usize,
+    default_bus: usize,
+    limits: &Value,
+) -> Result<ParsedTrack, String> {
+    let mut eq = EqSettings::default();
+    let mut gate = None;
+    let mut compressor = None;
+    let mut de_esser = None;
+    let mut preset_limiter = None;
+    if let Some(name) = spec.get("preset").and_then(Value::as_str) {
+        let chain = crate::studio_audio_mixer::preset_chain(name)
+            .ok_or_else(|| format!("Unknown preset chain {name:?}"))?;
+        eq = chain.eq;
+        gate = chain.gate;
+        compressor = chain.compressor;
+        de_esser = chain.de_esser;
+        preset_limiter = chain.output_limiter;
+    }
+    apply_eq_fields(spec, &mut eq)?;
+    if let Some(value) = spec.get("gate") {
+        gate = merge_gate(value, gate)?;
+    }
+    if let Some(value) = spec.get("compressor") {
+        compressor = merge_compressor(value, compressor)?;
+    }
+    if let Some(value) = spec.get("sidechain") {
+        if value.is_null() || value == &Value::Bool(false) {
+            if let Some(settings) = &mut compressor {
+                settings.sidechain = None;
+            }
+        } else {
+            let mut settings = compressor.unwrap_or_default();
+            settings.sidechain = merge_sidechain(value, settings.sidechain)?;
+            compressor = Some(settings);
+        }
+    }
+    if let Some(value) = spec.get("de_esser") {
+        de_esser = merge_de_esser(value, de_esser)?;
+    }
+    if let Some(value) = flat_effect(
+        spec,
+        &[
+            ("threshold_db", "gate_threshold_db"),
+            ("hysteresis_db", "gate_hysteresis_db"),
+            ("hold_ms", "gate_hold_ms"),
+            ("attack_ms", "gate_attack_ms"),
+            ("release_ms", "gate_release_ms"),
+            ("range_db", "gate_range_db"),
+            ("lookahead_ms", "gate_lookahead_ms"),
+        ],
+        "gate_enabled",
+    ) {
+        gate = merge_gate(&value, gate)?;
+    }
+    if let Some(value) = flat_effect(
+        spec,
+        &[
+            ("threshold_db", "compressor_threshold_db"),
+            ("ratio", "compressor_ratio"),
+            ("knee_db", "compressor_knee_db"),
+            ("attack_ms", "compressor_attack_ms"),
+            ("release_ms", "compressor_release_ms"),
+            ("makeup_db", "compressor_makeup_db"),
+            ("rms_ms", "compressor_rms_ms"),
+            ("mix", "compressor_mix"),
+            ("auto_makeup", "compressor_auto_makeup"),
+            ("sidechain_hpf_hz", "compressor_sidechain_hpf_hz"),
+        ],
+        "compressor_enabled",
+    ) {
+        compressor = merge_compressor(&value, compressor)?;
+    }
+    if let Some(value) = flat_effect(
+        spec,
+        &[
+            ("source_track", "sidechain_source_track"),
+            ("threshold_db", "sidechain_threshold_db"),
+            ("ratio", "sidechain_ratio"),
+            ("depth_db", "sidechain_depth_db"),
+            ("attack_ms", "sidechain_attack_ms"),
+            ("release_ms", "sidechain_release_ms"),
+            ("key_hpf_hz", "sidechain_key_hpf_hz"),
+        ],
+        "sidechain_enabled",
+    ) {
+        let mut settings = compressor.unwrap_or_default();
+        settings.sidechain = merge_sidechain(&value, settings.sidechain)?;
+        compressor = Some(settings);
+    }
+    if let Some(value) = flat_effect(
+        spec,
+        &[
+            ("frequency_hz", "de_esser_frequency_hz"),
+            ("q", "de_esser_q"),
+            ("threshold_db", "de_esser_threshold_db"),
+            ("ratio", "de_esser_ratio"),
+            ("attack_ms", "de_esser_attack_ms"),
+            ("release_ms", "de_esser_release_ms"),
+            ("max_reduction_db", "de_esser_max_reduction_db"),
+            ("split_hz", "de_esser_split_hz"),
+            ("listen", "de_esser_listen"),
+            ("wideband", "de_esser_wideband"),
+        ],
+        "de_esser_enabled",
+    ) {
+        de_esser = merge_de_esser(&value, de_esser)?;
+    }
+    let gain_db = number(spec, "gain_db", 0.0)?;
+    check_gain(limits, gain_db)?;
+    check_gain(spec, gain_db)?;
+    let pan = number(spec, "pan", 0.0)?;
+    if !(-1.0..=1.0).contains(&pan) {
+        return Err("pan must be between -1 and 1".into());
+    }
+    let offset_seconds = number(spec, "offset_seconds", 0.0)?;
+    if offset_seconds < 0.0 {
+        return Err("offset_seconds must be nonnegative".into());
+    }
+    let sync_offset_ms = if let Some(value) = spec.get("sync_offset_ms") {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or("Invalid sync_offset_ms")?
+    } else if let Some(value) = spec.get("offset_ms") {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or("Invalid offset_ms")?
+    } else {
+        offset_seconds * 1000.0
+    };
+    let name = spec
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Track".into());
+    let settings = TrackSettings {
+        name,
+        channels,
+        gain_db,
+        pan,
+        mute: spec["mute"].as_bool().unwrap_or(false),
+        solo: spec["solo"].as_bool().unwrap_or(false),
+        routes: parse_routes(spec, default_bus)?,
+        eq,
+        gate,
+        compressor,
+        de_esser,
+        sync_offset_ms,
+    };
+    Ok(ParsedTrack {
+        settings,
+        preset_limiter,
+    })
+}
+
+fn loudness_detail(reading: LoudnessReading) -> Value {
+    json!({
+        "integrated_lufs": reading.integrated_lufs,
+        "momentary_lufs": reading.momentary_lufs,
+        "short_term_lufs": reading.short_term_lufs,
+    })
+}
+
+fn widget_loudness(output: &Soundtrack) -> Option<f64> {
+    if output.frames() == 0 || output.channels == 0 {
+        return None;
+    }
+    let mono: Vec<f64> = (0..output.frames())
+        .map(|frame| {
+            (0..output.channels)
+                .map(|channel| f64::from(output.samples[frame * output.channels + channel]))
+                .sum::<f64>()
+                / output.channels as f64
+        })
+        .collect();
+    crate::dazzle_studio_mixer_widgets::gated_loudness_lufs(&mono, output.sample_rate)
+}
+
+fn mixer_detail(
+    report: &MixReport,
+    output: &Soundtrack,
+    topology: MixerTopology,
+    widget: bool,
+    resource_mode: &str,
+    monitor_output_path: Option<&str>,
+) -> Value {
+    let base_loudness = if widget {
+        widget_loudness(output)
+    } else {
+        report.output_loudness.integrated_lufs
+    };
+    let out_tp = crate::studio_audio_mixer::true_peak(&report.output);
+    let mon_tp = crate::studio_audio_mixer::true_peak(&report.monitor);
+    let mut obj = json!({
+        "true_peak": out_tp,
+        "true_peak_db": 20.0 * out_tp.max(1e-12).log10(),
+        "rms_db": report.output_rms_db,
+        "loudness_lufs": base_loudness,
+        "output_loudness": loudness_detail(report.output_loudness),
+        "loudness_range_lu": report.output_loudness_range_lu,
+        "stereo_correlation": report.output_stereo_correlation,
+        "monitor_true_peak": mon_tp,
+        "monitor_true_peak_db": 20.0 * mon_tp.max(1e-12).log10(),
+        "monitor_rms_db": report.monitor_rms_db,
+        "monitor_loudness": loudness_detail(report.monitor_loudness),
+        "monitor_loudness_lufs": report.monitor_loudness.integrated_lufs,
+        "monitor_loudness_range_lu": report.monitor_loudness_range_lu,
+        "monitor_stereo_correlation": report.monitor_stereo_correlation,
+        "monitor_gain_reduction_db": report.monitor_gain_reduction_db,
+        "output_gain_reduction_db": report.output_gain_reduction_db,
+        "bus_levels": report.bus_levels.iter().map(|bus| json!({
+            "name": bus.name,
+            "peak_db": bus.peak_db,
+            "true_peak_db": bus.true_peak_db,
+            "rms_db": bus.rms_db,
+            "loudness": loudness_detail(bus.loudness),
+            "loudness_lufs": bus.loudness.integrated_lufs,
+            "loudness_range_lu": bus.loudness_range_lu,
+            "stereo_correlation": bus.stereo_correlation,
+            "compressor_reduction_db": bus.compressor_reduction_db,
+            "limiter_reduction_db": bus.limiter_reduction_db,
+        })).collect::<Vec<_>>(),
+        "track_reductions": report.track_reductions.iter().map(|track| json!({
+            "name": track.name,
+            "peak_db": track.peak_db,
+            "rms_db": track.rms_db,
+            "gate_reduction_db": track.gate_reduction_db,
+            "compressor_reduction_db": track.compressor_reduction_db,
+            "sidechain_reduction_db": track.sidechain_reduction_db,
+            "de_esser_reduction_db": track.de_esser_reduction_db,
+        })).collect::<Vec<_>>(),
+        "workers": topology.cores,
+        "policy": {
+            "resource_mode": resource_mode,
+            "cores": topology.cores,
+            "memory_ceiling_bytes": topology.memory_ceiling_bytes,
+            "software_caps_lifted": topology.software_caps_lifted,
+            "accelerators_uncapped": topology.accelerators_uncapped,
+        },
+    });
+    if let Some(mon_path) = monitor_output_path {
+        obj["monitor_output"] = json!(mon_path);
+    }
+    obj
+}
+
+fn run_mixer_group(
+    rate: u32,
+    channels: usize,
+    inputs: Vec<(ParsedTrack, Soundtrack)>,
+    x: &Value,
+    widget: bool,
+) -> Result<(MixReport, Soundtrack, Value), String> {
+    let buses = parse_buses(x, channels)?;
+    let mut mixer = Mixer::new(rate);
+    let mut resource_mode = crate::memory_budget::shared_policy().mode;
+    if let Some(mode) = x.get("resource_mode").or_else(|| x.get("resource_policy")) {
+        if !mode.is_null() {
+            let text = mode.as_str().ok_or("Invalid resource_mode")?;
+            let parsed = crate::memory_budget::ResourceMode::parse_strict(text)
+                .ok_or_else(|| format!("Unknown resource mode {text:?}"))?;
+            mixer.set_resource_mode(parsed);
+            resource_mode = parsed;
+        }
+    }
+    if x.get("yolo").and_then(Value::as_bool) == Some(true) {
+        mixer.set_resource_mode(crate::memory_budget::ResourceMode::Yolo);
+        resource_mode = crate::memory_budget::ResourceMode::Yolo;
+    }
+    for bus in buses {
+        mixer.add_bus(bus).map_err(|e| e.to_string())?;
+    }
+    let top_preset_limiter = x
+        .get("preset")
+        .and_then(Value::as_str)
+        .and_then(crate::studio_audio_mixer::preset_chain)
+        .and_then(|c| c.output_limiter);
+    let preset_limiter = inputs
+        .iter()
+        .find_map(|(parsed, _)| parsed.preset_limiter)
+        .or(top_preset_limiter);
+    let mut output_limiter = preset_limiter;
+    if let Some(value) = x.get("limiter") {
+        output_limiter = merge_limiter(value, output_limiter)?;
+    }
+    if let Some(value) = x.get("output_limiter") {
+        output_limiter = merge_limiter(value, output_limiter)?;
+    }
+    if let Some(value) = flat_effect(
+        x,
+        &[
+            ("ceiling_db", "limiter_ceiling_db"),
+            ("lookahead_ms", "limiter_lookahead_ms"),
+            ("attack_ms", "limiter_attack_ms"),
+            ("release_ms", "limiter_release_ms"),
+        ],
+        "limiter_enabled",
+    ) {
+        output_limiter = merge_limiter(&value, output_limiter)?;
+    }
+    let mut monitor_limiter = match x.get("monitor_limiter") {
+        None | Some(Value::Null) => None,
+        Some(value) => merge_limiter(value, None)?,
+    };
+    if let Some(value) = flat_effect(
+        x,
+        &[
+            ("ceiling_db", "monitor_limiter_ceiling_db"),
+            ("lookahead_ms", "monitor_limiter_lookahead_ms"),
+            ("attack_ms", "monitor_limiter_attack_ms"),
+            ("release_ms", "monitor_limiter_release_ms"),
+        ],
+        "monitor_limiter_enabled",
+    ) {
+        monitor_limiter = merge_limiter(&value, monitor_limiter)?;
+    }
+    mixer.set_output_limiter(output_limiter);
+    mixer.set_monitor_limiter(monitor_limiter);
+
+    let mut parsed_inputs = Vec::with_capacity(inputs.len());
+    let mut frames = 0usize;
+    for (mut parsed, sound) in inputs {
+        parsed.settings.channels = channels;
+        let shift = parsed.settings.sync_offset_ms * 0.001 * rate as f64;
+        if !shift.is_finite() {
+            return Err("Invalid sync offset".into());
+        }
+        let length = ((sound.frames() as f64) + shift).round();
+        if length < 0.0 || !length.is_finite() {
+            return Err("Mix duration overflow".into());
+        }
+        frames = frames.max(length as usize);
+        parsed_inputs.push((parsed.settings, sound));
+    }
+    if frames == 0 {
+        return Err("Mixer output would be empty".into());
+    }
+    let mut blocks = Vec::with_capacity(parsed_inputs.len());
+    for (mut settings, sound) in parsed_inputs {
+        let offset_ms = settings.sync_offset_ms;
+        settings.sync_offset_ms = 0.0;
+        let mut samples = output_samples(frames, channels)?;
+        if offset_ms == 0.0 {
+            let copy_frames = sound.frames().min(frames);
+            let copy_len = copy_frames * channels;
+            samples[..copy_len].copy_from_slice(&sound.samples[..copy_len]);
+        } else {
+            let buffer_frames = sound.frames().max(frames);
+            let mut channels_buf = vec![vec![0.0; buffer_frames]; channels];
+            for frame in 0..sound.frames() {
+                for channel in 0..channels {
+                    channels_buf[channel][frame] =
+                        f64::from(sound.samples[frame * sound.channels + channel]);
+                }
+            }
+            crate::studio_audio_mixer::apply_sync_offset(&mut channels_buf, offset_ms, rate);
+            for frame in 0..frames {
+                for channel in 0..channels {
+                    samples[frame * channels + channel] = channels_buf[channel][frame] as f32;
+                }
+            }
+        }
+        mixer.add_track(settings).map_err(|e| e.to_string())?;
+        blocks.push(Block::new(channels, samples).map_err(|e| e.to_string())?);
+    }
+    let report = mixer.mix(&blocks).map_err(|e| e.to_string())?;
+    let output_channels = report.output.channels();
+    if output_channels == 0 {
+        return Err("Mixer produced no output bus".into());
+    }
+    let monitor_output_path = if let Some(mon_path) = x.get("monitor_output").and_then(Value::as_str) {
+        if mon_path.is_empty() {
+            None
+        } else {
+            if !mon_path.to_ascii_lowercase().ends_with(".wav") {
+                return Err("monitor_output requires a WAV path".into());
+            }
+            if report.monitor.channels() == 0 || report.monitor.frames() == 0 {
+                return Err("monitor_output requires a monitor bus".into());
+            }
+            let dest = Path::new(mon_path);
+            if dest.exists() || x.get("output").and_then(Value::as_str) == Some(mon_path) {
+                return Err("monitor_output must be a new path, distinct from output".into());
+            }
+            let mon_sound = Soundtrack::new(
+                rate,
+                report.monitor.channels(),
+                report.monitor.samples().to_vec(),
+            );
+            write_wave(dest, &mon_sound, WaveFormat::Float32).map_err(|e| e.to_string())?;
+            Some(mon_path)
+        }
+    } else {
+        None
+    };
+    let output = Soundtrack::new(rate, output_channels, report.output.samples().to_vec());
+    let detail = mixer_detail(
+        &report,
+        &output,
+        mixer.topology(),
+        widget,
+        resource_mode.key(),
+        monitor_output_path,
+    );
+    Ok((report, output, detail))
+}
+
 fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
     let count = frames
         .checked_mul(channels)
@@ -139,61 +1050,22 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
     let input = source(x)?;
     match name {
         "studio_audio_mixer" | "mixer_widgets" => {
-            let mut mixer = Mixer::new(input.sample_rate);
-            let bus = mixer
-                .add_bus(BusSettings {
-                    channels: input.channels,
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
-            check_gain(x, number(x, "gain_db", 0.0)?)?;
-            let mut settings = TrackSettings {
-                channels: input.channels,
-                gain_db: number(x, "gain_db", 0.0)?,
-                pan: number(x, "pan", 0.0)?,
-                mute: x["mute"].as_bool().unwrap_or(false),
-                solo: x["solo"].as_bool().unwrap_or(false),
-                ..Default::default()
-            };
-            if let Some(bands) = x.get("eq_bands") {
-                settings.eq = EqSettings {
-                    bands: bands
-                        .as_array()
-                        .ok_or("eq_bands must be an array")?
-                        .iter()
-                        .map(band)
-                        .collect::<Result<_, _>>()?,
-                };
-            }
-            settings.routes.push(Route::post_fader(bus, 0.0));
-            mixer.add_track(settings).map_err(|e| e.to_string())?;
-            let block = Block::new(input.channels, input.samples).map_err(|e| e.to_string())?;
-            let report = mixer.mix(&[block]).map_err(|e| e.to_string())?;
-            let output = Soundtrack::new(
-                input.sample_rate,
-                input.channels,
-                report.output.samples().to_vec(),
-            );
-            let loudness = if name == "mixer_widgets" {
-                let mono: Vec<f64> = (0..output.frames())
-                    .map(|frame| {
-                        (0..output.channels)
-                            .map(|channel| {
-                                f64::from(output.samples[frame * output.channels + channel])
-                            })
-                            .sum::<f64>()
-                            / output.channels as f64
-                    })
-                    .collect();
-                crate::dazzle_studio_mixer_widgets::gated_loudness_lufs(&mono, output.sample_rate)
-            } else {
-                report.output_loudness.integrated_lufs
-            };
-            save(
+            let rate = input.sample_rate;
+            let channels = input.channels;
+            let buses = parse_buses(x, channels)?;
+            let default_bus = buses
+                .iter()
+                .position(|bus| bus.destination == Destination::Output)
+                .ok_or("Mixer requires an output bus")?;
+            let parsed = parse_track(x, channels, default_bus, x)?;
+            let (_report, output, detail) = run_mixer_group(
+                rate,
+                channels,
+                vec![(parsed, input)],
                 x,
-                &output,
-                json!({"true_peak": crate::studio_audio_mixer::true_peak(&report.output), "loudness_lufs": loudness}),
-            )
+                name == "mixer_widgets",
+            )?;
+            save(x, &output, detail)
         }
         "audio_restoration" => {
             let (restored, report) = restore_track(&input, x)?;
@@ -502,6 +1374,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
         result["detail"] = json!({"clicks_repaired":clicks,"pops_repaired":pops,"tracks":reports});
         return Ok(result);
     }
+    let mut mixer_detail: Option<Value> = None;
     let result: Clip = match name {
         "studio_audio_mixer" | "mixer_widgets" => {
             let tracks = x.get("tracks").and_then(Value::as_array);
@@ -538,8 +1411,9 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
             if loaded.is_empty() {
                 return Err("Mixer requires at least one audio source".into());
             }
-            let mut output_tracks = Vec::new();
             let track_count = loaded.iter().map(|(_, index, _)| *index).max().unwrap_or(0) + 1;
+            let mut output_tracks = Vec::with_capacity(track_count);
+            let mut track_details = Vec::with_capacity(track_count);
             for track_index in 0..track_count {
                 let reference = &loaded
                     .iter()
@@ -548,77 +1422,39 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     .2;
                 let rate = reference.sample_rate;
                 let channels = reference.channels;
-                let mut frames = 0usize;
-                for (spec, index, sound) in &loaded {
-                    if *index != track_index {
-                        continue;
-                    }
+                let buses = parse_buses(x, channels)?;
+                let default_bus = buses
+                    .iter()
+                    .position(|bus| bus.destination == Destination::Output)
+                    .ok_or("Mixer requires an output bus")?;
+                let mut inputs = Vec::new();
+                let mut members = loaded
+                    .iter()
+                    .filter(|(_, index, _)| *index == track_index);
+                for (spec, _, sound) in &mut members {
                     if sound.sample_rate != rate || sound.channels != channels {
                         return Err(
-                            "Mixer tracks require matching sample rates and channels".into()
+                            "Mixer tracks require matching sample rates and channels".into(),
                         );
                     }
-                    let offset = number(spec, "offset_seconds", 0.0)?;
-                    if offset < 0.0 {
-                        return Err("offset_seconds must be nonnegative".into());
-                    }
-                    let start = (offset * rate as f64).round();
-                    if !start.is_finite() || start > usize::MAX as f64 {
-                        return Err("Track offset overflow".into());
-                    }
-                    frames = frames.max(
-                        (start as usize)
-                            .checked_add(sound.frames())
-                            .ok_or("Mix duration overflow")?,
-                    );
+                    let parsed = parse_track(spec, channels, default_bus, x)?;
+                    inputs.push((parsed, sound.clone()));
                 }
-                let mut samples = output_samples(frames, channels)?;
-                let any_solo = loaded.iter().any(|(spec, index, _)| {
-                    *index == track_index && spec["solo"].as_bool() == Some(true)
-                });
-                for (spec, index, sound) in &loaded {
-                    if *index != track_index {
-                        continue;
-                    }
-                    if spec["mute"].as_bool() == Some(true)
-                        || (any_solo && spec["solo"].as_bool() != Some(true))
-                    {
-                        continue;
-                    }
-                    let gain_db = number(spec, "gain_db", 0.0)?;
-                    check_gain(x, gain_db)?;
-                    let gain = 10_f64.powf(gain_db / 20.0) as f32;
-                    let pan = number(spec, "pan", 0.0)?;
-                    if !(-1.0..=1.0).contains(&pan) {
-                        return Err("pan must be between -1 and 1".into());
-                    }
-                    let start =
-                        (number(spec, "offset_seconds", 0.0)? * rate as f64).round() as usize;
-                    for frame in 0..sound.frames() {
-                        for channel in 0..channels {
-                            let balance = if channels == 2 {
-                                if channel == 0 {
-                                    (1.0 - pan.max(0.0)) as f32
-                                } else {
-                                    (1.0 + pan.min(0.0)) as f32
-                                }
-                            } else {
-                                1.0
-                            };
-                            samples[(start + frame) * channels + channel] +=
-                                sound.samples[frame * channels + channel] * gain * balance;
-                        }
-                    }
-                }
-                let mut soundtrack = loaded
-                    .iter()
-                    .find(|(_, index, _)| *index == track_index)
-                    .ok_or("Missing mixer track")?
-                    .2
-                    .clone();
-                soundtrack.samples = samples;
-                output_tracks.push(soundtrack);
+                let (_report, output, detail) = run_mixer_group(
+                    rate,
+                    channels,
+                    inputs,
+                    x,
+                    name == "mixer_widgets",
+                )?;
+                output_tracks.push(output);
+                track_details.push(detail);
             }
+            mixer_detail = Some(if track_details.len() == 1 {
+                track_details.remove(0)
+            } else {
+                json!({"tracks": track_details, "track_count": output_tracks.len()})
+            });
             let (width, height, fps, frames) = picture.unwrap_or((0, 0, (0, 1), Vec::new()));
             Clip {
                 width,
@@ -1123,5 +1959,9 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
         }
         _ => return Err("Unknown media operation".into()),
     };
-    media_save(x, &result, &sources)
+    let mut saved = media_save(x, &result, &sources)?;
+    if let Some(detail) = mixer_detail {
+        saved["detail"] = detail;
+    }
+    Ok(saved)
 }

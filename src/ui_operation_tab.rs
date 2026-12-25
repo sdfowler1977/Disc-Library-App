@@ -1823,6 +1823,186 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_mixer_presets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let presets = response["presets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if presets.is_empty() {
+        lines.push("Mixer presets: none available".to_owned());
+        return lines;
+    }
+    push_wrapped(
+        &mut lines,
+        format!("Mixer preset chains: {} available", presets.len()),
+    );
+    for entry in presets {
+        let name = entry["name"].as_str().unwrap_or("preset");
+        let desc = entry["description"].as_str().unwrap_or("");
+        let mut stages = Vec::new();
+        let chain = &entry["preset"];
+        if let Some(hp) = chain.pointer("/eq/high_pass_hz").and_then(OperationValue::as_f64) {
+            let slope = chain
+                .pointer("/eq/high_pass_slope")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(12);
+            stages.push(format!("HPF {hp:.0} Hz ({slope} dB/oct)"));
+        }
+        if let Some(bands) = chain.pointer("/eq/bands").and_then(OperationValue::as_array) {
+            stages.push(format!("{} EQ bands", bands.len()));
+        }
+        if let Some(gate) = chain.get("gate").filter(|v| v.is_object()) {
+            let thr = gate["threshold_db"].as_f64().unwrap_or(-40.0);
+            stages.push(format!("Gate {thr:.0} dB"));
+        }
+        if let Some(comp) = chain.get("compressor").filter(|v| v.is_object()) {
+            let thr = comp["threshold_db"].as_f64().unwrap_or(-20.0);
+            let ratio = comp["ratio"].as_f64().unwrap_or(1.0);
+            stages.push(format!("Comp {thr:.0} dB {ratio:.1}:1"));
+        }
+        if let Some(ds) = chain.get("de_esser").filter(|v| v.is_object()) {
+            let hz = ds["frequency_hz"].as_f64().unwrap_or(6500.0);
+            stages.push(format!("De-esser {hz:.0} Hz"));
+        }
+        if let Some(lim) = chain.get("output_limiter").filter(|v| v.is_object()) {
+            let ceil = lim["ceiling_db"].as_f64().unwrap_or(-1.0);
+            let la = lim["lookahead_ms"].as_f64().unwrap_or(5.0);
+            stages.push(format!("Limiter {ceil:.1} dBTP ({la:.1} ms LA)"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!("{name}: {desc}"),
+        );
+        if !stages.is_empty() {
+            push_wrapped(&mut lines, format!("  Chain: {}", stages.join("  ·  ")));
+        }
+    }
+    lines
+}
+
+fn format_studio_audio_mixer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+    let frames = response["frames"]
+        .as_u64()
+        .or_else(|| response["audio_frames"].as_u64());
+    let channels = response["channels"].as_u64();
+    let sample_rate = response["sample_rate"].as_u64();
+    let mut format_parts = Vec::new();
+    if let Some(f) = frames {
+        format_parts.push(format!("{f} frames"));
+    }
+    if let Some(ch) = channels {
+        format_parts.push(format!("{ch} ch"));
+    }
+    if let Some(sr) = sample_rate {
+        format_parts.push(format!("{sr} Hz"));
+    }
+    let detail = &response["detail"];
+    if let Some(mode) = detail.pointer("/policy/resource_mode").and_then(OperationValue::as_str) {
+        let cores = detail.pointer("/policy/cores").and_then(OperationValue::as_u64).unwrap_or(1);
+        let uncapped = detail
+            .pointer("/policy/software_caps_lifted")
+            .and_then(OperationValue::as_bool)
+            .unwrap_or(false);
+        let budget_tag = if uncapped {
+            "caps lifted".to_owned()
+        } else if let Some(ceil) = detail.pointer("/policy/memory_ceiling_bytes").and_then(OperationValue::as_u64) {
+            format!("ceiling {}", format_ceiling_human(ceil))
+        } else {
+            "bounded".to_owned()
+        };
+        format_parts.push(format!("Policy: {mode} ({cores} workers, {budget_tag})"));
+    }
+    if !format_parts.is_empty() {
+        push_wrapped(&mut lines, format_parts.join("  ·  "));
+    }
+    if let Some(mon_out) = detail["monitor_output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Monitor output: {mon_out}"));
+    }
+    // Program/Master metering summary
+    let mut master_parts = Vec::new();
+    if let Some(lufs) = detail["loudness_lufs"].as_f64() {
+        master_parts.push(format!("Integrated {lufs:.2} LUFS"));
+    }
+    if let Some(st) = detail.pointer("/output_loudness/short_term_lufs").and_then(OperationValue::as_f64) {
+        master_parts.push(format!("Short-term {st:.2} LUFS"));
+    }
+    if let Some(mom) = detail.pointer("/output_loudness/momentary_lufs").and_then(OperationValue::as_f64) {
+        master_parts.push(format!("Momentary {mom:.2} LUFS"));
+    }
+    if let Some(lra) = detail["loudness_range_lu"].as_f64() {
+        master_parts.push(format!("LRA {lra:.2} LU"));
+    }
+    if let Some(tp_db) = detail["true_peak_db"].as_f64() {
+        master_parts.push(format!("True Peak {tp_db:+.2} dBTP"));
+    } else if let Some(tp) = detail["true_peak"].as_f64() {
+        let db = 20.0 * tp.max(1e-12).log10();
+        master_parts.push(format!("True Peak {db:+.2} dBTP"));
+    }
+    if let Some(rms) = detail["rms_db"].as_f64() {
+        master_parts.push(format!("RMS {rms:+.2} dBFS"));
+    }
+    if let Some(corr) = detail["stereo_correlation"].as_f64() {
+        master_parts.push(format!("Phase {corr:+.2}"));
+    }
+    if let Some(gr) = detail["output_gain_reduction_db"].as_f64() {
+        master_parts.push(format!("Limiter GR {gr:+.2} dB"));
+    }
+    if !master_parts.is_empty() {
+        push_wrapped(&mut lines, format!("Master: {}", master_parts.join("  ·  ")));
+    }
+    if let Some(buses) = detail["bus_levels"].as_array() {
+        for bus in buses {
+            let name = bus["name"].as_str().unwrap_or("Bus");
+            let pk = bus["peak_db"].as_f64().unwrap_or(-240.0);
+            let tp = bus["true_peak_db"].as_f64().unwrap_or(-240.0);
+            let rms = bus["rms_db"].as_f64().unwrap_or(-240.0);
+            let mut bparts = vec![
+                format!("Peak {pk:+.1} dBFS"),
+                format!("TP {tp:+.1} dBTP"),
+                format!("RMS {rms:+.1} dBFS"),
+            ];
+            if let Some(lufs) = bus["loudness_lufs"].as_f64() {
+                bparts.push(format!("{lufs:.1} LUFS"));
+            }
+            if let Some(cgr) = bus["compressor_reduction_db"].as_f64().filter(|&v| v < -0.05) {
+                bparts.push(format!("Comp {cgr:+.1} dB"));
+            }
+            if let Some(lgr) = bus["limiter_reduction_db"].as_f64().filter(|&v| v < -0.05) {
+                bparts.push(format!("Lim {lgr:+.1} dB"));
+            }
+            push_wrapped(&mut lines, format!("Bus {name}: {}", bparts.join("  ·  ")));
+        }
+    }
+    if let Some(tracks) = detail["track_reductions"].as_array() {
+        for track in tracks {
+            let name = track["name"].as_str().unwrap_or("Track");
+            let mut tparts = Vec::new();
+            if let Some(pk) = track["peak_db"].as_f64() {
+                tparts.push(format!("Peak {pk:+.1} dBFS"));
+            }
+            if let Some(gate_gr) = track["gate_reduction_db"].as_f64().filter(|&v| v < -0.05) {
+                tparts.push(format!("Gate {gate_gr:+.1} dB"));
+            }
+            if let Some(comp_gr) = track["compressor_reduction_db"].as_f64() {
+                tparts.push(format!("Comp {comp_gr:+.1} dB"));
+            }
+            if let Some(sc_gr) = track["sidechain_reduction_db"].as_f64().filter(|&v| v < -0.05) {
+                tparts.push(format!("Duck {sc_gr:+.1} dB"));
+            }
+            if let Some(ds_gr) = track["de_esser_reduction_db"].as_f64() {
+                tparts.push(format!("De-ess {ds_gr:+.1} dB"));
+            }
+            push_wrapped(&mut lines, format!("Track {name}: {}", tparts.join("  ·  ")));
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1934,6 +2114,18 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "studio_audio_mixer" || kind == "mixer_widgets" {
+            let lines = format_studio_audio_mixer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Metering"));
+            }
+        }
+        if kind == "mixer_presets" {
+            let lines = format_mixer_presets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Presets"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1983,6 +2175,9 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "scene_collections"
+                | "studio_audio_mixer"
+                | "mixer_widgets"
+                | "mixer_presets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -7021,5 +7216,77 @@ mod operation_tests {
             active_after == "Alpha Show" || active_after == "Beta Show",
             "Pro workspace switched to unexpected collection: {active_after:?}"
         );
+    }
+
+    #[test]
+    fn studio_audio_mixer_and_presets_format_human_readable_with_zero_raw_json() {
+        let mixer_resp = serde_json::json!({
+            "output": "/tmp/master.wav",
+            "frames": 48000,
+            "channels": 2,
+            "sample_rate": 48000,
+            "detail": {
+                "true_peak": 0.89,
+                "true_peak_db": -1.01,
+                "rms_db": -14.2,
+                "loudness_lufs": -14.0,
+                "output_loudness": {
+                    "integrated_lufs": -14.0,
+                    "short_term_lufs": -13.8,
+                    "momentary_lufs": -13.5
+                },
+                "loudness_range_lu": 5.4,
+                "stereo_correlation": 0.96,
+                "output_gain_reduction_db": -2.3,
+                "bus_levels": [{
+                    "name": "Program",
+                    "peak_db": -1.2,
+                    "true_peak_db": -1.01,
+                    "rms_db": -14.2,
+                    "loudness_lufs": -14.0,
+                    "compressor_reduction_db": -1.5,
+                    "limiter_reduction_db": -2.3
+                }],
+                "track_reductions": [{
+                    "name": "Dialogue",
+                    "peak_db": -3.1,
+                    "gate_reduction_db": -28.0,
+                    "compressor_reduction_db": -3.4,
+                    "sidechain_reduction_db": -6.0,
+                    "de_esser_reduction_db": -4.2
+                }],
+                "policy": {
+                    "resource_mode": "yolo",
+                    "cores": 8,
+                    "memory_ceiling_bytes": u64::MAX,
+                    "software_caps_lifted": true,
+                    "accelerators_uncapped": true
+                }
+            }
+        });
+        let (lines, heading) =
+            operation_result_lines("studio_audio_mixer", Some(&mixer_resp), "").unwrap();
+        assert_eq!(heading, "Metering");
+        let joined = lines.join("\n");
+        assert!(joined.contains("/tmp/master.wav"), "{joined}");
+        assert!(joined.contains("yolo") && joined.contains("caps lifted"), "{joined}");
+        assert!(joined.contains("Integrated -14.00 LUFS"), "{joined}");
+        assert!(joined.contains("LRA 5.40 LU"), "{joined}");
+        assert!(joined.contains("Bus Program:"), "{joined}");
+        assert!(joined.contains("Track Dialogue:"), "{joined}");
+        assert!(joined.contains("Duck -6.0 dB"), "{joined}");
+        assert!(!joined.contains('{') && !joined.contains('}'), "no raw JSON: {joined}");
+
+        let presets_resp = serde_json::json!({
+            "presets": crate::studio_audio_mixer::preset_chains_json()
+        });
+        let (plines, pheading) =
+            operation_result_lines("mixer_presets", Some(&presets_resp), "").unwrap();
+        assert_eq!(pheading, "Presets");
+        let pjoined = plines.join("\n");
+        assert!(pjoined.contains("voice_dialogue"), "{pjoined}");
+        assert!(pjoined.contains("podcast_broadcast"), "{pjoined}");
+        assert!(pjoined.contains("live_stream_master"), "{pjoined}");
+        assert!(!pjoined.contains('{') && !pjoined.contains('}'), "no raw JSON: {pjoined}");
     }
 }

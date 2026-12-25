@@ -4,6 +4,7 @@
 //! way a host drives it: sources in, two mixes out, and the numbers the desk
 //! reports checked against what the signal path has to produce.
 
+pub use disc_library::memory_budget;
 #[path = "../src/studio_audio_mixer.rs"]
 mod studio_audio_mixer;
 
@@ -67,6 +68,7 @@ fn desk_with_two_buses() -> (Mixer, usize, usize) {
             channels: 2,
             gain_db: 0.0,
             mute: false,
+            ..BusSettings::default()
         })
         .expect("a program bus");
     let monitor = mixer
@@ -76,6 +78,7 @@ fn desk_with_two_buses() -> (Mixer, usize, usize) {
             channels: 2,
             gain_db: 0.0,
             mute: false,
+            ..BusSettings::default()
         })
         .expect("a monitor bus");
     (mixer, program, monitor)
@@ -263,6 +266,7 @@ fn the_equalizer_boosts_and_cuts_its_band() {
                 EqBand::peaking(1000.0, gain_db, 1.0),
                 EqBand::high_shelf(8000.0, 0.0, 0.7071752369554193),
             ],
+            ..EqSettings::default()
         };
         settings.routes = vec![Route::post_fader(bus, 0.0)];
         mixer.add_track(settings).expect("a track");
@@ -356,10 +360,12 @@ fn ducked_level(key: &Block, voice: &Block, with_key: bool) -> f64 {
                 depth_db: 12.0,
                 attack_ms: 1.0,
                 release_ms: 500.0,
+                ..SidechainSettings::default()
             })
         } else {
             None
         },
+        ..CompressorSettings::default()
     });
     mixer.add_track(voice_track).expect("the voice track");
 
@@ -667,4 +673,449 @@ fn equalizer_accepts_more_than_three_bands() {
     mixer.add_track(settings).expect("track");
     let report = mixer.mix(&[source.clone()]).expect("mix");
     assert!(level_db(report.output.samples()) > level_db(source.samples()) + 7.0);
+}
+
+#[test]
+fn the_high_pass_and_low_pass_shape_the_ends_of_the_track() {
+    let filtered = |frequency: f64, high_pass: Option<f64>, low_pass: Option<f64>| {
+        let source = stereo_of(&tone(RATE as usize / 2, frequency, 0.5, 0.0));
+        let mut mixer = Mixer::new(RATE);
+        let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+        let mut settings = TrackSettings::default();
+        settings.eq.high_pass_hz = high_pass;
+        settings.eq.low_pass_hz = low_pass;
+        settings.routes.push(Route::post_fader(bus, 0.0));
+        mixer.add_track(settings).expect("track");
+        let report = mixer.mix(&[source.clone()]).expect("mix");
+        level_db(report.output.samples()) - level_db(source.samples())
+    };
+    assert!(filtered(60.0, Some(1000.0), None) < -20.0);
+    assert!(filtered(6000.0, Some(1000.0), None) > -1.0);
+    assert!(filtered(6000.0, None, Some(3000.0)) < -8.0);
+    assert!(filtered(60.0, None, Some(3000.0)) > -1.0);
+}
+
+#[test]
+fn the_de_esser_pulls_sibilance_down_and_reports_its_reduction() {
+    let source = stereo_of(&tone(RATE as usize / 2, 6500.0, 0.5, 0.0));
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer
+        .add_bus(BusSettings {
+            name: "Program".to_string(),
+            destination: Destination::Output,
+            channels: 2,
+            gain_db: 0.0,
+            mute: false,
+            ..BusSettings::default()
+        })
+        .expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.name = "Voice".to_string();
+    settings.de_esser = Some(DeEsserSettings {
+        threshold_db: -30.0,
+        ratio: 6.0,
+        max_reduction_db: 12.0,
+        ..DeEsserSettings::default()
+    });
+    settings.routes.push(Route::post_fader(bus, 0.0));
+    mixer.add_track(settings.clone()).expect("track");
+    let report = mixer.mix(&[source.clone()]).expect("mix");
+    let reduction = report.track_reductions[0].de_esser_reduction_db;
+    assert!(reduction < -3.0, "de-esser reduction {reduction}");
+    let gain = level_db(report.output.samples()) - level_db(source.samples());
+    assert!(gain < -3.0, "de-esser gain {gain}");
+    assert_eq!(report.track_reductions[0].name, "Voice");
+    assert_eq!(report.bus_levels.len(), 1);
+    assert_eq!(report.bus_levels[0].name, "Program");
+    assert!(report.bus_levels[0].peak_db.is_finite());
+
+    // Listen mode passes the sibilance band the detector listens to instead
+    // of the full track, so a low tone is almost entirely gone.
+    let low = stereo_of(&tone(RATE as usize / 2, 60.0, 0.5, 0.0));
+    mixer
+        .set_track_settings(
+            0,
+            TrackSettings {
+                de_esser: Some(DeEsserSettings {
+                    listen: true,
+                    ..settings.de_esser.expect("de-esser settings")
+                }),
+                ..settings
+            },
+        )
+        .expect("listen settings");
+    let listened = mixer.mix(&[low.clone()]).expect("listen mix");
+    assert!(
+        level_db(listened.output.samples()) - level_db(low.samples()) < -20.0,
+        "listen mode kept the low tone"
+    );
+}
+
+#[test]
+fn the_preset_chains_cover_the_desk_jobs_and_serialize() {
+    let chains = preset_chains();
+    let names: Vec<&str> = chains.iter().map(|chain| chain.name).collect();
+    assert_eq!(
+        names,
+        [
+            "voice_dialogue",
+            "music_master",
+            "program_loudness",
+            "film_stereo",
+            "podcast_broadcast",
+            "live_stream_master"
+        ]
+    );
+    for chain in &chains {
+        let found = preset_chain(chain.name).expect("named chain");
+        assert_eq!(found.description, chain.description);
+        assert_eq!(found.eq, chain.eq);
+        assert!(found.compressor.is_some());
+        assert!(found.output_limiter.is_some());
+    }
+    assert!(preset_chain("missing").is_none());
+    assert!(preset_chain("voice_dialogue")
+        .expect("voice chain")
+        .de_esser
+        .is_some());
+    assert!(preset_chain("podcast_broadcast")
+        .expect("podcast chain")
+        .gate
+        .is_some());
+    let json = preset_chains_json();
+    assert_eq!(json.len(), 6);
+    assert_eq!(json[0]["name"], "voice_dialogue");
+    assert!(json[0]["preset"]["de_esser"].is_object());
+    assert!(json[0]["preset"]["output_limiter"]["ceiling_db"].is_number());
+    assert_eq!(json[0]["preset"]["eq"]["high_pass_slope"], 24);
+}
+
+#[test]
+fn the_topology_admits_workers_under_cores_and_memory_ceiling() {
+    let topology = MixerTopology {
+        mode: memory_budget::ResourceMode::Standard,
+        cores: 4,
+        memory_ceiling_bytes: 4096,
+        software_caps_lifted: false,
+        accelerators_uncapped: false,
+    };
+    assert_eq!(topology.workers(0, 1024), 0);
+    assert_eq!(topology.workers(10, 1024), 4);
+    assert_eq!(topology.workers(2, 1024), 2);
+    assert_eq!(topology.workers(10, 2048), 2);
+    assert_eq!(topology.workers(10, 1_000_000), 1);
+    assert_eq!(topology.workers(10, 0), 4);
+
+    // YOLO topology lifts software memory throttling completely.
+    let yolo_topology = MixerTopology {
+        mode: memory_budget::ResourceMode::Yolo,
+        cores: 8,
+        memory_ceiling_bytes: memory_budget::UNBOUNDED_CEILING,
+        software_caps_lifted: true,
+        accelerators_uncapped: true,
+    };
+    assert_eq!(yolo_topology.workers(16, 1_000_000_000), 8);
+
+    let mut mixer = Mixer::new(RATE);
+    let discovered = mixer.topology();
+    assert!(discovered.cores >= 1);
+    assert!(discovered.memory_ceiling_bytes > 0);
+    mixer.set_resource_mode(memory_budget::ResourceMode::Yolo);
+    let yolo = mixer.topology();
+    assert_eq!(yolo.mode, memory_budget::ResourceMode::Yolo);
+    assert!(yolo.software_caps_lifted);
+    assert!(yolo.accelerators_uncapped);
+    assert_eq!(yolo.memory_ceiling_bytes, memory_budget::UNBOUNDED_CEILING);
+    assert!(yolo.cores >= 1);
+}
+
+#[test]
+fn multi_slope_eq_notch_bandpass_tilt_and_response_curve() {
+    // Compare 12 dB/oct vs 48 dB/oct high-pass at 100 Hz measured at 40 Hz.
+    let mut eq12 = EqSettings {
+        bands: Vec::new(),
+        high_pass_hz: Some(200.0),
+        high_pass_slope: EqSlope::Db12,
+        low_pass_hz: None,
+        low_pass_slope: EqSlope::Db12,
+    };
+    let eq48 = EqSettings {
+        high_pass_slope: EqSlope::Db48,
+        ..eq12.clone()
+    };
+    assert!(
+        eq48.magnitude_db(60.0, RATE) < eq12.magnitude_db(60.0, RATE) - 18.0,
+        "48 dB/oct HPF must cut far deeper than 12 dB/oct: 48={}, 12={}",
+        eq48.magnitude_db(60.0, RATE),
+        eq12.magnitude_db(60.0, RATE)
+    );
+    // Surgical notch at 1000 Hz removes 1 kHz while leaving 200 Hz intact.
+    eq12.high_pass_hz = None;
+    eq12.bands = vec![EqBand::notch(1000.0, 8.0)];
+    assert!(eq12.magnitude_db(1000.0, RATE) < -40.0);
+    assert!(eq12.magnitude_db(200.0, RATE).abs() < 0.2);
+
+    // Tilt shelf +6 dB pivoted at 1 kHz: ~-3 dB lows, ~0 dB at 1 kHz, ~+3 dB highs.
+    let tilt = EqSettings {
+        bands: vec![EqBand::tilt_shelf(1000.0, 6.0, 0.7071)],
+        high_pass_hz: None,
+        high_pass_slope: EqSlope::Db12,
+        low_pass_hz: None,
+        low_pass_slope: EqSlope::Db12,
+    };
+    assert!((tilt.magnitude_db(80.0, RATE) - (-3.0)).abs() < 0.3);
+    assert!(tilt.magnitude_db(1000.0, RATE).abs() < 0.3);
+    assert!((tilt.magnitude_db(10000.0, RATE) - 3.0).abs() < 0.5);
+
+    // Band-pass at 2000 Hz passes 2 kHz at unity and cuts 200 Hz.
+    let bp = EqSettings {
+        bands: vec![EqBand::band_pass(2000.0, 2.0)],
+        high_pass_hz: None,
+        high_pass_slope: EqSlope::Db12,
+        low_pass_hz: None,
+        low_pass_slope: EqSlope::Db12,
+    };
+    assert!(bp.magnitude_db(2000.0, RATE).abs() < 0.1);
+    assert!(bp.magnitude_db(200.0, RATE) < -18.0);
+
+    // Individual HighPass/LowPass band constructors, EqKind::parse round-trip, and EqSlope parsing.
+    let hp_lp = EqSettings {
+        bands: vec![EqBand::high_pass(300.0, 0.7071), EqBand::low_pass(4000.0, 0.7071)],
+        high_pass_hz: None,
+        high_pass_slope: EqSlope::from_db_per_octave(24).expect("24 dB/oct"),
+        low_pass_hz: None,
+        low_pass_slope: EqSlope::from_db_per_octave(48).expect("48 dB/oct"),
+    };
+    assert_eq!(EqSlope::from_db_per_octave(12), Some(EqSlope::Db12));
+    assert_eq!(EqSlope::from_db_per_octave(36), None);
+    assert!(hp_lp.magnitude_db(1000.0, RATE).abs() < 0.5);
+    assert!(hp_lp.magnitude_db(50.0, RATE) < -24.0);
+    assert!(hp_lp.magnitude_db(12000.0, RATE) < -16.0);
+    for kind in [
+        EqKind::LowShelf,
+        EqKind::Peaking,
+        EqKind::HighShelf,
+        EqKind::HighPass,
+        EqKind::LowPass,
+        EqKind::BandPass,
+        EqKind::Notch,
+        EqKind::TiltShelf,
+    ] {
+        assert_eq!(EqKind::parse(kind.key()), Some(kind));
+    }
+    assert_eq!(EqKind::parse("unknown"), None);
+}
+
+#[test]
+fn compressor_release_trajectory_rms_parallel_mix_and_sidechain_hpf() {
+    // 1. Release timing verification: burst for 0.2 s followed by quiet tail;
+    // with 200 ms release, attenuation right after burst must still be recovering
+    // smoothly rather than snapping back in 1 sample.
+    let n = RATE as usize;
+    let mut sig = vec![0.05f64; n];
+    for (i, s) in sig.iter_mut().enumerate().take(n / 4) {
+        *s = 0.9 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin();
+    }
+    for (i, s) in sig.iter_mut().enumerate().skip(n / 4) {
+        *s = 0.05 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin();
+    }
+    let source = stereo_of(&sig);
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut track = TrackSettings::default();
+    track.routes.push(Route::post_fader(bus, 0.0));
+    track.compressor = Some(CompressorSettings {
+        threshold_db: -20.0,
+        ratio: 8.0,
+        attack_ms: 1.0,
+        release_ms: 250.0,
+        ..CompressorSettings::default()
+    });
+    mixer.add_track(track).expect("track");
+    let report = mixer.mix(&[source]).expect("mix");
+    let out = report.output.samples();
+    let early_tail = level_db(&out[(n / 4 + 240) * 2..(n / 4 + 1200) * 2]);
+    let late_tail = level_db(&out[(n - 4800) * 2..n * 2]);
+    assert!(
+        late_tail > early_tail + 2.0,
+        "250 ms release must recover gradually: early={early_tail:.2} dB, late={late_tail:.2} dB"
+    );
+
+    // 2. Internal sidechain HPF prevents sub-bass (40 Hz) from triggering compression.
+    let sub = stereo_of(&tone(RATE as usize / 2, 40.0, 0.8, 0.0));
+    let mut m_hpf = Mixer::new(RATE);
+    let b = m_hpf.add_bus(BusSettings::default()).expect("bus");
+    let mut t = TrackSettings::default();
+    t.routes.push(Route::post_fader(b, 0.0));
+    t.compressor = Some(CompressorSettings {
+        threshold_db: -20.0,
+        ratio: 6.0,
+        rms_ms: 10.0,
+        sidechain_hpf_hz: Some(300.0),
+        ..CompressorSettings::default()
+    });
+    m_hpf.add_track(t).expect("track");
+    let r_hpf = m_hpf.mix(&[sub.clone()]).expect("mix");
+    assert!(
+        r_hpf.track_reductions[0].compressor_reduction_db > -2.0,
+        "300 Hz sidechain HPF should stop 40 Hz rumble from pumping compressor, got {}",
+        r_hpf.track_reductions[0].compressor_reduction_db
+    );
+
+    // 3. Parallel dry/wet mix=0.0 bypasses compression completely.
+    let hot = stereo_of(&tone(RATE as usize / 2, 1000.0, 0.8, 0.0));
+    let mut m_dry = Mixer::new(RATE);
+    let bd = m_dry.add_bus(BusSettings::default()).expect("bus");
+    let mut td = TrackSettings::default();
+    td.routes.push(Route::post_fader(bd, 0.0));
+    td.compressor = Some(CompressorSettings {
+        threshold_db: -24.0,
+        ratio: 8.0,
+        mix: 0.0,
+        ..CompressorSettings::default()
+    });
+    m_dry.add_track(td).expect("track");
+    let r_dry = m_dry.mix(&[hot.clone()]).expect("mix");
+    assert!(
+        (level_db(r_dry.output.samples()) - level_db(hot.samples())).abs() < 0.05,
+        "mix=0.0 must preserve dry signal"
+    );
+}
+
+#[test]
+fn gate_floor_range_and_per_bus_dsp_with_lra_and_correlation() {
+    // Gate with -18 dB floor attenuates quiet noise by ~18 dB instead of hard muting.
+    let quiet = stereo_of(&tone(RATE as usize / 2, 1000.0, 0.005, 0.0));
+    let mut gm = Mixer::new(RATE);
+    let gbus = gm.add_bus(BusSettings::default()).expect("bus");
+    let mut gt = TrackSettings::default();
+    gt.routes.push(Route::post_fader(gbus, 0.0));
+    gt.gate = Some(GateSettings {
+        threshold_db: -20.0,
+        hysteresis_db: 4.0,
+        hold_ms: 10.0,
+        attack_ms: 1.0,
+        release_ms: 20.0,
+        range_db: -18.0,
+        lookahead_ms: 2.0,
+    });
+    gm.add_track(gt).expect("track");
+    let greport = gm.mix(&[quiet.clone()]).expect("mix");
+    let gdelta = level_db(greport.output.samples()) - level_db(quiet.samples());
+    assert!(
+        gdelta < -14.0 && gdelta > -22.0,
+        "gate range_db=-18 should attenuate by ~18 dB, got {gdelta:.2} dB"
+    );
+    assert!(greport.track_reductions[0].gate_reduction_db < -15.0);
+
+    // Per-bus DSP rack (EQ + Compressor + Limiter) + LRA + stereo phase correlation.
+    // Construct a 6-second dynamic stereo signal (quiet half + loud half) so LRA is non-zero.
+    let frames = RATE as usize * 6;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let amp = if i < frames / 2 { 0.12 } else { 0.75 };
+        let s = amp * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin();
+        left.push(s as f32);
+        right.push(s as f32);
+    }
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        interleaved.push(left[i]);
+        interleaved.push(right[i]);
+    }
+    let dyn_block = Block::new(2, interleaved).expect("stereo block");
+    let mut bm = Mixer::new(RATE);
+    let bus_idx = bm
+        .add_bus(BusSettings {
+            name: "MasterBus".into(),
+            destination: Destination::Output,
+            channels: 2,
+            gain_db: 0.0,
+            mute: false,
+            eq: Some(EqSettings {
+                bands: vec![EqBand::peaking(1000.0, 3.0, 1.0)],
+                ..EqSettings::default()
+            }),
+            compressor: Some(CompressorSettings {
+                threshold_db: -14.0,
+                ratio: 4.0,
+                ..CompressorSettings::default()
+            }),
+            limiter: Some(LimiterSettings {
+                ceiling_db: -2.0,
+                ..LimiterSettings::default()
+            }),
+        })
+        .expect("bus");
+    let mon_bus = bm
+        .add_bus(BusSettings {
+            name: "MonitorBus".into(),
+            destination: Destination::Monitor,
+            channels: 2,
+            ..BusSettings::default()
+        })
+        .expect("monitor bus");
+    let mut bt = TrackSettings::default();
+    bt.routes.push(Route::post_fader(bus_idx, 0.0));
+    bt.routes.push(Route::pre_fader(mon_bus, 0.0));
+    bm.add_track(bt).expect("track");
+    let report = bm.mix(&[dyn_block]).expect("mix");
+    let bl = &report.bus_levels[0];
+    assert_eq!(bl.name, "MasterBus");
+    assert!(bl.compressor_reduction_db < -1.0, "bus comp GR {}", bl.compressor_reduction_db);
+    assert!(bl.true_peak_db <= -1.9, "bus limiter ceiling held: {}", bl.true_peak_db);
+    assert!(bl.rms_db.is_finite());
+    assert!(report.output_rms_db.is_finite());
+    assert!(report.monitor_rms_db.is_finite());
+    let lra = report.output_loudness_range_lu.expect("LRA measured over 6s");
+    assert!(lra > 2.0, "dynamic 6s clip must report positive LRA, got {lra}");
+    let mon_lra = report.monitor_loudness_range_lu.expect("monitor LRA over 6s");
+    assert!(mon_lra > 2.0, "dynamic 6s monitor clip must report positive LRA, got {mon_lra}");
+    let corr = report.output_stereo_correlation.expect("stereo correlation");
+    assert!((corr - 1.0).abs() < 1e-3, "in-phase stereo correlation must be +1.0, got {corr}");
+    let mon_corr = report.monitor_stereo_correlation.expect("monitor stereo correlation");
+    assert!((mon_corr - 1.0).abs() < 1e-3, "monitor in-phase correlation must be +1.0, got {mon_corr}");
+}
+
+#[test]
+fn realtime_strip_and_multicore_determinism() {
+    let mut t = TrackSettings::default();
+    t.de_esser = Some(DeEsserSettings {
+        wideband: true,
+        threshold_db: -30.0,
+        ratio: 5.0,
+        ..DeEsserSettings::default()
+    });
+    let mut strip = RealTimeStrip::new(&t, Some(LimiterSettings::default()), RATE);
+    let mut buf: Vec<f64> = (0..4096)
+        .flat_map(|i| {
+            let s = 0.8 * (2.0 * std::f64::consts::PI * 6500.0 * i as f64 / RATE as f64).sin();
+            [s, s]
+        })
+        .collect();
+    let before_rms: f64 = (buf.iter().map(|s| s * s).sum::<f64>() / buf.len() as f64).sqrt();
+    strip.process_interleaved(&mut buf, None);
+    let after_rms: f64 = (buf.iter().map(|s| s * s).sum::<f64>() / buf.len() as f64).sqrt();
+    assert!(after_rms < before_rms * 0.75, "realtime wideband de-esser must attenuate 6.5 kHz");
+
+    // Bit-identical determinism across repeated multicore mixes with 8 tracks.
+    let sources: Vec<Block> = (0..8)
+        .map(|k| stereo_of(&tone(4096, 220.0 * (k + 1) as f64, 0.12, 0.0)))
+        .collect();
+    let run_once = || {
+        let mut m = Mixer::new(RATE);
+        m.set_resource_mode(memory_budget::ResourceMode::Yolo);
+        let b = m.add_bus(BusSettings::default()).expect("bus");
+        for k in 0..8 {
+            let mut ts = TrackSettings::default();
+            ts.name = format!("T{k}");
+            ts.routes.push(Route::post_fader(b, 0.0));
+            ts.compressor = Some(CompressorSettings::default());
+            m.add_track(ts).expect("track");
+        }
+        m.set_output_limiter(Some(LimiterSettings::default()));
+        m.mix(&sources).expect("mix").output.samples().to_vec()
+    };
+    assert_eq!(run_once(), run_once(), "multicore mixer must be bit-deterministic");
 }

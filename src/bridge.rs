@@ -4994,6 +4994,358 @@ impl Desktop {
                     "retry_backoff_ms": {"type": "integer"},
                     "reserve_bytes": {"type": "integer"}
                 });
+            } else if name == "studio_audio_mixer" || name == "mixer_widgets" {
+                let preset_names: Vec<&str> = crate::studio_audio_mixer::preset_chains()
+                    .iter()
+                    .map(|preset| preset.name)
+                    .collect();
+                let number = json!({"type": "number"});
+                let boolean = json!({"type": "boolean"});
+                let text = json!({"type": "string"});
+                let hz = json!({"type": ["number", "boolean", "null"]});
+                let slope = json!({"type": ["integer", "string", "null"], "enum": [12, 24, 48, "12", "24", "48", null]});
+                let band = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "peaking",
+                                "low_shelf",
+                                "high_shelf",
+                                "high_pass",
+                                "low_pass",
+                                "band_pass",
+                                "notch",
+                                "tilt_shelf"
+                            ]
+                        },
+                        "frequency_hz": number,
+                        "gain_db": number,
+                        "q": number
+                    }
+                });
+                let eq = json!({
+                    "type": ["object", "array", "null"],
+                    "additionalProperties": false,
+                    "items": band,
+                    "properties": {
+                        "bands": {"type": "array", "items": band},
+                        "high_pass_hz": hz,
+                        "high_pass_slope": slope,
+                        "low_pass_hz": hz,
+                        "low_pass_slope": slope
+                    }
+                });
+                let gate = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "threshold_db": number,
+                        "hysteresis_db": number,
+                        "hold_ms": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "range_db": {"type": ["number", "null"]},
+                        "lookahead_ms": number
+                    }
+                });
+                let sidechain = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "source_track": {"type": "integer"},
+                        "key_track": {"type": "integer"},
+                        "threshold_db": number,
+                        "ratio": number,
+                        "depth_db": number,
+                        "duck_db": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "key_hpf_hz": hz
+                    }
+                });
+                let compressor = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "threshold_db": number,
+                        "ratio": number,
+                        "knee_db": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "makeup_db": number,
+                        "rms_ms": number,
+                        "mix": number,
+                        "auto_makeup": boolean,
+                        "sidechain_hpf_hz": hz,
+                        "sidechain": sidechain
+                    }
+                });
+                let de_esser = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "frequency_hz": number,
+                        "q": number,
+                        "threshold_db": number,
+                        "ratio": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "max_reduction_db": number,
+                        "split_hz": number,
+                        "listen": boolean,
+                        "wideband": boolean
+                    }
+                });
+                let limiter = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "ceiling_db": number,
+                        "lookahead_ms": number,
+                        "attack_ms": number,
+                        "release_ms": number
+                    }
+                });
+                let route = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "bus": {"type": "integer"},
+                        "level_db": number,
+                        "tap": {"type": "string", "enum": ["pre_fader", "post_fader"]}
+                    }
+                });
+                let routes_field = json!({
+                    "type": ["array", "string"],
+                    "items": route
+                });
+                let track = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "source": text,
+                        "name": text,
+                        "gain_db": number,
+                        "pan": number,
+                        "mute": boolean,
+                        "solo": boolean,
+                        "offset_seconds": number,
+                        "offset_ms": number,
+                        "sync_offset_ms": number,
+                        "preset": {"type": "string", "enum": preset_names},
+                        "eq": eq,
+                        "eq_bands": {"type": "array", "items": band},
+                        "eq_high_pass_hz": hz,
+                        "eq_high_pass_slope": slope,
+                        "eq_low_pass_hz": hz,
+                        "eq_low_pass_slope": slope,
+                        "high_pass_hz": hz,
+                        "high_pass_slope": slope,
+                        "low_pass_hz": hz,
+                        "low_pass_slope": slope,
+                        "gate": gate,
+                        "compressor": compressor,
+                        "sidechain": sidechain,
+                        "de_esser": de_esser,
+                        "routes": routes_field,
+                        "bus": {"type": "integer"},
+                        "bus_level_db": number
+                    }
+                });
+                let bus = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": text,
+                        "destination": {"type": "string", "enum": ["output", "program", "main", "master", "monitor", "cue"]},
+                        "channels": {"type": "integer"},
+                        "gain_db": number,
+                        "mute": boolean,
+                        "eq": eq,
+                        "compressor": compressor,
+                        "limiter": limiter
+                    }
+                });
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("source".into(), text.clone());
+                props.insert("tracks".into(), json!({"type": "array", "items": track}));
+                props.insert("output".into(), text.clone());
+                props.insert("monitor_output".into(), text.clone());
+                props.insert("media".into(), boolean.clone());
+                props.insert("bitrate_kbps".into(), json!({"type": "integer"}));
+                props.insert("name".into(), text.clone());
+                props.insert("gain_db".into(), number.clone());
+                props.insert("pan".into(), number.clone());
+                props.insert("mute".into(), boolean.clone());
+                props.insert("solo".into(), boolean.clone());
+                props.insert("offset_seconds".into(), number.clone());
+                props.insert("offset_ms".into(), number.clone());
+                props.insert("sync_offset_ms".into(), number.clone());
+                props.insert("preset".into(), json!({"type": "string", "enum": preset_names}));
+                props.insert("eq".into(), eq.clone());
+                props.insert("eq_bands".into(), json!({"type": "array", "items": band}));
+                props.insert("eq_high_pass_hz".into(), hz.clone());
+                props.insert("eq_high_pass_slope".into(), slope.clone());
+                props.insert("eq_low_pass_hz".into(), hz.clone());
+                props.insert("eq_low_pass_slope".into(), slope.clone());
+                props.insert("high_pass_hz".into(), hz.clone());
+                props.insert("high_pass_slope".into(), slope.clone());
+                props.insert("low_pass_hz".into(), hz.clone());
+                props.insert("low_pass_slope".into(), slope);
+                props.insert("gate".into(), gate);
+                props.insert("compressor".into(), compressor);
+                props.insert("sidechain".into(), sidechain);
+                props.insert("de_esser".into(), de_esser);
+                props.insert("limiter".into(), limiter.clone());
+                props.insert("monitor_limiter".into(), limiter.clone());
+                props.insert("output_limiter".into(), limiter);
+                props.insert("buses".into(), json!({"type": "array", "items": bus}));
+                props.insert("routes".into(), routes_field);
+                props.insert("bus".into(), json!({"type": "integer"}));
+                props.insert("bus_level_db".into(), number.clone());
+                props.insert("resource_mode".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
+                props.insert("resource_policy".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
+                props.insert("yolo".into(), boolean);
+                props.insert("minimum_gain_db".into(), number.clone());
+                props.insert("maximum_gain_db".into(), number);
+                entry["inputSchema"]["properties"] = V::Object(props);
+                let flat_numbers = [
+                    "gate_threshold_db",
+                    "gate_hysteresis_db",
+                    "gate_hold_ms",
+                    "gate_attack_ms",
+                    "gate_release_ms",
+                    "gate_range_db",
+                    "gate_lookahead_ms",
+                    "compressor_threshold_db",
+                    "compressor_ratio",
+                    "compressor_knee_db",
+                    "compressor_attack_ms",
+                    "compressor_release_ms",
+                    "compressor_makeup_db",
+                    "compressor_rms_ms",
+                    "compressor_mix",
+                    "compressor_sidechain_hpf_hz",
+                    "sidechain_threshold_db",
+                    "sidechain_ratio",
+                    "sidechain_depth_db",
+                    "sidechain_attack_ms",
+                    "sidechain_release_ms",
+                    "sidechain_key_hpf_hz",
+                    "de_esser_frequency_hz",
+                    "de_esser_q",
+                    "de_esser_threshold_db",
+                    "de_esser_ratio",
+                    "de_esser_attack_ms",
+                    "de_esser_release_ms",
+                    "de_esser_max_reduction_db",
+                    "de_esser_split_hz",
+                    "limiter_ceiling_db",
+                    "limiter_lookahead_ms",
+                    "limiter_attack_ms",
+                    "limiter_release_ms",
+                    "monitor_limiter_ceiling_db",
+                    "monitor_limiter_lookahead_ms",
+                    "monitor_limiter_attack_ms",
+                    "monitor_limiter_release_ms",
+                ];
+                let flat_bools = [
+                    "gate_enabled",
+                    "compressor_enabled",
+                    "compressor_auto_makeup",
+                    "sidechain_enabled",
+                    "de_esser_enabled",
+                    "de_esser_listen",
+                    "de_esser_wideband",
+                    "limiter_enabled",
+                    "monitor_limiter_enabled",
+                ];
+                let track_flat_numbers = [
+                    "gate_threshold_db",
+                    "gate_hysteresis_db",
+                    "gate_hold_ms",
+                    "gate_attack_ms",
+                    "gate_release_ms",
+                    "gate_range_db",
+                    "gate_lookahead_ms",
+                    "compressor_threshold_db",
+                    "compressor_ratio",
+                    "compressor_knee_db",
+                    "compressor_attack_ms",
+                    "compressor_release_ms",
+                    "compressor_makeup_db",
+                    "compressor_rms_ms",
+                    "compressor_mix",
+                    "compressor_sidechain_hpf_hz",
+                    "sidechain_threshold_db",
+                    "sidechain_ratio",
+                    "sidechain_depth_db",
+                    "sidechain_attack_ms",
+                    "sidechain_release_ms",
+                    "sidechain_key_hpf_hz",
+                    "de_esser_frequency_hz",
+                    "de_esser_q",
+                    "de_esser_threshold_db",
+                    "de_esser_ratio",
+                    "de_esser_attack_ms",
+                    "de_esser_release_ms",
+                    "de_esser_max_reduction_db",
+                    "de_esser_split_hz",
+                ];
+                let track_flat_bools = [
+                    "gate_enabled",
+                    "compressor_enabled",
+                    "compressor_auto_makeup",
+                    "sidechain_enabled",
+                    "de_esser_enabled",
+                    "de_esser_listen",
+                    "de_esser_wideband",
+                ];
+                if let Some(props) = entry["inputSchema"]["properties"].as_object_mut() {
+                    for key in flat_numbers {
+                        props.insert(key.into(), json!({"type": "number"}));
+                    }
+                    for key in flat_bools {
+                        props.insert(key.into(), json!({"type": "boolean"}));
+                    }
+                    props.insert("sidechain_source_track".into(), json!({"type": "integer"}));
+                    if let Some(track_props) = props
+                        .get_mut("tracks")
+                        .and_then(|tracks| tracks.get_mut("items"))
+                        .and_then(|items| items.get_mut("properties"))
+                        .and_then(V::as_object_mut)
+                    {
+                        for key in track_flat_numbers {
+                            track_props.insert(key.into(), json!({"type": "number"}));
+                        }
+                        for key in track_flat_bools {
+                            track_props.insert(key.into(), json!({"type": "boolean"}));
+                        }
+                        track_props.insert("sidechain_source_track".into(), json!({"type": "integer"}));
+                    }
+                }
+            } else if name == "mixer_presets" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "preset": {
+                        "type": "string",
+                        "enum": crate::studio_audio_mixer::preset_chains()
+                            .into_iter()
+                            .map(|preset| preset.name)
+                            .collect::<Vec<_>>()
+                    }
+                });
             } else if name == "memory_budget" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5289,6 +5641,9 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "scene_collections"
+                    | "studio_audio_mixer"
+                    | "mixer_widgets"
+                    | "mixer_presets"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5306,6 +5661,9 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "scene_collections"
+                            | "studio_audio_mixer"
+                            | "mixer_widgets"
+                            | "mixer_presets"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

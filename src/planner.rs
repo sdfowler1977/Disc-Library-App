@@ -1914,7 +1914,7 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
             | "studio_audio_mixer" | "scene_transitions" | "time_remap"
             | "multicam_sync" | "video_filters" | "keyframe_motion"
             | "motion_graphics" | "interchange_atoms" | "audio_restoration"
-            | "mixer_widgets" => {}
+            | "mixer_widgets" | "mixer_presets" => {}
             "media_organizer" if i+1 == steps.len() => {}
             "media_organizer" => return Err("Organize the final output after all edits".into()),
             _ => return Err(format!("{name} is not a file processing operation")),
