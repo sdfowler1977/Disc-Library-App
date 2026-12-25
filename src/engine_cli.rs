@@ -4534,6 +4534,32 @@ pub(crate) fn sync_encode_device_from_settings(
     );
 }
 
+/// Content fingerprint of the shared `studio.json` document.
+///
+/// The fingerprint is derived from the document bytes, so a same-second
+/// overwrite with an unchanged length still registers as a change, which a
+/// timestamp alone cannot detect. A missing document keeps its own stamp so
+/// a deletion is detected as a change too.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StudioSettingsStamp {
+    present: bool,
+    digest: [u8; 32],
+}
+
+impl StudioSettingsStamp {
+    /// Fingerprint the document currently on disk.
+    pub(crate) fn current() -> Self {
+        let bytes = match std::fs::read(crate::queue::home().join("studio.json")) {
+            Ok(bytes) => bytes,
+            Err(_) => return Self { present: false, digest: [0u8; 32] },
+        };
+        use sha2::Digest;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&sha2::Sha256::digest(&bytes));
+        Self { present: true, digest }
+    }
+}
+
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     use crate::settings_registry::{SettingValue, SettingsRegistry};
     let path = crate::queue::home().join("studio.json");
@@ -5428,8 +5454,16 @@ fn scene_collection_setting(key: &str) -> Option<String> {
 }
 
 /// Resolved scene collections directory honoring `scene_collections.directory`.
-pub(crate) fn configured_scene_collections_dir() -> PathBuf {
-    scene_collection_setting("scene_collections.directory")
+/// The settings snapshot is passed in so a caller that already holds the
+/// shared registry reads the same folder the rest of the product reads.
+pub(crate) fn configured_scene_collections_dir(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> PathBuf {
+    settings
+        .get_text("scene_collections.directory")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             crate::queue::home().join(crate::scene_collections::COLLECTIONS_FOLDER)

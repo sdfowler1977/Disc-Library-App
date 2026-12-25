@@ -11,6 +11,49 @@ impl App {
             .unwrap_or_else(|_| "broadcast".to_owned())
     }
 
+    /// The folder the dock reads saved scene collections from. It follows
+    /// `scene_collections.directory` from the current settings snapshot and
+    /// falls back to the data folder's `scene-collections`.
+    fn pro_collections_directory(&self) -> PathBuf {
+        crate::engine_cli::configured_scene_collections_dir(&self.studio_settings)
+    }
+
+    /// Refresh the cached list of saved scene collections. The list is
+    /// scanned from the folder the settings snapshot names and is reused for
+    /// two seconds, so the dock label and the switch button always read the
+    /// same list.
+    fn pro_collections_refresh(&mut self) {
+        let collection_dir = self.pro_collections_directory();
+        let needs_refresh = self.pro_collections_dir.as_ref() != Some(&collection_dir)
+            || self
+                .pro_collections_synced
+                .is_none_or(|synced| synced.elapsed() >= Duration::from_secs(2));
+        if !needs_refresh {
+            return;
+        }
+        self.pro_collections_cache = crate::scene_collections::list(&collection_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|collection| collection.name)
+            .collect();
+        self.pro_collections_dir = Some(collection_dir);
+        self.pro_collections_synced = Some(Instant::now());
+    }
+
+    /// The collection the dock shows as active: the active setting when that
+    /// collection is still saved, otherwise the first saved collection.
+    fn pro_active_collection(&self) -> Option<String> {
+        let active = self
+            .studio_settings
+            .get_text("scene_collections.active_collection")
+            .unwrap_or_default();
+        self.pro_collections_cache
+            .iter()
+            .find(|name| **name == active)
+            .cloned()
+            .or_else(|| self.pro_collections_cache.first().cloned())
+    }
+
     fn pro_studio_mode_enabled(&self) -> bool {
         self.studio_settings
             .get_bool("studio.studio_mode")
@@ -772,37 +815,10 @@ impl App {
         let scene_name = self.edit.extra.capture_scene.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:scene", &scene_name, "Active scene name");
 
-        let collection_dir = self
-            .studio_settings
-            .get_text("scene_collections.directory")
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(crate::scene_collections::COLLECTIONS_FOLDER));
-        let needs_refresh = self.pro_collections_dir.as_ref() != Some(&collection_dir)
-            || self
-                .pro_collections_synced
-                .is_none_or(|synced| synced.elapsed() >= Duration::from_secs(2));
-        if needs_refresh {
-            self.pro_collections_cache = crate::scene_collections::list(&collection_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|collection| collection.name)
-                .collect();
-            self.pro_collections_dir = Some(collection_dir);
-            self.pro_collections_synced = Some(Instant::now());
-        }
+        self.pro_collections_refresh();
         let names = &self.pro_collections_cache;
-        let active_collection = self
-            .studio_settings
-            .get_text("scene_collections.active_collection")
-            .unwrap_or_default();
-        let shown_collection = names
-            .iter()
-            .find(|name| **name == active_collection)
-            .cloned()
-            .or_else(|| names.first().cloned())
+        let shown_collection = self
+            .pro_active_collection()
             .unwrap_or_else(|| "No collections".to_owned());
         let collection_label: String = format!("Collection: {shown_collection} ⇄")
             .chars()
@@ -1588,30 +1604,30 @@ impl App {
                 }))
             }
             "pro:collection_next" => {
-                let collection_dir = crate::engine_cli::configured_scene_collections_dir();
-                let names: Vec<String> = match crate::scene_collections::list(&collection_dir) {
-                    Ok(collections) => collections
-                        .into_iter()
-                        .map(|collection| collection.name)
-                        .collect(),
-                    Err(error) => {
-                        self.status = error;
-                        return Some(Ok(()));
-                    }
-                };
+                // Reload the shared settings first so the button advances from
+                // the same collection the dock label shows.
+                self.refresh_studio_settings_from_disk();
+                self.pro_collections_refresh();
+                let names: Vec<String> = self.pro_collections_cache.clone();
                 if names.is_empty() {
-                    self.status = "No saved scene collections found.".into();
+                    // Report why the folder could not be read, the way a
+                    // direct read of it does.
+                    let message =
+                        match crate::scene_collections::list(&self.pro_collections_directory()) {
+                            Ok(_) => "No saved scene collections found.".to_owned(),
+                            Err(error) => error,
+                        };
+                    self.status = message;
                     return Some(Ok(()));
                 }
-                let active = crate::engine_cli::runtime_settings()
-                    .ok()
-                    .and_then(|settings| {
-                        settings.get_text("scene_collections.active_collection").ok()
-                    })
+                // The button advances from the collection the dock shows, so
+                // the label and the button never disagree.
+                let shown = self
+                    .pro_active_collection()
                     .unwrap_or_default();
                 let next_index = names
                     .iter()
-                    .position(|name| *name == active)
+                    .position(|name| *name == shown)
                     .map(|index| (index + 1) % names.len())
                     .unwrap_or(0);
                 let next = names[next_index].clone();
@@ -1625,9 +1641,6 @@ impl App {
                         if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
                             self.studio_settings = refreshed;
                         }
-                        self.pro_collections_cache = names;
-                        self.pro_collections_dir = Some(collection_dir);
-                        self.pro_collections_synced = Some(Instant::now());
                         let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;
@@ -1720,5 +1733,157 @@ impl App {
             })),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod pro_workspace_tests {
+    use super::*;
+
+    /// Write the shared `studio.json` the way the CLI does, without touching
+    /// the running application's settings snapshot.
+    fn external_settings_set(pairs: &[(&str, &str)]) {
+        for (key, value) in pairs {
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                format!("{key}={value}"),
+            ])
+            .unwrap();
+        }
+    }
+
+    /// Wait for the UI poll interval and let the application notice the
+    /// document change.
+    fn poll_after_external_write(app: &mut App) {
+        thread::sleep(STUDIO_SETTINGS_CHECK_INTERVAL + Duration::from_millis(60));
+        app.poll();
+    }
+
+    /// The Professional Mode dock must follow `studio.json` writes made
+    /// outside this process: a CLI or `--serve` switch of the active
+    /// collection, a changed collections folder, and a deletion. A
+    /// same-second overwrite must be noticed too, so the change signal cannot
+    /// rely on the file timestamp alone.
+    #[test]
+    fn pro_dock_collection_state_follows_external_studio_json_writes() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pro-dock-external-writes");
+        let first_dir = data.path.join("collections-one");
+        let second_dir = data.path.join("collections-two");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        crate::scene_collections::create(&first_dir, "Alpha").unwrap();
+        crate::scene_collections::create(&first_dir, "Beta").unwrap();
+        crate::scene_collections::create(&second_dir, "Gamma").unwrap();
+        crate::scene_collections::create(&second_dir, "Delta").unwrap();
+        external_settings_set(&[
+            ("scene_collections.directory", &first_dir.display().to_string()),
+            ("scene_collections.active_collection", "Alpha"),
+        ]);
+
+        let mut app = App::new(start(true));
+        app.poll();
+        app.pro_collections_refresh();
+        assert_eq!(
+            app.pro_collections_cache,
+            vec!["Alpha".to_owned(), "Beta".to_owned()],
+            "the dock must list the collections in the configured folder"
+        );
+        assert_eq!(app.pro_active_collection().as_deref(), Some("Alpha"));
+
+        // A CLI or `--serve` switch of the active collection writes the
+        // document outside this process. The dock must follow it.
+        external_settings_set(&[("scene_collections.active_collection", "Beta")]);
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "Alpha",
+            "the in-process snapshot must still hold the value from before the write"
+        );
+        poll_after_external_write(&mut app);
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "Beta",
+            "an external switch must reach the settings snapshot"
+        );
+        app.pro_collections_refresh();
+        assert_eq!(
+            app.pro_active_collection().as_deref(),
+            Some("Beta"),
+            "the dock label must follow an external switch"
+        );
+
+        // A changed collections folder moves the dock to the new folder.
+        external_settings_set(&[
+            ("scene_collections.directory", &second_dir.display().to_string()),
+            ("scene_collections.active_collection", "Gamma"),
+        ]);
+        poll_after_external_write(&mut app);
+        app.pro_collections_refresh();
+        assert_eq!(
+            app.pro_collections_cache,
+            vec!["Delta".to_owned(), "Gamma".to_owned()],
+            "the dock must list the collections of the externally changed folder"
+        );
+        assert_eq!(app.pro_active_collection().as_deref(), Some("Gamma"));
+
+        // A same-second overwrite with an unchanged length and an unchanged
+        // timestamp must still be noticed.
+        let document = crate::queue::home().join("studio.json");
+        let before = fs::metadata(&document).unwrap();
+        let before_len = before.len();
+        let before_modified = before.modified().unwrap();
+        external_settings_set(&[("scene_collections.active_collection", "Delta")]);
+        let after = fs::metadata(&document).unwrap();
+        assert_eq!(
+            after.len(),
+            before_len,
+            "the overwrite must keep the document length"
+        );
+        fs::File::options()
+            .write(true)
+            .open(&document)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(before_modified),
+            )
+            .unwrap();
+        let restored = fs::metadata(&document).unwrap();
+        assert_eq!(
+            restored.modified().unwrap(),
+            before_modified,
+            "the overwrite must carry the previous timestamp"
+        );
+        poll_after_external_write(&mut app);
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "Delta",
+            "a same-second overwrite must reach the settings snapshot"
+        );
+        app.pro_collections_refresh();
+        assert_eq!(app.pro_active_collection().as_deref(), Some("Delta"));
+
+        // A deleted document leaves no saved settings behind.
+        fs::remove_file(&document).unwrap();
+        poll_after_external_write(&mut app);
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "",
+            "a deleted document must empty the settings snapshot"
+        );
+        app.pro_collections_refresh();
+        assert!(
+            app.pro_collections_cache.is_empty(),
+            "a deleted document must leave the dock without collections"
+        );
+        assert_eq!(app.pro_active_collection(), None);
     }
 }
