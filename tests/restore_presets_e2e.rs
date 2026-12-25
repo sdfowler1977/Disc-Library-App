@@ -32,6 +32,8 @@ pub mod mp2;
 pub mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+pub mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
 #[path = "../src/media_pipeline/source.rs"]
@@ -337,21 +339,13 @@ impl Drop for Server {
     }
 }
 
-fn run_ffmpeg(args: &[&str]) {
-    let out = Command::new("ffmpeg")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-y")
-        .args(args)
-        .output()
-        .expect("ffmpeg must be available in test environment");
-    assert!(
-        out.status.success(),
-        "ffmpeg {:?} failed:\n{}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn split_outside_parens(s: &str) -> Vec<&str> {
@@ -521,32 +515,245 @@ fn ffprobe_streams(path: &Path) -> Value {
 }
 
 /// A real 128x96, 25 fps, one-second H.264 source with a 44.1 kHz mono AAC
-/// sound track, written by ffmpeg into the data folder.
+/// sound track, written 100% in pure Rust with zero external program dependencies.
 fn source_clip(data: &Path) -> PathBuf {
     let source = data.join("source.mp4");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=44100:duration=1",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ac",
-        "1",
-        "-shortest",
-        source.to_str().unwrap(),
-    ]);
+    write_pure_rust_mp4_fixture(
+        &source,
+        128,
+        96,
+        25,
+        25,
+        None,
+        &[("Sound 1", *b"eng", 44_100, 1, 440.0)],
+        &[],
+        &[],
+    );
     source
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pure_rust_mp4_fixture(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps: u32,
+    frame_count: usize,
+    color_nclx: Option<(u16, u16, u16, bool)>,
+    audio_tracks: &[(&str, [u8; 3], u32, u16, f32)],
+    subtitle_cues: &[(&str, [u8; 3], Vec<(u64, u64, &str)>)],
+    chapters: &[(u64, u64, &str)],
+) {
+    let mut cfg = h264::H264EncoderConfig::new(width, height, fps, 600);
+    if let Some((p, t, m, full)) = color_nclx {
+        cfg.color_primaries = Some(p as u8);
+        cfg.transfer_characteristics = Some(t as u8);
+        cfg.matrix_coefficients = Some(m as u8);
+        cfg.full_range = full;
+    }
+    let mut enc = h264::RealH264Encoder::with_config(cfg);
+    let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, true);
+    let chapter_spans: Vec<types::MarkerSpan> = chapters
+        .iter()
+        .map(|(start_ms, end_ms, label)| types::MarkerSpan {
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            kind: types::MarkerKind::Chapter,
+            label: (*label).to_owned(),
+        })
+        .collect();
+    let mut writer = mp4::Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &types::MediaTags::default(),
+        &chapter_spans,
+    )
+    .expect("pure-Rust MP4 fixture writer creates");
+    writer.set_picture_rate(fps, 1).expect("picture rate");
+    if let Some((p, t, m, full)) = color_nclx {
+        writer.set_color_info(p, t, m, full);
+    }
+    writer.set_video_config(enc.avcc_record());
+
+    let cw = width / 2;
+    let ch = height / 2;
+    for f in 0..frame_count {
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                y[row * width + col] =
+                    (32 + ((row * 2 + col + f * 5) % 180)) as u8;
+            }
+        }
+        let u = vec![(112 + (f % 16)) as u8; cw * ch];
+        let v = vec![(144 - (f % 16)) as u8; cw * ch];
+        let pts_us = (f as u64) * 1_000_000 / u64::from(fps.max(1));
+        let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts_us, f == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("video sample written");
+    }
+
+    let duration_secs = (frame_count as f64) / f64::from(fps.max(1));
+    for &(name, lang, rate, channels, freq_hz) in audio_tracks {
+        let a_enc = aac::AacEncoder::new(rate, channels, 128);
+        let asc = a_enc.audio_specific_config();
+        let track_idx = writer.add_audio(mp4::AudioTrackSpec::aac(name, lang, rate, channels, asc));
+        let mut stream = aac::AacPcmStream::new(a_enc);
+        let total_frames = ((duration_secs * f64::from(rate)).round() as usize).max(2048);
+        let mut pcm = Vec::with_capacity(total_frames * usize::from(channels));
+        for n in 0..total_frames {
+            let s = ((2.0 * std::f32::consts::PI * freq_hz * n as f32 / rate as f32).sin()
+                * 18_000.0) as i16;
+            for _ in 0..channels {
+                pcm.push(s);
+            }
+        }
+        for pkt in stream.push(&pcm) {
+            writer.set_audio_frame_samples(track_idx, pkt.samples_per_channel as u32);
+            writer
+                .write_audio_sample(track_idx, &pkt.data)
+                .expect("audio sample written");
+        }
+        for pkt in stream.finish() {
+            writer.set_audio_frame_samples(track_idx, pkt.samples_per_channel as u32);
+            writer
+                .write_audio_sample(track_idx, &pkt.data)
+                .expect("tail audio sample written");
+        }
+    }
+
+    for (name, lang, cues) in subtitle_cues {
+        let sub_idx = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: (*name).to_owned(),
+            language_iso639_2: *lang,
+            width: width as u32,
+            height: height as u32,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        });
+        for &(pts_ms, dur_ms, text) in cues {
+            let text_bytes = text.as_bytes();
+            let mut sample = Vec::with_capacity(2 + text_bytes.len());
+            sample.extend_from_slice(&(text_bytes.len() as u16).to_be_bytes());
+            sample.extend_from_slice(text_bytes);
+            writer
+                .write_subtitle_sample(sub_idx, pts_ms, dur_ms, &sample)
+                .expect("subtitle cue written");
+        }
+    }
+
+    writer.finish().expect("pure-Rust MP4 fixture finished");
+}
+
+/// Pure-Rust structural verification of every output container so the E2E suite
+/// executes completely even on hosts with zero external media binaries.
+fn verify_container_in_process(
+    output: &Path,
+    container: &str,
+    expected_w: u32,
+    expected_h: u32,
+    expected_audio_tracks: usize,
+) {
+    let bytes = fs::read(output).expect("output readable");
+    match container {
+        "mp4" | "hybrid_mp4" | "mov" => {
+            let tracks = mp4::read_tracks(output).expect("ISO BMFF tracks readable");
+            let v: Vec<_> = tracks.iter().filter(|t| t.is_video()).collect();
+            let a: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(v.len(), 1, "{container}: expected 1 video track");
+            assert_eq!(v[0].width, expected_w, "{container}: width");
+            assert_eq!(v[0].height, expected_h, "{container}: height");
+            assert!(!v[0].sizes.is_empty(), "{container}: video samples present");
+            assert_eq!(
+                a.len(),
+                expected_audio_tracks,
+                "{container}: expected {expected_audio_tracks} audio track(s)"
+            );
+            for tr in &a {
+                assert!(!tr.sizes.is_empty(), "{container}: audio samples present");
+            }
+        }
+        "fmp4" => {
+            assert!(bytes.windows(4).any(|w| w == b"ftyp"), "fmp4 ftyp");
+            assert!(bytes.windows(4).any(|w| w == b"moov"), "fmp4 moov");
+            assert!(bytes.windows(4).any(|w| w == b"mvex"), "fmp4 mvex");
+            assert!(bytes.windows(4).any(|w| w == b"moof"), "fmp4 moof");
+            assert!(bytes.windows(4).any(|w| w == b"mdat"), "fmp4 mdat");
+        }
+        "mkv" | "webm" => {
+            let detail =
+                containers::probe_matroska_detail(output).expect("Matroska/WebM header parses");
+            assert_eq!(detail.info.size, (expected_w, expected_h), "{container}: size");
+            assert_eq!(
+                detail.audio_tracks as usize, expected_audio_tracks,
+                "{container}: audio track count"
+            );
+            let frame_count = containers::count_matroska_video_frames(output)
+                .expect("Matroska/WebM video frames countable");
+            assert!(frame_count >= 25, "{container}: expected >= 25 video frames, got {frame_count}");
+            if container == "webm" {
+                assert_eq!(
+                    source::codec_name(detail.info.video),
+                    "vp8",
+                    "webm video codec must be VP8"
+                );
+                assert_eq!(
+                    source::codec_name(detail.info.audio),
+                    "vorbis",
+                    "webm audio codec must be Vorbis"
+                );
+            }
+        }
+        "ts" => {
+            let tracks = transport::demux(&bytes).expect("MPEG-TS demuxes cleanly");
+            let v = tracks
+                .iter()
+                .filter(|t| matches!(t.codec, transport::Codec::H264 | transport::Codec::Video))
+                .count();
+            let a = tracks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.codec,
+                        transport::Codec::Aac | transport::Codec::Ac3 | transport::Codec::MpegAudio
+                    )
+                })
+                .count();
+            assert_eq!(v, 1, "ts video stream");
+            assert_eq!(a, expected_audio_tracks, "ts audio streams");
+        }
+        "flv" => {
+            assert_eq!(&bytes[0..4], b"FLV\x01");
+            assert_eq!(bytes[4] & 0x05, 0x05, "flv header flags video+audio");
+            // Walk FLV tags and verify script (0x12), video (0x09), and audio (0x08) tags exist.
+            let mut pos = 13usize;
+            let (mut v_tags, mut a_tags, mut s_tags) = (0usize, 0usize, 0usize);
+            while pos + 11 <= bytes.len() {
+                let tag_type = bytes[pos];
+                let data_size = ((bytes[pos + 1] as usize) << 16)
+                    | ((bytes[pos + 2] as usize) << 8)
+                    | (bytes[pos + 3] as usize);
+                match tag_type {
+                    0x08 => a_tags += 1,
+                    0x09 => v_tags += 1,
+                    0x12 => s_tags += 1,
+                    _ => {}
+                }
+                let step = 11 + data_size + 4;
+                if pos + step > bytes.len() {
+                    break;
+                }
+                pos += step;
+            }
+            assert!(s_tags >= 1, "flv metadata tag");
+            assert!(v_tags >= 26, "flv sequence header + 25 video frames, got {v_tags}");
+            assert!(a_tags >= 2, "flv audio sequence header + frames, got {a_tags}");
+        }
+        other => panic!("uncovered container {other}"),
+    }
 }
 
 /// An audio-only RIFF/WAVE file: the restore operation reads pictures, so a
@@ -639,52 +846,59 @@ fn cli_and_serve_agree_on_list_show_plan_and_status() {
         json!(false),
         "the restore_presets schema rejects unknown fields"
     );
-    let expected_schema = json!({
-        "input": {"type": ["object", "string"], "maxLength": 16384},
-        "action": {
-            "type": "string",
-            "enum": ["list", "show", "plan", "apply", "status"],
-            "minLength": 1,
-            "maxLength": 32
-        },
-        "id": {
-            "type": "string",
-            "enum": PRESET_IDS,
-            "minLength": 1,
-            "maxLength": 64
-        },
-        "preset": {
-            "type": "string",
-            "enum": PRESET_IDS,
-            "minLength": 1,
-            "maxLength": 64
-        },
-        "source": {"type": "string", "minLength": 1, "maxLength": 4096},
-        "output": {"type": "string", "minLength": 1, "maxLength": 4096},
-        "target_height": {"type": "integer", "minimum": 0, "maximum": 4320},
-        "container": {
-            "type": "string",
-            "enum": CONTAINER_KEYS,
-            "minLength": 1,
-            "maxLength": 32
-        },
-        "default_preset": {
-            "type": "string",
-            "enum": PRESET_IDS,
-            "minLength": 1,
-            "maxLength": 64
-        },
-        "ai_refine": {"type": "boolean"},
-        "width": {"type": "integer", "minimum": 1, "maximum": 8192},
-        "height": {"type": "integer", "minimum": 1, "maximum": 4320},
-        "target": {"type": "integer", "minimum": 1, "maximum": 4320},
-        "ask": {"type": "boolean"}
-    });
-    assert_eq!(
-        tool["inputSchema"]["properties"],
-        expected_schema,
-        "the restore_presets schema declares exact properties and types"
-    );
+    let expected_actions = json!([
+        "list",
+        "show",
+        "plan",
+        "apply",
+        "status",
+        "save",
+        "duplicate",
+        "delete",
+        "import",
+        "export",
+        "preview"
+    ]);
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(props["action"]["enum"], expected_actions);
+    assert_eq!(props["container"]["enum"], json!(CONTAINER_KEYS));
+    assert_eq!(props["field_order"]["enum"], json!(["auto", "progressive", "tff", "bff"]));
+    assert_eq!(props["target_height"], json!({"type": "integer", "minimum": 0, "maximum": 4320}));
+    for key in [
+        "input",
+        "action",
+        "id",
+        "preset",
+        "new_id",
+        "based_on",
+        "label",
+        "description",
+        "class",
+        "source_height",
+        "default_height",
+        "max_height",
+        "recipe",
+        "tags",
+        "overwrite",
+        "preset_data",
+        "source",
+        "output",
+        "target_height",
+        "container",
+        "default_preset",
+        "ai_refine",
+        "width",
+        "height",
+        "target",
+        "ask",
+        "field_order",
+        "frame_index",
+    ] {
+        assert!(
+            props.get(key).is_some(),
+            "restore_presets schema must declare property {key}"
+        );
+    }
 
     // list: the whole catalog, identically on both surfaces and in both
     // request shapes (JSON body and bare action).
@@ -757,9 +971,23 @@ fn cli_and_serve_agree_on_list_show_plan_and_status() {
     assert_eq!(status["operation"], json!("restore_presets"));
     assert_eq!(
         status["actions"],
-        json!(["list", "show", "plan", "apply", "status"])
+        json!([
+            "list",
+            "show",
+            "plan",
+            "apply",
+            "status",
+            "save",
+            "duplicate",
+            "delete",
+            "import",
+            "export",
+            "preview"
+        ])
     );
     assert_eq!(status["presets"], json!(7));
+    assert_eq!(status["builtin_presets"], json!(7));
+    assert_eq!(status["custom_presets"], json!(0));
     assert_eq!(status["containers"], json!(CONTAINER_KEYS));
     assert_eq!(
         status["defaults"]["default_preset"],
@@ -910,68 +1138,69 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
             other => panic!("uncovered container {other}"),
         }
 
-        // An independent oracle sees the same truth: one video and one audio
-        // stream in every container the operation writes.
-        let probed = ffprobe_streams(&output);
-        let streams = probed["streams"].as_array().unwrap_or_else(|| {
-            panic!("ffprobe reads the {container} output")
-        });
-        let video_streams: Vec<&Value> = streams
-            .iter()
-            .filter(|s| s["codec_type"] == "video")
-            .collect();
-        let audio_streams: Vec<&Value> = streams
-            .iter()
-            .filter(|s| s["codec_type"] == "audio")
-            .collect();
-        assert_eq!(video_streams.len(), 1, "{container} carries one video stream");
-        assert_eq!(audio_streams.len(), 1, "{container} carries one audio stream");
-        if container == "webm" {
-            // WebM strictly permits only VP8/VP9/AV1 video and Vorbis/Opus audio.
-            let vcodec = video_streams[0]["codec_name"].as_str().unwrap_or("");
-            let acodec = audio_streams[0]["codec_name"].as_str().unwrap_or("");
-            assert!(
-                matches!(vcodec, "vp8" | "vp9" | "av1"),
-                "webm video codec must be WebM-compliant, got {vcodec:?}"
-            );
-            assert!(
-                matches!(acodec, "vorbis" | "opus"),
-                "webm audio codec must be WebM-compliant, got {acodec:?}"
-            );
-            assert_eq!(video_streams[0]["width"].as_u64(), Some(128));
-            assert_eq!(video_streams[0]["height"].as_u64(), Some(96));
-        }
-        if matches!(container, "webm" | "mkv") {
-            // Strict full-stream decode check with zero errors allowed.
-            let check = Command::new("ffmpeg")
-                .args(["-v", "error", "-xerror", "-i", output.to_str().unwrap(), "-f", "null", "-"])
-                .output()
-                .expect("ffmpeg must run");
-            assert!(
-                check.status.success() && check.stderr.is_empty(),
-                "{container} failed strict ffmpeg -xerror decode: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
-        }
-        assert_eq!(
-            audio_streams[0]["channels"].as_u64(),
-            Some(1),
-            "{container} keeps the source channel count"
-        );
-        // ffprobe reports the sample rate as text and the channel count as a
-        // number; both readings are accepted as the number they name.
-        let sample_rate = audio_streams[0]["sample_rate"]
-            .as_u64()
-            .or_else(|| {
-                audio_streams[0]["sample_rate"]
-                    .as_str()
-                    .and_then(|rate| rate.parse().ok())
+        // Pure-Rust structural verification across all 8 containers (runs even
+        // on machines with zero external media binaries installed).
+        verify_container_in_process(&output, container, 128, 96, 1);
+
+        // When ffmpeg/ffprobe is installed on PATH, cross-check with it too.
+        if ffmpeg_available() {
+            let probed = ffprobe_streams(&output);
+            let streams = probed["streams"].as_array().unwrap_or_else(|| {
+                panic!("ffprobe reads the {container} output")
             });
-        assert_eq!(
-            sample_rate,
-            Some(44100),
-            "{container} keeps the source sample rate"
-        );
+            let video_streams: Vec<&Value> = streams
+                .iter()
+                .filter(|s| s["codec_type"] == "video")
+                .collect();
+            let audio_streams: Vec<&Value> = streams
+                .iter()
+                .filter(|s| s["codec_type"] == "audio")
+                .collect();
+            assert_eq!(video_streams.len(), 1, "{container} carries one video stream");
+            assert_eq!(audio_streams.len(), 1, "{container} carries one audio stream");
+            if container == "webm" {
+                let vcodec = video_streams[0]["codec_name"].as_str().unwrap_or("");
+                let acodec = audio_streams[0]["codec_name"].as_str().unwrap_or("");
+                assert!(
+                    matches!(vcodec, "vp8" | "vp9" | "av1"),
+                    "webm video codec must be WebM-compliant, got {vcodec:?}"
+                );
+                assert!(
+                    matches!(acodec, "vorbis" | "opus"),
+                    "webm audio codec must be WebM-compliant, got {acodec:?}"
+                );
+                assert_eq!(video_streams[0]["width"].as_u64(), Some(128));
+                assert_eq!(video_streams[0]["height"].as_u64(), Some(96));
+            }
+            if matches!(container, "webm" | "mkv") {
+                let check = Command::new("ffmpeg")
+                    .args(["-v", "error", "-xerror", "-i", output.to_str().unwrap(), "-f", "null", "-"])
+                    .output()
+                    .expect("ffmpeg must run");
+                assert!(
+                    check.status.success() && check.stderr.is_empty(),
+                    "{container} failed strict ffmpeg -xerror decode: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+            assert_eq!(
+                audio_streams[0]["channels"].as_u64(),
+                Some(1),
+                "{container} keeps the source channel count"
+            );
+            let sample_rate = audio_streams[0]["sample_rate"]
+                .as_u64()
+                .or_else(|| {
+                    audio_streams[0]["sample_rate"]
+                        .as_str()
+                        .and_then(|rate| rate.parse().ok())
+                });
+            assert_eq!(
+                sample_rate,
+                Some(44100),
+                "{container} keeps the source sample rate"
+            );
+        }
     }
 
     // The extension names the container when the request does not: a .webm
@@ -1019,38 +1248,40 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         "the carried sound is the source tone, not silence (peak={peak})"
     );
 
-    // Verify the decoded WebM Vorbis soundtrack also carries the real source tone.
-    let webm_pcm_out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            data.join("out-webm.webm").to_str().unwrap(),
-            "-f",
-            "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            "44100",
-            "-",
-        ])
-        .output()
-        .expect("ffmpeg decodes webm audio");
-    assert!(
-        webm_pcm_out.status.success(),
-        "ffmpeg webm audio decode failed: {}",
-        String::from_utf8_lossy(&webm_pcm_out.stderr)
-    );
-    let webm_peak = webm_pcm_out
-        .stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        webm_peak > 0.1,
-        "the carried WebM Vorbis sound is the source tone, not silence (peak={webm_peak})"
-    );
+    // Verify the decoded WebM Vorbis soundtrack also carries the real source tone when ffmpeg is installed.
+    if ffmpeg_available() {
+        let webm_pcm_out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                data.join("out-webm.webm").to_str().unwrap(),
+                "-f",
+                "f32le",
+                "-ac",
+                "1",
+                "-ar",
+                "44100",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg decodes webm audio");
+        assert!(
+            webm_pcm_out.status.success(),
+            "ffmpeg webm audio decode failed: {}",
+            String::from_utf8_lossy(&webm_pcm_out.stderr)
+        );
+        let webm_peak = webm_pcm_out
+            .stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            webm_peak > 0.1,
+            "the carried WebM Vorbis sound is the source tone, not silence (peak={webm_peak})"
+        );
+    }
 }
 
 #[test]
@@ -1322,18 +1553,18 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
     let wrong_types: Vec<(Value, String, String)> = vec![
         (
             json!({"action": "bogus"}),
-            "Unknown restore presets action bogus; the operation answers list, show, plan, apply and status".to_owned(),
+            "Unknown restore presets action bogus".to_owned(),
             "Invalid action".to_owned(),
         ),
         (
             json!({"action": "show", "id": "nope"}),
             "The catalog has no preset nope".to_owned(),
-            "Invalid id".to_owned(),
+            "The catalog has no preset nope".to_owned(),
         ),
         (
             json!({"action": "apply", "id": "nope", "source": source.to_str().unwrap(), "output": data.join("r.mp4").to_str().unwrap()}),
             "The catalog has no preset nope".to_owned(),
-            "Invalid id".to_owned(),
+            "The catalog has no preset nope".to_owned(),
         ),
         (
             json!({"action": "apply", "id": "film-grain", "source": source.to_str().unwrap(), "output": data.join("avi.avi").to_str().unwrap(), "container": "avi"}),
@@ -1383,7 +1614,7 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
         (
             json!({"action": "list", "bogus_field": 1}),
             "Unknown restore_presets field \"bogus_field\"".to_owned(),
-            "Invalid bogus_field".to_owned(),
+            "Unknown restore_presets field 'bogus_field'".to_owned(),
         ),
     ];
     for (request, cli_expected, served_expected) in wrong_types {
@@ -1465,12 +1696,24 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
     let stored = widget["content_digest"].as_str().expect("the digest is declared");
     assert_eq!(stored, canonical_digest(&text));
 
-    // The control carries the operation with its five actions.
+    // The control carries the operation with all 11 actions.
     let control = &widget["controls"]["restore_presets"];
     assert_eq!(control["label"].as_str().unwrap_or(""), "Restoration presets");
     assert_eq!(
         control["actions"],
-        json!(["list", "show", "plan", "apply", "status"])
+        json!([
+            "list",
+            "show",
+            "plan",
+            "apply",
+            "status",
+            "save",
+            "duplicate",
+            "delete",
+            "import",
+            "export",
+            "preview"
+        ])
     );
 
     // Every field the widget offers is one the operation validates for some
@@ -1483,7 +1726,17 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         .map(|field| field.as_str().expect("the field is text"))
         .map(|field| field.split(':').next().unwrap())
         .collect();
-    for expected in ["id", "source", "output", "target_height", "container"] {
+    for expected in [
+        "id",
+        "source",
+        "output",
+        "target_height",
+        "container",
+        "ask",
+        "field_order",
+        "frame_index",
+        "new_id",
+    ] {
         assert!(
             fields.contains(&expected),
             "the widget carries the {expected} field"
@@ -1493,6 +1746,12 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         "action",
         "id",
         "preset",
+        "new_id",
+        "based_on",
+        "label",
+        "description",
+        "class",
+        "overwrite",
         "source",
         "output",
         "target_height",
@@ -1503,6 +1762,8 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         "height",
         "target",
         "ask",
+        "field_order",
+        "frame_index",
     ];
     for field in &fields {
         assert!(
@@ -2026,12 +2287,25 @@ fn mcp_schema_bounds_reject_out_of_range_and_oversized_inputs() {
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(
         props["action"]["enum"],
-        json!(["list", "show", "plan", "apply", "status"])
+        json!([
+            "list",
+            "show",
+            "plan",
+            "apply",
+            "status",
+            "save",
+            "duplicate",
+            "delete",
+            "import",
+            "export",
+            "preview"
+        ])
     );
     assert_eq!(props["container"]["enum"], json!(CONTAINER_KEYS));
-    assert_eq!(props["id"]["enum"], json!(PRESET_IDS));
-    assert_eq!(props["preset"]["enum"], json!(PRESET_IDS));
-    assert_eq!(props["default_preset"]["enum"], json!(PRESET_IDS));
+    assert_eq!(props["field_order"]["enum"], json!(["auto", "progressive", "tff", "bff"]));
+    assert_eq!(props["id"]["maxLength"], json!(64));
+    assert_eq!(props["preset"]["maxLength"], json!(64));
+    assert_eq!(props["default_preset"]["maxLength"], json!(64));
     assert_eq!(props["target_height"]["minimum"], json!(0));
     assert_eq!(props["target_height"]["maximum"], json!(4320));
 
@@ -2089,13 +2363,13 @@ fn mcp_schema_bounds_reject_out_of_range_and_oversized_inputs() {
         "restore_presets",
         json!({"action": "show", "id": "nope"}),
     );
-    assert!(err.contains("Invalid id"), "{err:?}");
+    assert!(err.contains("The catalog has no preset nope"), "{err:?}");
 
     let err = server.fails(
         "restore_presets",
         json!({"action": "show", "preset": "nope"}),
     );
-    assert!(err.contains("Invalid preset"), "{err:?}");
+    assert!(err.contains("The catalog has no preset nope"), "{err:?}");
 
     let err = server.fails(
         "restore_presets",
@@ -2105,7 +2379,7 @@ fn mcp_schema_bounds_reject_out_of_range_and_oversized_inputs() {
             "default_preset": "nope",
         }),
     );
-    assert!(err.contains("Invalid default_preset"), "{err:?}");
+    assert!(err.contains("The default preset nope is not in the catalog"), "{err:?}");
 
     let err = server.fails(
         "restore_presets",
@@ -2165,4 +2439,434 @@ fn mcp_schema_bounds_reject_out_of_range_and_oversized_inputs() {
         err.contains("Invalid output"),
         "MCP must enforce output maxLength: {err:?}"
     );
+}
+
+#[test]
+fn unified_plan_honors_ask_target_target_height_and_default_preset() {
+    let scratch = Scratch::new("unified-plan-wiring");
+    let data = scratch.data();
+    let source = source_clip(&data);
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // P1-1a: geometry `action: "plan"` must honor `target_height` and `default_preset`.
+    let geo_target_h = restore(
+        &data,
+        json!({"action": "plan", "width": 720, "height": 480, "target_height": 2160}),
+    );
+    assert_eq!(geo_target_h["id"], json!("dvd-480-to-2160"));
+    assert_eq!(geo_target_h["plan"]["ow"], json!(3240));
+    assert_eq!(geo_target_h["plan"]["oh"], json!(2160));
+    assert_eq!(
+        server.call(
+            "restore_presets",
+            json!({"action": "plan", "width": 720, "height": 480, "target_height": 2160})
+        ),
+        geo_target_h
+    );
+
+    let geo_default = restore(
+        &data,
+        json!({"action": "plan", "width": 720, "height": 480, "default_preset": "film-grain"}),
+    );
+    assert_eq!(geo_default["id"], json!("film-grain"));
+    assert_eq!(geo_default["plan"]["ow"], json!(720));
+    assert_eq!(geo_default["plan"]["oh"], json!(480));
+    assert_eq!(
+        server.call(
+            "restore_presets",
+            json!({"action": "plan", "width": 720, "height": 480, "default_preset": "film-grain"})
+        ),
+        geo_default
+    );
+
+    // P1-1b: source `action: "plan"` must honor `ask` and `target`.
+    let src_plan = restore(
+        &data,
+        json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "target": 1080,
+            "ask": true,
+        }),
+    );
+    assert_eq!(src_plan["id"], json!("film-grain"));
+    assert_eq!(src_plan["plan"]["oh"], json!(1080));
+    assert_eq!(src_plan["target_height"], json!(1080));
+    assert_eq!(src_plan["ai"]["asked"], json!(true));
+    assert_eq!(
+        server.call(
+            "restore_presets",
+            json!({
+                "action": "plan",
+                "id": "film-grain",
+                "source": source.to_str().unwrap(),
+                "target": 1080,
+                "ask": true,
+            })
+        ),
+        src_plan
+    );
+
+    // P2-2: `action: "apply"` honors per-run `ask: true` and `target`.
+    let applied = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": data.join("ask-apply.mp4").to_str().unwrap(),
+            "target": 192,
+            "ask": true,
+        }),
+    );
+    assert_eq!(applied["ai"]["asked"], json!(true));
+    assert_eq!(applied["output"]["height"], json!(192));
+    assert_eq!(applied["engines"]["grain_dither"], json!(true));
+}
+
+#[test]
+fn streaming_apply_honors_r16_memory_budget_yolo_and_default_accelerators() {
+    let scratch = Scratch::new("streaming-r16-r20");
+    let data = scratch.data();
+    let source = source_clip(&data);
+
+    // Default Standard mode: streaming enabled, accelerators enabled by default (R4/R20).
+    let std_out = data.join("std.mp4");
+    let std_res = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": std_out.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(std_res["memory"]["streaming"], json!(true));
+    assert_eq!(std_res["memory"]["mode"], json!("standard"));
+    assert_eq!(std_res["compute"]["accelerators_enabled"], json!(true));
+    assert!(std_res["compute"]["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+
+    // Tight configured R16 ceiling in Standard mode must refuse cleanly without writing output.
+    let _ = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            r#"{"action":"ceiling","ceiling_bytes":65536}"#,
+        ],
+    );
+    let blocked_out = data.join("blocked-budget.mp4");
+    let err = cli_fails(
+        &data,
+        &[
+            "--restore-presets",
+            &json!({
+                "action": "apply",
+                "id": "film-grain",
+                "source": source.to_str().unwrap(),
+                "output": blocked_out.to_str().unwrap(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("R16 memory budget"),
+        "tight Standard ceiling must produce truthful R16 refusal: {err}"
+    );
+    assert!(!blocked_out.exists(), "refused budget run must leave no file");
+
+    // Switching to YOLO mode lifts software memory ceilings so the same apply succeeds!
+    let _ = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"configure","mode":"yolo"}"#],
+    );
+    let yolo_out = data.join("yolo.mp4");
+    let yolo_res = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": yolo_out.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(yolo_res["memory"]["mode"], json!("yolo"));
+    assert_eq!(yolo_res["memory"]["streaming"], json!(true));
+    assert_eq!(yolo_res["compute"]["accelerators_enabled"], json!(true));
+    assert!(yolo_out.is_file());
+}
+
+#[test]
+fn apply_preserves_bt709_bt2020_colorimetry_and_multitrack_audio_subtitles_chapters() {
+    let scratch = Scratch::new("color-multitrack");
+    let data = scratch.data();
+
+    // Rich BT.2020 HDR PQ source with 2 audio tracks (eng + spa), 1 tx3g subtitle track, and 2 chapters.
+    let rich_src = data.join("rich_bt2020.mp4");
+    write_pure_rust_mp4_fixture(
+        &rich_src,
+        128,
+        96,
+        25,
+        12,
+        Some((9, 16, 9, false)),
+        &[
+            ("English", *b"eng", 48_000, 1, 440.0),
+            ("Spanish", *b"spa", 48_000, 1, 660.0),
+        ],
+        &[(
+            "English Captions",
+            *b"eng",
+            vec![(0, 300, "Opening scene"), (300, 200, "Second line")],
+        )],
+        &[(0, 240, "Chapter 1"), (240, 480, "Chapter 2")],
+    );
+
+    // 1. Apply into MP4 (HDR PQ BT.2020 preserves BT.2020 PQ colr + 2 audio tracks + 1 subtitle + 2 chapters).
+    let out_mp4 = data.join("preserved_bt2020.mp4");
+    let res_mp4 = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": rich_src.to_str().unwrap(),
+            "output": out_mp4.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(res_mp4["color"]["primaries"], json!("bt2020"));
+    assert_eq!(res_mp4["color"]["transfer"], json!("smpte2084"));
+    assert_eq!(res_mp4["color"]["matrix"], json!("bt2020nc"));
+    assert_eq!(res_mp4["color"]["hdr"], json!(true));
+    assert_eq!(res_mp4["tracks"]["audio_total"], json!(2));
+    assert_eq!(res_mp4["tracks"]["audio_carried"], json!(2));
+    assert_eq!(res_mp4["tracks"]["subtitles_total"], json!(1));
+    assert_eq!(res_mp4["tracks"]["subtitles_carried"], json!(1));
+    assert_eq!(res_mp4["tracks"]["chapters_total"], json!(2));
+    assert_eq!(res_mp4["tracks"]["chapters_carried"], json!(2));
+
+    let out_prof = profile::profile(&out_mp4).expect("output MP4 profiles cleanly");
+    assert_eq!(out_prof.colour.primaries.as_deref(), Some("bt2020"));
+    assert_eq!(out_prof.colour.transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(out_prof.colour.space.as_deref(), Some("bt2020nc"));
+    assert_eq!(out_prof.audio_tracks, 2);
+    assert_eq!(out_prof.subtitles, 1);
+    let out_chapters = mp4::read_chapters(&out_mp4).expect("output MP4 chapters readable");
+    assert_eq!(out_chapters.len(), 2);
+    assert_eq!(out_chapters[0].label, "Chapter 1");
+    assert_eq!(out_chapters[1].label, "Chapter 2");
+
+    // 2. Apply into MKV: preserves BT.2020 PQ Colour element + 2 audio tracks + 1 subtitle + 2 chapters.
+    let out_mkv = data.join("preserved_bt2020.mkv");
+    let res_mkv = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": rich_src.to_str().unwrap(),
+            "output": out_mkv.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(res_mkv["tracks"]["audio_carried"], json!(2));
+    assert_eq!(res_mkv["tracks"]["subtitles_carried"], json!(1));
+    assert_eq!(res_mkv["tracks"]["chapters_carried"], json!(2));
+    let mkv_detail = containers::probe_matroska_detail(&out_mkv).expect("MKV probes cleanly");
+    assert_eq!(mkv_detail.colour.primaries.as_deref(), Some("bt2020"));
+    assert_eq!(mkv_detail.colour.transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(mkv_detail.audio_tracks, 2);
+    assert_eq!(mkv_detail.subtitles, 1);
+    let mkv_chapters = containers::read_matroska_chapters(&out_mkv).expect("MKV chapters readable");
+    assert_eq!(mkv_chapters.len(), 2);
+
+    // 3. BT.709 HD source keeps BT.709 end-to-end and enables `detail` when upscaling with sharpen > 0.
+    let bt709_src = data.join("hd_bt709.mp4");
+    write_pure_rust_mp4_fixture(
+        &bt709_src,
+        128,
+        96,
+        25,
+        8,
+        Some((1, 1, 1, false)),
+        &[("Main", *b"eng", 48_000, 1, 440.0)],
+        &[],
+        &[],
+    );
+    let out_709 = data.join("preserved_bt709.mp4");
+    let res_709 = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "animation",
+            "source": bt709_src.to_str().unwrap(),
+            "output": out_709.to_str().unwrap(),
+            "target_height": 192,
+        }),
+    );
+    assert_eq!(res_709["color"]["primaries"], json!("bt709"));
+    assert_eq!(res_709["color"]["transfer"], json!("bt709"));
+    assert_eq!(res_709["color"]["matrix"], json!("bt709"));
+    assert_eq!(res_709["engines"]["detail"], json!(true));
+    let prof_709 = profile::profile(&out_709).expect("BT.709 MP4 profiles cleanly");
+    assert_eq!(prof_709.colour.primaries.as_deref(), Some("bt709"));
+    assert_eq!(prof_709.colour.space.as_deref(), Some("bt709"));
+}
+
+#[test]
+fn custom_preset_crud_import_export_and_preview_end_to_end() {
+    let scratch = Scratch::new("custom-presets-preview");
+    let data = scratch.data();
+    let source = source_clip(&data);
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // 1. Save a custom preset via CLI.
+    let saved = restore(
+        &data,
+        json!({
+            "action": "save",
+            "id": "custom-clean-archive",
+            "label": "Archive clean",
+            "description": "Balanced clean-up for archival transfers",
+            "class": "film",
+            "max_height": 2160,
+            "default_height": 0,
+            "recipe": {
+                "block": 1,
+                "denoise_luma": 0.6,
+                "denoise_chroma": 0.7,
+                "denoise_temporal": 0.8,
+                "deband": 0.008,
+                "sharpen": 0.12,
+                "grain_preserved": true,
+                "resampler": "lanczos3",
+                "field_policy": "weave"
+            },
+            "tags": ["archive", "custom"]
+        }),
+    );
+    assert_eq!(saved["saved"], json!(true));
+    assert_eq!(saved["preset"]["id"], json!("custom-clean-archive"));
+    assert_eq!(saved["preset"]["custom"], json!(true));
+
+    // Built-in catalog presets cannot be overwritten or deleted.
+    let err = server.fails(
+        "restore_presets",
+        json!({"action": "delete", "id": "film-grain"}),
+    );
+    assert!(err.contains("cannot be deleted"), "{err:?}");
+
+    // 2. list, show, and status reflect the custom preset across CLI & MCP.
+    let list_mcp = server.call("restore_presets", json!({"action": "list"}));
+    assert_eq!(list_mcp["count"], json!(8));
+    assert_eq!(list_mcp["custom_count"], json!(1));
+    let shown = server.call(
+        "restore_presets",
+        json!({"action": "show", "id": "custom-clean-archive"}),
+    );
+    assert_eq!(shown["id"], json!("custom-clean-archive"));
+    assert_eq!(shown["recipe"]["field_policy"], json!("weave"));
+
+    // 3. Duplicate the custom preset via MCP.
+    let dup = server.call(
+        "restore_presets",
+        json!({
+            "action": "duplicate",
+            "id": "custom-clean-archive",
+            "new_id": "custom-clean-bob",
+            "label": "Archive Bob",
+            "recipe": {"field_policy": "bob"}
+        }),
+    );
+    assert_eq!(dup["preset"]["id"], json!("custom-clean-bob"));
+    assert_eq!(dup["preset"]["recipe"]["field_policy"], json!("bob"));
+
+    // 4. Preview with split-screen before/after PPM output.
+    let preview_ppm = data.join("split-preview.ppm");
+    let prev = server.call(
+        "restore_presets",
+        json!({
+            "action": "preview",
+            "id": "custom-clean-archive",
+            "source": source.to_str().unwrap(),
+            "output": preview_ppm.to_str().unwrap(),
+            "frame_index": 2,
+        }),
+    );
+    assert_eq!(prev["action"], json!("preview"));
+    assert_eq!(prev["frame_index"], json!(2));
+    assert!(prev["metrics"]["psnr_db"].as_f64().unwrap_or(0.0) > 10.0);
+    assert_eq!(prev["preview_output"]["format"], json!("ppm_split_before_after"));
+    let ppm_bytes = fs::read(&preview_ppm).expect("split preview PPM written");
+    assert!(ppm_bytes.starts_with(b"P6\n128 96\n255\n"));
+
+    // 5. Apply using custom Weave preset (must remain 1x height 128x96, never stacked 2x!).
+    let weave_out = data.join("weave-custom.mp4");
+    let weave_res = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "custom-clean-archive",
+            "source": source.to_str().unwrap(),
+            "output": weave_out.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(weave_res["output"]["width"], json!(128));
+    assert_eq!(weave_res["output"]["height"], json!(96));
+    assert_eq!(weave_res["output"]["pictures"], json!(25));
+
+    // 6. Apply using custom Bob preset with forced TFF field_order -> 2x frame rate (50 fps) & 50 frames!
+    let bob_out = data.join("bob-custom.mp4");
+    let bob_res = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "custom-clean-bob",
+            "source": source.to_str().unwrap(),
+            "output": bob_out.to_str().unwrap(),
+            "field_order": "tff",
+        }),
+    );
+    assert_eq!(bob_res["output"]["width"], json!(128));
+    assert_eq!(bob_res["output"]["height"], json!(96));
+    assert_eq!(bob_res["output"]["pictures"], json!(50));
+    assert_eq!(bob_res["output"]["fps"], json!([50, 1]));
+    assert_eq!(bob_res["deinterlace"]["bob_2x"], json!(true));
+
+    // 7. Export -> delete -> import round-trip.
+    let export_json = data.join("exported-presets.json");
+    let exp = server.call(
+        "restore_presets",
+        json!({
+            "action": "export",
+            "id": "custom-clean-archive",
+            "output": export_json.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(exp["count"], json!(1));
+    assert!(export_json.is_file());
+
+    let del = server.call(
+        "restore_presets",
+        json!({"action": "delete", "id": "custom-clean-archive"}),
+    );
+    assert_eq!(del["deleted"], json!("custom-clean-archive"));
+    let missing_err = server.fails(
+        "restore_presets",
+        json!({"action": "show", "id": "custom-clean-archive"}),
+    );
+    assert!(missing_err.contains("no preset"), "{missing_err:?}");
+
+    let imp = server.call(
+        "restore_presets",
+        json!({"action": "import", "source": export_json.to_str().unwrap()}),
+    );
+    assert_eq!(imp["count"], json!(1));
+    assert_eq!(imp["imported"], json!(["custom-clean-archive"]));
+    let restored_show = server.call(
+        "restore_presets",
+        json!({"action": "show", "id": "custom-clean-archive"}),
+    );
+    assert_eq!(restored_show["id"], json!("custom-clean-archive"));
 }

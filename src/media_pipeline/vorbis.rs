@@ -261,6 +261,19 @@ fn floor1_inverse_db(idx: u8) -> f64 {
     }
 }
 
+/// Exact Vorbis I Floor 1 integer line interpolation between `(0, y0)` and `(256, y1)`.
+fn floor1_line_y(y0: u8, y1: u8, x: usize) -> u8 {
+    let dy = i32::from(y1) - i32::from(y0);
+    let ady = dy.abs();
+    let step = (x as i32 * ady) / (HALF_BLOCK as i32);
+    let y = if dy < 0 {
+        i32::from(y0) - step
+    } else {
+        i32::from(y0) + step
+    };
+    y.clamp(0, 255) as u8
+}
+
 /// Choose the Floor 1 index `0..=255` so `max_abs / floor_gain <= 30.0`,
 /// keeping every bin inside the coarse VQ range `[-32, +31]` with headroom.
 fn pick_floor_index(max_abs: f64) -> u8 {
@@ -486,7 +499,7 @@ impl VorbisStreamEncoder {
         w.write_bits(0, 1);
 
         let mut spectra = Vec::with_capacity(self.channels);
-        let mut floor_indices = Vec::with_capacity(self.channels);
+        let mut floor_endpoints = Vec::with_capacity(self.channels);
         let mut active = Vec::with_capacity(self.channels);
 
         for ch in 0..self.channels {
@@ -501,15 +514,40 @@ impl VorbisStreamEncoder {
             let max_abs = spec.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
             if max_abs < 1.0e-7 {
                 w.write_bits(0, 1); // floor1 nonzero = 0 (silent channel)
-                floor_indices.push(0u8);
+                floor_endpoints.push((0u8, 0u8));
                 active.push(false);
                 spectra.push([0.0f64; HALF_BLOCK]);
             } else {
-                let fidx = pick_floor_index(max_abs);
+                // Fit a 2-endpoint Floor 1 spectral-tilt envelope (Y[0] at DC, Y[1] at Nyquist)
+                // whose integer-interpolated dB curve strictly bounds every bin within the
+                // residue dynamic range, improving high-frequency coding precision on tonal audio.
+                let low_max = spec[..HALF_BLOCK / 2]
+                    .iter()
+                    .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+                let high_max = spec[HALF_BLOCK / 2..]
+                    .iter()
+                    .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+                let mut y0 = pick_floor_index(low_max.max(max_abs * 0.05));
+                let mut y1 = pick_floor_index(high_max.max(max_abs * 0.05));
+                // Ensure the Vorbis I integer-interpolated Floor 1 line covers every bin cleanly.
+                let mut lift = 0u8;
+                for (bin, &val) in spec.iter().enumerate() {
+                    let abs = val.abs();
+                    if abs < 1.0e-7 {
+                        continue;
+                    }
+                    let req = pick_floor_index(abs);
+                    let interp = floor1_line_y(y0, y1, bin);
+                    if req > interp {
+                        lift = lift.max(req - interp);
+                    }
+                }
+                y0 = y0.saturating_add(lift).min(255);
+                y1 = y1.saturating_add(lift).min(255);
                 w.write_bits(1, 1); // floor1 nonzero = 1
-                w.write_bits(u32::from(fidx), 8); // Y[0]
-                w.write_bits(u32::from(fidx), 8); // Y[1] (flat gain floor)
-                floor_indices.push(fidx);
+                w.write_bits(u32::from(y0), 8); // Y[0]
+                w.write_bits(u32::from(y1), 8); // Y[1] (spectral-tilt floor)
+                floor_endpoints.push((y0, y1));
                 active.push(true);
                 spectra.push(spec);
             }
@@ -519,7 +557,7 @@ impl VorbisStreamEncoder {
             return w.finish();
         }
 
-        // Normalize spectra by each active channel's floor gain and quantize into 3 additive VQ passes.
+        // Normalize spectra by each active channel's rendered Floor 1 gain curve and quantize into 3 additive VQ passes.
         let mut classes = vec![[0u8; PARTITIONS]; self.channels];
         let mut q0 = vec![[0u8; HALF_BLOCK]; self.channels];
         let mut q1 = vec![[0u8; HALF_BLOCK]; self.channels];
@@ -529,12 +567,13 @@ impl VorbisStreamEncoder {
             if !active[ch] {
                 continue;
             }
-            let gain = floor1_inverse_db(floor_indices[ch]);
+            let (y0, y1) = floor_endpoints[ch];
             for p in 0..PARTITIONS {
                 let start = p * PARTITION_SIZE;
                 let mut part_max = 0.0f64;
                 let mut norm = [0.0f64; PARTITION_SIZE];
                 for i in 0..PARTITION_SIZE {
+                    let gain = floor1_inverse_db(floor1_line_y(y0, y1, start + i));
                     let val = (spectra[ch][start + i] / gain).clamp(-32.0, 31.499);
                     norm[i] = val;
                     part_max = part_max.max(val.abs());

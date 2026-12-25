@@ -14,6 +14,7 @@ pub mod aac;
 pub mod aac_lc;
 pub mod ac3;
 pub mod analysis;
+pub mod audio_sync;
 pub mod cleanup;
 pub mod color;
 pub mod compute;
@@ -85,9 +86,26 @@ pub fn active_memory_policy() -> MemoryPolicy {
     }
 }
 
-/// Discover the host compute topology under the active R16 resource mode.
+/// Discover the host compute topology under the active R16 resource mode,
+/// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
+    let shared = crate::memory_budget::shared_policy();
+    let policy = match shared.mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    };
+    let ceiling_override = if policy == MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(shared.system_ceiling())
+    };
+    ComputeTopology::discover_with_memory(
+        shared.capacity.system_total,
+        ceiling_override,
+        policy,
+        accelerators_enabled,
+    )
 }
 
 type R<T> = Result<T, String>;
@@ -220,6 +238,7 @@ pub struct PictureState<'a> {
     detail: crate::detail::Filter,
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
+    preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
@@ -234,12 +253,21 @@ impl<'a> PictureState<'a> {
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
             grain,
+            preserve_source_color: false,
             neural,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Preserve source colour matrix unchanged (for sources already tagged
+    /// BT.709 or BT.2020 even when below 720 lines) instead of running the
+    /// SD BT.601 -> BT.709 matrix transform.
+    pub fn with_preserve_source_color(mut self, preserve: bool) -> Self {
+        self.preserve_source_color = preserve;
+        self
     }
 }
 
@@ -351,7 +379,25 @@ fn apply_mixed_ntsc_field_clock(
         .sum();
     let field_ms = (total_fields * 1001 + 30) / 60;
     let cfr_ms = (frame_fields.len() as u64 * 1001 * 1000) / u64::from(rate_num);
-    if field_ms.abs_diff(cfr_ms) <= 1500 {
+    let mut needs_vfr = field_ms.abs_diff(cfr_ms) > 60;
+    if !needs_vfr {
+        // Also detect local mixed-cadence sections (e.g. a 29.97i studio intro
+        // followed by 23.976p film, or alternating segments whose total drift
+        // cancels out by the end of the film).
+        let mut cum_fields = 0u64;
+        for (idx, &f) in frame_fields.iter().enumerate() {
+            cum_fields += u64::from(f.clamp(2, 3));
+            if (idx + 1) % 120 == 0 {
+                let local_field_ms = (cum_fields * 1001 + 30) / 60;
+                let local_cfr_ms = ((idx as u64 + 1) * 1001 * 1000) / u64::from(rate_num);
+                if local_field_ms.abs_diff(local_cfr_ms) > 50 {
+                    needs_vfr = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !needs_vfr {
         return Ok(false);
     }
     let durations = build_mixed_ntsc_durations_120k(frame_fields);
@@ -459,12 +505,12 @@ pub fn prepare<'s>(
         return Ok((&state.out_y, &state.out_u, &state.out_v));
     }
     // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
-    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
-    if source_height < 720 && final_h >= 720 {
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI,
+    // unless the source already carries explicit BT.709/BT.2020 colourimetry.
+    if !state.preserve_source_color && source_height < 720 && final_h >= 720 {
         color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
     }
-    let grain_settings = state.grain.take();
-    if let Some(settings) = grain_settings {
+    if let Some(settings) = state.grain.clone() {
         // The precision-domain band breaker runs on the delivered picture
         // before it is fitted into its frame. This is not the path a film
         // without the setting takes, so it keeps the straightforward
@@ -1250,6 +1296,32 @@ fn encode_program_stream(
         (None, None)
     };
 
+    // For direct/Standard-mode MP4 encodes (`request.audio_out.is_none()`),
+    // synchronize AC-3 against the MPEG-2 90 kHz video PTS timeline upfront so
+    // initial A/V offsets and mid-movie VOBID/cell silent gaps never cause drift.
+    // (When `request.audio_out.is_some()`, `original.ac3` stays raw for disc
+    // SHA-256 verification and `planner::verify` applies PTS sync during mux.)
+    let mut pre_synced_ac3 = false;
+    if let Some(track) = audio_track {
+        if audio_info.has_ac3 && request.audio_out.is_none() {
+            if let Ok(synced) = ps::extract_synced_ac3_stream_opt(
+                request.source,
+                effective_audio_stream,
+                None,
+                false,
+            ) {
+                if synced.report.modified {
+                    let split = ac3::split_syncframes(&synced.bytes);
+                    for frame in &split.frames {
+                        writer.set_audio_frame_samples(track, 1536);
+                        writer.write_audio_sample(track, frame)?;
+                    }
+                    pre_synced_ac3 = true;
+                }
+            }
+        }
+    }
+
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
@@ -1295,6 +1367,9 @@ fn encode_program_stream(
                             }
                         }
                         EsKind::Audio => {
+                            if pre_synced_ac3 {
+                                continue;
+                            }
                             let data = chunk.data;
                             if source_tx.send(StreamItem::Audio { data, bytes }).is_err() {
                                 return Ok(());

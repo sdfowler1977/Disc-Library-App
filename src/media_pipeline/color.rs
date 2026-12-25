@@ -339,6 +339,140 @@ pub fn rgb24_to_yuv420p_bt709(
     Ok((y, cb, cr))
 }
 
+/// Turn a BT.2020 non-constant-luminance limited-range YUV420p picture
+/// (UHD / HDR10 / HLG sources) into packed RGB24 without applying a BT.601
+/// or BT.709 colour shift.
+pub fn yuv420p_bt2020_to_rgb24(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+) -> R<Vec<u8>> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
+    }
+    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
+        return Err("The picture does not hold the planes it needs".into());
+    }
+    let mut out = vec![0u8; width * height * 3];
+    let chroma_width = width / 2;
+    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
+    let run_rows = |y0: usize, y1: usize| {
+        for row in y0..y1 {
+            let chroma_row = (row / 2) * chroma_width;
+            let y_row = row * width;
+            for column in 0..width {
+                let chroma = chroma_row + column / 2;
+                let luma = i32::from(y[y_row + column]);
+                let blue = i32::from(cb[chroma]) - 128;
+                let red = i32::from(cr[chroma]) - 128;
+                // Limited-range ITU-R BT.2020 NCL (Kr=0.2627, Kg=0.6780, Kb=0.0593):
+                // R = 1.16438*(Y-16) + 1.67867*(Cr-128)
+                // G = 1.16438*(Y-16) - 0.18733*(Cb-128) - 0.65042*(Cr-128)
+                // B = 1.16438*(Y-16) + 2.14177*(Cb-128)
+                let luma = (luma - 16) * 298 + 128;
+                let r = ((luma + red * 430) >> 8).clamp(0, 255);
+                let g = ((luma - blue * 48 - red * 167) >> 8).clamp(0, 255);
+                let b = ((luma + blue * 548) >> 8).clamp(0, 255);
+                let at = (y_row + column) * 3;
+                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
+                unsafe {
+                    *out_ptr.offset(at) = r as u8;
+                    *out_ptr.offset(at + 1) = g as u8;
+                    *out_ptr.offset(at + 2) = b as u8;
+                }
+            }
+        }
+    };
+    if height >= 32 {
+        let band = 16usize;
+        let bands = height.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(height);
+            run_rows(y0, y1);
+        });
+    } else {
+        run_rows(0, height);
+    }
+    Ok(out)
+}
+
+/// Turn packed RGB24 colour into a BT.2020 non-constant-luminance limited-range
+/// YUV420p picture for UHD / HDR delivery.
+pub fn rgb24_to_yuv420p_bt2020(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
+    }
+    if rgb.len() < width * height * 3 {
+        return Err("The picture does not hold the colour it needs".into());
+    }
+    let mut y = vec![0u8; width * height];
+    let mut cb = vec![0u8; width * height / 4];
+    let mut cr = vec![0u8; width * height / 4];
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
+    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
+    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
+    let run_chroma_rows = |cy0: usize, cy1: usize| {
+        for cy in cy0..cy1 {
+            let r0 = cy * 2;
+            let r1 = r0 + 1;
+            let y0_off = r0 * width;
+            let y1_off = r1 * width;
+            let c_off = cy * chroma_width;
+            for cx in 0..chroma_width {
+                let col0 = cx * 2;
+                let mut blue_total = 0i32;
+                let mut red_total = 0i32;
+                for (y_off, c_add) in [(y0_off, 0usize), (y0_off, 1), (y1_off, 0), (y1_off, 1)] {
+                    let px = y_off + col0 + c_add;
+                    let at = px * 3;
+                    let r = i32::from(rgb[at]);
+                    let g = i32::from(rgb[at + 1]);
+                    let b = i32::from(rgb[at + 2]);
+                    // Limited-range ITU-R BT.2020 NCL (Kr=0.2627, Kg=0.6780, Kb=0.0593):
+                    // Y = 16 + (58*R + 149*G + 13*B + 128) >> 8
+                    // Cb = 128 + (-31*R - 81*G + 112*B) / 256 (averaged over 4 pixels => >> 10)
+                    // Cr = 128 + (112*R - 103*G - 9*B) / 256
+                    // SAFETY: chroma row bands [cy0..cy1) cover disjoint luma rows [2*cy0..2*cy1).
+                    unsafe {
+                        *y_ptr.offset(px) =
+                            (16 + ((r * 58 + g * 149 + b * 13 + 128) >> 8)).clamp(16, 235) as u8;
+                    }
+                    blue_total += 112 * b - 31 * r - 81 * g;
+                    red_total += 112 * r - 103 * g - 9 * b;
+                }
+                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
+                unsafe {
+                    *cb_ptr.offset(c_off + cx) =
+                        (128 + ((blue_total + 512) >> 10)).clamp(16, 240) as u8;
+                    *cr_ptr.offset(c_off + cx) =
+                        (128 + ((red_total + 512) >> 10)).clamp(16, 240) as u8;
+                }
+            }
+        }
+    };
+    if chroma_height >= 16 {
+        let band = 8usize;
+        let bands = chroma_height.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let cy0 = b * band;
+            let cy1 = (cy0 + band).min(chroma_height);
+            run_chroma_rows(cy0, cy1);
+        });
+    } else {
+        run_chroma_rows(0, chroma_height);
+    }
+    Ok((y, cb, cr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

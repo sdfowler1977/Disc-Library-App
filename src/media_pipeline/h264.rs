@@ -505,6 +505,14 @@ pub struct H264EncoderConfig {
     pub use_cabac: bool,
     /// Maximum active L0 reference frames (1 = default single-ref for best speed/RD; 2 = 2-ref DPB).
     pub max_ref_frames: u8,
+    /// Optional explicit VUI colour primaries (ISO/IEC 23091-2: 1=BT.709, 6=BT.601, 9=BT.2020).
+    pub color_primaries: Option<u8>,
+    /// Optional explicit VUI transfer characteristics (1=BT.709, 6=BT.601, 16=PQ, 18=HLG).
+    pub transfer_characteristics: Option<u8>,
+    /// Optional explicit VUI matrix coefficients (1=BT.709, 6=BT.601, 9=BT.2020 NCL).
+    pub matrix_coefficients: Option<u8>,
+    /// True when the coded stream uses full-range (0..255) video levels.
+    pub full_range: bool,
     /// How many pictures between two anchors wait for a later picture.
     ///
     /// A picture that waits is predicted from the picture before it and from
@@ -536,6 +544,10 @@ impl H264EncoderConfig {
             encoder_preference: EncoderPreference::PreferHardware,
             use_cabac: true,
             max_ref_frames: 1,
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            full_range: false,
             b_frames: 0,
         }
     }
@@ -1852,7 +1864,19 @@ impl RealH264Encoder {
         // picture before it and from the picture after it, so the buffer the
         // sequence declares has to hold both of them.
         let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
-        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, sps_refs);
+        let sps_nal = build_sps_nal(
+            w,
+            h,
+            mb_w,
+            mb_h,
+            fps,
+            config.use_cabac,
+            sps_refs,
+            config.color_primaries,
+            config.transfer_characteristics,
+            config.matrix_coefficients,
+            config.full_range,
+        );
         let pps_nal = build_pps_nal(config.use_cabac);
         let rate_ctrl = RateController::with_mode(
             config.bitrate_kbps,
@@ -6846,7 +6870,20 @@ fn copy_chroma_block(
     }
 }
 
-fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32, use_cabac: bool, max_ref_frames: u8) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn build_sps_nal(
+    width: usize,
+    height: usize,
+    mb_w: usize,
+    mb_h: usize,
+    fps: u32,
+    use_cabac: bool,
+    max_ref_frames: u8,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    full_range: bool,
+) -> Vec<u8> {
     let level_idc: u32 = if mb_w * mb_h > 8704 { 51 } else { 42 };
     let mut bw = BitWriter::new();
     bw.write_bits(if use_cabac { 100 } else { 66 }, 8); // profile_idc = High (100) for CABAC+8x8, Baseline (66) for CAVLC
@@ -6881,17 +6918,20 @@ fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32
         bw.write_bit(false);
     }
     // VUI parameters (colorimetry + timing_info -- no encoder/app strings)
-    let color_code: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
+    let default_color: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
+    let primaries = color_primaries.map(u32::from).unwrap_or(default_color);
+    let transfer = transfer_characteristics.map(u32::from).unwrap_or(default_color);
+    let matrix = matrix_coefficients.map(u32::from).unwrap_or(default_color);
     bw.write_bit(true); // vui_parameters_present_flag
     bw.write_bit(false); // aspect_ratio_info_present_flag
     bw.write_bit(false); // overscan_info_present_flag
     bw.write_bit(true); // video_signal_type_present_flag
     bw.write_bits(5, 3); // video_format = Unspecified
-    bw.write_bit(false); // video_full_range_flag = limited TV range
+    bw.write_bit(full_range); // video_full_range_flag
     bw.write_bit(true); // colour_description_present_flag
-    bw.write_bits(color_code, 8); // colour_primaries
-    bw.write_bits(color_code, 8); // transfer_characteristics
-    bw.write_bits(color_code, 8); // matrix_coefficients
+    bw.write_bits(primaries, 8); // colour_primaries
+    bw.write_bits(transfer, 8); // transfer_characteristics
+    bw.write_bits(matrix, 8); // matrix_coefficients
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
     bw.write_bits(1, 32); // num_units_in_tick

@@ -79,8 +79,16 @@ impl AudioTrackSpec {
     }
 }
 
-/// Everything the writer needs to know about one selectable DVD VobSub (`mp4s`)
-/// subtitle track.
+/// Subtitle track encoding inside MP4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    /// DVD VobSub (`subp` / `mp4s`).
+    VobSub,
+    /// 3GPP / QuickTime timed text (`sbtl` / `tx3g`).
+    Tx3g,
+}
+
+/// Everything the writer needs to know about one selectable subtitle track.
 #[derive(Debug, Clone)]
 pub struct SubtitleTrackSpec {
     pub name: String,
@@ -95,6 +103,7 @@ pub struct SubtitleTrackSpec {
 
 struct SubtitleState {
     spec: SubtitleTrackSpec,
+    format: SubtitleFormat,
     sizes: Vec<u32>,
     durations: Vec<u32>,
     cursor_ms: u64,
@@ -112,7 +121,8 @@ struct AudioState {
     /// The silence the track holds before its first sample, in samples of one
     /// channel. A track that starts later than the picture holds this much
     /// silence so the two stay together.
-    lead: u32,
+    /// Offset in milliseconds to hold this audio track back via ISO BMFF `edts`/`elst`.
+    lead_ms: u64,
 }
 
 /// Preserve the rational picture rate while making an edit-list start
@@ -173,6 +183,7 @@ pub struct Mp4Writer {
     height: u32,
     fps: u32,
     picture_rate: Option<(u32, u32)>,
+    color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
     video: VideoState,
     audio: Vec<AudioState>,
@@ -292,6 +303,7 @@ impl Mp4Writer {
             height,
             fps: fps.max(1),
             picture_rate: None,
+            color_nclx: None,
             avcc_record: Vec::new(),
             video: VideoState {
                 delay_ms: 0,
@@ -312,6 +324,17 @@ impl Mp4Writer {
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
         self.avcc_record = avcc_record;
+    }
+
+    /// Supply ISO BMFF `colr` (`nclx`) colourimetry metadata for the video track.
+    pub fn set_color_info(
+        &mut self,
+        primaries: u16,
+        transfer: u16,
+        matrix: u16,
+        full_range: bool,
+    ) {
+        self.color_nclx = Some((primaries, transfer, matrix, full_range));
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -348,7 +371,7 @@ impl Mp4Writer {
             samples_per_channel: 0,
             header: Vec::new(),
             len_rel: 0,
-            lead: 0,
+            lead_ms: 0,
         });
         index
     }
@@ -356,12 +379,12 @@ impl Mp4Writer {
     /// Hold the track back by the given number of milliseconds.
     ///
     /// A disc can start with pictures that have no sound, so the sound track
-    /// starts later than the picture. The track is held back by that much so
-    /// the sound stays with the picture it belongs to.
+    /// starts later than the picture. An ISO/IEC 14496-12 `edts`/`elst` empty
+    /// edit holds the track back cleanly while keeping every sample's `stts`
+    /// duration intact.
     pub fn set_audio_lead_ms(&mut self, track: usize, milliseconds: u64) {
         if let Some(state) = self.audio.get_mut(track) {
-            let rate = u64::from(state.spec.sample_rate.max(1));
-            state.lead = ((milliseconds.saturating_mul(rate)) / 1000) as u32;
+            state.lead_ms = milliseconds;
         }
     }
 
@@ -461,6 +484,15 @@ impl Mp4Writer {
 
     /// Declare a selectable DVD VobSub (`subp` / `mp4s`) subtitle track.
     pub fn add_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
+        self.add_subtitle_with_format(spec, SubtitleFormat::VobSub)
+    }
+
+    /// Declare a selectable timed-text (`sbtl` / `tx3g`) subtitle track.
+    pub fn add_text_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
+        self.add_subtitle_with_format(spec, SubtitleFormat::Tx3g)
+    }
+
+    fn add_subtitle_with_format(&mut self, spec: SubtitleTrackSpec, format: SubtitleFormat) -> usize {
         let index = self.subtitles.len();
         match open_unique_scratch_file(&self.target, &format!("sub{index}")) {
             Ok((scratch, file)) => {
@@ -477,6 +509,7 @@ impl Mp4Writer {
         }
         self.subtitles.push(SubtitleState {
             spec,
+            format,
             sizes: Vec::new(),
             durations: Vec::new(),
             cursor_ms: 0,
@@ -919,6 +952,15 @@ impl Mp4Writer {
         avc1_body.extend_from_slice(&0x0018u16.to_be_bytes());
         avc1_body.extend_from_slice(&(-1i16).to_be_bytes());
         avc1_body.extend_from_slice(&avcc);
+        if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
+            let mut colr_body = Vec::with_capacity(11);
+            colr_body.extend_from_slice(b"nclx");
+            colr_body.extend_from_slice(&primaries.to_be_bytes());
+            colr_body.extend_from_slice(&transfer.to_be_bytes());
+            colr_body.extend_from_slice(&matrix.to_be_bytes());
+            colr_body.push(if full_range { 0x80 } else { 0x00 });
+            avc1_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
+        }
         let avc1 = box_wrap(b"avc1", &avc1_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -997,9 +1039,21 @@ impl Mp4Writer {
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
         let media_dur = if state.durations.is_empty() {
-            state.lead.saturating_add(sample_count.saturating_mul(spf))
+            sample_count.saturating_mul(spf)
         } else {
             state.durations.iter().copied().fold(0u32, u32::saturating_add)
+        };
+        let play_ticks = u64::from(media_dur).saturating_sub(state.media_start);
+        let audio_play_ms = ((u128::from(play_ticks) * 1000 + u128::from(sr) / 2)
+            / u128::from(sr))
+        .max(1) as u64;
+        let track_dur_ms = if state.lead_ms > 0 {
+            state
+                .lead_ms
+                .saturating_add(audio_play_ms)
+                .min(u64::from(movie_dur_ms.max(1))) as u32
+        } else {
+            movie_dur_ms
         };
 
         let tkhd_flags = if is_default { 0x000003 } else { 0x000002 };
@@ -1008,7 +1062,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&track_id.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        tkhd_body.extend_from_slice(&track_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1070,14 +1124,6 @@ impl Mp4Writer {
                 stts_body.extend_from_slice(&run[0].to_be_bytes());
             }
             stts_body[..4].copy_from_slice(&runs.to_be_bytes());
-        } else if state.lead > 0 {
-            // The track starts later than the picture, so its first sample
-            // is held back by the lead and the rest follow at their own rate.
-            stts_body.extend_from_slice(&2u32.to_be_bytes());
-            stts_body.extend_from_slice(&1u32.to_be_bytes());
-            stts_body.extend_from_slice(&state.lead.to_be_bytes());
-            stts_body.extend_from_slice(&sample_count.saturating_sub(1).to_be_bytes());
-            stts_body.extend_from_slice(&spf.to_be_bytes());
         } else {
             stts_body.extend_from_slice(&1u32.to_be_bytes());
             stts_body.extend_from_slice(&sample_count.to_be_bytes());
@@ -1111,7 +1157,19 @@ impl Mp4Writer {
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
-        if state.media_start > 0 {
+        if state.lead_ms > 0 {
+            // ISO/IEC 14496-12 empty edit followed by normal playback edit so
+            // sample 0 is truly delayed by `lead_ms` without corrupting `stts`.
+            let mut edit = Vec::new();
+            edit.extend_from_slice(&2u32.to_be_bytes());
+            edit.extend_from_slice(&state.lead_ms.to_be_bytes());
+            edit.extend_from_slice(&(-1i64).to_be_bytes());
+            edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            edit.extend_from_slice(&audio_play_ms.to_be_bytes());
+            edit.extend_from_slice(&(state.media_start as i64).to_be_bytes());
+            edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            trak_body.extend_from_slice(&box_wrap(b"edts", &full_box(b"elst", 1, 0, &edit)));
+        } else if state.media_start > 0 {
             let mut edit = Vec::new();
             edit.extend_from_slice(&1u32.to_be_bytes());
             edit.extend_from_slice(&u64::from(movie_dur_ms).to_be_bytes());
@@ -1167,16 +1225,47 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"subp", &spec.name);
+        let (hdlr, sample_entry) = match state.format {
+            SubtitleFormat::VobSub => {
+                let hdlr = write_hdlr(b"subp", &spec.name);
+                let esds = write_esds_vobsub(&spec.palette_yuv);
+                let mut entry_body = Vec::with_capacity(8 + esds.len());
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&1u16.to_be_bytes());
+                entry_body.extend_from_slice(&esds);
+                (hdlr, box_wrap(b"mp4s", &entry_body))
+            }
+            SubtitleFormat::Tx3g => {
+                let hdlr = write_hdlr(b"sbtl", &spec.name);
+                let mut tx3g = Vec::with_capacity(64);
+                tx3g.extend_from_slice(&[0u8; 6]); // reserved
+                tx3g.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+                tx3g.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
+                tx3g.push(1); // horizontal justification (center)
+                tx3g.push(0xFF); // vertical justification (bottom)
+                tx3g.extend_from_slice(&[0, 0, 0, 0]); // bg RGBA transparent
+                tx3g.extend_from_slice(&0i16.to_be_bytes()); // defaultTextBox top
+                tx3g.extend_from_slice(&0i16.to_be_bytes()); // left
+                tx3g.extend_from_slice(&(spec.height.min(u32::from(i16::MAX as u16)) as i16).to_be_bytes()); // bottom
+                tx3g.extend_from_slice(&(spec.width.min(u32::from(i16::MAX as u16)) as i16).to_be_bytes()); // right
+                tx3g.extend_from_slice(&0u16.to_be_bytes()); // startChar
+                tx3g.extend_from_slice(&0u16.to_be_bytes()); // endChar
+                tx3g.extend_from_slice(&1u16.to_be_bytes()); // fontID
+                tx3g.push(0); // faceStyleFlags
+                tx3g.push(18); // fontSize
+                tx3g.extend_from_slice(&[255, 255, 255, 255]); // textColor RGBA white
+                let mut ftab = Vec::new();
+                ftab.extend_from_slice(&1u16.to_be_bytes());
+                ftab.extend_from_slice(&1u16.to_be_bytes());
+                let font = b"Sans";
+                ftab.push(font.len() as u8);
+                ftab.extend_from_slice(font);
+                tx3g.extend_from_slice(&box_wrap(b"ftab", &ftab));
+                (hdlr, box_wrap(b"tx3g", &tx3g))
+            }
+        };
         let nmhd = full_box(b"nmhd", 0, 0, &[]);
         let dinf = write_dinf();
-
-        let esds = write_esds_vobsub(&spec.palette_yuv);
-        let mut entry_body = Vec::with_capacity(8 + esds.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&esds);
-        let sample_entry = box_wrap(b"mp4s", &entry_body);
 
         let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
@@ -3406,6 +3495,49 @@ mod tests {
             let bytes = std::fs::read(target).expect("read");
             assert_eq!(&bytes[4..12], expected_brand);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_lead_writes_elst_empty_edit_and_keeps_stts_uniform() {
+        let dir = scratch_dir("audio-lead-elst");
+        let target = dir.join("lead.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let y = vec![80u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        for f in 0..25u64 {
+            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, f * 40_000, f == 0);
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        }
+        let track = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+        let ac3_stream = crate::media_pipeline::ac3::generate_ac3_stream(
+            10,
+            crate::media_pipeline::ac3::Ac3Role::Main,
+        );
+        let split = crate::media_pipeline::ac3::split_syncframes(&ac3_stream);
+        for frame in &split.frames {
+            writer.set_audio_frame_samples(track, 1536);
+            writer.write_audio_sample(track, frame).unwrap();
+        }
+        writer.set_audio_lead_ms(track, 320);
+        writer.finish().unwrap();
+
+        let tracks = read_tracks(&target).unwrap();
+        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(audio.start_delay_ms, 320, "elst empty edit must delay audio by 320 ms");
+        assert_eq!(audio.sample_delta, 1536, "sample 0 stts delta must stay 1536 ticks");
+        assert!(
+            audio.sample_durations.iter().all(|&d| d == 1536),
+            "every AC-3 sample must keep exact 1536-tick duration in stts"
+        );
+        assert_eq!(audio.duration_ticks, 10 * 1536);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

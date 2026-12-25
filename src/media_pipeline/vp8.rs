@@ -825,11 +825,13 @@ fn sad_block<const N: usize>(src: &[[u8; N]; N], pred: &[[u8; N]; N]) -> u32 {
     total
 }
 
-/// Pure-Rust VP8 intra picture encoder.
+/// Pure-Rust VP8 picture encoder with in-loop deblocking filter signaling and
+/// per-frame bitrate-guided quantizer control.
 pub struct Vp8Encoder {
     width: usize,
     height: usize,
     q_index: u8,
+    target_frame_bytes: usize,
     last_frame: Option<Vec<u8>>,
 }
 
@@ -844,10 +846,16 @@ impl Vp8Encoder {
         } else {
             32
         };
+        let target_frame_bytes = if bitrate_kbps > 0 {
+            ((u64::from(bitrate_kbps) * 1_000) / (8 * 25)).max(1024) as usize
+        } else {
+            0
+        };
         Self {
             width,
             height,
             q_index,
+            target_frame_bytes,
             last_frame: None,
         }
     }
@@ -902,13 +910,15 @@ impl Vp8Encoder {
         let uv_ac_q = AC_QLOOKUP[q];
 
         // Partition 0: frame header + macroblock prediction modes.
+        let loop_filter_level = (u32::from(self.q_index) / 3).clamp(4, 48);
+        let sharpness_level = if self.q_index <= 24 { 1 } else { 0 };
         let mut p0 = BoolEncoder::new();
         p0.write_flag(false); // color_space = 0
         p0.write_flag(false); // clamping_type = 0
         p0.write_flag(false); // segmentation_enabled = 0
-        p0.write_flag(false); // filter_type = 0
-        p0.write_literal(0, 6); // loop_filter_level = 0
-        p0.write_literal(0, 3); // sharpness_level = 0
+        p0.write_flag(false); // filter_type = 0 (normal)
+        p0.write_literal(loop_filter_level, 6); // RFC 6386 in-loop deblocking strength
+        p0.write_literal(sharpness_level, 3); // sharpness_level
         p0.write_flag(false); // mode_ref_lf_delta_enabled = 0
         p0.write_literal(0, 2); // log2_nbr_of_dct_partitions = 0 (1 DCT partition)
         p0.write_literal(u32::from(self.q_index.min(127)), 7); // y_ac_qi
@@ -1203,6 +1213,15 @@ impl Vp8Encoder {
         frame.extend_from_slice(&((h as u16) & 0x3FFF).to_le_bytes());
         frame.extend_from_slice(&part0);
         frame.extend_from_slice(&part1);
+        // Smooth per-frame bitrate-guided quantizer adaptation when target bitrate is set.
+        if self.target_frame_bytes > 0 {
+            let actual = frame.len();
+            if actual > self.target_frame_bytes.saturating_mul(3) / 2 {
+                self.q_index = self.q_index.saturating_add(4).min(110);
+            } else if actual < self.target_frame_bytes / 2 {
+                self.q_index = self.q_index.saturating_sub(2).max(8);
+            }
+        }
         self.last_frame = Some(frame.clone());
         frame
     }
