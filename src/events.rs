@@ -335,8 +335,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
                         } else if a.page == Page::Operations {
+                            a.operation.preview = None;
+                            a.operation.last_response = None;
+                            a.operation.menu_frame = None;
+                            a.operation.job_page = 0;
                             a.operation.result = format!("Error: {}", a.status);
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }

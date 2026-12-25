@@ -959,8 +959,21 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
     let mut positional: Vec<&str> = Vec::new();
     for arg in a.iter().skip(2) {
         match arg.as_str() {
-            "--ask" => ask = true,
-            "--auto" => auto = true,
+            "--ask" => {
+                if ask {
+                    return Some(json!({"error": "Duplicate option --ask"}).to_string());
+                }
+                ask = true;
+            }
+            "--auto" => {
+                if auto {
+                    return Some(json!({"error": "Duplicate option --auto"}).to_string());
+                }
+                auto = true;
+            }
+            other if other.starts_with("--") => {
+                return Some(json!({"error": format!("Unknown option {other}")}).to_string());
+            }
             _ => positional.push(arg.as_str()),
         }
     }
@@ -1022,6 +1035,137 @@ and an optional output height"
         }),
     };
     Some(answer.to_string())
+}
+
+fn parse_preset_u32(x: &Value, name: &str) -> Result<Option<u32>, String> {
+    match x.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{name} must not be null")),
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                let v = u32::try_from(u)
+                    .map_err(|_| format!("The {name} exceeds the supported range"))?;
+                if v == 0 {
+                    return Err(format!("The {name} must be a positive whole number"));
+                }
+                return Ok(Some(v));
+            }
+            Err(format!("The {name} must be a positive whole number"))
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{name} must not be empty"));
+            }
+            let v = trimmed
+                .parse::<u32>()
+                .map_err(|_| format!("The {name} must be a positive whole number"))?;
+            if v == 0 {
+                return Err(format!("The {name} must be a positive whole number"));
+            }
+            Ok(Some(v))
+        }
+        Some(_) => Err(format!("The {name} must be a positive whole number")),
+    }
+}
+
+/// Validate saved default settings for `restore_presets`.
+pub fn validate_defaults(x: &Value) -> R<()> {
+    let obj = x
+        .as_object()
+        .ok_or("restore_presets defaults must be a JSON object")?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "preset" | "width" | "height" | "target" | "ask") {
+            return Err(format!("Unknown restore_presets field {key:?}"));
+        }
+    }
+    let preset_obj = if let Some(value) = obj.get("preset") {
+        if value.is_null() {
+            return Err("preset must not be null".into());
+        }
+        let s = value
+            .as_str()
+            .ok_or("The preset must be a string identifier")?
+            .trim();
+        if s.is_empty() {
+            return Err("preset must not be empty".into());
+        }
+        Some(by_id(s).ok_or_else(|| format!("The catalog has no preset {s}"))?)
+    } else {
+        None
+    };
+    let sw = parse_preset_u32(x, "width")?;
+    let sh = parse_preset_u32(x, "height")?;
+    let target = parse_preset_u32(x, "target")?;
+    if sw.is_some() != sh.is_some() {
+        return Err("Provide both width and height together".into());
+    }
+    if target.is_some() && sw.is_none() {
+        return Err("target requires width and height".into());
+    }
+    if let (Some(sw), Some(sh)) = (sw, sh) {
+        let chosen = match preset_obj {
+            Some(p) => p,
+            None => {
+                let class = match sh {
+                    0..=576 => SourceClass::Dvd,
+                    577..=1080 => SourceClass::Hd,
+                    _ => SourceClass::Uhd,
+                };
+                select(class, target)?
+            }
+        };
+        let _ = plan(chosen, (sw, sh), target)?;
+    }
+    if let Some(value) = obj.get("ask") {
+        if value.is_null() {
+            return Err("ask must not be null".into());
+        }
+        if !value.is_boolean() {
+            return Err("The ask option must be true or false".into());
+        }
+    }
+    Ok(())
+}
+
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it reports the restoration catalog, one preset, or the plan a preset
+/// builds for a source geometry.
+pub fn operation(x: &Value) -> R<Value> {
+    validate_defaults(x)?;
+    let registry =
+        Registry::read(&crate::ai_providers::config_path(&crate::queue::home()))?;
+    let ask = x.get("ask").and_then(|v| v.as_bool()).unwrap_or(false);
+    let preset_id = x
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sw = parse_preset_u32(x, "width")?;
+    let sh = parse_preset_u32(x, "height")?;
+    let target = parse_preset_u32(x, "target")?;
+    let answer = match (preset_id, sw, sh) {
+        (Some(id), Some(sw), Some(sh)) => {
+            let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            plan_value(preset, sw, sh, target, ask, &registry)
+        }
+        (Some(id), _, _) => {
+            let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            preset_report(preset, &registry)
+        }
+        (None, Some(sw), Some(sh)) => auto_plan(
+            &sw.to_string(),
+            &sh.to_string(),
+            target.map(|t| t.to_string()).as_deref(),
+            ask,
+            &registry,
+        ),
+        (None, _, _) => report(&registry),
+    };
+    if let Some(err) = answer.get("error").and_then(Value::as_str) {
+        return Err(err.to_owned());
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -1639,6 +1783,40 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         ];
         let out = cli(&args, missing).unwrap();
         assert!(out.contains("error"));
+    }
+
+    #[test]
+    fn the_operation_answers_the_catalog_preset_and_plan() {
+        let answer = operation(&json!({})).expect("the catalog answers");
+        assert_eq!(answer["presets"].as_array().unwrap().len(), CATALOG.len());
+        let answer = operation(&json!({"preset": "dvd-480-to-1080"})).expect("the preset answers");
+        assert_eq!(answer["preset"]["id"], "dvd-480-to-1080");
+        assert!(operation(&json!({"preset": "no-such-preset"})).is_err());
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": "720",
+            "height": "480",
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        assert_eq!(answer["plan"]["sw"], 720);
+        assert_eq!(answer["plan"]["sh"], 480);
+        assert_eq!(answer["ai"]["asked"], false);
+        assert!(answer["recipe"].is_object());
+        let answer = operation(&json!({"width": 720, "height": 480})).expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": 720,
+            "height": 480,
+            "target": 1080,
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["plan"]["oh"], 1080);
+        assert_eq!(answer["plan"]["ow"], 1620);
+        assert!(operation(&json!({"width": "wide", "height": 480})).is_err());
+        assert!(operation(&json!({"width": -10, "height": 480})).is_err());
+        assert!(operation(&json!({"ask": "yes"})).is_err());
     }
 
     #[test]

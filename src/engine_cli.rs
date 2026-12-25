@@ -4310,6 +4310,10 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
+         --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
+         --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
+         --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
+         --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -4662,6 +4666,18 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             &Value::Object(values.clone()),
             false,
         )?;
+    }
+    if name == "vhs_calibration" {
+        crate::vhs_calibration::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "vhs_restore" {
+        crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "legacy_intake" {
+        crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "restore_presets" {
+        crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }
@@ -5201,6 +5217,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "vhs_calibration" => crate::vhs_calibration::operation(&x),
+        "vhs_restore" => crate::vhs_restore::operation(&x),
+        "legacy_intake" => crate::legacy_intake::operation(&x),
+        "restore_presets" => crate::restore_presets::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -5558,6 +5578,13 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
             let descriptor = probe
                 .descriptor(key)
                 .ok_or_else(|| format!("unknown setting: {key}"))?;
+            let text = if crate::settings_registry::OPERATIONS
+                .iter()
+                .any(|op| op.0 == key)
+                && json_value.is_object()
+            {
+                json_value.to_string()
+            } else {
             let typed = SettingValue::from_json(json_value, descriptor.kind).map_err(|_| {
                 let expected = match descriptor.kind {
                     ValueType::Bool => "a boolean",
@@ -5567,11 +5594,12 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
                 };
                 format!("Setting '{key}' expects {expected}")
             })?;
-            let text = match typed {
+            match typed {
                 SettingValue::Bool(v) => v.to_string(),
                 SettingValue::Int(v) => v.to_string(),
                 SettingValue::Float(v) => v.to_string(),
                 SettingValue::Text(v) => v,
+            }
             };
             settings_command(&["--settings-set".to_owned(), format!("{key}={text}")])?
         }
