@@ -1145,13 +1145,40 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+/// Validate that every key in an explicit `network_delivery`, `memory_budget`
+/// or `live_chapter_markers` request belongs to the chosen action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "live_chapter_markers" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The live chapter marker action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "add_marker" => &["action", "label", "metadata", "source"],
+                "list_markers" => &["action"],
+                "rename_marker" => &["action", "id", "label"],
+                "remove_marker" => &["action", "id"],
+                "split_now" | "pause" | "resume" | "status" => &["action"],
+                "embed_chapters" => &["action", "source", "output", "markers", "journal"],
+                "recover" => &["action", "directory", "finalize"],
+                other => return Err(format!("Unknown live_chapter_markers action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown live_chapter_markers field {key:?}"));
+                }
+            }
+        }
         "network_delivery" => {
             let action = match fields.get("action") {
                 None => "deliver",
@@ -1310,6 +1337,69 @@ fn validate_strict_operation_fields(
                     }
                 } else if !v.is_null() {
                     return Err("The recording pause connection must be a file path".into());
+                }
+            }
+        }
+        "whep_studio" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The WHEP studio action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "start" => &["action", "name", "http_port", "bind", "token", "yolo"],
+                "connect" => &["action", "name", "url", "token", "yolo"],
+                "stop" | "status" | "sessions" | "disconnect" => &["action", "name"],
+                _ => {
+                    return Err(format!(
+                        "The WHEP studio operation has no {action} action: start, stop, status, sessions, connect or disconnect."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "whep_studio", allowed)?;
+            if let Some(name) = fields.get("name") {
+                name.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid name: the WHEP endpoint name must be non-empty text")?;
+            }
+            if let Some(url) = fields.get("url") {
+                let text = url
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid url: the WHEP viewer URL must be non-empty text")?;
+                crate::screen_capture::studio::whep::parse_whep_url(text)
+                    .map_err(|e| format!("Invalid url: {e}"))?;
+            } else if action == "connect" {
+                return Err("Invalid url: connect requires a WHEP viewer URL".into());
+            }
+            if let Some(port) = fields.get("http_port") {
+                let port = port
+                    .as_u64()
+                    .ok_or("Invalid http_port: the WHEP signaling port must be a whole number")?;
+                if port > u16::from(u16::MAX) as u64 {
+                    return Err("Invalid http_port: the WHEP signaling port must fit 16 bits".into());
+                }
+            }
+            if let Some(bind) = fields.get("bind") {
+                bind.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid bind: the WHEP signaling address must be non-empty text")?;
+            }
+            if let Some(token) = fields.get("token") {
+                if !token.is_null() && token.as_str().is_none() {
+                    return Err("Invalid token: the WHEP bearer token must be text".into());
+                }
+            }
+            if let Some(yolo) = fields.get("yolo") {
+                if !yolo.is_null() && yolo.as_bool().is_none() {
+                    return Err("Invalid yolo: the WHEP resource mode must be true or false".into());
                 }
             }
         }
@@ -4407,21 +4497,38 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "recording_pause"
+            | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
+            | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
-    if values.insert("action".into(), json!(action)).is_some() {
-        return Err("Supply the action only once".into());
+    match values.remove("action") {
+        // The action may stand in the body as well as in the argument; the two
+        // must name the same action, and one of them is enough.
+        Some(existing) if existing == json!(action) => {
+            values.insert("action".into(), existing);
+        }
+        Some(existing) => {
+            return Err(format!(
+                "The action is supplied twice and the two disagree: {action} and {existing}"
+            ));
+        }
+        None => {
+            values.insert("action".into(), json!(action));
+        }
     }
     Ok(Value::Object(values).to_string())
 }
 
 pub fn operation_name(flag: &str) -> Option<&'static str> {
     let key = flag.strip_prefix("--")?.replace('-', "_");
+    if key == "live_markers" {
+        return Some(crate::live_chapter_markers::OPERATION);
+    }
     crate::settings_registry::OPERATIONS
         .iter()
         .find(|op| op.0 == key)
@@ -4917,7 +5024,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "scene_collections"
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "recording_pause"
+            | "live_chapter_markers"
+            | "scene_collections"
+            | "whep_studio"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5398,6 +5511,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
+        "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
@@ -5411,6 +5525,34 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        // The live actions reach the recording running in this process; the
+        // offline actions work on a finished file and need no session.
+        "live_chapter_markers" => {
+            crate::live_chapter_markers::register_fragmented_iso_salvager(|path| {
+                let summary = crate::crash_safe_mp4::inspect(path)?;
+                let total_samples: usize = summary.tracks.iter().map(|t| t.samples).sum();
+                if summary.fragments == 0 || total_samples == 0 {
+                    return Ok(None);
+                }
+                let recovered = crate::crash_safe_mp4::recover(path)?;
+                let duration_ms = recovered
+                    .tracks
+                    .iter()
+                    .map(|t| t.duration_ms)
+                    .max()
+                    .unwrap_or(0);
+                Ok(Some(duration_ms))
+            });
+            let live = crate::live_chapter_markers::current();
+            if let (Some(session), Ok(reg)) = (&live, runtime_settings()) {
+                if let Ok(mut held) = session.lock() {
+                    held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
+                        &reg,
+                    ));
+                }
+            }
+            crate::live_chapter_markers::operation(&x, live)
+        }
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
