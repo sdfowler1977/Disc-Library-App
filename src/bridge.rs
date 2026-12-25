@@ -5319,6 +5319,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "scene_collections"
+                            | "ab_compare"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

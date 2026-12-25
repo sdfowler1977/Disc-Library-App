@@ -2906,6 +2906,38 @@ impl App {
                     configured["ask"].as_bool().unwrap_or(false),
                 );
             }
+            if value == "ab_compare" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let mut effective_metrics = false;
+                if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(raw) = defaults.as_text() {
+                            if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                                if let Some(m) = parsed["metrics"].as_bool() {
+                                    effective_metrics = m;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.metrics") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(m) = saved.to_json().as_bool() {
+                            effective_metrics = m;
+                        }
+                    }
+                }
+                if let Ok(Some((_, raw))) =
+                    crate::overrides::studio_environment("ab_compare.metrics")
+                {
+                    if let Ok(parsed) = raw.trim().parse::<bool>() {
+                        effective_metrics = parsed;
+                    }
+                }
+                self.operation
+                    .bool_defaults
+                    .insert("metrics".into(), effective_metrics);
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
@@ -6868,9 +6900,18 @@ mod operation_tests {
             lines.iter().any(|l| l.contains("MSE") && l.contains("MAE") && l.contains("Max delta")),
             "{lines:?}"
         );
+        let joined_lines: String = lines.concat();
         assert!(
-            lines.iter().any(|l| l.starts_with("Metrics sidecar:") && l.contains("cmp.metrics.json")),
+            lines.iter().any(|l| l.starts_with("Metrics sidecar:")),
             "{lines:?}"
+        );
+        assert!(
+            joined_lines.contains("cmp.metrics.json"),
+            "wrapped lines must preserve the full metrics sidecar filename: {lines:?}"
+        );
+        assert!(
+            joined_lines.contains("cmp.png"),
+            "wrapped lines must preserve the output filename: {lines:?}"
         );
 
         let (err_lines, err_label) = operation_result_lines(
@@ -6882,6 +6923,106 @@ mod operation_tests {
         assert_eq!(err_label, "Details");
         assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn ab_compare_gui_explicit_inputs_override_saved_composite_and_child_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-precedence");
+        let first = data.path.join("first.png");
+        let second = data.path.join("second.png");
+        let output = data.path.join("gui_override.png");
+
+        let mut px_a = Vec::with_capacity(32 * 32);
+        let mut px_b = Vec::with_capacity(32 * 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let r = (x * 4) & 0x7f;
+                let g = (y * 4) & 0x7f;
+                let b = ((x + y) * 2) & 0x7f;
+                px_a.push((r << 16) | (g << 8) | b);
+                px_b.push(((r + 32) << 16) | (g << 8) | b);
+            }
+        }
+        fs::write(&first, crate::snapshot_png::encode(32, 32, &px_a, &[])).unwrap();
+        fs::write(&second, crate::snapshot_png::encode(32, 32, &px_b, &[])).unwrap();
+
+        // Persist BOTH composite `ab_compare` defaults and child `ab_compare.*` overrides.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare={\"mode\":\"heatmap\",\"split_ratio\":0.2,\"difference_gain\":4.0,\"metrics\":true}".to_owned(),
+        ])
+        .expect("save composite ab_compare defaults");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.mode=difference".to_owned(),
+        ])
+        .expect("save child ab_compare.mode");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.metrics=true".to_owned(),
+        ])
+        .expect("save child ab_compare.metrics");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.draw(&mut canvas);
+
+        // Toggle default reflects persisted metrics=true so a single click turns it off.
+        assert!(
+            app.operation.effective_bool("metrics"),
+            "GUI should reflect saved ab_compare.metrics=true before toggling"
+        );
+
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        // Explicitly select split_vertical, split_ratio=0.75, and toggle metrics OFF;
+        // leave difference_gain untouched so saved composite default (4.0) still applies.
+        app.action("op:choice:mode:split_vertical").unwrap();
+        app.action("op:field:split_ratio").unwrap();
+        app.input("0.75");
+        app.action("op:toggle:metrics").unwrap();
+
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed, got: {}", app.operation.result));
+        assert_eq!(
+            resp["mode"].as_str(),
+            Some("split_vertical"),
+            "explicit GUI mode must override saved ab_compare and ab_compare.mode: {resp}"
+        );
+        assert!(
+            (resp["split_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-9,
+            "explicit GUI split_ratio must override saved composite default: {resp}"
+        );
+        assert!(
+            (resp["difference_gain"].as_f64().unwrap() - 4.0).abs() < 1e-9,
+            "untouched GUI field must still inherit saved default: {resp}"
+        );
+        assert!(
+            resp["metrics_path"].is_null(),
+            "explicit GUI metrics=false must override saved ab_compare.metrics=true: {resp}"
+        );
+        assert!(
+            !data.path.join("gui_override.metrics.json").exists(),
+            "sidecar must not be written when GUI explicitly turned metrics off"
+        );
     }
 
     #[test]

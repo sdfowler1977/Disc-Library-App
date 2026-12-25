@@ -44,8 +44,7 @@ fn scratch_dir(name: &str) -> TempDir {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = root()
-        .join("target")
+    let dir = std::env::temp_dir()
         .join(format!("ab-compare-e2e-{name}-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     TempDir(dir)
@@ -1692,4 +1691,250 @@ fn settings_describe_ab_compare_uses_neutral_domain_wording() {
             }
         }
     }
+}
+
+#[test]
+fn odd_dimensions_preserve_exact_metrics_still_geometry_and_video_boundary_padding() {
+    let scratch = scratch_dir("odd-dims");
+    let dir = scratch.path();
+    let (w, h) = (17u32, 13u32);
+    let mut red = Vec::with_capacity((w * h * 3) as usize);
+    let mut green = Vec::with_capacity((w * h * 3) as usize);
+    for _ in 0..(w * h) {
+        red.extend_from_slice(&[255, 0, 0]);
+        green.extend_from_slice(&[0, 255, 0]);
+    }
+    let first = dir.join("red_17x13.png");
+    let second = dir.join("green_17x13.png");
+    fs::write(&first, make_png(w, h, &red)).unwrap();
+    fs::write(&second, make_png(w, h, &green)).unwrap();
+
+    // Still difference output preserves exact 17x13 dimensions and exact MSE = 43350.0.
+    let diff_out = dir.join("diff_17x13.png");
+    let diff_res = comparison(&first, &second, &diff_out, json!({"mode": "difference", "metrics": true}));
+    assert_eq!(diff_res["width"], 17);
+    assert_eq!(diff_res["height"], 13);
+    assert_eq!(diff_res["first"]["width"], 17);
+    assert_eq!(diff_res["first"]["height"], 13);
+    assert_eq!(diff_res["second"]["width"], 17);
+    assert_eq!(diff_res["second"]["height"], 13);
+    assert_eq!(png_dimensions(&diff_out), (17, 13));
+    assert_close(
+        number(&diff_res["metrics"]["mean_mse"]),
+        43350.0,
+        1e-6,
+        "17x13 exact unpadded MSE",
+    );
+
+    // Side-by-side still output preserves exact 34x13 dimensions.
+    let sbs_out = dir.join("sbs_34x13.png");
+    let sbs_res = comparison(&first, &second, &sbs_out, json!({"mode": "side_by_side"}));
+    assert_eq!(sbs_res["width"], 34);
+    assert_eq!(sbs_res["height"], 13);
+    assert_eq!(png_dimensions(&sbs_out), (34, 13));
+    assert_close(number(&sbs_res["metrics"]["mean_mse"]), 43350.0, 1e-6, "sbs exact MSE");
+
+    // Odd 17x17 PNGs muxed to MP4 pad ONLY at the video encoding boundary (18x18),
+    // while reporting exact 17x17 inputs and exact unpadded MSE = 43350.0.
+    let mut red17 = Vec::with_capacity(17 * 17 * 3);
+    let mut green17 = Vec::with_capacity(17 * 17 * 3);
+    for _ in 0..(17 * 17) {
+        red17.extend_from_slice(&[255, 0, 0]);
+        green17.extend_from_slice(&[0, 255, 0]);
+    }
+    let a17 = dir.join("red_17x17.png");
+    let b17 = dir.join("green_17x17.png");
+    let mp4_out = dir.join("odd_17x17.mp4");
+    fs::write(&a17, make_png(17, 17, &red17)).unwrap();
+    fs::write(&b17, make_png(17, 17, &green17)).unwrap();
+    let vid_res = comparison(&a17, &b17, &mp4_out, json!({"mode": "difference"}));
+    assert_eq!(vid_res["format"], "mp4");
+    assert_eq!(vid_res["width"], 18);
+    assert_eq!(vid_res["height"], 18);
+    assert_eq!(vid_res["first"]["width"], 17);
+    assert_eq!(vid_res["first"]["height"], 17);
+    assert_close(number(&vid_res["metrics"]["mean_mse"]), 43350.0, 1e-6, "video exact unpadded MSE");
+    let mp4_bytes = fs::read(&mp4_out).unwrap();
+    assert_eq!(&mp4_bytes[4..8], b"ftyp");
+}
+
+#[test]
+fn cross_resolution_full_range_rgb_resampling_preserves_exact_flat_color() {
+    let scratch = scratch_dir("cross-res-rgb");
+    let dir = scratch.path();
+    let mut rgb_a = Vec::with_capacity(23 * 19 * 3);
+    for _ in 0..(23 * 19) {
+        rgb_a.extend_from_slice(&[255, 0, 128]);
+    }
+    let mut rgb_b = Vec::with_capacity(37 * 29 * 3);
+    for _ in 0..(37 * 29) {
+        rgb_b.extend_from_slice(&[255, 0, 128]);
+    }
+    let first = dir.join("a_23x19.png");
+    let second = dir.join("b_37x29.png");
+    let out = dir.join("cmp.png");
+    fs::write(&first, make_png(23, 19, &rgb_a)).unwrap();
+    fs::write(&second, make_png(37, 29, &rgb_b)).unwrap();
+
+    let res = comparison(&first, &second, &out, json!({"mode": "difference"}));
+    assert_eq!(res["width"], 23);
+    assert_eq!(res["height"], 19);
+    assert_eq!(
+        res["metrics"]["identical_frames"], 1,
+        "full-range RGB Lanczos-3 resampling must not introduce YUV420p/BT.601 color drift: {res}"
+    );
+    assert_eq!(res["metrics"]["max_delta"], 0);
+}
+
+#[test]
+fn png_16bit_palette_and_bmp_bitfields_decode_and_corrupt_streams_are_refused() {
+    let scratch = scratch_dir("formats-safety");
+    let dir = scratch.path();
+
+    // Build a 16-bit RGB PNG (16x16 solid [255, 128, 0]).
+    let mut raw16 = Vec::new();
+    for _ in 0..16 {
+        raw16.push(0);
+        for _ in 0..16 {
+            raw16.extend_from_slice(&0xFFFFu16.to_be_bytes());
+            raw16.extend_from_slice(&0x8080u16.to_be_bytes());
+            raw16.extend_from_slice(&0x0000u16.to_be_bytes());
+        }
+    }
+    let mut ihdr16 = Vec::new();
+    ihdr16.extend_from_slice(&16u32.to_be_bytes());
+    ihdr16.extend_from_slice(&16u32.to_be_bytes());
+    ihdr16.extend_from_slice(&[16, 2, 0, 0, 0]);
+    let mut png16_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    push_chunk(&mut png16_bytes, b"IHDR", &ihdr16);
+    push_chunk(&mut png16_bytes, b"IDAT", &zlib_stored(&raw16));
+    push_chunk(&mut png16_bytes, b"IEND", &[]);
+    let png16 = dir.join("solid_16bit.png");
+    fs::write(&png16, &png16_bytes).unwrap();
+
+    // Build a 32-bit BITMAPV4HEADER BI_BITFIELDS BMP (16x16 solid [255, 128, 0]).
+    let mut bmp_bf = vec![0u8; 14 + 108 + 16 * 16 * 4];
+    let bmp_bf_len = bmp_bf.len() as u32;
+    bmp_bf[0..2].copy_from_slice(b"BM");
+    bmp_bf[2..6].copy_from_slice(&bmp_bf_len.to_le_bytes());
+    bmp_bf[10..14].copy_from_slice(&((14 + 108) as u32).to_le_bytes());
+    bmp_bf[14..18].copy_from_slice(&108u32.to_le_bytes());
+    bmp_bf[18..22].copy_from_slice(&16i32.to_le_bytes());
+    bmp_bf[22..26].copy_from_slice(&(-16i32).to_le_bytes());
+    bmp_bf[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp_bf[28..30].copy_from_slice(&32u16.to_le_bytes());
+    bmp_bf[30..34].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    bmp_bf[54..58].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+    bmp_bf[58..62].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+    bmp_bf[62..66].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+    let px = 255u32 | (128u32 << 8) | (0u32 << 16) | (255u32 << 24);
+    for i in 0..(16 * 16) {
+        let off = 122 + i * 4;
+        bmp_bf[off..off + 4].copy_from_slice(&px.to_le_bytes());
+    }
+    let bmp_bf_path = dir.join("solid_bitfields.bmp");
+    fs::write(&bmp_bf_path, &bmp_bf).unwrap();
+
+    let out = dir.join("png16_vs_bmpbf.png");
+    let res = comparison(&png16, &bmp_bf_path, &out, json!({"mode": "difference"}));
+    assert_eq!(res["metrics"]["identical_frames"], 1);
+    assert_eq!(res["metrics"]["max_delta"], 0);
+
+    // Corrupt Adler-32 PNG must be refused without writing output.
+    let mut bad_z = zlib_stored(&raw16);
+    let last = bad_z.len() - 1;
+    bad_z[last] ^= 0xAA;
+    let mut bad_adler_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    push_chunk(&mut bad_adler_png, b"IHDR", &ihdr16);
+    push_chunk(&mut bad_adler_png, b"IDAT", &bad_z);
+    push_chunk(&mut bad_adler_png, b"IEND", &[]);
+    let bad_adler_path = dir.join("bad_adler.png");
+    fs::write(&bad_adler_path, &bad_adler_png).unwrap();
+    let bad_out = dir.join("never_adler.png");
+    let err = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": bad_adler_path.to_string_lossy(),
+                "second": png16.to_string_lossy(),
+                "output": bad_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("Adler-32"), "{err}");
+    assert!(!bad_out.exists());
+
+    // Truncated dynamic Huffman PNG must fail fast (no infinite zero-fill loop).
+    let trunc_z = vec![0x78, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let mut trunc_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    push_chunk(&mut trunc_png, b"IHDR", &ihdr16);
+    push_chunk(&mut trunc_png, b"IDAT", &trunc_z);
+    push_chunk(&mut trunc_png, b"IEND", &[]);
+    let trunc_path = dir.join("trunc_huff.png");
+    fs::write(&trunc_path, &trunc_png).unwrap();
+    let trunc_out = dir.join("never_trunc.png");
+    let err = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": trunc_path.to_string_lossy(),
+                "second": png16.to_string_lossy(),
+                "output": trunc_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!err.is_empty());
+    assert!(!trunc_out.exists());
+}
+
+#[test]
+fn r16_memory_budget_ceiling_refuses_in_standard_mode_and_yolo_lifts_cap() {
+    let scratch = scratch_dir("r16-budget");
+    let dir = scratch.path();
+    let (w, h) = (128u32, 128u32);
+    let mut rgb_a = vec![10u8; (w * h * 3) as usize];
+    let mut rgb_b = vec![20u8; (w * h * 3) as usize];
+    rgb_a[0] = 40;
+    rgb_b[0] = 80;
+    let first = dir.join("a_128.png");
+    let second = dir.join("b_128.png");
+    fs::write(&first, make_png(w, h, &rgb_a)).unwrap();
+    fs::write(&second, make_png(w, h, &rgb_b)).unwrap();
+
+    // Configure a tight Standard mode ceiling (16 KiB) that 128x128 decode exceeds.
+    run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
+    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=16384"]);
+
+    let refused_out = dir.join("refused_standard.png");
+    let req = json!({
+        "source": first.to_string_lossy(),
+        "second": second.to_string_lossy(),
+        "output": refused_out.to_string_lossy(),
+        "mode": "difference",
+    })
+    .to_string();
+    let err = run_refused(dir, &["--ab-compare", &req]);
+    assert!(
+        err.contains("memory budget ceiling") && err.contains("16384"),
+        "Standard mode must truthfully enforce R16 ceiling: {err}"
+    );
+    assert!(!refused_out.exists());
+
+    // Passing --yolo lifts all software memory caps and completes the exact same comparison.
+    let yolo_out = dir.join("ok_yolo.png");
+    let yolo_req = json!({
+        "source": first.to_string_lossy(),
+        "second": second.to_string_lossy(),
+        "output": yolo_out.to_string_lossy(),
+        "mode": "difference",
+    })
+    .to_string();
+    let ok = run_json(dir, &["--yolo", "--ab-compare", &yolo_req]);
+    assert_eq!(ok["width"], 128);
+    assert_eq!(ok["height"], 128);
+    assert!(yolo_out.exists());
 }

@@ -76,6 +76,8 @@ mod media_pipeline {
     pub mod aac;
     #[path = "../../src/media_pipeline/aac_lc.rs"]
     pub mod aac_lc;
+    #[cfg(windows)]
+    pub use aac_lc::decode_audio;
     #[path = "../../src/media_pipeline/ac3.rs"]
     pub mod ac3;
     #[path = "../../src/media_pipeline/analysis.rs"]
@@ -3577,8 +3579,11 @@ mod queue {
 
 pub use disc_library::{layout_scaling, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{streaming_outputs, transport_srt};
+pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
 
+#[cfg(windows)]
+#[path = "../src/capture_select.rs"]
+mod capture_select;
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
@@ -3629,6 +3634,17 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    #[cfg(windows)]
+    pub fn save_studio_settings(
+        registry: &disc_library::settings_registry::SettingsRegistry,
+    ) -> Result<(), String> {
+        let dir = crate::queue::home();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&registry.to_json())
+            .map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("studio.json"), text).map_err(|e| e.to_string())
     }
 
     #[cfg(windows)]

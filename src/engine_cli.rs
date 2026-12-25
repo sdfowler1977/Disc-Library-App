@@ -5020,7 +5020,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
-        } else if name == "scene_collections" {
+        } else if matches!(name, "scene_collections" | "ab_compare") {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
