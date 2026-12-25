@@ -212,36 +212,48 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
-/// Validate one saved operation document against this operation's schema.
+/// The fields that may be persisted as saved defaults for
+/// `audio_track_splitter`. Request-specific fields (`action`, `input`,
+/// `output_dir`, `output`, `track_sheet`, `manual_splits`, `tags`) belong
+/// to individual invocations and are rejected by both persistence validation
+/// and runtime default loading through this shared allowlist.
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "silence_threshold_db",
+    "min_silence_seconds",
+    "detect_fades",
+    "padding_ms",
+    "output_format",
+    "name_template",
+    "write_tags",
+];
+
+/// Validate one saved operation document against this operation's saved
+/// defaults allowlist and value bounds.
 ///
-/// A saved default that carries a field this operation does not understand,
-/// or a field of the wrong kind, is refused here before it can redirect a
-/// later run.
+/// Any key outside [`SAVED_DEFAULT_FIELDS`], any null value, or any value
+/// that fails type/range/template checks is refused here before it can be
+/// written to `studio.json` or redirect a later run.
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
-    let request: SplitRequest = serde_json::from_value(Value::Object(values.clone()))
-        .map_err(|e| format!("audio_track_splitter: {e}"))?;
-    policy_from(&request)?;
-    if let Some(action) = request.action.as_deref() {
-        if !matches!(action, "analyze" | "split" | "tag" | "status") {
+    for (key, value) in values {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
             return Err(format!(
-                "audio_track_splitter: unknown action {action:?}; expected analyze, split, tag or status"
+                "audio_track_splitter: unknown field `{key}` in saved defaults"
+            ));
+        }
+        if value.is_null() {
+            return Err(format!(
+                "audio_track_splitter: saved default `{key}` cannot be null"
             ));
         }
     }
+    let request: SplitRequest = serde_json::from_value(Value::Object(values.clone()))
+        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request)?;
     if let Some(format) = request.output_format.as_deref() {
         OutputFormat::from_option(format).map_err(|e| format!("audio_track_splitter: {e}"))?;
     }
     if let Some(template) = request.name_template.as_deref() {
         render_name(template, 1, "title", "artist", "album")?;
-    }
-    if let Some(input) = request.input.as_deref() {
-        reject_parent_dir(Path::new(input))?;
-    }
-    if let Some(dir) = request.output_dir.as_deref() {
-        reject_parent_dir(Path::new(dir))?;
-    }
-    if let Some(output) = request.output.as_deref() {
-        reject_parent_dir(Path::new(output))?;
     }
     Ok(())
 }
@@ -1765,5 +1777,145 @@ mod tests {
         .unwrap();
         let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
         assert_eq!(parsed_opus.comment.as_deref(), Some("OrigDescComment"));
+    }
+
+    #[test]
+    fn validate_defaults_enforces_saved_default_allowlist() {
+        let valid = json!({
+            "silence_threshold_db": -48.0,
+            "min_silence_seconds": 0.5,
+            "detect_fades": false,
+            "padding_ms": 25,
+            "output_format": "flac",
+            "name_template": "{index:03} - {title}",
+            "write_tags": false
+        });
+        validate_defaults(valid.as_object().unwrap()).expect("all seven saved defaults pass");
+        validate_defaults(json!({}).as_object().unwrap()).expect("empty defaults pass");
+
+        for disallowed in [
+            json!({"input": "/tmp/a.wav"}),
+            json!({"output_dir": "/tmp/out"}),
+            json!({"output": "/tmp/out.flac"}),
+            json!({"action": "split"}),
+            json!({"track_sheet": true}),
+            json!({"manual_splits": [1.5]}),
+            json!({"tags": {"title": "Track"}}),
+            json!({"bogus": 1}),
+            json!({"silence_threshold_db": -48.0, "track_sheet": true}),
+            json!({"silence_threshold_db": null}),
+        ] {
+            let err = validate_defaults(disallowed.as_object().unwrap())
+                .expect_err(&format!("must refuse {disallowed}"));
+            assert!(
+                err.contains("audio_track_splitter:"),
+                "error names operation: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn vorbis_comment_preserves_track_and_disc_totals_regardless_of_order() {
+        fn build_vc_block(fields: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0u32.to_le_bytes()); // empty vendor
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for field in fields {
+                out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                out.extend_from_slice(field.as_bytes());
+            }
+            out
+        }
+
+        // Totals BEFORE numbers: bare TRACKNUMBER / DISCNUMBER must not wipe totals.
+        let totals_first = build_vc_block(&[
+            "TITLE=Side A",
+            "TRACKTOTAL=10",
+            "TRACKNUMBER=2",
+            "DISCTOTAL=3",
+            "DISCNUMBER=1",
+        ]);
+        let parsed_totals_first =
+            tags::parse_vorbis_comment(&totals_first).expect("totals-first parsed");
+        assert_eq!(parsed_totals_first.title.as_deref(), Some("Side A"));
+        assert_eq!(parsed_totals_first.track_number, Some(2));
+        assert_eq!(parsed_totals_first.track_total, Some(10));
+        assert_eq!(parsed_totals_first.disc_number, Some(1));
+        assert_eq!(parsed_totals_first.disc_total, Some(3));
+
+        // Numbers BEFORE totals: exact same parsed result.
+        let numbers_first = build_vc_block(&[
+            "TITLE=Side A",
+            "TRACKNUMBER=2",
+            "TRACKTOTAL=10",
+            "DISCNUMBER=1",
+            "DISCTOTAL=3",
+        ]);
+        let parsed_numbers_first =
+            tags::parse_vorbis_comment(&numbers_first).expect("numbers-first parsed");
+        assert_eq!(parsed_numbers_first, parsed_totals_first);
+
+        // Standard TOTALTRACKS / TOTALDISCS aliases preceding numbers also survive.
+        let aliases_first = build_vc_block(&[
+            "TOTALTRACKS=12",
+            "TRACKNUMBER=4",
+            "TOTALDISCS=2",
+            "DISCNUMBER=2",
+        ]);
+        let parsed_aliases = tags::parse_vorbis_comment(&aliases_first).expect("aliases parsed");
+        assert_eq!(parsed_aliases.track_number, Some(4));
+        assert_eq!(parsed_aliases.track_total, Some(12));
+        assert_eq!(parsed_aliases.disc_number, Some(2));
+        assert_eq!(parsed_aliases.disc_total, Some(2));
+
+        // Slash notation continues to populate both number and total.
+        let slash_form = build_vc_block(&["TRACKNUMBER=5/11", "DISCNUMBER=2/4"]);
+        let parsed_slash = tags::parse_vorbis_comment(&slash_form).expect("slash parsed");
+        assert_eq!(parsed_slash.track_number, Some(5));
+        assert_eq!(parsed_slash.track_total, Some(11));
+        assert_eq!(parsed_slash.disc_number, Some(2));
+        assert_eq!(parsed_slash.disc_total, Some(4));
+
+        // Real FLAC, Ogg Vorbis, and Ogg Opus streams carrying totals before numbers.
+        let track = test_pcm(48_000, 2, 8_192, 440.0);
+        let reverse_fields = vec![
+            ("TITLE".to_owned(), "Order Test".to_owned()),
+            ("TRACKTOTAL".to_owned(), "9".to_owned()),
+            ("TRACKNUMBER".to_owned(), "3".to_owned()),
+            ("DISCTOTAL".to_owned(), "2".to_owned()),
+            ("DISCNUMBER".to_owned(), "1".to_owned()),
+        ];
+
+        let flac_bytes =
+            audio_codecs::flac::encode_flac_with_comments(&track, &reverse_fields).unwrap();
+        let parsed_flac = tags::parse_flac_tags(&flac_bytes).expect("flac tags parsed");
+        assert_eq!(parsed_flac.track_number, Some(3));
+        assert_eq!(parsed_flac.track_total, Some(9));
+        assert_eq!(parsed_flac.disc_number, Some(1));
+        assert_eq!(parsed_flac.disc_total, Some(2));
+
+        let vorbis_bytes = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+            std::slice::from_ref(&track),
+            160,
+            &reverse_fields,
+        )
+        .unwrap();
+        let parsed_vorbis = tags::parse_ogg_tags(&vorbis_bytes).expect("vorbis tags parsed");
+        assert_eq!(parsed_vorbis.track_number, Some(3));
+        assert_eq!(parsed_vorbis.track_total, Some(9));
+        assert_eq!(parsed_vorbis.disc_number, Some(1));
+        assert_eq!(parsed_vorbis.disc_total, Some(2));
+
+        let opus_bytes = audio_codecs::opus::encode_ogg_opus(
+            std::slice::from_ref(&track),
+            128,
+            &reverse_fields,
+        )
+        .unwrap();
+        let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
+        assert_eq!(parsed_opus.track_number, Some(3));
+        assert_eq!(parsed_opus.track_total, Some(9));
+        assert_eq!(parsed_opus.disc_number, Some(1));
+        assert_eq!(parsed_opus.disc_total, Some(2));
     }
 }

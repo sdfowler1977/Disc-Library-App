@@ -457,7 +457,11 @@ fn apply_text_field(tags: &mut TrackTags, key: &str, value: &str) {
         "TALB" => tags.album = Some(value.to_owned()),
         "TRCK" => apply_position(tags, true, value),
         "TPOS" => apply_position(tags, false, value),
-        "TDRC" | "TYER" => tags.year = extract_year(value),
+        "TDRC" | "TYER" => {
+            if let Some(year) = extract_year(value) {
+                tags.year = Some(year);
+            }
+        }
         "TCON" => tags.genre = Some(value.to_owned()),
         "COMM" => tags.comment = Some(value.to_owned()),
         _ => {}
@@ -465,7 +469,8 @@ fn apply_text_field(tags: &mut TrackTags, key: &str, value: &str) {
 }
 
 /// Read a position field written as `number` or `number/total` into the track
-/// or the disc slot.
+/// or the disc slot without clobbering an existing total when `value` carries
+/// only a number (or an existing number when `value` carries only a total).
 fn apply_position(tags: &mut TrackTags, track: bool, value: &str) {
     let (number, total) = match value.split_once('/') {
         Some((n, t)) => (n.trim(), t.trim()),
@@ -478,13 +483,19 @@ fn apply_position(tags: &mut TrackTags, track: bool, value: &str) {
         total.parse::<u16>().ok()
     };
     if track {
-        if number.is_some() || total.is_some() {
-            tags.track_number = number;
-            tags.track_total = total;
+        if let Some(number) = number {
+            tags.track_number = Some(number);
         }
-    } else if number.is_some() || total.is_some() {
-        tags.disc_number = number;
-        tags.disc_total = total;
+        if let Some(total) = total {
+            tags.track_total = Some(total);
+        }
+    } else {
+        if let Some(number) = number {
+            tags.disc_number = Some(number);
+        }
+        if let Some(total) = total {
+            tags.disc_total = Some(total);
+        }
     }
 }
 
@@ -656,18 +667,22 @@ fn apply_vorbis_field(tags: &mut TrackTags, key: &str, value: &str) {
         "ALBUMARTIST" | "ALBUM ARTIST" => tags.album_artist = Some(value.to_owned()),
         "ALBUM" => tags.album = Some(value.to_owned()),
         "TRACKNUMBER" => apply_position(tags, true, value),
-        "TRACKTOTAL" => {
+        "TRACKTOTAL" | "TOTALTRACKS" => {
             if let Ok(total) = value.parse::<u16>() {
                 tags.track_total = Some(total);
             }
         }
         "DISCNUMBER" => apply_position(tags, false, value),
-        "DISCTOTAL" => {
+        "DISCTOTAL" | "TOTALDISCS" => {
             if let Ok(total) = value.parse::<u16>() {
                 tags.disc_total = Some(total);
             }
         }
-        "DATE" | "YEAR" => tags.year = extract_year(value),
+        "DATE" | "YEAR" => {
+            if let Some(year) = extract_year(value) {
+                tags.year = Some(year);
+            }
+        }
         "GENRE" => tags.genre = Some(value.to_owned()),
         "COMMENT" => tags.comment = Some(value.to_owned()),
         "DESCRIPTION" => {

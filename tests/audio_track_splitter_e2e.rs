@@ -951,7 +951,7 @@ fn saved_settings_and_requests_merge_in_order() {
     let not_a_number =
         cli_fails(root, &["--settings-set", "audio_track_splitter.silence_threshold_db=abc"], &[]);
     assert!(
-        not_a_number.contains("the value must be a number"),
+        not_a_number.contains("the value must be a finite number"),
         "a non-number is refused: {not_a_number}"
     );
     let not_a_bool =
@@ -1476,4 +1476,287 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
     assert_eq!(parsed_opus.title.as_deref(), Some("NewOpusTitle"));
     assert_eq!(parsed_opus.artist.as_deref(), Some("OrigOpusArtist"));
     assert_eq!(parsed_opus.comment.as_deref(), Some("OrigOpusDesc"));
+}
+
+#[test]
+fn settings_set_refuses_request_only_fields_without_poisoning_studio_json() {
+    let scratch = Scratch::new("allowlist-guard");
+    let root = scratch.path();
+    let data = scratch.data();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+
+    // Seed valid saved defaults via the whole-operation JSON setting and confirm they load.
+    settings_set(
+        &data,
+        r#"audio_track_splitter={"silence_threshold_db":-48.0,"min_silence_seconds":0.5,"detect_fades":false,"padding_ms":25,"output_format":"flac","name_template":"{index:03} - {title}","write_tags":false}"#,
+    );
+    let baseline = split_request(&data, &[r#"{"action":"status"}"#], &[]);
+    assert_eq!(baseline["defaults"]["silence_threshold_db"], json!(-48.0));
+    assert_eq!(baseline["defaults"]["min_silence_seconds"], json!(0.5));
+    assert_eq!(baseline["defaults"]["detect_fades"], json!(false));
+    assert_eq!(baseline["defaults"]["padding_ms"], json!(25));
+    assert_eq!(baseline["defaults"]["output_format"], json!("flac"));
+    assert_eq!(
+        baseline["defaults"]["name_template"],
+        json!("{index:03} - {title}")
+    );
+    assert_eq!(baseline["defaults"]["write_tags"], json!(false));
+
+    // Every request-only field must be refused by --settings-set without poisoning studio.json.
+    let studio_json_path = data.join("studio.json");
+    let studio_before = fs::read_to_string(&studio_json_path).expect("studio.json written");
+    for rejected in [
+        r#"audio_track_splitter={"input":"/tmp/a.wav"}"#,
+        r#"audio_track_splitter={"output_dir":"/tmp/out"}"#,
+        r#"audio_track_splitter={"track_sheet":true}"#,
+        r#"audio_track_splitter={"manual_splits":[1.5]}"#,
+        r#"audio_track_splitter={"tags":{"title":"Song"}}"#,
+        r#"audio_track_splitter={"output":"/tmp/out.flac"}"#,
+        r#"audio_track_splitter={"action":"split"}"#,
+        r#"audio_track_splitter={"silence_threshold_db":-42.0,"track_sheet":true}"#,
+    ] {
+        let err = cli_fails(&data, &["--settings-set", rejected], &[]);
+        assert!(
+            !err.trim().is_empty(),
+            "--settings-set must report why {rejected} was rejected"
+        );
+        let studio_after = fs::read_to_string(&studio_json_path).expect("studio.json readable");
+        assert_eq!(
+            studio_after, studio_before,
+            "rejected --settings-set ({rejected}) must not modify studio.json"
+        );
+    }
+
+    // Subsequent CLI status and analyze calls continue working cleanly with the prior valid defaults.
+    let status_after = split_request(&data, &[r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_after["defaults"]["silence_threshold_db"], json!(-48.0));
+    assert_eq!(status_after["defaults"]["detect_fades"], json!(false));
+    let analyzed = split_request(
+        &data,
+        &[&format!(r#"{{"action":"analyze","input":"{input}"}}"#)],
+        &[],
+    );
+    assert_eq!(analyzed["track_count"], json!(3));
+
+    // MCP settings_set must enforce the exact same allowlist without poisoning studio.json.
+    let server = Server::start(&data);
+    for (label, payload) in [
+        ("input", r#"{"input":"/tmp/a.wav"}"#),
+        ("output_dir", r#"{"output_dir":"/tmp/out"}"#),
+        ("track_sheet", r#"{"track_sheet":true}"#),
+        ("manual_splits", r#"{"manual_splits":[1.5]}"#),
+        ("tags", r#"{"tags":{"title":"Song"}}"#),
+    ] {
+        let resp = server.call(
+            "settings_set",
+            json!({ "key": "audio_track_splitter", "value": payload }),
+        );
+        assert_eq!(
+            resp["isError"],
+            json!(true),
+            "MCP settings_set must reject {label}: {resp}"
+        );
+    }
+    let mcp_status = server.call("audio_track_splitter", json!({ "action": "status" }));
+    assert_eq!(mcp_status["isError"], json!(false), "MCP status stays healthy: {mcp_status}");
+    assert_eq!(
+        mcp_status["structuredContent"]["defaults"]["silence_threshold_db"],
+        json!(-48.0)
+    );
+    let mcp_analyze = server.call(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": input }),
+    );
+    assert_eq!(
+        mcp_analyze["isError"],
+        json!(false),
+        "MCP analyze stays healthy: {mcp_analyze}"
+    );
+    assert_eq!(mcp_analyze["structuredContent"]["track_count"], json!(3));
+}
+
+#[test]
+fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
+    let scratch = Scratch::new("vorbis-totals-order");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let frames = 12_000usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let v = (std::f64::consts::TAU * 440.0 * (i as f64) / 48_000.0).sin() as f32 * 0.4;
+        samples.push(v);
+        samples.push(v);
+    }
+    let mut track =
+        disc_library::audio_track_splitter::audio_codecs::PcmTrack::new(48_000, 2, samples);
+    track.bit_depth = 16;
+
+    let orders = [
+        (
+            "totals_first",
+            vec![
+                ("TITLE".to_owned(), "Original".to_owned()),
+                ("TRACKTOTAL".to_owned(), "11".to_owned()),
+                ("TRACKNUMBER".to_owned(), "2".to_owned()),
+                ("DISCTOTAL".to_owned(), "3".to_owned()),
+                ("DISCNUMBER".to_owned(), "1".to_owned()),
+            ],
+        ),
+        (
+            "numbers_first",
+            vec![
+                ("TITLE".to_owned(), "Original".to_owned()),
+                ("TRACKNUMBER".to_owned(), "2".to_owned()),
+                ("TRACKTOTAL".to_owned(), "11".to_owned()),
+                ("DISCNUMBER".to_owned(), "1".to_owned()),
+                ("DISCTOTAL".to_owned(), "3".to_owned()),
+            ],
+        ),
+    ];
+
+    for (order_label, raw_fields) in orders {
+        // FLAC
+        let flac_in = root.join(format!("in_{order_label}.flac"));
+        let flac_out = root.join(format!("out_{order_label}.flac"));
+        let flac_bytes =
+            disc_library::audio_track_splitter::audio_codecs::flac::encode_flac_with_comments(
+                &track,
+                &raw_fields,
+            )
+            .expect("encode flac");
+        fs::write(&flac_in, &flac_bytes).expect("write flac");
+        let flac_resp = split_request(
+            &data,
+            &[&format!(
+                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged FLAC"}}}}"#,
+                flac_in.display(),
+                flac_out.display()
+            )],
+            &[],
+        );
+        assert_eq!(flac_resp["tagged"], json!(true));
+        assert_eq!(flac_resp["fields_written"], json!(5));
+        let flac_tags =
+            disc_library::audio_track_splitter::tags::parse_flac_tags(&fs::read(&flac_out).unwrap())
+                .expect("parse retagged flac");
+        assert_eq!(flac_tags.title.as_deref(), Some("Retagged FLAC"));
+        assert_eq!(flac_tags.track_number, Some(2), "FLAC {order_label} track_number");
+        assert_eq!(flac_tags.track_total, Some(11), "FLAC {order_label} track_total");
+        assert_eq!(flac_tags.disc_number, Some(1), "FLAC {order_label} disc_number");
+        assert_eq!(flac_tags.disc_total, Some(3), "FLAC {order_label} disc_total");
+
+        // Ogg Vorbis
+        let ogg_in = root.join(format!("in_{order_label}.ogg"));
+        let ogg_out = root.join(format!("out_{order_label}.ogg"));
+        let ogg_bytes =
+            disc_library::audio_track_splitter::audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+                std::slice::from_ref(&track),
+                160,
+                &raw_fields,
+            )
+            .expect("encode vorbis");
+        fs::write(&ogg_in, &ogg_bytes).expect("write vorbis");
+        let ogg_resp = split_request(
+            &data,
+            &[&format!(
+                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged OGG"}}}}"#,
+                ogg_in.display(),
+                ogg_out.display()
+            )],
+            &[],
+        );
+        assert_eq!(ogg_resp["tagged"], json!(true));
+        assert_eq!(ogg_resp["fields_written"], json!(5));
+        let ogg_tags =
+            disc_library::audio_track_splitter::tags::parse_ogg_tags(&fs::read(&ogg_out).unwrap())
+                .expect("parse retagged vorbis");
+        assert_eq!(ogg_tags.title.as_deref(), Some("Retagged OGG"));
+        assert_eq!(ogg_tags.track_number, Some(2), "OGG {order_label} track_number");
+        assert_eq!(ogg_tags.track_total, Some(11), "OGG {order_label} track_total");
+        assert_eq!(ogg_tags.disc_number, Some(1), "OGG {order_label} disc_number");
+        assert_eq!(ogg_tags.disc_total, Some(3), "OGG {order_label} disc_total");
+
+        // Ogg Opus
+        let opus_in = root.join(format!("in_{order_label}.opus"));
+        let opus_out = root.join(format!("out_{order_label}.opus"));
+        let opus_bytes = disc_library::audio_track_splitter::audio_codecs::opus::encode_ogg_opus(
+            std::slice::from_ref(&track),
+            128,
+            &raw_fields,
+        )
+        .expect("encode opus");
+        fs::write(&opus_in, &opus_bytes).expect("write opus");
+        let opus_resp = split_request(
+            &data,
+            &[&format!(
+                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged Opus"}}}}"#,
+                opus_in.display(),
+                opus_out.display()
+            )],
+            &[],
+        );
+        assert_eq!(opus_resp["tagged"], json!(true));
+        assert_eq!(opus_resp["fields_written"], json!(5));
+        let opus_tags =
+            disc_library::audio_track_splitter::tags::parse_ogg_tags(&fs::read(&opus_out).unwrap())
+                .expect("parse retagged opus");
+        assert_eq!(opus_tags.title.as_deref(), Some("Retagged Opus"));
+        assert_eq!(opus_tags.track_number, Some(2), "Opus {order_label} track_number");
+        assert_eq!(opus_tags.track_total, Some(11), "Opus {order_label} track_total");
+        assert_eq!(opus_tags.disc_number, Some(1), "Opus {order_label} disc_number");
+        assert_eq!(opus_tags.disc_total, Some(3), "Opus {order_label} disc_total");
+    }
+}
+
+#[test]
+fn operations_widget_preserves_master_controls_and_valid_digest() {
+    use sha2::{Digest, Sha256};
+
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value = serde_json::from_str(
+        &fs::read_to_string(&ops_path).expect("read widget.disc-library.operations.dzv3"),
+    )
+    .expect("parse widget.disc-library.operations.dzv3");
+    let controls = ops["controls"]
+        .as_object()
+        .expect("operations widget carries controls object");
+
+    assert!(
+        controls.len() >= 46,
+        "expected all 45 master controls plus audio_track_splitter, got {}",
+        controls.len()
+    );
+    for expected in [
+        "timeline_edl",
+        "network_delivery",
+        "memory_budget",
+        "library_catalog",
+        "layout_scaling",
+        "vhs_calibration",
+        "vhs_restore",
+        "legacy_intake",
+        "restore_presets",
+        "recording_pause",
+        "audio_track_splitter",
+    ] {
+        assert!(
+            controls.contains_key(expected),
+            "operations.dzv3 missing control {expected}"
+        );
+    }
+
+    let declared = ops["content_digest"]
+        .as_str()
+        .expect("operations.dzv3 carries content_digest");
+    let mut body = ops.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).expect("canonical sorted-key JSON");
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
+    );
 }

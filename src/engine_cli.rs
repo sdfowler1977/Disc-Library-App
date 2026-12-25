@@ -4960,15 +4960,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
                 "library_catalog" => &["directory"],
-                "audio_track_splitter" => &[
-                    "silence_threshold_db",
-                    "min_silence_seconds",
-                    "detect_fades",
-                    "padding_ms",
-                    "output_format",
-                    "name_template",
-                    "write_tags",
-                ],
+                "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
                 _ => &[],
             };
             for key in saved_map.keys() {

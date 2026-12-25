@@ -1178,3 +1178,35 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
 }
+
+#[test]
+fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
+    use std::collections::BTreeSet;
+
+    let allowlist: BTreeSet<&str> = audio_track_splitter::SAVED_DEFAULT_FIELDS
+        .iter()
+        .copied()
+        .collect();
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("audio_track_splitter."))
+        .collect();
+    assert_eq!(
+        registry_fields, allowlist,
+        "audio_track_splitter.* registry keys must match SAVED_DEFAULT_FIELDS"
+    );
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "audio_track_splitter")
+        .expect("audio_track_splitter registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    audio_track_splitter::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, allowlist,
+        "built-in audio_track_splitter defaults keys must match SAVED_DEFAULT_FIELDS"
+    );
+}
