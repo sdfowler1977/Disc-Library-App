@@ -172,6 +172,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "recording_pause"
                 | "scene_collections"
+                | "whep_studio"
         ) {
             continue;
         }
