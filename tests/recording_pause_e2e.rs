@@ -1432,8 +1432,8 @@ fn operations_ui_formatter_and_widget_control() {
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 49,
-        "44 existing controls plus recording_pause, scene_collections, metadata_tag_editor, live_chapter_markers, and whep_studio, got {}",
+        controls.len() >= 52,
+        "44 existing controls plus recording_pause, captions, scene_collections, metadata_tag_editor, streaming_outputs, disc_mastering, live_chapter_markers, and whep_studio, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1443,8 +1443,11 @@ fn operations_ui_formatter_and_widget_control() {
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
+        "captions",
+        "streaming_outputs",
         "scene_collections",
         "metadata_tag_editor",
+        "disc_mastering",
         "live_chapter_markers",
         "whep_studio",
     ] {

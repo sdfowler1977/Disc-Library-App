@@ -1645,28 +1645,27 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
 /// tests that only read environment-backed settings hold a concurrent read
 /// guard via `test_env_read_lock()` so parallel readers never race with
 /// temporary `TestDataDir` / env overrides.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+///
+/// The guard and the temporary data directory live in the library crate
+/// because the library and the binaries compile the same settings module:
+/// one guard keeps every writer in one process on the same lock.
+pub static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
     TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
-pub(crate) fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+pub fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
     TEST_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
-#[cfg(test)]
-pub(crate) struct TestDataDir {
+pub struct TestDataDir {
     previous: Option<std::ffi::OsString>,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
 }
-#[cfg(test)]
 impl TestDataDir {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let path = env::temp_dir().join(format!(
             "disc-library-test-{tag}-{}-{}",
             std::process::id(),
@@ -1681,7 +1680,6 @@ impl TestDataDir {
         Self { previous, path }
     }
 }
-#[cfg(test)]
 impl Drop for TestDataDir {
     fn drop(&mut self) {
         match &self.previous {

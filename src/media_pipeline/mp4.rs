@@ -2432,7 +2432,7 @@ fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-pub(crate) fn is_generic_mp4_handler_name(s: &str) -> bool {
+pub fn is_generic_mp4_handler_name(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower.ends_with("handler")
         || lower.ends_with("media audio")

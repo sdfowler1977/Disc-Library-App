@@ -4,6 +4,9 @@
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
+#[path = "../src/disc_filesystem.rs"]
+mod disc_filesystem;
+
 use serde_json::{json, Value};
 use settings_registry::{
     built_in_descriptors, cli_dispatch, discover_compute_devices, is_valid_compute_device_id,

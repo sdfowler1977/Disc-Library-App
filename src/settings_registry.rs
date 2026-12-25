@@ -521,6 +521,10 @@ pub enum Rule {
     Positive,
     /// A positive count that fits in an unsigned 32-bit integer.
     PositiveU32,
+    /// A count of zero or more that fits in an unsigned 32-bit integer.
+    NonNegativeU32,
+    /// One of the 14 ISO/IEC 11172-3 MPEG-1 Layer III CBR bitrates (32..=320 kbps).
+    Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
     /// A picture size: larger than zero and even, because the frame is
@@ -559,6 +563,8 @@ pub enum Rule {
     PixelExtent { min: u32, max: u32 },
     /// A free name, an address or a path.
     Text,
+    /// An optional local output folder path (empty or free of `..` traversal and NUL bytes).
+    OutputFolder,
 }
 
 impl Rule {
@@ -590,6 +596,29 @@ impl Rule {
                     Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
+            },
+            Rule::NonNegativeU32 => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                    Err(format!("the value must not exceed {}", u32::MAX))
+                }
+                _ => Ok(()),
+            },
+            Rule::Mpeg1Layer3Bitrate => match value {
+                SettingValue::Int(v)
+                    if matches!(
+                        *v,
+                        32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320
+                    ) =>
+                {
+                    Ok(())
+                }
+                SettingValue::Int(v) => Err(format!(
+                    "unsupported MP3 bitrate {v} kbps; use one of: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320"
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::NonNegative => match value {
                 SettingValue::Int(v) if *v < 0 => {
@@ -711,6 +740,21 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::Text => Ok(()),
+            Rule::OutputFolder => match value.as_text() {
+                Some(path) if path.contains('\0') => {
+                    Err("the folder path must not contain NUL bytes".to_owned())
+                }
+                Some(path)
+                    if std::path::Path::new(path)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || path.split(['/', '\\']).any(|seg| seg == "..") =>
+                {
+                    Err("the folder path must not contain '..' parent-directory traversal".to_owned())
+                }
+                Some(_) => Ok(()),
+                None => Err("the value must be a path".to_owned()),
+            },
         }
     }
 }
@@ -996,7 +1040,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
-        Rule::PositiveU32 => UpperBound::PhysicalMaximum {
+        Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         },
@@ -1027,6 +1071,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(250.0),
             quantity: "quarter-second peak limiter look-ahead buffer",
+        },
+        Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(320),
+            quantity: "the MPEG-1 Layer III bitrate table maximum",
         },
         _ => UpperBound::Unbounded,
     }
@@ -3464,6 +3512,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "captions",
+        "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
+        r#"{}"#,
+    ),
+    (
+        "streaming_outputs",
+        "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "{}",
+    ),
+    (
+        "disc_mastering",
+        "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, author_mp3_cd, verify, burn_disc, burn_audio_cd)",
+        r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
+    ),
+    (
         "live_chapter_markers",
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
@@ -3472,6 +3535,66 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor(
+        "burn.write_speed",
+        "Optical write speed (zero for maximum)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.verify_after_burn",
+        "Verify disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.filesystem",
+        "Disc filesystem",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("iso9660_udf".into()),
+        Rule::Choice(crate::disc_filesystem::DISC_FILESYSTEM_ALIASES),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.finalize_disc",
+        "Finalize disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.output_dir",
+        "Default mastering output folder",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.mp3_bitrate_kbps",
+        "MP3 CD audio rate",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::Mpeg1Layer3Bitrate,
+        BOTH_MODES,
+        2,
+    ));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
@@ -3543,6 +3666,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             rule,
             BOTH_MODES,
             1,
+        ));
+    }
+    // The caption conform runs on exact rational frame rates named by label;
+    // the captions operation validates the label against the standards it
+    // knows and refuses one it cannot conform to.
+    for (key, label, value) in [
+        (
+            "captions.source_frame_rate",
+            "Caption source frame rate",
+            "29.97",
+        ),
+        (
+            "captions.target_frame_rate",
+            "Caption target frame rate",
+            "25",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(value.to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
         ));
     }
     entries.push(descriptor(
@@ -4220,6 +4369,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "animation",
             ],
         ),
+        (
+            "captions.format",
+            "Caption output format",
+            "srt",
+            &["srt", "vtt", "ass", "ttml", "scc", "mcc"],
+        ),
+        (
+            "captions.overlap_policy",
+            "Overlapping cue policy",
+            "report",
+            &["report", "trim", "merge", "drop"],
+        ),
+        (
+            "captions.cea_channel",
+            "CEA caption channel or service to decode",
+            "cc1",
+            &["cc1", "cc2", "cc3", "cc4", "708"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4333,6 +4500,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
+        ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
+        ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -4457,6 +4627,7 @@ pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
         || key.starts_with("srt.")
+        || key.starts_with("captions.")
         || key.starts_with("studio.")
         || key.starts_with("pro.")
         || key.starts_with("replay.")
