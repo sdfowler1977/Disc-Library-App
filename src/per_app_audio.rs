@@ -23,6 +23,15 @@
 //! - `stop` ends the active recording and writes its file.
 //! - `status` reports the active recording, or that none is running.
 //!
+//! # Interrupts
+//!
+//! An interrupt signal - SIGINT or SIGTERM on Unix, Ctrl+C or Ctrl+Break on
+//! Windows - ends a running recording early: the capture stops, the file is
+//! written with what was captured, the speakers are restored, and the
+//! recording reports `interrupted` so the result says the recording was cut
+//! short rather than run to its end. The process then ends the way it would
+//! have ended on that signal.
+//!
 //! # Capture audio source
 //!
 //! The saved `capture.audio_source` preference - filled into the request
@@ -38,6 +47,7 @@
 //! explanation rather than silently corrected.
 
 use disc_os_ffi::pipewire_audio::{enumerate_sessions, MuteGuard, PerAppCapture};
+use disc_os_ffi::stop_signal::{reraise_stop, stop_requested, StopSignalGuard};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -129,6 +139,7 @@ struct ActiveRecording {
     mode: ProcessTreeMode,
     muted: bool,
     started: Instant,
+    stop_guard: StopSignalGuard,
 }
 
 /// The one recording this process can hold active at a time. A `static`
@@ -139,6 +150,52 @@ static RECORDING: Mutex<Option<ActiveRecording>> = Mutex::new(None);
 
 fn lock_recording() -> MutexGuard<'static, Option<ActiveRecording>> {
     RECORDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The report of the recording an interrupt ended. The watcher that ends the
+/// recording has no caller to hand its result to, so the report waits here
+/// until the next `status` or `stop` delivers it.
+static INTERRUPTED: Mutex<Option<Value>> = Mutex::new(None);
+
+fn lock_interrupted() -> MutexGuard<'static, Option<Value>> {
+    INTERRUPTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Watch the process-wide interrupt flag while a recording is active. When
+/// an interrupt arrives the watcher ends the recording - the capture, the
+/// output file and the speakers are all finalized - and re-raises the signal
+/// so the process ends the way the application would have ended it.
+fn spawn_stop_watcher() {
+    std::thread::spawn(|| {
+        loop {
+            if stop_requested() {
+                break;
+            }
+            if lock_recording().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(recording) = lock_recording().take() {
+            let value = finalize(
+                recording.pid,
+                &recording.capture,
+                recording.mute_guard.as_ref(),
+                &recording.output,
+                recording.format,
+                recording.sample_rate,
+                recording.channels,
+                recording.mode,
+                recording.muted,
+                recording.previous_mute,
+                true,
+            );
+            if let Ok(value) = value {
+                *lock_interrupted() = Some(value);
+            }
+        }
+        reraise_stop();
+    });
 }
 
 /// Run one per-app audio request. The input has already passed the
@@ -231,8 +288,27 @@ fn start(input: &Value) -> R<Value> {
         }
     };
 
+    // The interrupt guard owns the process-wide signal handler for the
+    // recording. An interrupt sets the shared flag; the recording path polls
+    // it, finalizes what was captured, and re-raises the signal so the
+    // process ends the way it would have ended on that signal.
+    let stop_guard = StopSignalGuard::install();
+
     if let Some(duration_ms) = duration_ms {
-        std::thread::sleep(Duration::from_millis(duration_ms));
+        // Wait for the requested duration, polling the interrupt flag so an
+        // interrupt ends the recording early instead of running it out.
+        let deadline = Instant::now() + Duration::from_millis(duration_ms);
+        loop {
+            if stop_requested() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+        }
+        let interrupted = stop_requested();
         let result = finalize(
             pid,
             &capture,
@@ -244,9 +320,14 @@ fn start(input: &Value) -> R<Value> {
             mode,
             mute_speakers,
             previous_mute,
+            interrupted,
         );
         drop(capture);
         drop(mute_guard);
+        // Restore the signal dispositions before the signal is re-raised, so
+        // the process ends the way the application would have ended it.
+        drop(stop_guard);
+        reraise_stop();
         return result;
     }
 
@@ -269,7 +350,10 @@ fn start(input: &Value) -> R<Value> {
         mode,
         muted: mute_speakers,
         started: Instant::now(),
+        stop_guard,
     });
+    drop(slot);
+    spawn_stop_watcher();
     Ok(json!({
         "status": "recording",
         "pid": pid,
@@ -287,8 +371,17 @@ fn start(input: &Value) -> R<Value> {
 fn stop() -> R<Value> {
     let recording = {
         let mut slot = lock_recording();
-        slot.take()
-            .ok_or_else(|| "No per-app audio recording is active.".to_string())?
+        match slot.take() {
+            Some(recording) => recording,
+            None => {
+                // An interrupt may have already ended the recording; report
+                // what it wrote before claiming none ever ran.
+                if let Some(value) = lock_interrupted().take() {
+                    return Ok(value);
+                }
+                return Err("No per-app audio recording is active.".to_string());
+            }
+        }
     };
     let ActiveRecording {
         capture,
@@ -302,7 +395,9 @@ fn stop() -> R<Value> {
         mode,
         muted,
         started: _,
+        stop_guard,
     } = recording;
+    let interrupted = stop_requested();
     let result = finalize(
         pid,
         &capture,
@@ -314,21 +409,19 @@ fn stop() -> R<Value> {
         mode,
         muted,
         previous_mute,
+        interrupted,
     );
     drop(capture);
     drop(mute_guard);
+    drop(stop_guard);
     result
 }
 
 /// Report the active recording, or that none is running.
 fn status() -> R<Value> {
     let slot = lock_recording();
-    match slot.as_ref() {
-        None => Ok(json!({
-            "status": "idle",
-            "recording": false,
-        })),
-        Some(recording) => Ok(json!({
+    if let Some(recording) = slot.as_ref() {
+        return Ok(json!({
             "status": "recording",
             "recording": true,
             "pid": recording.pid,
@@ -341,8 +434,18 @@ fn status() -> R<Value> {
             "elapsed_ms": recording.started.elapsed().as_millis(),
             "muted_speakers": recording.muted,
             "previous_mute": recording.previous_mute,
-        })),
+        }));
     }
+    drop(slot);
+    // An interrupt may have already ended the recording; report what it
+    // wrote until this report consumes it.
+    if let Some(value) = lock_interrupted().take() {
+        return Ok(value);
+    }
+    Ok(json!({
+        "status": "idle",
+        "recording": false,
+    }))
 }
 
 /// Mute the default speakers unless the request opts out. Returns the guard
@@ -369,6 +472,7 @@ fn finalize(
     mode: ProcessTreeMode,
     muted: bool,
     previous_mute: bool,
+    interrupted: bool,
 ) -> R<Value> {
     let channel_count = usize::from(channels).max(1);
     let samples = capture.drain_samples();
@@ -396,6 +500,7 @@ fn finalize(
         "muted_speakers": muted,
         "previous_mute": previous_mute,
         "restored_mute": previous_mute,
+        "interrupted": interrupted,
     }))
 }
 

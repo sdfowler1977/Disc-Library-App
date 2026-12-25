@@ -1389,6 +1389,12 @@ fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
                     format_bytes_human(bytes)
                 ),
             );
+            if response["interrupted"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    "The recording was cut short by an interrupt signal.".to_owned(),
+                );
+            }
             if response["muted_speakers"].as_bool().unwrap_or(false) {
                 push_wrapped(
                     &mut lines,

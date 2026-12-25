@@ -822,6 +822,168 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     );
 }
 
+/// An interrupt signal ends a self-contained recording early: the file is
+/// written with what was captured, and the recording stops well before its
+/// full requested length. How the process itself ends depends on the signal
+/// disposition it inherited - on the signal under the default disposition,
+/// or after reporting the interrupted recording when the interrupt was
+/// ignored - so the report is asserted whenever the process lives to print
+/// it.
+#[test]
+fn an_interrupt_finalizes_the_recording_early() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let output = scratch.recordings.join("interrupted.wav");
+    let mut recorder = scratch
+        .command()
+        .arg(format!("--{OPERATION}"))
+        .arg(json!({
+            "action": "start",
+            "pid": child.pid,
+            "audio_source": "per_application",
+            "format": "wav",
+            "output": output.display().to_string(),
+            "mute_speakers": true,
+            "duration_ms": 10_000,
+        })
+        .to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the recording process starts");
+
+    // Let the recording run, then interrupt it well before its full length.
+    std::thread::sleep(Duration::from_millis(2500));
+    let delivered = Command::new("kill")
+        .arg("-INT")
+        .arg(recorder.id().to_string())
+        .status()
+        .expect("kill delivers the interrupt");
+    assert!(delivered.success(), "the interrupt signal was delivered");
+
+    let _recorder_status = recorder.wait().expect("the recording process ends");
+    let mut report = String::new();
+    if let Some(mut pipe) = recorder.stdout.take() {
+        let _ = pipe.read_to_string(&mut report);
+    }
+
+    let bytes = fs::read(&output).expect("the interrupted recording landed on disk");
+    let wav = parse_wav(&bytes);
+    let frames = wav.data_size / (wav.channels as usize * 2);
+    assert!(frames > 0, "the interrupted recording still holds its capture");
+    assert!(
+        frames < 9 * 48000,
+        "the recording ended well before its full 10-second length: {frames} frames"
+    );
+    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
+    assert!(near > 0.05, "the interrupted recording carries the tone: {near}");
+
+    // When the process survived the re-raised signal, its report must say
+    // the recording was cut short rather than run to its end.
+    if !report.trim().is_empty() {
+        let reported: Value =
+            serde_json::from_str(report.trim()).expect("the process report is JSON");
+        assert_eq!(reported["status"], json!("stopped"));
+        assert_eq!(reported["pid"], json!(child.pid));
+        assert_eq!(
+            reported["interrupted"],
+            json!(true),
+            "the report says the recording was cut short by the interrupt"
+        );
+    }
+}
+
+/// An interrupt signal ends an active recording without any further request:
+/// the recording's watcher finalizes it - the file lands on disk - and the
+/// next status report delivers what the interrupted recording wrote, exactly
+/// once.
+#[test]
+fn an_interrupt_ends_an_active_recording_without_a_request() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let output = scratch.recordings.join("active-interrupted.wav");
+    let mut server = LiveServer::start(&scratch.root);
+    let started = server.call(
+        OPERATION,
+        json!({
+            "action": "start",
+            "pid": child.pid,
+            "audio_source": "per_application",
+            "format": "wav",
+            "output": output.display().to_string(),
+            "mute_speakers": true,
+        }),
+    );
+    assert_eq!(started["status"], json!("recording"));
+
+    // Interrupt the served process itself; the recording's watcher ends it.
+    std::thread::sleep(Duration::from_millis(1500));
+    let delivered = Command::new("kill")
+        .arg("-INT")
+        .arg(server.child.id().to_string())
+        .status()
+        .expect("kill delivers the interrupt");
+    assert!(delivered.success(), "the interrupt signal was delivered");
+
+    // The watcher finalizes the recording: the file lands on disk before the
+    // signal is re-raised, so wait for it. The served process then ends the
+    // way its inherited signal disposition dictates.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !output.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the interrupted recording never landed on disk"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let bytes = fs::read(&output).expect("the interrupted recording landed on disk");
+    let wav = parse_wav(&bytes);
+    assert!(wav.data_size > 0, "the file holds the capture");
+
+    // When the served process survived the re-raised signal, its next status
+    // report must deliver what the interrupted recording wrote, exactly once.
+    if server.child.try_wait().ok().flatten().is_none() {
+        let reported = loop {
+            let report = server.call(OPERATION, json!({"action": "status"}));
+            if report["status"] == json!("stopped") {
+                break report;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the interrupted recording never reported: {report}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        assert_eq!(reported["pid"], json!(child.pid));
+        assert_eq!(reported["interrupted"], json!(true));
+        let frames = reported["frames"].as_u64().expect("the frame count");
+        assert!(frames > 0, "the interrupted recording still holds its capture");
+
+        // The report is delivered once; the next status finds nothing active.
+        let after = server.call(OPERATION, json!({"action": "status"}));
+        assert_eq!(after["status"], json!("idle"));
+    }
+}
+
 /// The other two containers carry their real magic bytes and real encoded
 /// audio: a fLaC stream for FLAC and ADTS-framed AAC-LC for AAC, whose
 /// frame walk tiles the file and matches the reported duration.
