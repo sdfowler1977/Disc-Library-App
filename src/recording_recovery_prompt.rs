@@ -1835,8 +1835,10 @@ mod tests {
     fn an_flv_metadata_duration_is_read_from_the_script_tag() {
         let mut tag = Vec::new();
         // AMF0: the "onMetaData" string, an ECMA array, and a duration pair.
+        // The length prefix names the ten-byte string key, exactly as a
+        // real FLV script tag carries it.
         tag.extend_from_slice(&[0x02, 0x00, 0x0a]);
-        tag.extend_from_slice(b"onMetaData!");
+        tag.extend_from_slice(b"onMetaData");
         tag.push(0x08);
         tag.extend_from_slice(&1u32.to_be_bytes());
         tag.extend_from_slice(&[0x00, 0x08]);

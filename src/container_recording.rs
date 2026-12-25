@@ -1905,7 +1905,10 @@ impl ContainerMediaSink {
             self.audio_channels,
         )?);
         // The crash journal follows the recording into its newest segment.
-        let previous_segment = if self.segment_index == 1 {
+        // The index is already incremented, so a rotation into the second
+        // segment means the segment just finished was the base recording;
+        // every later rotation finished the part file one index behind.
+        let previous_segment = if self.segment_index == 2 {
             self.base_path.clone()
         } else {
             let previous_name = format!("{stem}_part{}.{ext}", self.segment_index - 1);

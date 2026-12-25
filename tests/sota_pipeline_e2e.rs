@@ -674,6 +674,16 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
     }
 }
 
+/// The product hands a parallel neural pool to the encode stage; the harness
+/// pipeline carries its neural engine through the request's own closure, so
+/// the pool rides along for signature parity and the encode runs as usual.
+pub fn encode_with_neural_pool(
+    request: &mut EncodeRequest,
+    _pool: &crate::upscale_rust::ParallelNeuralPool,
+) -> R<String> {
+    encode(request)
+}
+
 /// Copy a finished movie into a new file without changing it.
 ///
 /// The samples are carried across unchanged, so nothing is re-encoded and no
@@ -1393,6 +1403,27 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
     out
 }
 
+/// Build judder-free `120,000 Hz` per-picture durations from MPEG-2 field counts
+/// (`2` or `3` fields per picture at `60000/1001` fields/sec).
+///
+/// `120,000` is the exact LCM of `24000`, `30000`, and `60000`:
+/// - `29.97` frames (`2` fields) become exact `4004` ticks.
+/// - `23.976` soft-telecine frames (`2,3,2,3` fields) average to exact `5005` ticks.
+/// - Total sum equals `sum(fields) * 2002` with zero cumulative A/V drift.
+fn build_mixed_ntsc_durations_120k(fields: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(fields.len());
+    for chunk in fields.chunks(12) {
+        let n = chunk.len() as u64;
+        let total_ticks: u64 = chunk.iter().map(|&f| u64::from(f.clamp(2, 3)) * 2002).sum();
+        let base = (total_ticks / n) as u32;
+        let rem = (total_ticks % n) as usize;
+        for idx in 0..chunk.len() {
+            out.push(if idx < rem { base + 1 } else { base });
+        }
+    }
+    out
+}
+
 }
 #[path = "../src/detail.rs"]
 mod detail;
@@ -1406,6 +1437,12 @@ mod hw_encoder_tuning;
 mod accel_kernels;
 #[path = "../src/sr_engine.rs"]
 mod sr_engine;
+// The upscale code the harness includes names these two modules through the
+// crate root, so the harness carries them too.
+#[path = "../src/vsr_engine.rs"]
+mod vsr_engine;
+#[path = "../src/temporal_vsr.rs"]
+mod temporal_vsr;
 #[path = "../src/accelerator.rs"]
 mod accelerator;
 #[path = "../src/net.rs"]
@@ -1414,6 +1451,8 @@ mod net;
 mod upscale_rust;
 #[path = "../src/disc.rs"]
 mod disc;
+#[path = "../src/aacs.rs"]
+mod aacs;
 #[path = "../src/disc_optical/mod.rs"]
 mod disc_optical;
 // The Blu-ray structure reader, loaded through a shim copy of the source
@@ -1453,10 +1492,12 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
-#[cfg(windows)]
 mod planner {
     pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
         Err("planner unavailable in standalone e2e test".into())
+    }
+    pub(crate) fn optional_model_weights() -> Option<std::path::PathBuf> {
+        None
     }
 }
 

@@ -15,8 +15,9 @@
 #[path = "../src/media_pipeline/profile.rs"] mod profile;
 #[path = "../src/media_pipeline/containers.rs"] mod containers;
 #[path = "../src/media_pipeline/ps.rs"] mod ps;
+#[path = "../src/media_pipeline/analysis.rs"] mod analysis;
 mod media_pipeline {
-    pub(crate) use crate::{ac3, compute, h264, mp4, mpeg2, types};
+    pub(crate) use crate::{ac3, analysis, compute, h264, mp4, mpeg2, types};
     #[cfg(test)] pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/tmp")
             .join(format!("{prefix}-{tag}-{}", std::process::id()));
@@ -45,8 +46,10 @@ fn fixture(dir: &Path) -> PathBuf {
     let mut writer = Mp4Writer::create(&path, 64, 32, 25, &MediaTags::default(), &[]).unwrap();
     let mut encoder = RealH264Encoder::new(64, 32, 25, 1000);
     writer.set_video_config(encoder.avcc_record());
-    let french = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
+    // The selected main track is declared first: the writer keeps the
+    // declaration order and marks the first track as the default.
     let english = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+    let french = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
     writer.set_audio_frame_samples(french, 1536);
     writer.set_audio_frame_samples(english, 1536);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
