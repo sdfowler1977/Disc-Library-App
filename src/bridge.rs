@@ -5046,6 +5046,18 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "ab_compare" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string"},
+                    "second": {"type": "string"},
+                    "output": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
+                    "split_ratio": {"type": "number"},
+                    "difference_gain": {"type": "number"},
+                    "metrics": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5185,6 +5197,7 @@ impl App for Desktop {
                 "network_delivery"
                     | "memory_budget"
                     | "library_catalog"
+                    | "ab_compare"
                     | "workload_scheduler"
                     | "accel_kernels"
                     | "layout_scaling"

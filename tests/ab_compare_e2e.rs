@@ -1,0 +1,1695 @@
+//! End-to-end ownership of the A/B comparison view: the
+//! shipped binary compares real PNG, BMP and decoded video inputs, writes
+//! real stills and real containers, reports real metrics, refuses bad
+//! requests before any I/O, serves the same operation over MCP, and lets
+//! saved settings drive it.
+
+#[path = "../src/media_pipeline/mpeg2.rs"]
+mod mpeg2;
+
+use mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A directory inside the project tree, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_dir(name: &str) -> TempDir {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = root()
+        .join("target")
+        .join(format!("ab-compare-e2e-{name}-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_disc-library")
+}
+
+fn run(data: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(binary())
+        .args(args)
+        .env("DISC_LIBRARY_DATA", data)
+        .output()
+        .expect("the product runs")
+}
+
+/// Run the product and require a successful JSON answer.
+fn run_json(data: &Path, args: &[&str]) -> Value {
+    let output = run(data, args);
+    assert!(
+        output.status.success(),
+        "command {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("the answer is JSON")
+}
+
+/// Run the product and require a refusal; the refusal text comes back.
+fn run_refused(data: &Path, args: &[&str]) -> String {
+    let output = run(data, args);
+    assert!(
+        !output.status.success(),
+        "command {args:?} must fail, but it answered: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Still-image fixtures built byte by byte
+// ---------------------------------------------------------------------------
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, slot) in table.iter_mut().enumerate() {
+        let mut value = index as u32;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
+        }
+        *slot = value;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in bytes {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// A zlib stream holding the payload in stored (uncompressed) blocks, which
+/// the product's own inflate reads back.
+fn zlib_stored(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = if payload.is_empty() {
+        vec![]
+    } else {
+        payload.chunks(0xFFFF).collect()
+    };
+    let count = blocks.len().max(1);
+    for (index, block) in blocks.iter().enumerate() {
+        let last = index + 1 == count;
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    if blocks.is_empty() {
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    }
+    out.extend_from_slice(&adler32(payload).to_be_bytes());
+    out
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut covered = Vec::with_capacity(kind.len() + data.len());
+    covered.extend_from_slice(kind);
+    covered.extend_from_slice(data);
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&covered).to_be_bytes());
+}
+
+/// A real 8-bit truecolour PNG of the given RGB pixels.
+fn make_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[y * width as usize * 3..(y + 1) * width as usize * 3]);
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib_stored(&raw));
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// A real 24-bit bottom-up BMP of the given RGB pixels.
+fn make_bmp(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    let stride = (width as usize * 3 + 3) / 4 * 4;
+    let data_offset = 14usize + 40usize;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((data_offset + stride * height as usize) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data_offset as u32).to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&((stride * height as usize) as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..height as usize).rev() {
+        let mut row = vec![0u8; stride];
+        for x in 0..width as usize {
+            let base = (y * width as usize + x) * 3;
+            row[x * 3] = rgb[base + 2];
+            row[x * 3 + 1] = rgb[base + 1];
+            row[x * 3 + 2] = rgb[base];
+        }
+        out.extend_from_slice(&row);
+    }
+    out
+}
+
+/// The top-level box types an MP4 file declares, in order.
+fn mp4_boxes(bytes: &[u8]) -> Vec<(String, usize)> {
+    let mut boxes = Vec::new();
+    let mut pos = 0;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = String::from_utf8_lossy(&bytes[pos + 4..pos + 8]).to_string();
+        assert!(size >= 8, "the {kind} box is too small");
+        boxes.push((kind, size));
+        pos += size;
+    }
+    boxes
+}
+
+/// The width and height a PNG header declares, read from the written file.
+fn png_dimensions(path: &Path) -> (u32, u32) {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert_eq!(&bytes[12..16], b"IHDR");
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    (width, height)
+}
+
+/// The first `count` bytes of a written file.
+fn head(path: &Path, count: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; count];
+    fs::File::open(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .read_exact(&mut bytes)
+        .unwrap();
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Picture fixtures with exactly known differences
+// ---------------------------------------------------------------------------
+
+const WIDTH: u32 = 32;
+const HEIGHT: u32 = 32;
+
+/// A gradient whose channels stay inside 0..128 so a +32 red bump never wraps.
+fn gradient_rgb() -> Vec<u8> {
+    let mut rgb = vec![0u8; WIDTH as usize * HEIGHT as usize * 3];
+    for y in 0..HEIGHT as usize {
+        for x in 0..WIDTH as usize {
+            let base = (y * WIDTH as usize + x) * 3;
+            rgb[base] = (x * 4 % 128) as u8;
+            rgb[base + 1] = (y * 4 % 128) as u8;
+            rgb[base + 2] = ((x + y) * 2 % 128) as u8;
+        }
+    }
+    rgb
+}
+
+/// The gradient with every red channel lifted by exactly 32.
+fn red_bumped_rgb() -> Vec<u8> {
+    let mut rgb = gradient_rgb();
+    for pixel in rgb.chunks_exact_mut(3) {
+        pixel[0] += 32;
+    }
+    rgb
+}
+
+fn clip_spec(luma: u8) -> Mpeg2ClipSpec {
+    Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 3,
+        telecined: false,
+        letterboxed: false,
+        luma_level: luma,
+    }
+}
+
+fn write_video_fixture(dir: &Path, name: &str, luma: u8) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, generate_mpeg2_clip(&clip_spec(luma))).unwrap();
+    path
+}
+
+fn comparison(source: &Path, second: &Path, output: &Path, extra: Value) -> Value {
+    let mut request = json!({
+        "source": source.to_string_lossy(),
+        "second": second.to_string_lossy(),
+        "output": output.to_string_lossy(),
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        request
+            .as_object_mut()
+            .unwrap()
+            .insert(key.clone(), value.clone());
+    }
+    run_json(
+        source.parent().unwrap(),
+        &["--ab-compare", &serde_json::to_string(&request).unwrap()],
+    )
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap_or_else(|| panic!("a number, got {value}"))
+}
+
+fn assert_close(actual: f64, expected: f64, tolerance: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: expected {expected}, got {actual}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The served product
+// ---------------------------------------------------------------------------
+
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl Serve {
+    fn start(data: &Path) -> Self {
+        fs::create_dir_all(data).expect("the data directory is created");
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .expect("the settings enable MCP");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is bound");
+        let port = listener.local_addr().expect("the port is known").port();
+        drop(listener);
+        let mut child = Command::new(binary())
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the RPC server starts");
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("the server prints its address"))
+            .read_line(&mut address)
+            .expect("the address line is read");
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "the server printed {address:?}"
+        );
+        let key_path = data.join("harness-v2.key");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let key = loop {
+            if let Ok(text) = fs::read_to_string(&key_path) {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    break text;
+                }
+            }
+            assert!(Instant::now() < deadline, "no bearer key appeared");
+            thread::sleep(Duration::from_millis(50));
+        };
+        Serve { child, port, key }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn rpc(&self, body: &Value) -> Value {
+        let payload = serde_json::to_vec(body).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        )
+        .expect("the request is written");
+        stream.write_all(&payload).expect("the request is sent");
+        stream.flush().expect("the request is flushed");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("the reply is read");
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the reply has headers");
+        let reply: Value =
+            serde_json::from_slice(&response[split + 4..]).expect("JSON-RPC reply");
+        assert!(reply.get("error").is_none(), "RPC failed: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }))
+    }
+
+    fn tools(&self) -> Value {
+        self.rpc(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+        }))["tools"]
+            .clone()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn side_by_side_png_comparison_reports_exact_metrics() {
+    let scratch = scratch_dir("side-by-side");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    let output = dir.join("cmp.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    let result = comparison(
+        &first,
+        &second,
+        &output,
+        json!({"mode": "side_by_side", "metrics": true}),
+    );
+
+    assert_eq!(result["format"], "png");
+    assert_eq!(result["width"], 64);
+    assert_eq!(result["height"], 32);
+    assert_eq!(result["frames"], 1);
+    assert_eq!(result["mode"], "side_by_side");
+    assert_eq!(number(&result["split_ratio"]), 0.5);
+    assert_eq!(number(&result["difference_gain"]), 1.0);
+    assert_eq!(result["first"]["path"], first.to_string_lossy().as_ref());
+    assert_eq!(result["first"]["width"], 32);
+    assert_eq!(result["second"]["width"], 32);
+    assert_eq!(result["second"]["frames"], 1);
+    assert_eq!(
+        result["output"],
+        std::path::absolute(&output).unwrap().to_string_lossy().as_ref()
+    );
+
+    // The written still is a real PNG of the doubled side-by-side geometry.
+    assert_eq!(&head(&output, 2), b"\x89P");
+    assert_eq!(png_dimensions(&output), (64, 32));
+
+    // The red channel moved by exactly 32 everywhere; green and blue did not.
+    let sidecar_path = dir.join("cmp.metrics.json");
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar["operation"], "ab_compare");
+    assert_eq!(sidecar["mode"], "side_by_side");
+    assert_eq!(sidecar["frames_compared"], 1);
+    let frame = &sidecar["frames"][0];
+    assert_eq!(frame["index"], 0);
+    assert_eq!(frame["identical"], false);
+    assert_eq!(frame["max_delta"], 32);
+    let expected_mse = 1024.0 / 3.0;
+    assert_close(number(&frame["mse"]), expected_mse, 1e-6, "mse");
+    assert_close(number(&frame["rmse"]), expected_mse.sqrt(), 1e-6, "rmse");
+    assert_close(number(&frame["mae"]), 32.0 / 3.0, 1e-6, "mae");
+    let expected_psnr = 10.0 * (65025.0 / expected_mse).log10();
+    assert_close(number(&frame["psnr_db"]), expected_psnr, 1e-4, "psnr_db");
+    let ssim = number(&frame["ssim"]);
+    assert!(ssim > 0.0 && ssim < 1.0, "ssim of a changed frame, got {ssim}");
+    assert_close(number(&frame["channels"]["red"]["mean_delta"]), 32.0, 1e-9, "red mean delta");
+    assert_close(number(&frame["channels"]["red"]["rmse"]), 32.0, 1e-9, "red rmse");
+    assert_close(number(&frame["channels"]["green"]["mean_delta"]), 0.0, 1e-9, "green mean delta");
+    assert_close(number(&frame["channels"]["blue"]["mean_delta"]), 0.0, 1e-9, "blue mean delta");
+
+    // The aggregate travels in the answer too.
+    let aggregate = &result["metrics"];
+    assert_eq!(aggregate["frames_compared"], 1);
+    assert_eq!(aggregate["identical_frames"], 0);
+    assert_eq!(aggregate["max_delta"], 32);
+    assert_close(number(&aggregate["mean_psnr_db"]), expected_psnr, 1e-4, "mean psnr");
+    assert_eq!(sidecar["aggregate"]["mean_psnr_db"], result["metrics"]["mean_psnr_db"]);
+}
+
+#[test]
+fn identical_inputs_report_identical_frames_and_null_psnr() {
+    let scratch = scratch_dir("identical");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let output = dir.join("same.png");
+    let rgb = gradient_rgb();
+    fs::write(&first, make_png(WIDTH, HEIGHT, &rgb)).unwrap();
+    fs::write(&first.with_file_name("copy.png"), make_png(WIDTH, HEIGHT, &rgb)).unwrap();
+    let second = dir.join("copy.png");
+
+    let result = comparison(&first, &second, &output, json!({"mode": "difference", "metrics": true}));
+
+    assert_eq!(result["format"], "png");
+    assert_eq!(result["width"], 32);
+    assert_eq!(result["height"], 32);
+    assert_eq!(result["metrics"]["frames_compared"], 1);
+    assert_eq!(result["metrics"]["identical_frames"], 1);
+    assert_eq!(result["metrics"]["max_delta"], 0);
+    assert!(result["metrics"]["mean_psnr_db"].is_null(), "an identical pair has no finite PSNR");
+
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(dir.join("same.metrics.json")).unwrap()).unwrap();
+    let frame = &sidecar["frames"][0];
+    assert_eq!(frame["identical"], true);
+    assert_eq!(number(&frame["mse"]), 0.0);
+    assert_eq!(number(&frame["rmse"]), 0.0);
+    assert_eq!(number(&frame["mae"]), 0.0);
+    assert_eq!(frame["max_delta"], 0);
+    assert!(frame["psnr_db"].is_null(), "an identical frame has no finite PSNR");
+    assert_close(number(&frame["ssim"]), 1.0, 1e-12, "ssim of an identical pair");
+
+    assert_eq!(&head(&output, 2), b"\x89P");
+    assert_eq!(png_dimensions(&output), (32, 32));
+}
+
+#[test]
+fn bmp_inputs_compare_through_split_modes_without_metrics_sidecar() {
+    let scratch = scratch_dir("bmp");
+    let dir = scratch.path();
+    let first = dir.join("first.bmp");
+    let second = dir.join("second.bmp");
+    fs::write(&first, make_bmp(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_bmp(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    let vertical = dir.join("split_v.bmp");
+    let result = comparison(
+        &first,
+        &second,
+        &vertical,
+        json!({"mode": "split_vertical", "split_ratio": 0.25}),
+    );
+    assert_eq!(result["format"], "bmp");
+    assert_eq!(result["width"], 32);
+    assert_eq!(result["height"], 32);
+    assert_eq!(number(&result["split_ratio"]), 0.25);
+    // The answer always carries the aggregate; the switch writes the sidecar.
+    assert_eq!(result["metrics"]["frames_compared"], 1);
+    assert_eq!(result["metrics"]["identical_frames"], 0);
+    assert_eq!(&head(&vertical, 2), b"BM");
+    assert!(!dir.join("split_v.metrics.json").exists(), "no sidecar without the switch");
+
+    let horizontal = dir.join("split_h.bmp");
+    let result = comparison(
+        &first,
+        &second,
+        &horizontal,
+        json!({"mode": "split_horizontal", "split_ratio": 0.75, "metrics": true}),
+    );
+    assert_eq!(result["format"], "bmp");
+    assert_eq!(&head(&horizontal, 2), b"BM");
+    assert!(dir.join("split_h.metrics.json").exists());
+
+    let difference = dir.join("diff.bmp");
+    let result = comparison(
+        &first,
+        &second,
+        &difference,
+        json!({"mode": "difference", "difference_gain": 2.0, "metrics": true}),
+    );
+    assert_eq!(result["format"], "bmp");
+    assert_eq!(number(&result["difference_gain"]), 2.0);
+    assert_eq!(&head(&difference, 2), b"BM");
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(dir.join("diff.metrics.json")).unwrap()).unwrap();
+    let max_delta = sidecar["frames"][0]["max_delta"].as_u64().unwrap();
+    assert!(max_delta >= 32, "the bump shows up, got {max_delta}");
+}
+
+#[test]
+fn video_inputs_compare_into_real_mp4_and_mkv_containers() {
+    let scratch = scratch_dir("video");
+    let dir = scratch.path();
+    // luma_level keeps three bits in the encoder, so the two clips differ
+    // in their DC luma by a real, visible amount.
+    let first = write_video_fixture(dir, "first.m2v", 16);
+    let second = write_video_fixture(dir, "second.m2v", 20);
+
+    let mp4 = dir.join("cmp.mp4");
+    let result = comparison(
+        &first,
+        &second,
+        &mp4,
+        json!({"mode": "side_by_side", "metrics": true}),
+    );
+    assert_eq!(result["format"], "mp4");
+    assert_eq!(result["width"], 128);
+    assert_eq!(result["height"], 48);
+    assert_eq!(result["frames"], 3);
+    let bytes = fs::read(&mp4).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp", "the file is an MP4, not a renamed still");
+    let boxes = mp4_boxes(&bytes);
+    let kinds: Vec<&str> = boxes.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert!(kinds.contains(&"moov"), "the file carries a movie box: {kinds:?}");
+    assert!(kinds.contains(&"mdat"), "the file carries media data: {kinds:?}");
+    let media = boxes.iter().find(|(kind, _)| kind == "mdat").unwrap().1;
+    assert!(media > 8, "the media box holds encoded frames, got {media} bytes");
+
+    let mkv = dir.join("cmp.mkv");
+    let result = comparison(&first, &second, &mkv, json!({"mode": "difference"}));
+    assert_eq!(result["format"], "mkv");
+    assert_eq!(result["width"], 64);
+    assert_eq!(result["height"], 48);
+    assert_eq!(result["frames"], 3);
+    let bytes = fs::read(&mkv).unwrap();
+    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "the file is an EBML/MKV stream");
+    assert!(
+        bytes.windows(4).any(|window| window == &[0x18, 0x53, 0x80, 0x67]),
+        "the file carries an EBML segment"
+    );
+
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(dir.join("cmp.metrics.json")).unwrap()).unwrap();
+    let frames = sidecar["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3);
+    for frame in frames {
+        assert_eq!(frame["identical"], false);
+        assert!(number(&frame["psnr_db"]).is_finite());
+    }
+    assert_eq!(sidecar["aggregate"]["frames_compared"], 3);
+    assert_eq!(sidecar["aggregate"]["identical_frames"], 0);
+}
+
+#[test]
+fn unsupported_output_extensions_are_refused_before_writing() {
+    let scratch = scratch_dir("refusals");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    let exotic = dir.join("cmp.xyz");
+    let error = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": exotic.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("Unsupported comparison output extension"),
+        "the refusal names the extension: {error}"
+    );
+    assert!(
+        error.contains("png, bmp, mp4, mkv, mov, ts, flv, fmp4 or hybrid_mp4"),
+        "the refusal lists what is supported: {error}"
+    );
+    assert!(!exotic.exists(), "nothing was written for a refused extension");
+
+    let bare = dir.join("cmp");
+    let error = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": bare.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("carries no extension"), "{error}");
+    assert!(!bare.exists(), "nothing was written for an extensionless output");
+}
+
+#[test]
+fn strict_field_validation_refuses_bad_requests_before_io() {
+    let scratch = scratch_dir("strict");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    let request = |overrides: Value| {
+        let mut request = json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": dir.join("never.png").to_string_lossy(),
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            request.as_object_mut().unwrap().insert(key.clone(), value.clone());
+        }
+        request
+    };
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            request(json!({"colour": "red"})),
+            "ab_compare: unknown field \"colour\"",
+        ),
+        (
+            request(json!({"mode": "checkerboard"})),
+            "The ab_compare mode must be side_by_side, split_horizontal, split_vertical, difference or heatmap",
+        ),
+        (
+            request(json!({"split_ratio": 1.5})),
+            "The ab_compare split_ratio must sit between 0 and 1",
+        ),
+        (
+            request(json!({"split_ratio": -0.25})),
+            "The ab_compare split_ratio must sit between 0 and 1",
+        ),
+        (
+            request(json!({"split_ratio": "0.5"})),
+            "The ab_compare split_ratio must be a finite number",
+        ),
+        (
+            request(json!({"difference_gain": 0.0})),
+            "The ab_compare difference_gain must be larger than zero",
+        ),
+        (
+            request(json!({"difference_gain": -2.0})),
+            "The ab_compare difference_gain must be larger than zero",
+        ),
+        (
+            request(json!({"metrics": "yes"})),
+            "The ab_compare metrics flag must be a switch",
+        ),
+        (
+            json!({
+                "source": first.to_string_lossy(),
+                "output": dir.join("never.png").to_string_lossy(),
+            }),
+            "The A/B comparison needs second",
+        ),
+        (
+            json!({
+                "source": "",
+                "second": second.to_string_lossy(),
+                "output": dir.join("never.png").to_string_lossy(),
+            }),
+            "The ab_compare source must name a file",
+        ),
+        (
+            json!({
+                "source": 7,
+                "second": second.to_string_lossy(),
+                "output": dir.join("never.png").to_string_lossy(),
+            }),
+            "The ab_compare source must name a file",
+        ),
+    ];
+
+    for (request, expected) in cases {
+        let error = run_refused(dir, &["--ab-compare", &request.to_string()]);
+        assert!(
+            error.contains(expected),
+            "expected {expected:?} in the refusal, got {error:?}"
+        );
+        assert!(
+            !dir.join("never.png").exists(),
+            "no I/O happened before the refusal for {request}"
+        );
+    }
+}
+
+#[test]
+fn split_ratio_edges_zero_and_one_are_accepted() {
+    let scratch = scratch_dir("edges");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    for ratio in [0.0f64, 1.0] {
+        let output = dir.join(format!("edge_{ratio}.png"));
+        let result = comparison(
+            &first,
+            &second,
+            &output,
+            json!({"mode": "split_vertical", "split_ratio": ratio}),
+        );
+        assert_eq!(result["format"], "png");
+        assert_eq!(number(&result["split_ratio"]), ratio);
+        assert_eq!(png_dimensions(&output), (32, 32));
+    }
+}
+
+#[test]
+fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
+    let scratch = scratch_dir("serve");
+    let dir = scratch.path();
+    let server_dir = dir.join("server");
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+    let server = Serve::start(&server_dir);
+
+    // The served schema is strict and carries the real mode list.
+    let tools = server.tools();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "ab_compare")
+        .expect("the operation is served");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    let properties = &schema["properties"];
+    assert_eq!(properties["input"]["type"], json!(["object", "string"]));
+    for key in ["source", "second", "output"] {
+        assert_eq!(properties[key]["type"], "string", "{key} is a string");
+    }
+    assert_eq!(properties["mode"]["enum"], json!(["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]));
+    assert_eq!(properties["split_ratio"]["type"], "number");
+    assert_eq!(properties["difference_gain"]["type"], "number");
+    assert_eq!(properties["metrics"]["type"], "boolean");
+
+    // A wrapped input runs the comparison and writes a real file.
+    let heat = dir.join("heat.png");
+    let result = server.call(
+        "ab_compare",
+        json!({"input": {
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": heat.to_string_lossy(),
+            "mode": "heatmap",
+            "metrics": true,
+        }}),
+    );
+    assert_eq!(result["isError"], false, "the call was refused: {result}");
+    let answer = &result["structuredContent"];
+    assert_eq!(answer["format"], "png");
+    assert_eq!(answer["mode"], "heatmap");
+    assert_eq!(png_dimensions(&heat), (32, 32));
+    assert!(dir.join("heat.metrics.json").exists());
+
+    // Direct operation arguments work the same way.
+    let diff = dir.join("diff.png");
+    let result = server.call(
+        "ab_compare",
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": diff.to_string_lossy(),
+            "mode": "difference",
+        }),
+    );
+    assert_eq!(result["isError"], false, "the direct call was refused: {result}");
+    assert_eq!(result["structuredContent"]["format"], "png");
+    assert_eq!(png_dimensions(&diff), (32, 32));
+
+    // Wrapped and direct arguments together are refused.
+    let result = server.call(
+        "ab_compare",
+        json!({
+            "input": {"source": first.to_string_lossy()},
+            "mode": "heatmap",
+        }),
+    );
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Use either input or direct operation arguments"),
+        "{text}"
+    );
+
+    // A mode outside the enum is refused by the served schema.
+    let result = server.call(
+        "ab_compare",
+        json!({"input": {
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": dir.join("bad.png").to_string_lossy(),
+            "mode": "checkerboard",
+        }}),
+    );
+    assert_eq!(result["isError"], true);
+    assert!(!dir.join("bad.png").exists());
+}
+
+#[test]
+fn saved_settings_drive_the_operation_and_describe() {
+    let scratch = scratch_dir("saved");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    // Every ab_compare key is described with its readers.
+    let described = run_json(dir, &["--settings-describe"]);
+    let rows = described.as_array().unwrap();
+    for (key, readers) in [
+        ("ab_compare.mode", 2u64),
+        ("ab_compare.split_ratio", 2),
+        ("ab_compare.difference_gain", 2),
+        ("ab_compare.metrics", 2),
+        ("ab_compare", 1),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap_or_else(|| panic!("{key} is described"));
+        assert_eq!(row["readers"], readers, "{key} carries its reader count");
+        assert!(row["modes"].as_array().is_some_and(|modes| !modes.is_empty()));
+    }
+
+    // A saved child key becomes the operation default.
+    run_json(dir, &["--settings-set", "ab_compare.mode=heatmap"]);
+    let got = run_json(dir, &["--settings-get", "ab_compare.mode"]);
+    assert_eq!(got["value"], "heatmap");
+    assert_eq!(got["origin"], "user override");
+
+    let heat = dir.join("saved_heat.png");
+    let result = comparison(
+        &first,
+        &second,
+        &heat,
+        json!({}),
+    );
+    assert_eq!(result["mode"], "heatmap", "the saved mode drives the operation");
+    assert_eq!(png_dimensions(&heat), (32, 32));
+
+    // A saved metrics switch writes the sidecar without asking.
+    run_json(dir, &["--settings-set", "ab_compare.metrics=true"]);
+    let sidecar_run = dir.join("saved_sidecar.png");
+    let result = comparison(&first, &second, &sidecar_run, json!({}));
+    assert_eq!(result["mode"], "heatmap");
+    assert!(
+        dir.join("saved_sidecar.metrics.json").exists(),
+        "the saved metrics switch writes the summary"
+    );
+
+    // A saved composite default replaces the built-in defaults wholesale.
+    let composite = scratch_dir("saved-composite");
+    let cdir = composite.path();
+    let cfirst = cdir.join("first.png");
+    let csecond = cdir.join("second.png");
+    fs::write(&cfirst, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&csecond, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+    run_json(
+        cdir,
+        &[
+            "--settings-set",
+            "ab_compare={\"mode\":\"difference\",\"difference_gain\":3.0}",
+        ],
+    );
+    let out = cdir.join("composite.png");
+    let result = comparison(&cfirst, &csecond, &out, json!({}));
+    assert_eq!(result["mode"], "difference");
+    assert_eq!(number(&result["difference_gain"]), 3.0);
+    assert_eq!(number(&result["split_ratio"]), 0.5, "untouched keys keep their defaults");
+    assert_eq!(result["metrics"]["identical_frames"], 0);
+}
+
+#[test]
+fn operations_widget_declares_the_ab_compare_control() {
+    let document: Value =
+        serde_json::from_slice(&fs::read(root().join("design/widgets/widget.disc-library.operations.dzv3")).unwrap())
+            .unwrap();
+    let control = &document["controls"]["ab_compare"];
+    assert_eq!(control["label"], "A/B comparison");
+    assert_eq!(
+        control["fields"],
+        json!([
+            "source:path",
+            "second:path",
+            "output:path",
+            "mode:choice:side_by_side|split_horizontal|split_vertical|difference|heatmap",
+            "split_ratio:float",
+            "difference_gain:float",
+            "metrics:bool",
+        ])
+    );
+
+    // The declared digest still covers the document it ships in.
+    let stored = document["content_digest"].as_str().unwrap().to_owned();
+    let body = serde_json::Map::from_iter(
+        document
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "content_digest")
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let digest = format!("sha256:{:x}", Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes()));
+    assert_eq!(stored, digest, "the operations widget digest drifted");
+}
+
+#[test]
+fn split_vertical_wipe_seam_matches_identical_inputs_and_aligns_right_half() {
+    let scratch = scratch_dir("split-vertical-seam");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let copy = dir.join("copy.png");
+    let rgb = gradient_rgb();
+    fs::write(&first, make_png(WIDTH, HEIGHT, &rgb)).unwrap();
+    fs::write(&copy, make_png(WIDTH, HEIGHT, &rgb)).unwrap();
+
+    // Identical inputs wiped vertically at any split ratio must produce an exact
+    // pixel-for-pixel match with the source (PSNR = inf / null, SSIM = 1.0, max_delta = 0).
+    for (tag, ratio) in [("025", 0.25f64), ("050", 0.5), ("075", 0.75)] {
+        let wiped = dir.join(format!("wipe_{tag}.png"));
+        let result = comparison(
+            &first,
+            &copy,
+            &wiped,
+            json!({"mode": "split_vertical", "split_ratio": ratio}),
+        );
+        assert_eq!(result["mode"], "split_vertical");
+        let verify_out = dir.join(format!("verify_{tag}.png"));
+        let check = comparison(&first, &wiped, &verify_out, json!({"mode": "difference"}));
+        assert_eq!(
+            check["metrics"]["identical_frames"], 1,
+            "identical split_vertical at ratio {ratio} must match source pixel-for-pixel: {check}"
+        );
+        assert_eq!(check["metrics"]["max_delta"], 0);
+        assert_close(number(&check["metrics"]["mean_mse"]), 0.0, 1e-12, "mse");
+        assert_close(number(&check["metrics"]["mean_ssim"]), 1.0, 1e-12, "ssim");
+        assert!(check["metrics"]["mean_psnr_db"].is_null());
+    }
+
+    // Distinct left/right halves prove the right side comes from second[cut..width],
+    // not second[0..width-cut].
+    let mut img_a = vec![0u8; WIDTH as usize * HEIGHT as usize * 3];
+    let mut img_b = vec![0u8; WIDTH as usize * HEIGHT as usize * 3];
+    let mut expected = vec![0u8; WIDTH as usize * HEIGHT as usize * 3];
+    for y in 0..HEIGHT as usize {
+        for x in 0..WIDTH as usize {
+            let base = (y * WIDTH as usize + x) * 3;
+            let pa = if x < 16 { [10, 20, 30] } else { [40, 50, 60] };
+            let pb = if x < 16 { [100, 110, 120] } else { [200, 210, 220] };
+            let pe = if x < 16 { pa } else { pb };
+            img_a[base..base + 3].copy_from_slice(&pa);
+            img_b[base..base + 3].copy_from_slice(&pb);
+            expected[base..base + 3].copy_from_slice(&pe);
+        }
+    }
+    let a_path = dir.join("halves_a.png");
+    let b_path = dir.join("halves_b.png");
+    let exp_path = dir.join("halves_expected.png");
+    let out_path = dir.join("halves_wipe.png");
+    fs::write(&a_path, make_png(WIDTH, HEIGHT, &img_a)).unwrap();
+    fs::write(&b_path, make_png(WIDTH, HEIGHT, &img_b)).unwrap();
+    fs::write(&exp_path, make_png(WIDTH, HEIGHT, &expected)).unwrap();
+
+    comparison(
+        &a_path,
+        &b_path,
+        &out_path,
+        json!({"mode": "split_vertical", "split_ratio": 0.5}),
+    );
+    let verify = comparison(
+        &exp_path,
+        &out_path,
+        &dir.join("halves_verify.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(
+        verify["metrics"]["identical_frames"], 1,
+        "split_vertical right half must align with second[cut..width]: {verify}"
+    );
+    assert_eq!(verify["metrics"]["max_delta"], 0);
+}
+
+#[test]
+fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_parent_traversal() {
+    let scratch = scratch_dir("output-safety");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    let first_bytes = make_png(WIDTH, HEIGHT, &gradient_rgb());
+    let second_bytes = make_png(WIDTH, HEIGHT, &red_bumped_rgb());
+    fs::write(&first, &first_bytes).unwrap();
+    fs::write(&second, &second_bytes).unwrap();
+
+    let sentinel = b"DO_NOT_CLOBBER_SENTINEL";
+
+    // 1. Existing output still must not be overwritten.
+    let existing_png = dir.join("existing.png");
+    fs::write(&existing_png, sentinel).unwrap();
+    let err = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": existing_png.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!err.is_empty());
+    assert_eq!(fs::read(&existing_png).unwrap(), sentinel, "existing still was clobbered");
+
+    // 2. Existing output video must not be overwritten.
+    let existing_mp4 = dir.join("existing.mp4");
+    fs::write(&existing_mp4, sentinel).unwrap();
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": existing_mp4.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(fs::read(&existing_mp4).unwrap(), sentinel, "existing video was clobbered");
+
+    // 3. Existing metrics sidecar must not be overwritten, and main output must not be left behind.
+    let fresh_out = dir.join("fresh.png");
+    let existing_sidecar = dir.join("fresh.metrics.json");
+    fs::write(&existing_sidecar, sentinel).unwrap();
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": fresh_out.to_string_lossy(),
+                "metrics": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(
+        fs::read(&existing_sidecar).unwrap(),
+        sentinel,
+        "existing sidecar was clobbered"
+    );
+    assert!(
+        !fresh_out.exists(),
+        "main output must not be written when metrics sidecar already exists"
+    );
+
+    // 4. output == source and output == second must be refused without harming inputs.
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": first.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(fs::read(&first).unwrap(), first_bytes, "source was clobbered");
+
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": second.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(fs::read(&second).unwrap(), second_bytes, "second was clobbered");
+
+    // 5. Dangling symlinks at output or sidecar, and aliased source paths (symlinked dir / hardlink).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let dangling_target = dir.join("dangling_target.png");
+        let dangling_link = dir.join("dangling_out.png");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": first.to_string_lossy(),
+                    "second": second.to_string_lossy(),
+                    "output": dangling_link.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must never be created"
+        );
+
+        let sidecar_target = dir.join("dangling_sidecar_target.json");
+        let sidecar_link = dir.join("dangling_sc.metrics.json");
+        let sidecar_out = dir.join("dangling_sc.png");
+        symlink(&sidecar_target, &sidecar_link).unwrap();
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": first.to_string_lossy(),
+                    "second": second.to_string_lossy(),
+                    "output": sidecar_out.to_string_lossy(),
+                    "metrics": true,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(!sidecar_target.exists(), "dangling sidecar target must not be created");
+        assert!(!sidecar_out.exists(), "main output must not be left when sidecar is a dangling symlink");
+
+        let link_dir = dir.join("alias_dir");
+        symlink(dir, &link_dir).unwrap();
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": first.to_string_lossy(),
+                    "second": second.to_string_lossy(),
+                    "output": link_dir.join("first.png").to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(fs::read(&first).unwrap(), first_bytes);
+
+        let hardlink = dir.join("hardlink_first.png");
+        fs::hard_link(&first, &hardlink).unwrap();
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": first.to_string_lossy(),
+                    "second": second.to_string_lossy(),
+                    "output": hardlink.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(fs::read(&first).unwrap(), first_bytes);
+    }
+
+    // 6. Parent directory traversal (..) refused on output, source, and second.
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let trav_out = sub.join("..").join("trav.png");
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": trav_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!dir.join("trav.png").exists(), ".. traversal in output must be refused");
+
+    let trav_src = sub.join("..").join("first.png");
+    let never_a = dir.join("never_a.png");
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": trav_src.to_string_lossy(),
+                "second": second.to_string_lossy(),
+                "output": never_a.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!never_a.exists(), ".. traversal in source must be refused");
+
+    let trav_sec = sub.join("..").join("second.png");
+    let never_b = dir.join("never_b.png");
+    let _ = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first.to_string_lossy(),
+                "second": trav_sec.to_string_lossy(),
+                "output": never_b.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!never_b.exists(), ".. traversal in second must be refused");
+
+    // No temp files left behind.
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".ab_compare."),
+            "leftover temporary file found: {name}"
+        );
+    }
+}
+
+#[test]
+fn heatmap_mode_applies_difference_gain() {
+    let scratch = scratch_dir("heatmap-gain");
+    let dir = scratch.path();
+    let first = dir.join("first.png");
+    let second = dir.join("second.png");
+    fs::write(&first, make_png(WIDTH, HEIGHT, &gradient_rgb())).unwrap();
+    fs::write(&second, make_png(WIDTH, HEIGHT, &red_bumped_rgb())).unwrap();
+
+    let gain1 = dir.join("heat_g1.png");
+    let gain8 = dir.join("heat_g8.png");
+    comparison(
+        &first,
+        &second,
+        &gain1,
+        json!({"mode": "heatmap", "difference_gain": 1.0}),
+    );
+    comparison(
+        &first,
+        &second,
+        &gain8,
+        json!({"mode": "heatmap", "difference_gain": 8.0}),
+    );
+
+    let h1 = Sha256::digest(fs::read(&gain1).unwrap());
+    let h8 = Sha256::digest(fs::read(&gain8).unwrap());
+    assert_ne!(
+        h1, h8,
+        "heatmap output must change when difference_gain increases from 1.0 to 8.0"
+    );
+
+    let delta = comparison(
+        &gain1,
+        &gain8,
+        &dir.join("heat_delta.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(delta["metrics"]["identical_frames"], 0);
+    assert!(
+        delta["metrics"]["max_delta"].as_u64().unwrap() > 100,
+        "amplifying delta=32 by 8x must push heatmap pixels toward red: {delta}"
+    );
+}
+
+#[test]
+fn composite_ab_compare_defaults_reject_invalid_values_before_saving() {
+    let scratch = scratch_dir("composite-defaults");
+    let dir = scratch.path();
+
+    let invalid_cases = [
+        r#"ab_compare={"mode":"bogus","split_ratio":99,"difference_gain":-5,"unknown":1}"#,
+        r#"ab_compare={"mode":"bogus"}"#,
+        r#"ab_compare={"mode":null}"#,
+        r#"ab_compare={"split_ratio":1.5}"#,
+        r#"ab_compare={"split_ratio":-0.1}"#,
+        r#"ab_compare={"split_ratio":"0.5"}"#,
+        r#"ab_compare={"difference_gain":0}"#,
+        r#"ab_compare={"difference_gain":-5}"#,
+        r#"ab_compare={"metrics":"yes"}"#,
+        r#"ab_compare={"unknown":1}"#,
+        r#"ab_compare={"source":"a.png"}"#,
+    ];
+
+    for pair in invalid_cases {
+        let err = run_refused(dir, &["--settings-set", pair]);
+        assert!(!err.is_empty(), "expected refusal for {pair}");
+        assert!(
+            !dir.join("studio.json").exists(),
+            "invalid composite default {pair} must not persist studio.json"
+        );
+    }
+
+    let got = run_json(dir, &["--settings-get", "ab_compare"]);
+    assert_eq!(got["origin"], "built-in default");
+}
+
+#[test]
+fn input_extension_spoofing_is_refused() {
+    let scratch = scratch_dir("ext-spoof");
+    let dir = scratch.path();
+    let valid_png = dir.join("valid.png");
+    let png_bytes = make_png(WIDTH, HEIGHT, &gradient_rgb());
+    let bmp_bytes = make_bmp(WIDTH, HEIGHT, &red_bumped_rgb());
+    let m2v_bytes = generate_mpeg2_clip(&clip_spec(16));
+    fs::write(&valid_png, &png_bytes).unwrap();
+
+    let spoofed: [(&str, &[u8]); 10] = [
+        ("png_as_mp4.mp4", &png_bytes),
+        ("png_as_txt.txt", &png_bytes),
+        ("png_as_bmp.bmp", &png_bytes),
+        ("png_no_ext", &png_bytes),
+        ("bmp_as_mp4.mp4", &bmp_bytes),
+        ("bmp_as_txt.txt", &bmp_bytes),
+        ("bmp_as_png.png", &bmp_bytes),
+        ("video_as_png.png", &m2v_bytes),
+        ("video_as_bmp.bmp", &m2v_bytes),
+        ("video_as_txt.txt", &m2v_bytes),
+    ];
+
+    for (index, (name, bytes)) in spoofed.iter().enumerate() {
+        let bad = dir.join(name);
+        fs::write(&bad, bytes).unwrap();
+        let out_a = dir.join(format!("out_src_{index}.png"));
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": bad.to_string_lossy(),
+                    "second": valid_png.to_string_lossy(),
+                    "output": out_a.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            !out_a.exists(),
+            "spoofed source {name} must fail before writing output"
+        );
+
+        let out_b = dir.join(format!("out_sec_{index}.png"));
+        let _ = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": valid_png.to_string_lossy(),
+                    "second": bad.to_string_lossy(),
+                    "output": out_b.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            !out_b.exists(),
+            "spoofed second {name} must fail before writing output"
+        );
+    }
+}
+
+#[test]
+fn multi_block_stored_png_decodes_and_round_trips_ab_compare_output() {
+    let scratch = scratch_dir("multi-block-png");
+    let dir = scratch.path();
+
+    // 256x256 RGB PNG has 256 * (256 * 3 + 1) = 196,864 raw scanline bytes,
+    // spanning 4 uncompressed stored deflate blocks (65,535 bytes each).
+    let w = 256u32;
+    let h = 256u32;
+    let mut rgb_a = Vec::with_capacity((w * h * 3) as usize);
+    let mut rgb_b = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 3 + y) % 220) as u8;
+            let g = ((y * 2 + x) % 240) as u8;
+            let b = ((x ^ y) & 0xFF) as u8;
+            rgb_a.extend_from_slice(&[r, g, b]);
+            rgb_b.extend_from_slice(&[r + 16, g, b]);
+        }
+    }
+
+    let first = dir.join("a_256.png");
+    let second = dir.join("b_256.png");
+    fs::write(&first, make_png(w, h, &rgb_a)).unwrap();
+    fs::write(&second, make_png(w, h, &rgb_b)).unwrap();
+
+    // 1. Decode two 256x256 multi-block stored PNGs and write a 512x256
+    // side-by-side PNG (> 393 KB stored deflate output written by ab_compare).
+    let sbs = dir.join("sbs_512x256.png");
+    let first_run = comparison(&first, &second, &sbs, json!({"mode": "side_by_side"}));
+    assert_eq!(first_run["format"], "png");
+    assert_eq!(first_run["width"], 512);
+    assert_eq!(first_run["height"], 256);
+    assert_eq!(first_run["metrics"]["frames_compared"], 1);
+    assert_eq!(first_run["metrics"]["identical_frames"], 0);
+    assert_eq!(first_run["metrics"]["max_delta"], 16);
+    let expected_mse = (16.0 * 16.0) / 3.0;
+    assert_close(
+        number(&first_run["metrics"]["mean_mse"]),
+        expected_mse,
+        1e-9,
+        "256x256 multi-block stored PNG MSE",
+    );
+    assert!(
+        fs::metadata(&sbs).unwrap().len() > 65_535,
+        "side-by-side output must exceed one 65,535-byte stored deflate block"
+    );
+
+    // 2. Round-trip ab_compare's own >65 KB stored PNG output back into ab_compare.
+    let sbs_copy = dir.join("sbs_512x256_copy.png");
+    fs::copy(&sbs, &sbs_copy).unwrap();
+    let roundtrip = dir.join("roundtrip.png");
+    let rt_run = comparison(&sbs, &sbs_copy, &roundtrip, json!({"mode": "difference"}));
+    assert_eq!(rt_run["format"], "png");
+    assert_eq!(rt_run["width"], 512);
+    assert_eq!(rt_run["height"], 256);
+    assert_eq!(rt_run["metrics"]["frames_compared"], 1);
+    assert_eq!(rt_run["metrics"]["identical_frames"], 1);
+    assert_eq!(rt_run["metrics"]["max_delta"], 0);
+    assert_eq!(number(&rt_run["metrics"]["mean_mse"]), 0.0);
+    assert!(rt_run["metrics"]["mean_psnr_db"].is_null());
+}
+
+#[test]
+fn video_cross_container_extension_spoofing_is_refused() {
+    let scratch = scratch_dir("video-ext-spoof");
+    let dir = scratch.path();
+
+    // Generate real MP4, MKV, FLV, and TS containers using the product itself.
+    let raw_a = write_video_fixture(dir, "clip_a.m2v", 16);
+    let raw_b = write_video_fixture(dir, "clip_b.m2v", 20);
+    let real_mp4 = dir.join("real.mp4");
+    let real_mkv = dir.join("real.mkv");
+    let real_flv = dir.join("real.flv");
+    let real_ts = dir.join("real.ts");
+    comparison(&raw_a, &raw_b, &real_mp4, json!({"mode": "difference"}));
+    comparison(&raw_a, &raw_b, &real_mkv, json!({"mode": "difference"}));
+    comparison(&raw_a, &raw_b, &real_flv, json!({"mode": "difference"}));
+    comparison(&raw_a, &raw_b, &real_ts, json!({"mode": "difference"}));
+
+    let m2v_bytes = fs::read(&raw_a).unwrap();
+    let mp4_bytes = fs::read(&real_mp4).unwrap();
+    let mkv_bytes = fs::read(&real_mkv).unwrap();
+    let flv_bytes = fs::read(&real_flv).unwrap();
+    let ts_bytes = fs::read(&real_ts).unwrap();
+    assert_eq!(&mp4_bytes[4..8], b"ftyp");
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert_eq!(&flv_bytes[0..4], b"FLV\x01");
+    assert_eq!(ts_bytes[0], 0x47);
+
+    // Minimal RIFF AVI header to verify positive allowlist for AVI as well.
+    let avi_bytes = b"RIFF\x24\x00\x00\x00AVI LIST\x18\x00\x00\x00hdrlavih\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+
+    // Legitimate containers with matching extensions still compare cleanly.
+    let valid_out = dir.join("valid_mp4_vs_mkv.png");
+    let ok = comparison(&real_mp4, &real_mkv, &valid_out, json!({"mode": "difference"}));
+    assert_eq!(ok["metrics"]["identical_frames"], 3);
+
+    let valid_mov = dir.join("valid_alias.mov");
+    fs::write(&valid_mov, &mp4_bytes).unwrap();
+    let valid_mov_out = dir.join("valid_mov.png");
+    let ok_mov = comparison(&valid_mov, &real_mp4, &valid_mov_out, json!({"mode": "difference"}));
+    assert_eq!(ok_mov["metrics"]["identical_frames"], 3);
+
+    let valid_flv_out = dir.join("valid_flv.png");
+    let ok_flv = comparison(&real_flv, &real_flv, &valid_flv_out, json!({"mode": "difference"}));
+    assert_eq!(ok_flv["metrics"]["frames_compared"], 3);
+
+    let valid_ts_out = dir.join("valid_ts.png");
+    let ok_ts = comparison(&real_ts, &real_ts, &valid_ts_out, json!({"mode": "difference"}));
+    assert_eq!(ok_ts["metrics"]["frames_compared"], 3);
+
+    // Cross-container spoofing pairs must ALL be refused as both source and second.
+    let spoofed: Vec<(&str, &[u8])> = vec![
+        ("mp4_as_ts.ts", &mp4_bytes),
+        ("mkv_as_ts.ts", &mkv_bytes),
+        ("mp4_as_flv.flv", &mp4_bytes),
+        ("mkv_as_flv.flv", &mkv_bytes),
+        ("flv_as_mp4.mp4", &flv_bytes),
+        ("flv_as_mkv.mkv", &flv_bytes),
+        ("mp4_as_m2ts.m2ts", &mp4_bytes),
+        ("mkv_as_m2ts.m2ts", &mkv_bytes),
+        ("mp4_as_mpg.mpg", &mp4_bytes),
+        ("mkv_as_mpeg.mpeg", &mkv_bytes),
+        ("mp4_as_m2v.m2v", &mp4_bytes),
+        ("flv_as_ts.ts", &flv_bytes),
+        ("flv_as_mov.mov", &flv_bytes),
+        ("flv_as_avi.avi", &flv_bytes),
+        ("flv_as_m2v.m2v", &flv_bytes),
+        ("mp4_as_mkv.mkv", &mp4_bytes),
+        ("mkv_as_mp4.mp4", &mkv_bytes),
+        ("mp4_as_avi.avi", &mp4_bytes),
+        ("mkv_as_avi.avi", &mkv_bytes),
+        ("avi_as_ts.ts", &avi_bytes),
+        ("avi_as_flv.flv", &avi_bytes),
+        ("avi_as_mp4.mp4", &avi_bytes),
+        ("avi_as_mkv.mkv", &avi_bytes),
+        ("mp4_no_ext", &mp4_bytes),
+        ("mkv_no_ext", &mkv_bytes),
+        ("flv_no_ext", &flv_bytes),
+        ("ts_as_mp4.mp4", &ts_bytes),
+        ("ts_as_mkv.mkv", &ts_bytes),
+        ("ts_as_flv.flv", &ts_bytes),
+        ("ts_as_avi.avi", &ts_bytes),
+        ("ts_as_m2v.m2v", &ts_bytes),
+        ("m2v_as_ts.ts", &m2v_bytes),
+        ("m2v_as_mp4.mp4", &m2v_bytes),
+        ("m2v_as_mkv.mkv", &m2v_bytes),
+        ("m2v_as_flv.flv", &m2v_bytes),
+    ];
+
+    for (index, (name, bytes)) in spoofed.iter().enumerate() {
+        let bad = dir.join(name);
+        fs::write(&bad, bytes).unwrap();
+
+        let out_a = dir.join(format!("spoof_src_{index}.png"));
+        let err_a = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": bad.to_string_lossy(),
+                    "second": real_mp4.to_string_lossy(),
+                    "output": out_a.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            !out_a.exists(),
+            "spoofed video source {name} must fail before writing output (err={err_a})"
+        );
+
+        let out_b = dir.join(format!("spoof_sec_{index}.png"));
+        let err_b = run_refused(
+            dir,
+            &[
+                "--ab-compare",
+                &json!({
+                    "source": real_mp4.to_string_lossy(),
+                    "second": bad.to_string_lossy(),
+                    "output": out_b.to_string_lossy(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            !out_b.exists(),
+            "spoofed video second {name} must fail before writing output (err={err_b})"
+        );
+    }
+}
+
+#[test]
+fn settings_describe_ab_compare_uses_neutral_domain_wording() {
+    let scratch = scratch_dir("neutral-wording");
+    let dir = scratch.path();
+    let described = run_json(dir, &["--settings-describe"]);
+    let entries = described["settings"]
+        .as_array()
+        .or_else(|| described["entries"].as_array())
+        .or_else(|| described.as_array())
+        .expect("settings-describe returns an array of setting descriptors");
+
+    let ab_entry = entries
+        .iter()
+        .find(|entry| entry["key"].as_str() == Some("ab_compare"))
+        .expect("settings-describe must list ab_compare");
+    assert_eq!(
+        ab_entry["label"].as_str(),
+        Some(
+            "A/B Comparison (side-by-side, split, difference and heatmap picture comparison with quality metrics)"
+        ),
+        "ab_compare label must use concise neutral domain wording: {ab_entry}"
+    );
+    for entry in entries {
+        if let Some(key) = entry["key"].as_str() {
+            if key == "ab_compare" || key.starts_with("ab_compare.") {
+                let label = entry["label"].as_str().unwrap_or_default().to_ascii_lowercase();
+                assert!(
+                    !label.contains("-style"),
+                    "ab_compare setting label must not carry branded style qualifiers: {entry}"
+                );
+            }
+        }
+    }
+}

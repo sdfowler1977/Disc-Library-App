@@ -3180,6 +3180,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "ab_compare",
+        "A/B Comparison (side-by-side, split, difference and heatmap picture comparison with quality metrics)",
+        r#"{"mode":"side_by_side","split_ratio":0.5,"difference_gain":1.0,"metrics":false}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -3309,6 +3314,10 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, SettingValue::Text("side_by_side".into()), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.split_ratio", "Split position: the fraction of the picture showing the first input", ValueType::Float, Unit::Fraction, SettingValue::Float(0.5), Rule::Fraction, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.difference_gain", "Amplification applied to the pixel difference in difference and heatmap views", ValueType::Float, Unit::None, SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.metrics", "Write a JSON metrics summary beside the comparison output", ValueType::Bool, Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
@@ -4225,6 +4234,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
+        || key == "ab_compare"
         || key == "keyframe_motion"
         || key == "motion_graphics"
     {

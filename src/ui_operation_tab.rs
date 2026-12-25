@@ -1823,6 +1823,108 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = response["mode"].as_str().unwrap_or("");
+    let output = response["output"].as_str().unwrap_or("");
+    if mode.is_empty() && output.is_empty() {
+        return lines;
+    }
+    let format = response["format"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_ascii_uppercase();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let mode_label = match mode {
+        "side_by_side" => "Side by side",
+        "split_horizontal" => "Split horizontal",
+        "split_vertical" => "Split vertical",
+        "difference" => "Difference",
+        "heatmap" => "Heatmap",
+        other if !other.is_empty() => other,
+        _ => "Comparison",
+    };
+
+    let mut header = format!(
+        "A/B comparison ({mode_label})  ·  {format}  ·  {width}x{height}  ·  {frames} frame(s)"
+    );
+    if matches!(mode, "split_horizontal" | "split_vertical") {
+        if let Some(ratio) = response["split_ratio"].as_f64() {
+            header.push_str(&format!("  ·  Split {:.0}%", ratio * 100.0));
+        }
+    } else if matches!(mode, "difference" | "heatmap") {
+        if let Some(gain) = response["difference_gain"].as_f64() {
+            header.push_str(&format!("  ·  Gain {gain:.2}x"));
+        }
+    }
+    push_wrapped(&mut lines, header);
+
+    if !output.is_empty() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+
+    for (label, key) in [("First input", "first"), ("Second input", "second")] {
+        if let Some(input) = response.get(key).filter(|v| v.is_object()) {
+            let path = input["path"].as_str().unwrap_or("");
+            if !path.is_empty() {
+                let iw = input["width"].as_u64().unwrap_or(0);
+                let ih = input["height"].as_u64().unwrap_or(0);
+                let ifr = input["frames"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{label}: {iw}x{ih} ({ifr} frame(s))  ·  {path}"),
+                );
+            }
+        }
+    }
+
+    if let Some(metrics) = response.get("metrics").filter(|v| v.is_object()) {
+        let compared = metrics["frames_compared"].as_u64().unwrap_or(frames);
+        let identical = metrics["identical_frames"].as_u64().unwrap_or(0);
+        let psnr = match metrics["mean_psnr_db"].as_f64() {
+            Some(db) => format!("{db:.2} dB"),
+            None if identical == compared && compared > 0 => "identical (inf dB)".to_owned(),
+            None => "—".to_owned(),
+        };
+        let ssim = metrics["mean_ssim"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let mse = metrics["mean_mse"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let rmse = metrics["mean_rmse"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let mae = metrics["mean_mae"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let max_delta = metrics["max_delta"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Metrics: PSNR {psnr}  ·  SSIM {ssim}  ·  Identical {identical}/{compared}"),
+        );
+        push_wrapped(
+            &mut lines,
+            format!("Error stats: MSE {mse}  ·  RMSE {rmse}  ·  MAE {mae}  ·  Max delta {max_delta}"),
+        );
+    }
+
+    if let Some(sidecar) = response["metrics_path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        push_wrapped(&mut lines, format!("Metrics sidecar: {sidecar}"));
+    }
+
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1831,6 +1933,12 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "ab_compare" {
+            let lines = format_ab_compare_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
@@ -1976,6 +2084,7 @@ fn operation_result_lines(
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "ab_compare"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -3847,6 +3956,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "ab_compare"
                             )
                         {
                             CYAN
@@ -6112,5 +6222,99 @@ mod operation_tests {
             "op:row invalid numeric input must clear last_response"
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
+    }
+
+    #[test]
+    fn ab_compare_operations_tab_formats_human_readable_lines_and_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ab-compare-ops-tab");
+        let first = data.path.join("first.png");
+        let second = data.path.join("second.png");
+        let output = data.path.join("cmp.png");
+
+        let mut px_a = Vec::with_capacity(32 * 32);
+        let mut px_b = Vec::with_capacity(32 * 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let r = (x * 4) & 0x7f;
+                let g = (y * 4) & 0x7f;
+                let b = ((x + y) * 2) & 0x7f;
+                px_a.push((r << 16) | (g << 8) | b);
+                px_b.push(((r + 32) << 16) | (g << 8) | b);
+            }
+        }
+        fs::write(&first, crate::snapshot_png::encode(32, 32, &px_a, &[])).unwrap();
+        fs::write(&second, crate::snapshot_png::encode(32, 32, &px_b, &[])).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "ab_compare");
+
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:mode:split_vertical").unwrap();
+        app.action("op:field:split_ratio").unwrap();
+        app.input("0.5");
+        app.action("op:toggle:metrics").unwrap();
+
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "ab_compare GUI run should succeed, got: {}",
+            app.operation.result
+        );
+        let (lines, label) = operation_result_lines(
+            "ab_compare",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("ab_compare formats human-readable lines");
+        assert_eq!(label, "Details");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "ab_compare must not dump raw JSON: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| l.chars().count() <= 108),
+            "wrapped lines must fit Operations panel: {lines:?}"
+        );
+        assert!(lines[0].contains("Split vertical") && lines[0].contains("32x32"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("PSNR") && l.contains("SSIM")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("MSE") && l.contains("MAE") && l.contains("Max delta")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Metrics sidecar:") && l.contains("cmp.metrics.json")),
+            "{lines:?}"
+        );
+
+        let (err_lines, err_label) = operation_result_lines(
+            "ab_compare",
+            None,
+            "Error: Refusing to overwrite existing comparison output",
+        )
+        .expect("ab_compare error formats cleanly");
+        assert_eq!(err_label, "Details");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
     }
 }
