@@ -1187,6 +1187,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "scene_collections" => {
+            crate::scene_collections::validate_request_object(fields)?;
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -4401,6 +4404,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "metadata_tag_editor"
             | "recording_pause"
+            | "scene_collections"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4541,6 +4545,32 @@ pub(crate) fn sync_encode_device_from_settings(
         "enc.device",
         crate::settings_registry::SettingValue::Text(saved_device),
     );
+}
+
+/// Content fingerprint of the shared `studio.json` document.
+///
+/// The fingerprint is derived from the document bytes, so a same-second
+/// overwrite with an unchanged length still registers as a change, which a
+/// timestamp alone cannot detect. A missing document keeps its own stamp so
+/// a deletion is detected as a change too.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StudioSettingsStamp {
+    present: bool,
+    digest: [u8; 32],
+}
+
+impl StudioSettingsStamp {
+    /// Fingerprint the document currently on disk.
+    pub(crate) fn current() -> Self {
+        let bytes = match std::fs::read(crate::queue::home().join("studio.json")) {
+            Ok(bytes) => bytes,
+            Err(_) => return Self { present: false, digest: [0u8; 32] },
+        };
+        use sha2::Digest;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&sha2::Sha256::digest(&bytes));
+        Self { present: true, digest }
+    }
 }
 
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
@@ -4788,6 +4818,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     if name == "restore_presets" {
         crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "scene_collections" {
+        crate::scene_collections::validate_saved_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -4950,7 +4983,7 @@ fn operation_input_with_saved(
     let mut saved_defaults = serde_json::Map::new();
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "scene_collections"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4968,9 +5001,23 @@ fn operation_input_with_saved(
     } else {
         String::new()
     };
+    let scene_collections_action = if name == "scene_collections" {
+        Some(
+            explicit
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|raw| crate::scene_collections::normalize_action(raw))
+                .transpose()?
+                .unwrap_or("list"),
+        )
+    } else {
+        None
+    };
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if matches!(name, "scene_collections" | "metadata_tag_editor") {
+            fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -5010,6 +5057,13 @@ fn operation_input_with_saved(
         saved_defaults = saved_map.clone();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if let Some(sc_action) = scene_collections_action {
+            let allowed = crate::scene_collections::allowed_fields_for_action(sc_action);
+            for (k, v) in saved_map {
+                if allowed.contains(&k.as_str()) {
+                    fields.insert(k, v);
+                }
+            }
         } else {
             fields.extend(saved_map);
         }
@@ -5020,6 +5074,7 @@ fn operation_input_with_saved(
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "scene_collections" => Some("scene_collections."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5029,6 +5084,11 @@ fn operation_input_with_saved(
             };
             if explicit.contains_key(field) || field == "passphrase_file" {
                 continue;
+            }
+            if let Some(sc_action) = scene_collections_action {
+                if !crate::scene_collections::allowed_fields_for_action(sc_action).contains(&field) {
+                    continue;
+                }
             }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             let value = match overrides::studio_environment(key)? {
@@ -5045,6 +5105,13 @@ fn operation_input_with_saved(
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
                         || (name == "network_delivery" && field == "chunk_bytes")) =>
+                {
+                    continue
+                }
+                None if name == "scene_collections"
+                    && saved
+                        .as_text()
+                        .is_some_and(|text| text.trim().is_empty()) =>
                 {
                     continue
                 }
@@ -5382,6 +5449,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -5453,6 +5521,717 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
             .get_bool("library.digest_content")
             .unwrap_or(true),
     }
+}
+
+/// Persist scene-collections preferences into studio.json under the settings lock.
+fn persist_scene_collection_settings(
+    updates: &[(&str, crate::settings_registry::SettingValue)],
+) -> R<()> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut settings = runtime_settings()?;
+    for (key, value) in updates {
+        settings
+            .set_user(key, value.clone())
+            .map_err(|e| e.to_string())?;
+    }
+    save_settings_store(&settings, &dir)
+}
+
+fn scene_collection_setting(key: &str) -> Option<String> {
+    runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text(key).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Resolved scene collections directory honoring `scene_collections.directory`.
+/// The settings snapshot is passed in so a caller that already holds the
+/// shared registry reads the same folder the rest of the product reads.
+pub(crate) fn configured_scene_collections_dir(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> PathBuf {
+    settings
+        .get_text("scene_collections.directory")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::queue::home().join(crate::scene_collections::COLLECTIONS_FOLDER)
+        })
+}
+
+fn map_profile_audio_channels(channels: u32) -> Option<&'static str> {
+    match channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        3 => Some("surround_2_1"),
+        4 => Some("surround_4_0"),
+        6 => Some("surround_5_1"),
+        8 => Some("surround_7_1"),
+        _ => None,
+    }
+}
+
+fn map_profile_video_encoder(codec: &str) -> Option<&'static str> {
+    let low = codec.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low == "auto" {
+        return Some("auto");
+    }
+    if low.contains("av1") {
+        return Some("av1");
+    }
+    if low.contains("hevc") || low.contains("265") {
+        return Some("hevc");
+    }
+    if low.contains("264")
+        || low.contains("avc")
+        || low.contains("nvenc")
+        || low.contains("qsv")
+        || low.contains("amf")
+        || low.contains("vt")
+    {
+        return Some("h264");
+    }
+    None
+}
+
+fn map_profile_rate_control(mode: &str) -> Option<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "cbr" => Some("cbr"),
+        "vbr" | "qvbr" => Some("vbr"),
+        "cqp" => Some("cqp"),
+        "crf" => Some("crf"),
+        "lossless" => Some("lossless"),
+        "abr" => Some("abr"),
+        _ => None,
+    }
+}
+
+fn map_profile_encoder_preset(preset: &str) -> Option<&'static str> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "ultrafast" | "superfast" | "p1" => Some("ultrafast"),
+        "veryfast" | "faster" | "fast" | "p2" | "p3" => Some("fast"),
+        "medium" | "balanced" | "p4" | "default" => Some("balanced"),
+        "slow" | "slower" | "quality" | "p5" | "p6" => Some("quality"),
+        "veryslow" | "placebo" | "max_quality" | "p7" => Some("max_quality"),
+        "low_latency" | "ll" | "llhq" | "llhp" => Some("low_latency"),
+        _ => None,
+    }
+}
+
+fn map_profile_bitstream_profile(profile: &str) -> Option<&'static str> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "baseline" => Some("baseline"),
+        "main" => Some("main"),
+        "high" => Some("high"),
+        "main10" | "high10" => Some("main10"),
+        "high422" => Some("high422"),
+        "high444" => Some("high444"),
+        _ => None,
+    }
+}
+
+fn map_profile_container(container: &str) -> Option<&'static str> {
+    match container.trim().to_ascii_lowercase().as_str() {
+        "hybrid_mp4" | "hybrid-mp4" => Some("hybrid_mp4"),
+        "mp4" => Some("mp4"),
+        "mkv" | "matroska" => Some("mkv"),
+        "mov" => Some("mov"),
+        "ts" | "mpegts" => Some("ts"),
+        "flv" => Some("flv"),
+        "fmp4" | "fragmented_mp4" => Some("fmp4"),
+        _ => None,
+    }
+}
+
+/// Propagate a profile's video, audio, encoder, and output settings into
+/// persisted `studio.json` settings atomically. Returns the map of applied
+/// setting keys and their persisted JSON values.
+fn apply_profile_to_studio_settings(
+    profile: &crate::scene_collections::Profile,
+) -> R<serde_json::Map<String, Value>> {
+    use crate::settings_registry::SettingValue;
+    let mut updates: Vec<(&'static str, SettingValue)> = vec![(
+        "scene_collections.active_profile",
+        SettingValue::Text(profile.name.clone()),
+    )];
+    if profile.video.width >= 2 && profile.video.width % 2 == 0 {
+        updates.push(("video.canvas_width", SettingValue::Int(i64::from(profile.video.width))));
+    }
+    if profile.video.height >= 2 && profile.video.height % 2 == 0 {
+        updates.push(("video.canvas_height", SettingValue::Int(i64::from(profile.video.height))));
+    }
+    let out_w = if profile.video.output_width > 0 {
+        profile.video.output_width
+    } else {
+        profile.video.width
+    };
+    let out_h = if profile.video.output_height > 0 {
+        profile.video.output_height
+    } else {
+        profile.video.height
+    };
+    if out_w >= 2 && out_w % 2 == 0 {
+        updates.push(("video.output_width", SettingValue::Int(i64::from(out_w))));
+    }
+    if out_h >= 2 && out_h % 2 == 0 {
+        updates.push(("video.output_height", SettingValue::Int(i64::from(out_h))));
+    }
+    if profile.video.frame_rate_numerator > 0 {
+        updates.push((
+            "video.fps_num",
+            SettingValue::Int(i64::from(profile.video.frame_rate_numerator)),
+        ));
+        updates.push((
+            "video.fps_den",
+            SettingValue::Int(i64::from(profile.video.frame_rate_denominator.max(1))),
+        ));
+    }
+    if profile.audio.sample_rate_hz > 0 {
+        updates.push((
+            "audio.sample_rate_hz",
+            SettingValue::Int(i64::from(profile.audio.sample_rate_hz)),
+        ));
+    }
+    if let Some(layout) = map_profile_audio_channels(profile.audio.channels) {
+        updates.push(("audio.channels", SettingValue::Text(layout.to_owned())));
+    }
+    if !profile.audio.tracks.is_empty() {
+        let mut tracks = profile.audio.tracks.clone();
+        tracks.sort_unstable();
+        tracks.dedup();
+        let track_csv = tracks
+            .into_iter()
+            .filter(|t| *t > 0)
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !track_csv.is_empty() {
+            updates.push(("output.record_audio_tracks", SettingValue::Text(track_csv)));
+        }
+    }
+    if let Some(enc) = map_profile_video_encoder(&profile.encoder.codec) {
+        updates.push(("output.video_encoder", SettingValue::Text(enc.to_owned())));
+    }
+    if let Some(rc) = map_profile_rate_control(&profile.encoder.rate_control) {
+        updates.push(("output.rate_control", SettingValue::Text(rc.to_owned())));
+    }
+    if profile.encoder.video_bitrate_kbps > 0 {
+        if let Ok(kbps) = i64::try_from(profile.encoder.video_bitrate_kbps) {
+            updates.push(("output.video_bitrate_kbps", SettingValue::Int(kbps)));
+        }
+    }
+    if let Some(preset) = map_profile_encoder_preset(&profile.encoder.preset) {
+        updates.push(("output.encoder_preset", SettingValue::Text(preset.to_owned())));
+    }
+    if let Some(bp) = map_profile_bitstream_profile(&profile.encoder.profile) {
+        updates.push(("output.profile", SettingValue::Text(bp.to_owned())));
+    }
+    if let Some(container) = map_profile_container(&profile.output.container) {
+        updates.push(("output.container", SettingValue::Text(container.to_owned())));
+    }
+    if !profile.output.file_name.trim().is_empty() {
+        updates.push((
+            "output.filename_template",
+            SettingValue::Text(profile.output.file_name.trim().to_owned()),
+        ));
+    }
+    if !profile.output.directory.trim().is_empty() {
+        updates.push((
+            "output.directory",
+            SettingValue::Text(profile.output.directory.trim().to_owned()),
+        ));
+    }
+    persist_scene_collection_settings(&updates)?;
+    let mut applied = serde_json::Map::new();
+    for (k, v) in updates {
+        applied.insert(k.to_owned(), v.to_json());
+    }
+    Ok(applied)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_collection_item_layers(
+    collection: &crate::scene_collections::Collection,
+    item: &crate::scene_collections::Item,
+    canvas_w: u32,
+    canvas_h: u32,
+    offset: [f64; 2],
+    parent_visible: bool,
+    visited: &mut std::collections::BTreeSet<String>,
+    layers: &mut Vec<Value>,
+) -> R<()> {
+    let effective_visible = parent_visible && item.visible;
+    let effective_pos = [offset[0] + item.position[0], offset[1] + item.position[1]];
+    let layer_width = if item.size[0] > 0.5 {
+        item.size[0].round().max(1.0) as u32
+    } else {
+        (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32
+    };
+    let layer_height = if item.size[1] > 0.5 {
+        item.size[1].round().max(1.0) as u32
+    } else {
+        (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32
+    };
+
+    if item.kind == "group" {
+        let before = layers.len();
+        if visited.insert(format!("group:{}", item.name)) {
+            if let Some(raw_children) = item.settings.get("items").and_then(Value::as_array) {
+                for raw_child in raw_children {
+                    if let Some(child) =
+                        crate::scene_collections::resolve_group_item(collection, raw_child)?
+                    {
+                        push_collection_item_layers(
+                            collection,
+                            &child,
+                            canvas_w,
+                            canvas_h,
+                            effective_pos,
+                            effective_visible,
+                            visited,
+                            layers,
+                        )?;
+                    }
+                }
+            }
+            visited.remove(&format!("group:{}", item.name));
+        }
+        if layers.len() == before {
+            layers.push(serde_json::json!({
+                "name": item.name,
+                "source": {"kind": "color", "id": format!("group:{}", item.name)},
+                "x": effective_pos[0].round() as i32,
+                "y": effective_pos[1].round() as i32,
+                "width": layer_width,
+                "height": layer_height,
+                "visible": effective_visible,
+                "fit": "fit",
+                "chroma_key": null,
+                "color": null,
+            }));
+        }
+        return Ok(());
+    }
+
+    if item.kind == "scene" {
+        let before = layers.len();
+        if visited.insert(format!("scene:{}", item.name)) {
+            if let Some(nested) = collection.scene(&item.name) {
+                for child in &nested.items {
+                    push_collection_item_layers(
+                        collection,
+                        child,
+                        canvas_w,
+                        canvas_h,
+                        effective_pos,
+                        effective_visible,
+                        visited,
+                        layers,
+                    )?;
+                }
+            }
+            visited.remove(&format!("scene:{}", item.name));
+        }
+        if layers.len() == before {
+            layers.push(serde_json::json!({
+                "name": item.name,
+                "source": {"kind": "color", "id": format!("scene:{}", item.name)},
+                "x": effective_pos[0].round() as i32,
+                "y": effective_pos[1].round() as i32,
+                "width": layer_width,
+                "height": layer_height,
+                "visible": effective_visible,
+                "fit": "fit",
+                "chroma_key": null,
+                "color": null,
+            }));
+        }
+        return Ok(());
+    }
+
+    let kind = match item.kind.as_str() {
+        "screen" => "screen",
+        "window" => "window",
+        "camera" => "camera",
+        "microphone" => "microphone",
+        "media" => "media",
+        "sdi" => "sdi",
+        "color" => "color",
+        "srt" => "srt",
+        "network_stream" => "network_stream",
+        _ => return Ok(()),
+    };
+    let setting_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            item.settings
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let source_id = if kind == "network_stream" {
+        setting_str(&["url", "stream_url", "input", "path"])
+            .or_else(|| {
+                item.source_id
+                    .clone()
+                    .filter(|id| {
+                        let t = id.trim();
+                        !t.is_empty() && t != "network_stream" && t != "vlc_source" && t != "net_stream"
+                    })
+            })
+            .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else {
+        item.source_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| setting_str(&["path", "local_file", "file"]))
+            .unwrap_or_else(|| match kind {
+                "screen" => "screen".to_owned(),
+                "camera" => "camera:0".to_owned(),
+                "microphone" => "microphone:0".to_owned(),
+                "color" => "color".to_owned(),
+                other => format!("{other}:0"),
+            })
+    };
+    let fit = item
+        .settings
+        .get("fit")
+        .or_else(|| item.item_preserved.get("fit"))
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "fit" | "fill"))
+        .unwrap_or("fit");
+    let chroma_key = item
+        .item_preserved
+        .get("chroma_key")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            item.filters.iter().find_map(|filter| {
+                if !filter.enabled {
+                    return None;
+                }
+                let id = filter
+                    .filter_id
+                    .as_deref()
+                    .unwrap_or(&filter.name)
+                    .to_ascii_lowercase();
+                if !id.contains("chroma") {
+                    return None;
+                }
+                let color = filter
+                    .settings
+                    .get("color")
+                    .and_then(Value::as_array)
+                    .filter(|arr| arr.len() == 4)
+                    .map(|arr| {
+                        [
+                            arr[0].as_u64().unwrap_or(0) as u8,
+                            arr[1].as_u64().unwrap_or(255) as u8,
+                            arr[2].as_u64().unwrap_or(0) as u8,
+                            arr[3].as_u64().unwrap_or(255) as u8,
+                        ]
+                    })
+                    .unwrap_or([0, 255, 0, 255]);
+                let raw_sim = filter
+                    .settings
+                    .get("similarity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.2);
+                let similarity = if raw_sim > 1.0 {
+                    (raw_sim / 1000.0).clamp(0.0, 1.0)
+                } else {
+                    raw_sim.clamp(0.0, 1.0)
+                };
+                let raw_smooth = filter
+                    .settings
+                    .get("smoothing")
+                    .or_else(|| filter.settings.get("smoothness"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.1);
+                let smoothing = if raw_smooth > 1.0 {
+                    (raw_smooth / 1000.0).clamp(0.0, 1.0)
+                } else {
+                    raw_smooth.clamp(0.0, 1.0)
+                };
+                Some(serde_json::json!({
+                    "color": color,
+                    "similarity": similarity,
+                    "smoothing": smoothing,
+                }))
+            })
+        })
+        .unwrap_or(Value::Null);
+    let color = item
+        .item_preserved
+        .get("color")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            item.filters.iter().find_map(|filter| {
+                if !filter.enabled {
+                    return None;
+                }
+                let id = filter
+                    .filter_id
+                    .as_deref()
+                    .unwrap_or(&filter.name)
+                    .to_ascii_lowercase();
+                if !id.contains("color_correction") && !id.contains("color_filter") {
+                    return None;
+                }
+                let brightness = filter
+                    .settings
+                    .get("brightness")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(-1.0, 1.0);
+                let contrast = filter
+                    .settings
+                    .get("contrast")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0);
+                let gamma = filter
+                    .settings
+                    .get("gamma")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.1, 10.0);
+                let saturation = filter
+                    .settings
+                    .get("saturation")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0);
+                Some(serde_json::json!({
+                    "brightness": brightness,
+                    "contrast": contrast,
+                    "gamma": gamma,
+                    "saturation": saturation,
+                }))
+            })
+        })
+        .unwrap_or(Value::Null);
+    layers.push(serde_json::json!({
+        "name": item.name,
+        "source": {"kind": kind, "id": source_id},
+        "x": effective_pos[0].round() as i32,
+        "y": effective_pos[1].round() as i32,
+        "width": layer_width,
+        "height": layer_height,
+        "visible": effective_visible,
+        "fit": fit,
+        "chroma_key": chroma_key,
+        "color": color,
+    }));
+    Ok(())
+}
+
+/// Make the chosen collection the live capture studio scene set.
+fn load_collection_into_studio(collection: &crate::scene_collections::Collection) -> R<()> {
+    if collection.scenes.is_empty() {
+        return Ok(());
+    }
+    let mut scenes = Vec::with_capacity(collection.scenes.len());
+    for scene in &collection.scenes {
+        let canvas = |key: &str, fallback: u32| -> u32 {
+            let raw = scene
+                .preserved_settings
+                .get(key)
+                .or_else(|| scene.preserved.get(key))
+                .and_then(Value::as_u64)
+                .map(|value| value as u32)
+                .unwrap_or(fallback);
+            raw.max(2) & !1
+        };
+        let width = canvas("width", 1920);
+        let height = canvas("height", 1080);
+        let mut layers = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(format!("scene:{}", scene.name));
+        for item in &scene.items {
+            push_collection_item_layers(
+                collection,
+                item,
+                width,
+                height,
+                [0.0, 0.0],
+                true,
+                &mut visited,
+                &mut layers,
+            )?;
+        }
+        scenes.push(serde_json::json!({
+            "name": scene.name,
+            "width": width,
+            "height": height,
+            "layers": layers,
+        }));
+    }
+    let active = collection
+        .active_scene
+        .as_deref()
+        .and_then(|name| collection.scenes.iter().position(|scene| scene.name == name))
+        .unwrap_or(0);
+    let document = serde_json::json!({
+        "version": 1,
+        "active": active.min(scenes.len() - 1),
+        "scenes": scenes,
+    });
+    let set = crate::screen_capture::studio::scene::SceneSet::from_json(&document)?;
+    set.validate()?;
+    set.save()
+}
+
+/// Execute a scene collection request with strict directory validation and
+/// persist the active collection/profile and studio settings that switch,
+/// apply, and rename change.
+fn scene_collections_operation(x: &Value) -> R<Value> {
+    let previous_active = scene_collection_setting("scene_collections.active_collection");
+    let previous_active_profile = scene_collection_setting("scene_collections.active_profile");
+    let mut request = x.clone();
+    let object = request
+        .as_object_mut()
+        .ok_or("The scene_collections input must be a JSON object")?;
+    let directory = match object.get("directory") {
+        None => crate::queue::home()
+            .join(crate::scene_collections::COLLECTIONS_FOLDER)
+            .display()
+            .to_string(),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("The field 'directory' must not be blank".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        Some(_) => return Err("The field 'directory' must be a non-empty string path".to_owned()),
+    };
+    object.insert("directory".to_owned(), Value::String(directory.clone()));
+    let requested_action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(|s| crate::scene_collections::normalize_action(s).ok());
+    if requested_action == Some("delete") && !object.contains_key("active_collection") {
+        if let Some(active) = previous_active.as_ref() {
+            object.insert("active_collection".to_owned(), Value::String(active.clone()));
+        }
+    }
+    if requested_action == Some("profiles_delete") && !object.contains_key("active_profile") {
+        if let Some(active) = previous_active_profile.as_ref() {
+            object.insert("active_profile".to_owned(), Value::String(active.clone()));
+        }
+    }
+    let mut result = crate::scene_collections::operation(&request)?;
+    let action = result["action"].as_str().unwrap_or_default().to_owned();
+    match action.as_str() {
+        "switch" => {
+            if let Some(name) = result["collection"]
+                .as_str()
+                .or_else(|| result["name"].as_str())
+                .map(str::to_owned)
+            {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_collection",
+                    crate::settings_registry::SettingValue::Text(name.clone()),
+                )])?;
+                let collection = crate::scene_collections::load(Path::new(&directory), &name)?;
+                load_collection_into_studio(&collection)?;
+                if let Some(active_profile_name) = collection.active_profile.as_deref() {
+                    let profile = collection
+                        .profile(active_profile_name)
+                        .cloned()
+                        .or_else(|| {
+                            crate::scene_collections::find_profile(
+                                Path::new(&directory),
+                                active_profile_name,
+                            )
+                            .ok()
+                        });
+                    if let Some(profile) = profile {
+                        let applied = apply_profile_to_studio_settings(&profile)?;
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("applied_settings".to_owned(), Value::Object(applied));
+                        }
+                    }
+                }
+            }
+        }
+        "profiles_apply" => {
+            if let Some(profile_name) = result["profile"]
+                .as_str()
+                .or_else(|| result["name"].as_str())
+                .map(str::to_owned)
+            {
+                let profile = result["collection"]
+                    .as_str()
+                    .and_then(|col_name| {
+                        crate::scene_collections::load(Path::new(&directory), col_name)
+                            .ok()
+                            .and_then(|col| col.profile(&profile_name).cloned())
+                    })
+                    .or_else(|| {
+                        crate::scene_collections::find_profile(Path::new(&directory), &profile_name)
+                            .ok()
+                    });
+                let applied = if let Some(profile) = profile {
+                    apply_profile_to_studio_settings(&profile)?
+                } else {
+                    persist_scene_collection_settings(&[(
+                        "scene_collections.active_profile",
+                        crate::settings_registry::SettingValue::Text(profile_name.clone()),
+                    )])?;
+                    let mut m = serde_json::Map::new();
+                    m.insert(
+                        "scene_collections.active_profile".to_owned(),
+                        Value::String(profile_name),
+                    );
+                    m
+                };
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("applied_settings".to_owned(), Value::Object(applied));
+                }
+            }
+        }
+        "rename" => {
+            let from = result["from"].as_str().unwrap_or_default();
+            let to = result["name"].as_str().unwrap_or_default();
+            if previous_active.as_deref() == Some(from) && !to.is_empty() {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_collection",
+                    crate::settings_registry::SettingValue::Text(to.to_owned()),
+                )])?;
+            }
+        }
+        "profiles_rename" => {
+            let from = result["from"].as_str().unwrap_or_default();
+            let to = result["name"].as_str().unwrap_or_default();
+            if previous_active_profile.as_deref() == Some(from) && !to.is_empty() {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_profile",
+                    crate::settings_registry::SettingValue::Text(to.to_owned()),
+                )])?;
+            }
+        }
+        _ => {}
+    }
+    Ok(result)
 }
 
 /// Write the state a widget operation left behind into the settings store,

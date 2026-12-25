@@ -132,7 +132,7 @@ fn flac_audio() -> Vec<u8> {
 }
 
 fn flac_fixture_with(entries: &[(&str, &str)]) -> Vec<u8> {
-    let vendor = b"disc-library-test";
+    let vendor = b"";
     let mut vc = Vec::new();
     vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     vc.extend_from_slice(vendor);
@@ -543,8 +543,13 @@ const EBML_ID: u32 = 0x1A45_DFA3;
 const SEGMENT_ID: u32 = 0x1853_8067;
 const DOCTYPE_ID: u32 = 0x4282;
 const TAGS_ID: u32 = 0x1254_C367;
-const TAG_ID: u32 = 0x73C4;
-const TARGET_TYPE_VALUE_ID: u32 = 0x63CA;
+const TAG_ID: u32 = 0x7373;
+const TARGETS_ID: u32 = 0x63C0;
+const TARGET_TYPE_VALUE_ID: u32 = 0x68CA;
+const TAG_TRACK_UID_ID: u32 = 0x63C5;
+const TAG_EDITION_UID_ID: u32 = 0x63C9;
+const TAG_CHAPTER_UID_ID: u32 = 0x63C4;
+const TAG_ATTACHMENT_UID_ID: u32 = 0x63C6;
 const SIMPLE_TAG_ID: u32 = 0x67C8;
 const TAG_NAME_ID: u32 = 0x45A3;
 const TAG_STRING_ID: u32 = 0x4487;
@@ -748,36 +753,55 @@ fn probe_mkv(b: &[u8]) -> MkvProbe {
             }
             TAGS_ID => {
                 for tag in test_walk_ebml(b, child.data_start, child.data_end) {
-                    assert_eq!(tag.id, TAG_ID);
-                    for field in test_walk_ebml(b, tag.data_start, tag.data_end) {
-                        match field.id {
-                            TARGET_TYPE_VALUE_ID => target_type = Some(test_uint(b, &field)),
-                            SIMPLE_TAG_ID => {
-                                let mut name = None;
-                                let mut value = None;
-                                for sub in test_walk_ebml(b, field.data_start, field.data_end) {
-                                    if sub.id == TAG_NAME_ID {
-                                        name = Some(
-                                            String::from_utf8(
-                                                b[sub.data_start..sub.data_end].to_vec(),
-                                            )
-                                            .unwrap(),
-                                        );
-                                    }
-                                    if sub.id == TAG_STRING_ID {
-                                        value = Some(
-                                            String::from_utf8(
-                                                b[sub.data_start..sub.data_end].to_vec(),
-                                            )
-                                            .unwrap(),
-                                        );
-                                    }
+                    assert_eq!(tag.id, TAG_ID, "Matroska Tag must use RFC 9559 ID 0x7373");
+                    let fields = test_walk_ebml(b, tag.data_start, tag.data_end);
+                    let targets = fields
+                        .iter()
+                        .find(|field| field.id == TARGETS_ID)
+                        .expect("RFC 9559 Matroska Tag must contain a Targets (0x63C0) element");
+                    let target_fields = test_walk_ebml(b, targets.data_start, targets.data_end);
+                    let is_scoped = target_fields.iter().any(|field| {
+                        matches!(
+                            field.id,
+                            TAG_TRACK_UID_ID
+                                | TAG_EDITION_UID_ID
+                                | TAG_CHAPTER_UID_ID
+                                | TAG_ATTACHMENT_UID_ID
+                        ) && test_uint(b, field) != 0
+                    });
+                    if is_scoped {
+                        continue;
+                    }
+                    for field in &target_fields {
+                        if field.id == TARGET_TYPE_VALUE_ID {
+                            target_type = Some(test_uint(b, field));
+                        }
+                    }
+                    for field in &fields {
+                        if field.id == SIMPLE_TAG_ID {
+                            let mut name = None;
+                            let mut value = None;
+                            for sub in test_walk_ebml(b, field.data_start, field.data_end) {
+                                if sub.id == TAG_NAME_ID {
+                                    name = Some(
+                                        String::from_utf8(
+                                            b[sub.data_start..sub.data_end].to_vec(),
+                                        )
+                                        .unwrap(),
+                                    );
                                 }
-                                if let (Some(name), Some(value)) = (name, value) {
-                                    simple_tags.push((name, value));
+                                if sub.id == TAG_STRING_ID {
+                                    value = Some(
+                                        String::from_utf8(
+                                            b[sub.data_start..sub.data_end].to_vec(),
+                                        )
+                                        .unwrap(),
+                                    );
                                 }
                             }
-                            _ => {}
+                            if let (Some(name), Some(value)) = (name, value) {
+                                simple_tags.push((name, value));
+                            }
                         }
                     }
                 }
@@ -817,7 +841,11 @@ fn mkv_fixture(doctype: &str, title: &str) -> Vec<u8> {
     };
     let build_body = |seek_after: u64, cue_after: u64| -> (Vec<u8>, usize) {
         let mut tag_body = Vec::new();
-        tag_body.extend_from_slice(&test_ebml(TARGET_TYPE_VALUE_ID, &test_uint_bytes(2)));
+        let targets = test_ebml(
+            TARGETS_ID,
+            &test_ebml(TARGET_TYPE_VALUE_ID, &test_uint_bytes(2)),
+        );
+        tag_body.extend_from_slice(&targets);
         tag_body.extend_from_slice(&simple("TITLE", title));
         tag_body.extend_from_slice(&simple("WMFOpacity", "100"));
         let tags = test_ebml(TAGS_ID, &test_ebml(TAG_ID, &tag_body));
@@ -1108,11 +1136,12 @@ fn mp3_round_trip_keeps_trailer_and_unknown_frames() {
     assert_eq!(&trkn[1..], b"7");
     let language = payload_of("TLAN").expect("the language frame is added");
     assert_eq!(&language[1..], b"spa");
-    assert_eq!(
-        mp3_id3v1_trailer(&out),
-        mp3_id3v1_trailer(&mp3_fixture()),
-        "the ID3v1 trailer survives"
-    );
+    let v1 = mp3_id3v1_trailer(&out);
+    assert!(v1[3..33].starts_with(b"New Song\0"), "ID3v1 title is updated");
+    assert!(v1[33..63].starts_with(b"Old Artist\0"), "ID3v1 artist stays synced");
+    assert_eq!(v1[125], 0);
+    assert_eq!(v1[126], 7, "ID3v1.1 track is updated");
+    assert_eq!(v1[127], 0xFF, "ID3v1 genre stays unset");
     let audio = &out[out.len() - 128 - mp3_audio().len()..out.len() - 128];
     assert_eq!(audio, &mp3_audio());
 
@@ -1562,7 +1591,11 @@ fn sidecar_json_export_import_round_trip() {
 
     let text = fs::read_to_string(&sidecar).unwrap();
     let parsed: V = serde_json::from_str(&text).unwrap();
-    assert_eq!(parsed["format"], "disc-library-sidecar");
+    assert_eq!(parsed["format"], "media-metadata-sidecar");
+    assert!(
+        !text.contains("disc-library"),
+        "exported sidecar must carry no branded digital trail: {text}"
+    );
     assert_eq!(parsed["tags"]["title"], "Old Title");
     assert_eq!(parsed["tags"]["artist"], "Old Artist");
 
@@ -1684,7 +1717,7 @@ fn sidecar_extension_rejections() {
     assert_eq!(exported["format"], "nfo");
     assert!(dir.join("song2.nfo").is_file());
 
-    // Importing a sidecar that is not a disc-library sidecar.
+    // Importing a sidecar with an unrecognized format marker is rejected.
     let foreign = dir.join("foreign.json");
     fs::write(
         &foreign,
@@ -1696,13 +1729,13 @@ fn sidecar_extension_rejections() {
         "source": source.display().to_string(),
         "sidecar": foreign.display().to_string()
     }));
-    assert_eq!(err, "The sidecar is not a disc-library metadata sidecar");
+    assert_eq!(err, "The sidecar is not a recognized metadata sidecar");
 
     // Unknown fields and unknown tags inside the sidecar.
     let extra = dir.join("extra.json");
     fs::write(
         &extra,
-        "{\"format\":\"disc-library-sidecar\",\"tags\":{\"title\":\"x\"},\"extra\":1}",
+        "{\"format\":\"media-metadata-sidecar\",\"tags\":{\"title\":\"x\"},\"extra\":1}",
     )
     .unwrap();
     let err = op_err(json!({
@@ -1715,7 +1748,7 @@ fn sidecar_extension_rejections() {
     let unknown = dir.join("unknown.json");
     fs::write(
         &unknown,
-        "{\"format\":\"disc-library-sidecar\",\"tags\":{\"bogus\":\"x\"}}",
+        "{\"format\":\"media-metadata-sidecar\",\"tags\":{\"bogus\":\"x\"}}",
     )
     .unwrap();
     let err = op_err(json!({
@@ -2134,7 +2167,7 @@ fn cli_inspect_write_and_error_paths() {
     );
     assert!(!ok);
     assert!(
-        stderr.contains("does not carry RIFF/WAVE bytes"),
+        stderr.contains("carries RIFF/WAVE bytes") && stderr.contains(".mp4"),
         "{stderr}"
     );
 
@@ -3202,4 +3235,635 @@ fn cli_and_rpc_saved_non_null_container_defaults_allow_unsupported_containers() 
     let _ = child.kill();
     let _ = child.wait();
     let _ = stderr_drainer.join();
+}
+
+// ---------------------------------------------------------------------------
+// Remediation regression coverage (P1 / P2 audit blockers)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slash_text_tags_round_trip_across_all_eight_containers() {
+    let dir = scratch("slash-tags");
+    let fixtures: [(&str, Vec<u8>); 8] = [
+        ("track.wav", wav_fixture()),
+        ("track.flac", flac_fixture()),
+        ("track.mp3", mp3_fixture()),
+        ("track.mp4", mp4_fixture(b"isom")),
+        ("track.m4a", mp4_fixture(b"M4A ")),
+        ("track.mov", mp4_fixture(b"qt  ")),
+        ("track.mkv", mkv_fixture("matroska", "Old Song")),
+        ("track.webm", mkv_fixture("webm", "Old Song")),
+    ];
+
+    for (name, bytes) in fixtures {
+        let source = dir.join(name);
+        let target = dir.join(format!("out-{name}"));
+        write_file(&source, &bytes);
+        let written = op_ok(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": target.display().to_string(),
+            "title": "Side A / Side B",
+            "artist": "AC/DC",
+            "comment": "https://example.com/a / b"
+        }));
+        assert_eq!(written["applied"]["title"], "Side A / Side B", "{name}");
+        assert_eq!(written["applied"]["artist"], "AC/DC", "{name}");
+        assert_eq!(
+            written["applied"]["comment"],
+            "https://example.com/a / b",
+            "{name}"
+        );
+        let reread = op_ok(json!({
+            "action": "inspect",
+            "source": target.display().to_string()
+        }));
+        assert_eq!(reread["tags"]["title"], "Side A / Side B", "{name}");
+        assert_eq!(reread["tags"]["artist"], "AC/DC", "{name}");
+        assert_eq!(
+            reread["tags"]["comment"],
+            "https://example.com/a / b",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn flac_no_digital_trail_uses_empty_vendor_and_scrubs_forbidden_vendor() {
+    let dir = scratch("flac-no-trail");
+
+    // 1. STREAMINFO-only FLAC: newly created VORBIS_COMMENT must carry empty vendor string
+    //    and zero forbidden provenance strings anywhere in output bytes.
+    let bare = dir.join("bare.flac");
+    let mut bare_bytes = b"fLaC".to_vec();
+    bare_bytes.extend_from_slice(&flac_block(0, true, &[0u8; 34]));
+    bare_bytes.extend_from_slice(&flac_audio());
+    write_file(&bare, &bare_bytes);
+
+    let out = dir.join("bare-tagged.flac");
+    op_ok(json!({
+        "action": "write",
+        "source": bare.display().to_string(),
+        "output": out.display().to_string(),
+        "title": "Clean Track"
+    }));
+    let written = read_file(&out);
+    let lower: Vec<u8> = written.iter().map(u8::to_ascii_lowercase).collect();
+    for forbidden in [
+        &b"disc-library"[..],
+        &b"disclibrary"[..],
+        &b"disclib"[..],
+        &b"lavf"[..],
+        &b"ffmpeg"[..],
+    ] {
+        assert!(
+            !lower.windows(forbidden.len()).any(|w| w == forbidden),
+            "written FLAC must never contain forbidden digital trail {:?}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+    // Verify the VORBIS_COMMENT vendor length is exactly 0.
+    // STREAMINFO is 4 + 34 = 38 bytes after "fLaC" -> VORBIS_COMMENT header at offset 42, payload at 46.
+    assert_eq!(written[42] & 0x7F, 4);
+    let vendor_len = u32::from_le_bytes([written[46], written[47], written[48], written[49]]);
+    assert_eq!(vendor_len, 0, "new FLAC VORBIS_COMMENT vendor must be empty");
+
+    // 2. Existing FLAC with forbidden vendor string gets scrubbed on rewrite.
+    let tainted = dir.join("tainted.flac");
+    let mut vc = Vec::new();
+    let bad_vendor = b"disc-library-metadata";
+    vc.extend_from_slice(&(bad_vendor.len() as u32).to_le_bytes());
+    vc.extend_from_slice(bad_vendor);
+    vc.extend_from_slice(&1u32.to_le_bytes());
+    let entry = b"TITLE=Old";
+    vc.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+    vc.extend_from_slice(entry);
+    let mut tainted_bytes = b"fLaC".to_vec();
+    tainted_bytes.extend_from_slice(&flac_block(0, false, &[0u8; 34]));
+    tainted_bytes.extend_from_slice(&flac_block(4, true, &vc));
+    tainted_bytes.extend_from_slice(&flac_audio());
+    write_file(&tainted, &tainted_bytes);
+
+    let cleaned = dir.join("cleaned.flac");
+    op_ok(json!({
+        "action": "write",
+        "source": tainted.display().to_string(),
+        "output": cleaned.display().to_string(),
+        "title": "Scrubbed"
+    }));
+    let cleaned_bytes = read_file(&cleaned);
+    assert!(
+        !cleaned_bytes
+            .windows(b"disc-library".len())
+            .any(|w| w == b"disc-library"),
+        "forbidden vendor string must be scrubbed on FLAC rewrite"
+    );
+    let cleaned_vendor_len = u32::from_le_bytes([
+        cleaned_bytes[46],
+        cleaned_bytes[47],
+        cleaned_bytes[48],
+        cleaned_bytes[49],
+    ]);
+    assert_eq!(cleaned_vendor_len, 0);
+}
+
+#[test]
+fn matroska_rfc9559_targets_wrapper_and_preserves_scoped_track_chapter_tags() {
+    let dir = scratch("mkv-rfc9559-scoped");
+    let simple = |name: &str, value: &str| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&test_ebml(TAG_NAME_ID, name.as_bytes()));
+        body.extend_from_slice(&test_ebml(TAG_STRING_ID, value.as_bytes()));
+        test_ebml(SIMPLE_TAG_ID, &body)
+    };
+
+    // Build an MKV with:
+    //  1) A global <Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets><SimpleTag>TITLE=Movie</SimpleTag></Tag>
+    //  2) A track-scoped <Tag><Targets><TagTrackUID>1</TagTrackUID></Targets><SimpleTag>DURATION=00:01:00</SimpleTag><SimpleTag>LANGUAGE=jpn</SimpleTag></Tag>
+    //  3) A chapter-scoped <Tag><Targets><TagChapterUID>7</TagChapterUID></Targets><SimpleTag>TITLE=Chapter One</SimpleTag></Tag>
+    let mut global_tag_body = Vec::new();
+    global_tag_body.extend_from_slice(&test_ebml(
+        TARGETS_ID,
+        &test_ebml(TARGET_TYPE_VALUE_ID, &test_uint_bytes(50)),
+    ));
+    global_tag_body.extend_from_slice(&simple("TITLE", "Movie"));
+    let global_tag = test_ebml(TAG_ID, &global_tag_body);
+
+    let mut track_tag_body = Vec::new();
+    track_tag_body.extend_from_slice(&test_ebml(
+        TARGETS_ID,
+        &test_ebml(TAG_TRACK_UID_ID, &test_uint_bytes(1)),
+    ));
+    track_tag_body.extend_from_slice(&simple("DURATION", "00:01:00"));
+    track_tag_body.extend_from_slice(&simple("LANGUAGE", "jpn"));
+    let track_tag = test_ebml(TAG_ID, &track_tag_body);
+
+    let mut chapter_tag_body = Vec::new();
+    chapter_tag_body.extend_from_slice(&test_ebml(
+        TARGETS_ID,
+        &test_ebml(TAG_CHAPTER_UID_ID, &test_uint_bytes(7)),
+    ));
+    chapter_tag_body.extend_from_slice(&simple("TITLE", "Chapter One"));
+    let chapter_tag = test_ebml(TAG_ID, &chapter_tag_body);
+
+    let mut tags_body = Vec::new();
+    tags_body.extend_from_slice(&global_tag);
+    tags_body.extend_from_slice(&track_tag);
+    tags_body.extend_from_slice(&chapter_tag);
+    let tags = test_ebml(TAGS_ID, &tags_body);
+    let cluster = test_ebml(CLUSTER_ID, &[0x11, 0x22, 0x33, 0x44]);
+
+    let header = test_ebml(EBML_ID, &test_ebml(DOCTYPE_ID, b"matroska"));
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&tags);
+    seg_body.extend_from_slice(&cluster);
+    let mut mkv = header;
+    mkv.extend_from_slice(&test_ebml(SEGMENT_ID, &seg_body));
+
+    let source = dir.join("multi-target.mkv");
+    write_file(&source, &mkv);
+
+    // 1. Inspect must report ONLY file-level global tags, never track LANGUAGE or chapter TITLE.
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["tags"]["title"], "Movie");
+    assert!(
+        inspect["tags"].get("language").is_none(),
+        "track-scoped LANGUAGE must not leak into file-level inspect: {inspect}"
+    );
+
+    // 2. Write updates global tags while preserving track_tag and chapter_tag verbatim
+    //    and emitting valid RFC 9559 <Targets> (0x63C0) wrapping <TargetTypeValue> (0x68CA).
+    let tagged = dir.join("multi-target-tagged.mkv");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": tagged.display().to_string(),
+        "artist": "Jane"
+    }));
+    let tagged_bytes = read_file(&tagged);
+    let probed = probe_mkv(&tagged_bytes);
+    assert_eq!(probed.target_type, Some(50));
+    assert!(
+        tagged_bytes.windows(track_tag.len()).any(|w| w == track_tag.as_slice()),
+        "track-scoped <Tag> must survive write byte-for-byte"
+    );
+    assert!(
+        tagged_bytes.windows(chapter_tag.len()).any(|w| w == chapter_tag.as_slice()),
+        "chapter-scoped <Tag> must survive write byte-for-byte"
+    );
+
+    // 3. Strip removes global tags while keeping scoped track and chapter <Tag> elements intact.
+    let stripped = dir.join("multi-target-stripped.mkv");
+    op_ok(json!({
+        "action": "strip",
+        "source": tagged.display().to_string(),
+        "output": stripped.display().to_string()
+    }));
+    let stripped_bytes = read_file(&stripped);
+    let after_strip = op_ok(json!({"action": "inspect", "source": stripped.display().to_string()}));
+    assert_eq!(after_strip["tag_count"], 0);
+    assert!(
+        stripped_bytes.windows(track_tag.len()).any(|w| w == track_tag.as_slice()),
+        "track-scoped <Tag> must survive strip byte-for-byte"
+    );
+    assert!(
+        stripped_bytes.windows(chapter_tag.len()).any(|w| w == chapter_tag.as_slice()),
+        "chapter-scoped <Tag> must survive strip byte-for-byte"
+    );
+
+    // 4. Writing tags to a tagless MKV creates valid <Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>.
+    let tagless_path = dir.join("tagless.mkv");
+    let mut tagless = test_ebml(EBML_ID, &test_ebml(DOCTYPE_ID, b"matroska"));
+    tagless.extend_from_slice(&test_ebml(SEGMENT_ID, &cluster));
+    write_file(&tagless_path, &tagless);
+    let added = dir.join("tagless-added.mkv");
+    op_ok(json!({
+        "action": "write",
+        "source": tagless_path.display().to_string(),
+        "output": added.display().to_string(),
+        "artist": "Jane"
+    }));
+    let added_bytes = read_file(&added);
+    let added_probe = probe_mkv(&added_bytes);
+    assert_eq!(added_probe.target_type, Some(50));
+    assert!(
+        added_bytes.windows(2).any(|w| w == [0x63, 0xC0]),
+        "newly created MKV Tag must contain RFC 9559 Targets (0x63C0)"
+    );
+}
+
+#[test]
+fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
+    use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+    let dir = scratch("r16-streaming");
+    let saved = memory_budget::shared_config();
+    struct Restore(BudgetConfig);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            memory_budget::apply_shared_config(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+
+    // Build a 1.5 MiB WAV, 1.5 MiB MP4 (mdat), and 1.5 MiB MKV (Cluster) —
+    // each > 12x larger than the 128 KiB Standard ceiling we configure below!
+    let payload_len = 1536 * 1024;
+    let payload = vec![0x5Au8; payload_len];
+
+    // Large WAV
+    let mut big_wav = Vec::with_capacity(payload_len + 64);
+    let fmt = [
+        1u8, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0,
+    ];
+    let body_len = 4 + 8 + fmt.len() + 8 + payload.len();
+    big_wav.extend_from_slice(b"RIFF");
+    big_wav.extend_from_slice(&(body_len as u32).to_le_bytes());
+    big_wav.extend_from_slice(b"WAVE");
+    big_wav.extend_from_slice(b"fmt ");
+    big_wav.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    big_wav.extend_from_slice(&fmt);
+    big_wav.extend_from_slice(b"data");
+    big_wav.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    big_wav.extend_from_slice(&payload);
+    let wav_src = dir.join("big.wav");
+    write_file(&wav_src, &big_wav);
+
+    // Large MKV (Cluster = 1.5 MiB)
+    let big_cluster = test_ebml(CLUSTER_ID, &payload);
+    let mut big_mkv = test_ebml(EBML_ID, &test_ebml(DOCTYPE_ID, b"matroska"));
+    big_mkv.extend_from_slice(&test_ebml(SEGMENT_ID, &big_cluster));
+    let mkv_src = dir.join("big.mkv");
+    write_file(&mkv_src, &big_mkv);
+
+    // Configure a strict Standard ceiling of 128 KiB (12x smaller than the 1.5 MiB files).
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(128 * 1024),
+        reserve: None,
+    });
+
+    // Both 1.5 MiB files MUST succeed via streaming I/O under the 128 KiB Standard ceiling!
+    let wav_out = dir.join("big-tagged.wav");
+    op_ok(json!({
+        "action": "write",
+        "source": wav_src.display().to_string(),
+        "output": wav_out.display().to_string(),
+        "title": "Streamed Under 128 KiB"
+    }));
+    assert_eq!(wav_data_payload(&read_file(&wav_out)).len(), payload_len);
+    assert_eq!(
+        op_ok(json!({"action": "inspect", "source": wav_out.display().to_string()}))["tags"]["title"],
+        "Streamed Under 128 KiB"
+    );
+
+    let mkv_out = dir.join("big-tagged.mkv");
+    op_ok(json!({
+        "action": "write",
+        "source": mkv_src.display().to_string(),
+        "output": mkv_out.display().to_string(),
+        "title": "Streamed MKV"
+    }));
+    let mkv_inspect = op_ok(json!({"action": "inspect", "source": mkv_out.display().to_string()}));
+    assert_eq!(mkv_inspect["tags"]["title"], "Streamed MKV");
+
+    // Now test a metadata block larger than a tight 16 KiB Standard ceiling:
+    // Standard mode truthfully refuses it, while YOLO mode lifts the ceiling and succeeds!
+    let big_comment = "X".repeat(32 * 1024);
+    let big_meta_flac = dir.join("big-meta.flac");
+    write_file(&big_meta_flac, &flac_fixture_with(&[("COMMENT", &big_comment)]));
+
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(16 * 1024),
+        reserve: None,
+    });
+    let err = op_err(json!({
+        "action": "inspect",
+        "source": big_meta_flac.display().to_string()
+    }));
+    assert!(
+        err.contains("memory budget ceiling"),
+        "Standard mode must truthfully refuse metadata exceeding ceiling: {err}"
+    );
+
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Yolo,
+        ceiling: Ceiling::Bytes(16 * 1024),
+        reserve: None,
+    });
+    let yolo_ok = op_ok(json!({
+        "action": "inspect",
+        "source": big_meta_flac.display().to_string()
+    }));
+    assert_eq!(yolo_ok["tags"]["comment"], big_comment);
+}
+
+#[test]
+fn spoofed_mp4_extension_reports_truthful_container_bytes() {
+    let dir = scratch("spoof-msgs");
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        ("wav-as.mp4", wav_fixture(), "carries RIFF/WAVE bytes"),
+        ("flac-as.mp4", flac_fixture(), "carries fLaC bytes"),
+        ("mp3-as.mp4", mp3_fixture(), "carries MP3/ID3 audio bytes"),
+        (
+            "mkv-as.mp4",
+            mkv_fixture("matroska", "Old"),
+            "is a matroska document",
+        ),
+    ];
+    for (name, bytes, expected_phrase) in cases {
+        let path = dir.join(name);
+        write_file(&path, &bytes);
+        let err = op_err(json!({"action": "inspect", "source": path.display().to_string()}));
+        assert!(
+            err.contains(expected_phrase) && err.contains(".mp4"),
+            "spoofed {name} error must describe actual bytes: {err}"
+        );
+        assert!(
+            !err.contains("does not carry") && !err.contains("does not start"),
+            "spoofed {name} error must not be logically inverted: {err}"
+        );
+    }
+}
+
+#[test]
+fn mp3_id3v1_inspect_fallback_write_sync_and_strip_reporting() {
+    let dir = scratch("mp3-id3v1");
+    let source = dir.join("v1only.mp3");
+    let mut v1 = [0u8; 128];
+    v1[0..3].copy_from_slice(b"TAG");
+    v1[3..11].copy_from_slice(b"V1 Title");
+    v1[33..42].copy_from_slice(b"V1 Artist");
+    v1[63..71].copy_from_slice(b"V1 Album");
+    v1[93..97].copy_from_slice(b"1999");
+    v1[97..107].copy_from_slice(b"V1 Comment");
+    v1[125] = 0;
+    v1[126] = 4;
+    v1[127] = 17; // Rock
+
+    let mut bytes = mp3_audio();
+    bytes.extend_from_slice(&v1);
+    write_file(&source, &bytes);
+
+    // Inspect reads ID3v1 fields when ID3v2 is absent.
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["tag_count"], 7);
+    assert_eq!(inspect["tags"]["title"], "V1 Title");
+    assert_eq!(inspect["tags"]["artist"], "V1 Artist");
+    assert_eq!(inspect["tags"]["album"], "V1 Album");
+    assert_eq!(inspect["tags"]["date"], "1999");
+    assert_eq!(inspect["tags"]["comment"], "V1 Comment");
+    assert_eq!(inspect["tags"]["track"], "4");
+    assert_eq!(inspect["tags"]["genre"], "Rock");
+
+    // Write updates title, preserves untouched V1 tags in ID3v2.4, and leaves ZERO stale "V1 Title" bytes.
+    let updated = dir.join("v1-updated.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": updated.display().to_string(),
+        "title": "Updated Title"
+    }));
+    let updated_bytes = read_file(&updated);
+    assert!(
+        !updated_bytes.windows(b"V1 Title".len()).any(|w| w == b"V1 Title"),
+        "stale ID3v1 title must not survive write"
+    );
+    let reread = op_ok(json!({"action": "inspect", "source": updated.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "Updated Title");
+    assert_eq!(reread["tags"]["artist"], "V1 Artist");
+    assert_eq!(reread["tags"]["track"], "4");
+    assert_eq!(reread["tags"]["genre"], "Rock");
+
+    // Removing a tag removes it from both ID3v2 and ID3v1 so verify_written passes.
+    let removed_title = dir.join("v1-removed-title.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": removed_title.display().to_string(),
+        "title": V::Null
+    }));
+    let reread2 = op_ok(json!({"action": "inspect", "source": removed_title.display().to_string()}));
+    assert!(reread2["tags"].get("title").is_none());
+    assert_eq!(reread2["tags"]["artist"], "V1 Artist");
+
+    // Strip on ID3v1-only MP3 removes ID3v1 and reports all 7 tags in `removed`.
+    let stripped = dir.join("v1-stripped.mp3");
+    let strip_res = op_ok(json!({
+        "action": "strip",
+        "source": source.display().to_string(),
+        "output": stripped.display().to_string()
+    }));
+    assert_eq!(strip_res["removed"].as_array().unwrap().len(), 7);
+    assert_eq!(read_file(&stripped), mp3_audio());
+}
+
+#[test]
+fn import_sidecar_validates_tag_values_and_supports_legacy_marker() {
+    let dir = scratch("import-validate");
+    let source = dir.join("song.flac");
+    write_file(&source, &flac_fixture());
+
+    // Invalid track in JSON sidecar must be rejected.
+    let bad_track = dir.join("bad-track.json");
+    fs::write(
+        &bad_track,
+        "{\"format\":\"media-metadata-sidecar\",\"tags\":{\"track\":\"not-a-number\"}}",
+    )
+    .unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": bad_track.display().to_string()
+    }));
+    assert!(
+        err.contains("whole number"),
+        "import_sidecar must validate track number: {err}"
+    );
+
+    // Invalid language in NFO sidecar must be rejected.
+    let bad_lang = dir.join("bad-lang.nfo");
+    fs::write(
+        &bad_lang,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <language>english</language>\n</metadata>\n",
+    )
+    .unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": bad_lang.display().to_string()
+    }));
+    assert!(
+        err.contains("three letters"),
+        "import_sidecar must validate language: {err}"
+    );
+
+    // Legacy "disc-library-sidecar" marker remains accepted on read for migration compatibility.
+    let legacy = dir.join("legacy.json");
+    fs::write(
+        &legacy,
+        "{\"format\":\"disc-library-sidecar\",\"tags\":{\"title\":\"Migrated\",\"language\":\"ENG\"}}",
+    )
+    .unwrap();
+    let migrated_out = dir.join("migrated.flac");
+    op_ok(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "output": migrated_out.display().to_string(),
+        "sidecar": legacy.display().to_string()
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": migrated_out.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "Migrated");
+    assert_eq!(reread["tags"]["language"], "eng");
+}
+
+#[test]
+fn mov_quicktime_udta_language_codes_multilang_and_utf16_bom() {
+    let dir = scratch("mov-qt-udta");
+    // Build a QuickTime .mov with direct udta atoms using English (0x15C7),
+    // multi-language ASCII records, and UTF-16BE with BOM.
+    let mut title_payload = Vec::new();
+    title_payload.extend_from_slice(&5u16.to_be_bytes());
+    title_payload.extend_from_slice(&0x15C7u16.to_be_bytes());
+    title_payload.extend_from_slice(b"Hello");
+    title_payload.extend_from_slice(&7u16.to_be_bytes());
+    title_payload.extend_from_slice(&0x1A45u16.to_be_bytes());
+    title_payload.extend_from_slice(b"Bonjour");
+
+    let mut artist_payload = Vec::new();
+    artist_payload.extend_from_slice(&12u16.to_be_bytes());
+    artist_payload.extend_from_slice(&0x15C7u16.to_be_bytes());
+    artist_payload.extend_from_slice(&[0xFE, 0xFF]);
+    for ch in "Alice".encode_utf16() {
+        artist_payload.extend_from_slice(&ch.to_be_bytes());
+    }
+
+    let mut udta_body = Vec::new();
+    udta_body.extend_from_slice(&mp4_box(b"\xa9nam", &title_payload));
+    udta_body.extend_from_slice(&mp4_box(b"\xa9ART", &artist_payload));
+    let moov = mp4_box(b"moov", &mp4_box(b"udta", &udta_body));
+    let mut ftyp_body = Vec::new();
+    ftyp_body.extend_from_slice(b"qt  ");
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"qt  ");
+    let mut mov = mp4_box(b"ftyp", &ftyp_body);
+    mov.extend_from_slice(&moov);
+    mov.extend_from_slice(&mp4_box(b"mdat", &[0u8; 8]));
+
+    let path = dir.join("clip.mov");
+    write_file(&path, &mov);
+    let inspect = op_ok(json!({"action": "inspect", "source": path.display().to_string()}));
+    assert_eq!(inspect["tags"]["title"], "Hello");
+    assert_eq!(inspect["tags"]["artist"], "Alice");
+}
+
+#[test]
+fn mp3_id3v22_layer1_padding_and_apev2_lyrics3_trailers() {
+    let dir = scratch("mp3-v22-ape-l1");
+
+    // 1. ID3v2.2 with encoding byte on TT2 & COM + APEv2 trailer + Lyrics3v2 trailer.
+    let v22_frame = |id: &[u8; 3], payload: &[u8]| -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(6 + len);
+        out.extend_from_slice(id);
+        out.push((len >> 16) as u8);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+        out.extend_from_slice(payload);
+        out
+    };
+    let mut v22_body = Vec::new();
+    v22_body.extend_from_slice(&v22_frame(b"TT2", b"\x00V22 Title"));
+    v22_body.extend_from_slice(&v22_frame(b"COM", b"\x00eng\x00V22 Comment"));
+    let mut mp3 = b"ID3".to_vec();
+    mp3.push(2);
+    mp3.push(0);
+    mp3.push(0);
+    mp3.extend_from_slice(&synchsafe(v22_body.len()));
+    mp3.extend_from_slice(&v22_body);
+    mp3.extend_from_slice(&mp3_audio());
+
+    // Append Lyrics3v2 trailer (`LYRICSBEGIN` + `IND00003110` + 6-digit size + `LYRICS200`).
+    let lyrics_body = b"LYRICSBEGININD00003110";
+    mp3.extend_from_slice(lyrics_body);
+    mp3.extend_from_slice(format!("{:06}", lyrics_body.len()).as_bytes());
+    mp3.extend_from_slice(b"LYRICS200");
+
+    // Append minimal APEv2 footer (32 bytes, header bit 0, size = 32).
+    let mut ape = [0u8; 32];
+    ape[0..8].copy_from_slice(b"APETAGEX");
+    ape[8..12].copy_from_slice(&2000u32.to_le_bytes());
+    ape[12..16].copy_from_slice(&32u32.to_le_bytes());
+    mp3.extend_from_slice(&ape);
+
+    let path = dir.join("v22-ape.mp3");
+    write_file(&path, &mp3);
+    let inspect = op_ok(json!({"action": "inspect", "source": path.display().to_string()}));
+    assert_eq!(inspect["tags"]["title"], "V22 Title");
+    assert_eq!(inspect["tags"]["comment"], "V22 Comment");
+
+    let out = dir.join("v22-ape-written.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": path.display().to_string(),
+        "output": out.display().to_string(),
+        "artist": "New Artist"
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": out.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "V22 Title");
+    assert_eq!(reread["tags"]["comment"], "V22 Comment");
+    assert_eq!(reread["tags"]["artist"], "New Artist");
+
+    // 2. MPEG-1 Layer I padded frame (140 bytes, 4-byte slot padding).
+    let mut l1_mp3 = Vec::new();
+    let mut frame = vec![0xFF, 0xFE, 0x42, 0x00];
+    frame.resize(140, 0xAA);
+    l1_mp3.extend_from_slice(&frame);
+    l1_mp3.extend_from_slice(&frame);
+    let l1_path = dir.join("layer1.mp3");
+    write_file(&l1_path, &l1_mp3);
+    let l1_inspect = op_ok(json!({"action": "inspect", "source": l1_path.display().to_string()}));
+    assert_eq!(l1_inspect["container"], "mp3");
+    assert_eq!(l1_inspect["tag_count"], 0);
 }

@@ -29,6 +29,8 @@ pub mod ac3;
 pub mod transport;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+pub mod picture_clock;
 #[path = "../src/media_pipeline/source.rs"]
 pub mod source;
 #[path = "../src/media_pipeline/containers.rs"]

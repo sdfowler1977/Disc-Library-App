@@ -201,6 +201,7 @@ fn an_existing_sidecar_is_refused_until_overwrite_is_asked_for() {
     assert_eq!(written["tags"]["title"], "Old Song");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_symbolic_link_is_refused() {
     let dir = scratch("symlink");
@@ -482,100 +483,103 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
     );
 
     // 2. Dangling symlink NFO is refused without creating its target (even with overwrite).
-    let dangling_out = dir.join("dangnfo.wav");
-    let dangling_missing = dir.join("nfo_missing.nfo");
-    let dangling_nfo = dir.join("dangnfo.nfo");
-    std::os::unix::fs::symlink(&dangling_missing, &dangling_nfo).expect("the dangling link is made");
-    for overwrite in [false, true] {
+    #[cfg(unix)]
+    {
+        let dangling_out = dir.join("dangnfo.wav");
+        let dangling_missing = dir.join("nfo_missing.nfo");
+        let dangling_nfo = dir.join("dangnfo.nfo");
+        std::os::unix::fs::symlink(&dangling_missing, &dangling_nfo).expect("the dangling link is made");
+        for overwrite in [false, true] {
+            let error = op_err(json!({
+                "action": "write",
+                "source": source.display().to_string(),
+                "output": dangling_out.display().to_string(),
+                "title": "New Song",
+                "auto_export_nfo": true,
+                "overwrite": overwrite
+            }));
+            assert!(
+                error.contains("symbolic link") && error.contains("no target"),
+                "a dangling auto-exported NFO symlink is refused (overwrite={overwrite}): {error}"
+            );
+            assert!(
+                !dangling_missing.exists(),
+                "the dangling NFO target is never created"
+            );
+            assert!(
+                dangling_nfo
+                    .symlink_metadata()
+                    .expect("the dangling link survives")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                !dangling_out.exists(),
+                "refusing a dangling NFO leaves no media output behind"
+            );
+        }
+
+        // 3. Live symlink NFO is refused without changing its target.
+        let live_out = dir.join("livenfo.wav");
+        let live_real = dir.join("nfo_real.nfo");
+        let live_nfo = dir.join("livenfo.nfo");
+        fs::write(&live_real, b"REAL-NFO").expect("the real NFO is written");
+        std::os::unix::fs::symlink(&live_real, &live_nfo).expect("the live link is made");
         let error = op_err(json!({
             "action": "write",
             "source": source.display().to_string(),
-            "output": dangling_out.display().to_string(),
+            "output": live_out.display().to_string(),
             "title": "New Song",
-            "auto_export_nfo": true,
-            "overwrite": overwrite
+            "auto_export_nfo": true
         }));
         assert!(
-            error.contains("symbolic link") && error.contains("no target"),
-            "a dangling auto-exported NFO symlink is refused (overwrite={overwrite}): {error}"
+            error.contains("already exists") && error.contains("overwrite"),
+            "a live auto-exported NFO symlink is refused: {error}"
+        );
+        assert_eq!(
+            fs::read(&live_real).expect("the real NFO target is untouched"),
+            b"REAL-NFO"
         );
         assert!(
-            !dangling_missing.exists(),
-            "the dangling NFO target is never created"
-        );
-        assert!(
-            dangling_nfo
+            live_nfo
                 .symlink_metadata()
-                .expect("the dangling link survives")
+                .expect("the live link survives")
                 .file_type()
                 .is_symlink()
         );
         assert!(
-            !dangling_out.exists(),
-            "refusing a dangling NFO leaves no media output behind"
+            !live_out.exists(),
+            "refusing a live symlink NFO leaves no media output behind"
+        );
+
+        // Even when overwrite is explicitly requested on a live symlink, the atomic
+        // rename replaces the link entry and never follows the symlink to rewrite its target.
+        op_ok(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": live_out.display().to_string(),
+            "title": "Replaced Link",
+            "auto_export_nfo": true,
+            "overwrite": true
+        }));
+        assert_eq!(
+            fs::read(&live_real).expect("the symlink target is still untouched"),
+            b"REAL-NFO"
+        );
+        assert!(
+            !live_nfo
+                .symlink_metadata()
+                .expect("the NFO path is readable")
+                .file_type()
+                .is_symlink(),
+            "atomic rename replaced the symlink entry with a regular NFO file"
+        );
+        assert!(
+            fs::read_to_string(&live_nfo)
+                .expect("the new NFO is readable")
+                .contains("<title>Replaced Link</title>")
         );
     }
-
-    // 3. Live symlink NFO is refused without changing its target.
-    let live_out = dir.join("livenfo.wav");
-    let live_real = dir.join("nfo_real.nfo");
-    let live_nfo = dir.join("livenfo.nfo");
-    fs::write(&live_real, b"REAL-NFO").expect("the real NFO is written");
-    std::os::unix::fs::symlink(&live_real, &live_nfo).expect("the live link is made");
-    let error = op_err(json!({
-        "action": "write",
-        "source": source.display().to_string(),
-        "output": live_out.display().to_string(),
-        "title": "New Song",
-        "auto_export_nfo": true
-    }));
-    assert!(
-        error.contains("already exists") && error.contains("overwrite"),
-        "a live auto-exported NFO symlink is refused: {error}"
-    );
-    assert_eq!(
-        fs::read(&live_real).expect("the real NFO target is untouched"),
-        b"REAL-NFO"
-    );
-    assert!(
-        live_nfo
-            .symlink_metadata()
-            .expect("the live link survives")
-            .file_type()
-            .is_symlink()
-    );
-    assert!(
-        !live_out.exists(),
-        "refusing a live symlink NFO leaves no media output behind"
-    );
-
-    // Even when overwrite is explicitly requested on a live symlink, the atomic
-    // rename replaces the link entry and never follows the symlink to rewrite its target.
-    op_ok(json!({
-        "action": "write",
-        "source": source.display().to_string(),
-        "output": live_out.display().to_string(),
-        "title": "Replaced Link",
-        "auto_export_nfo": true,
-        "overwrite": true
-    }));
-    assert_eq!(
-        fs::read(&live_real).expect("the symlink target is still untouched"),
-        b"REAL-NFO"
-    );
-    assert!(
-        !live_nfo
-            .symlink_metadata()
-            .expect("the NFO path is readable")
-            .file_type()
-            .is_symlink(),
-        "atomic rename replaced the symlink entry with a regular NFO file"
-    );
-    assert!(
-        fs::read_to_string(&live_nfo)
-            .expect("the new NFO is readable")
-            .contains("<title>Replaced Link</title>")
-    );
 
     // 4. Writing a fresh NFO writes atomically and leaves no temp file behind.
     let fresh_dir = scratch("auto-nfo-fresh");
