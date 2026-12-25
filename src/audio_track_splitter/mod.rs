@@ -31,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use audio_codecs::PcmTrack;
 use stream::{
@@ -328,6 +329,10 @@ fn load(path: &str) -> R<Loaded> {
             let codec = audio.codec.clone();
             (Some(codec), audio.track)
         }
+        InputFormat::Ogg => (
+            stream::detect_ogg_codec(&bytes).map(str::to_owned),
+            decode_input(InputFormat::Ogg, &bytes, Path::new(path))?,
+        ),
         other => (None, decode_input(other, &bytes, Path::new(path))?),
     };
     if track.frames() == 0 {
@@ -874,26 +879,25 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
     };
     ensure_output_dir(&out_dir)?;
 
-    // Render every track before a single file is written, so a failure part
-    // way through leaves no partial set behind.
-    let mut rendered: Vec<(PathBuf, Vec<u8>, Value)> = Vec::with_capacity(spans.len());
+    // Build and validate every destination plan before encoding so filename
+    // collisions and overwrite refusals fail fast without wasting CPU.
+    struct TrackPlan {
+        start: u64,
+        end: u64,
+        file_path: PathBuf,
+        tags: TrackTags,
+        receipt: Value,
+    }
+    let source_path = Path::new(&loaded.path);
+    let mut plans: Vec<TrackPlan> = Vec::with_capacity(spans.len());
     let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
     for (index, &(start, end)) in spans.iter().enumerate() {
-        let samples = loaded.track.samples[start as usize * channels..end as usize * channels]
-            .to_vec();
-        let mut track = PcmTrack::new(rate, channels, samples);
-        track.bit_depth = loaded.track.bit_depth;
-        track.float = loaded.track.float;
-        track.language = loaded.track.language;
-
         let mut tags = TrackTags::default();
         if write_tags {
             tags = input_tags.clone();
             tags.track_number = Some((index + 1) as u16);
             tags.track_total = Some(spans.len() as u16);
         }
-
-        let bytes = render_output(out_format, &track, &tags, 0)?;
         let name = render_name(&template, index + 1, &title, &artist, &album)?;
         let file_name = sanitize_name(&name);
         let file_path = out_dir.join(format!("{}.{}", file_name, out_format.extension()));
@@ -903,29 +907,28 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
                 index + 1
             ));
         }
+        ensure_writable_output(&file_path, source_path, false)?;
         let end_boundary = if index + 1 == spans.len() {
             "end"
         } else {
             boundaries[index].kind.label()
         };
-        rendered.push((
-            file_path.clone(),
-            bytes,
-            json!({
-                "index": index + 1,
-                "path": file_path.to_string_lossy(),
-                "file_name": format!("{}.{}", file_name, out_format.extension()),
-                "start_seconds": round_seconds(start, rate),
-                "end_seconds": round_seconds(end, rate),
-                "duration_seconds": round_seconds(end - start, rate),
-                "end_boundary": end_boundary,
-            }),
-        ));
-    }
-
-    let source_path = Path::new(&loaded.path);
-    for (file_path, _, _) in &rendered {
-        ensure_writable_output(file_path, source_path, false)?;
+        let receipt = json!({
+            "index": index + 1,
+            "path": file_path.to_string_lossy(),
+            "file_name": format!("{}.{}", file_name, out_format.extension()),
+            "start_seconds": round_seconds(start, rate),
+            "end_seconds": round_seconds(end, rate),
+            "duration_seconds": round_seconds(end - start, rate),
+            "end_boundary": end_boundary,
+        });
+        plans.push(TrackPlan {
+            start,
+            end,
+            file_path,
+            tags,
+            receipt,
+        });
     }
     let sheet_path = if request.track_sheet.unwrap_or(false) {
         Some(out_dir.join(format!("{}.tracks.json", file_stem(&loaded.path))))
@@ -935,6 +938,72 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
     if let Some(sheet_path) = &sheet_path {
         ensure_writable_output(sheet_path, source_path, false)?;
     }
+
+    // Render and structurally verify every track before a single file is
+    // written, partitioning independent tracks across a bounded multicore CPU
+    // pool with deterministic index-ordered assembly.
+    let encode_plan = |plan: &TrackPlan| -> R<Vec<u8>> {
+        let samples =
+            loaded.track.samples[plan.start as usize * channels..plan.end as usize * channels]
+                .to_vec();
+        let mut track = PcmTrack::new(rate, channels, samples);
+        track.bit_depth = loaded.track.bit_depth;
+        track.float = loaded.track.float;
+        track.language = loaded.track.language;
+        render_output(out_format, &track, &plan.tags, 0)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(plans.len())
+        .max(1);
+    let encoded_bytes: Vec<Vec<u8>> = if workers <= 1 {
+        let mut out = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            out.push(encode_plan(plan)?);
+        }
+        out
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let plans_ref = &plans;
+        let encode_ref = &encode_plan;
+        let worker_results: Vec<Vec<(usize, R<Vec<u8>>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= plans_ref.len() {
+                            break;
+                        }
+                        local.push((idx, encode_ref(&plans_ref[idx])));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        let mut slots: Vec<Option<R<Vec<u8>>>> = (0..plans.len()).map(|_| None).collect();
+        for batch in worker_results {
+            for (idx, res) in batch {
+                slots[idx] = Some(res);
+            }
+        }
+        let mut out = Vec::with_capacity(plans.len());
+        for slot in slots {
+            out.push(slot.ok_or("audio_track_splitter: track worker did not produce output")??);
+        }
+        out
+    };
+    let rendered: Vec<(PathBuf, Vec<u8>, Value)> = plans
+        .into_iter()
+        .zip(encoded_bytes)
+        .map(|(plan, bytes)| (plan.file_path, bytes, plan.receipt))
+        .collect();
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
@@ -1050,10 +1119,19 @@ fn tag(request: &SplitRequest) -> R<Value> {
     // to a different format family would make the file lie about its
     // container. A container this operation writes no tag block for keeps
     // its own report and is never rewritten, so it carries no container.
+    let ogg_codec = if format == InputFormat::Ogg {
+        stream::detect_ogg_codec(&bytes)
+    } else {
+        None
+    };
     let container = match format {
         InputFormat::Mp3 => Some(audio_codecs::AudioFormat::Mp3),
         InputFormat::Flac => Some(audio_codecs::AudioFormat::Flac),
-        InputFormat::Ogg => Some(audio_codecs::AudioFormat::Ogg),
+        InputFormat::Ogg => match ogg_codec {
+            Some("opus") => Some(audio_codecs::AudioFormat::Opus),
+            Some("flac") => None,
+            _ => Some(audio_codecs::AudioFormat::Ogg),
+        },
         InputFormat::Mp4 => Some(audio_codecs::AudioFormat::M4a),
         InputFormat::Aiff => Some(audio_codecs::AudioFormat::Aiff),
         InputFormat::Wav | InputFormat::Mkv => None,
@@ -1093,6 +1171,16 @@ fn tag(request: &SplitRequest) -> R<Value> {
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Ogg => {
+            if ogg_codec == Some("flac") {
+                return Ok(json!({
+                    "action": "tag",
+                    "input": path,
+                    "output": null,
+                    "tagged": false,
+                    "tag_form": input_tag_form(format),
+                    "note": "the Ogg FLAC container has no tag writer in this operation",
+                }));
+            }
             let tracks = audio_codecs::ogg::decode_ogg(&bytes)?;
             let mut track = tracks
                 .first()
@@ -1101,11 +1189,21 @@ fn tag(request: &SplitRequest) -> R<Value> {
             if tags.title.is_none() {
                 track.name = "Sound".to_owned();
             }
-            let out = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
-                std::slice::from_ref(&track),
-                0,
-                &tags.vorbis_comments(),
-            )?;
+            let out = if ogg_codec == Some("opus") {
+                let encoded = audio_codecs::opus::encode_ogg_opus(
+                    std::slice::from_ref(&track),
+                    0,
+                    &tags.vorbis_comments(),
+                )?;
+                audio_codecs::opus::verify_ogg_opus(&encoded)?;
+                encoded
+            } else {
+                audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+                    std::slice::from_ref(&track),
+                    0,
+                    &tags.vorbis_comments(),
+                )?
+            };
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Mp4 => {
@@ -1194,4 +1292,211 @@ fn status(request: &SplitRequest) -> R<Value> {
         "format_registry": format_registry,
         "boundaries": ["start", "silence", "fade", "manual", "end"],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pcm(sample_rate: u32, channels: usize, frames: usize, freq: f64) -> PcmTrack {
+        let mut samples = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sample_rate);
+            let v = (std::f64::consts::TAU * freq * t).sin() as f32 * 0.4;
+            for _ in 0..channels {
+                samples.push(v);
+            }
+        }
+        let mut track = PcmTrack::new(sample_rate, channels, samples);
+        track.bit_depth = 16;
+        track
+    }
+
+    #[test]
+    fn ogg_vorbis_and_opus_tags_roundtrip_including_multisegment_comments() {
+        let track = test_pcm(48_000, 2, 12_000, 440.0);
+        let long_comment = "A".repeat(320);
+        let tags = TrackTags {
+            title: Some("Opening Set".to_owned()),
+            artist: Some("Ensemble North".to_owned()),
+            album_artist: Some("Festival Cast".to_owned()),
+            album: Some("Winter Broadcast".to_owned()),
+            track_number: Some(2),
+            track_total: Some(7),
+            disc_number: Some(1),
+            disc_total: Some(2),
+            year: Some(2026),
+            genre: Some("Jazz".to_owned()),
+            comment: Some(long_comment.clone()),
+        };
+
+        let vorbis_bytes = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+            std::slice::from_ref(&track),
+            160,
+            &tags.vorbis_comments(),
+        )
+        .unwrap();
+        assert_eq!(stream::detect_ogg_codec(&vorbis_bytes), Some("vorbis"));
+        let parsed_vorbis = tags::parse_ogg_tags(&vorbis_bytes).expect("vorbis tags parsed");
+        assert_eq!(parsed_vorbis, tags);
+
+        let opus_bytes = audio_codecs::opus::encode_ogg_opus(
+            std::slice::from_ref(&track),
+            128,
+            &tags.vorbis_comments(),
+        )
+        .unwrap();
+        assert_eq!(stream::detect_ogg_codec(&opus_bytes), Some("opus"));
+        assert_eq!(
+            resolve_output_format(OutputFormat::Source, InputFormat::Ogg, Some("opus")).unwrap(),
+            OutputFormat::Opus
+        );
+        let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
+        assert_eq!(parsed_opus, tags);
+    }
+
+    #[test]
+    fn mp4_m4a_and_alac_tags_roundtrip_and_mdat_box_size_matches_file() {
+        let track = test_pcm(48_000, 2, 8_192, 330.0);
+        let tags = TrackTags {
+            title: Some("Track One".to_owned()),
+            artist: Some("Quartet".to_owned()),
+            album_artist: Some("Quartet".to_owned()),
+            album: Some("Studio Session".to_owned()),
+            track_number: Some(3),
+            track_total: Some(9),
+            disc_number: Some(1),
+            disc_total: Some(1),
+            year: Some(2025),
+            genre: Some("Acoustic".to_owned()),
+            comment: Some("Live room take".to_owned()),
+        };
+
+        for codec in [mp4_audio::M4aCodec::Aac, mp4_audio::M4aCodec::Alac] {
+            let bytes = mp4_audio::write_m4a(&track, &tags, codec, 0).unwrap();
+            let parsed = mp4_audio::read_mp4_tags(&bytes).expect("mp4 tags parsed");
+            assert_eq!(parsed, tags);
+
+            // Walk top-level ISO BMFF boxes and verify exact size coverage through EOF.
+            let mut pos = 0usize;
+            let mut saw_mdat = false;
+            while pos + 8 <= bytes.len() {
+                let size = u32::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as usize;
+                assert!(size >= 8, "invalid box size {size} at {pos}");
+                assert!(
+                    pos + size <= bytes.len(),
+                    "box at {pos} with size {size} overruns file len {}",
+                    bytes.len()
+                );
+                if &bytes[pos + 4..pos + 8] == b"mdat" {
+                    saw_mdat = true;
+                }
+                pos += size;
+            }
+            assert!(saw_mdat, "missing mdat box");
+            assert_eq!(pos, bytes.len(), "mdat box size must cover entire payload through EOF");
+        }
+    }
+
+    #[test]
+    fn id3v22_tags_parse_with_six_byte_frame_headers() {
+        let mut body = Vec::new();
+        let mut push_v22 = |id: &[u8; 3], text: &str| {
+            let payload_len = 1 + text.len();
+            body.extend_from_slice(id);
+            body.push(((payload_len >> 16) & 0xff) as u8);
+            body.push(((payload_len >> 8) & 0xff) as u8);
+            body.push((payload_len & 0xff) as u8);
+            body.push(0x00); // ISO-8859-1
+            body.extend_from_slice(text.as_bytes());
+        };
+        push_v22(b"TT2", "Vintage Title");
+        push_v22(b"TP1", "Vintage Artist");
+        push_v22(b"TAL", "Vintage Album");
+        push_v22(b"TRK", "4/10");
+        push_v22(b"TYE", "1998");
+
+        let sz = body.len() as u32;
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.push(2); // v2.2
+        tag.push(0);
+        tag.push(0);
+        tag.push(((sz >> 21) & 0x7f) as u8);
+        tag.push(((sz >> 14) & 0x7f) as u8);
+        tag.push(((sz >> 7) & 0x7f) as u8);
+        tag.push((sz & 0x7f) as u8);
+        tag.extend_from_slice(&body);
+
+        let parsed = tags::parse_id3v2(&tag).expect("v2.2 parsed");
+        assert_eq!(parsed.title.as_deref(), Some("Vintage Title"));
+        assert_eq!(parsed.artist.as_deref(), Some("Vintage Artist"));
+        assert_eq!(parsed.album.as_deref(), Some("Vintage Album"));
+        assert_eq!(parsed.track_number, Some(4));
+        assert_eq!(parsed.track_total, Some(10));
+        assert_eq!(parsed.year, Some(1998));
+    }
+
+    #[test]
+    fn mkv_walk_handles_zero_byte_elements_and_decodes_pcm_int_lit() {
+        fn ebml_vint_size(len: usize) -> Vec<u8> {
+            if len < 0x7f {
+                vec![0x80 | (len as u8)]
+            } else if len < 0x3fff {
+                vec![0x40 | ((len >> 8) as u8), (len & 0xff) as u8]
+            } else {
+                vec![
+                    0x20 | ((len >> 16) as u8),
+                    ((len >> 8) & 0xff) as u8,
+                    (len & 0xff) as u8,
+                ]
+            }
+        }
+        fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.extend_from_slice(&ebml_vint_size(body.len()));
+            out.extend_from_slice(body);
+            out
+        }
+
+        // EBML header + Segment containing a 0-byte Void element BEFORE Tracks and Cluster.
+        let ebml_hdr = elem(&[0x1A, 0x45, 0xDF, 0xA3], &elem(&[0x42, 0x82], b"matroska"));
+        let void_zero = elem(&[0xEC], &[]);
+        let mut audio_settings = Vec::new();
+        audio_settings.extend(elem(&[0xB5], &48_000.0f32.to_be_bytes()));
+        audio_settings.extend(elem(&[0x9F], &[1]));
+        audio_settings.extend(elem(&[0x62, 0x64], &[16]));
+        let mut track_entry = Vec::new();
+        track_entry.extend(elem(&[0xD7], &[1]));
+        track_entry.extend(elem(&[0x83], &[2])); // Audio
+        track_entry.extend(elem(&[0x86], b"A_PCM/INT/LIT"));
+        track_entry.extend(elem(&[0xE1], &audio_settings));
+        let tracks = elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &track_entry));
+
+        let mut block_body = vec![0x81, 0x00, 0x00, 0x00]; // track 1, ts=0, flags=0
+        for i in 0..512 {
+            let s = ((std::f64::consts::TAU * 440.0 * (i as f64) / 48_000.0).sin() * 16_000.0)
+                .round() as i16;
+            block_body.extend_from_slice(&s.to_le_bytes());
+        }
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &elem(&[0xA3], &block_body));
+        let mut seg_body = Vec::new();
+        seg_body.extend(void_zero);
+        seg_body.extend(tracks);
+        seg_body.extend(cluster);
+        let mut mkv = ebml_hdr;
+        mkv.extend(elem(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+        let decoded = mkv_audio::read_mkv_audio(&mkv).expect("MKV PCM decoded past 0-byte Void");
+        assert_eq!(decoded.codec, "A_PCM/INT/LIT");
+        assert_eq!(decoded.track.sample_rate, 48_000);
+        assert_eq!(decoded.track.channels, 1);
+        assert_eq!(decoded.track.bit_depth, 16);
+        assert_eq!(decoded.track.frames(), 512);
+    }
 }

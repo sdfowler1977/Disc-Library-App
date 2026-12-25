@@ -10,7 +10,7 @@
 //! codecs this module already owns. No external program runs at any point.
 
 use super::aac_lc;
-use super::audio_codecs::{flac, ogg, opus, PcmTrack};
+use super::audio_codecs::{flac, mpeg_audio, ogg, opus, PcmTrack};
 use super::stream::R;
 
 /// The audio of one Matroska file: the codec that carries it and the decoded
@@ -100,9 +100,20 @@ fn walk(bytes: &[u8], base: usize, limit: usize) -> Vec<Elem> {
             Some(sized as usize)
         };
         raw.push((pos, id, header, known));
-        pos += header + known.unwrap_or(0);
-        if known == Some(0) {
-            break;
+        match known {
+            Some(len) => {
+                let Some(next) = pos.checked_add(header).and_then(|p| p.checked_add(len)) else {
+                    break;
+                };
+                if next > limit {
+                    break;
+                }
+                pos = next;
+            }
+            None => {
+                // Unknown-size master element extends to the end of its parent range.
+                break;
+            }
         }
     }
     let mut out = Vec::with_capacity(raw.len());
@@ -540,6 +551,20 @@ fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
             track.bit_depth = 16;
             Ok(track)
         }
+        "A_MPEG/L3" | "A_MPEG/L2" => {
+            if packets.is_empty() {
+                return Err("Matroska MPEG audio track carries no frames".into());
+            }
+            let total_len: usize = packets.iter().map(Vec::len).sum();
+            let mut joined = Vec::with_capacity(total_len);
+            for packet in packets {
+                joined.extend_from_slice(packet);
+            }
+            mpeg_audio::decode_mpeg_audio(&joined)
+        }
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+            decode_mkv_pcm(audio, packets)
+        }
         other => Err(format!(
             "Matroska audio codec {other:?} has no in-process decoder in this operation"
         )),
@@ -548,5 +573,82 @@ fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
     if let Some(depth) = audio.bit_depth {
         track.bit_depth = depth;
     }
+    Ok(track)
+}
+
+/// Decode uncompressed Matroska PCM packets (little/big-endian integer or IEEE float).
+fn decode_mkv_pcm(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
+    if audio.sample_rate == 0 || audio.channels == 0 {
+        return Err("Matroska PCM track declares no sample rate or channels".into());
+    }
+    if packets.is_empty() {
+        return Err("Matroska PCM track carries no audio packets".into());
+    }
+    let is_float = audio.codec == "A_PCM/FLOAT/IEEE";
+    let big_endian = audio.codec == "A_PCM/INT/BIG";
+    let bits = audio.bit_depth.unwrap_or(if is_float { 32 } else { 16 });
+    let bytes_per_sample = usize::from(bits) / 8;
+    if bytes_per_sample == 0 || usize::from(bits) % 8 != 0 {
+        return Err(format!("Matroska PCM track declares unsupported bit depth {bits}"));
+    }
+    let total_bytes: usize = packets.iter().map(Vec::len).sum();
+    let frame_bytes = bytes_per_sample
+        .checked_mul(audio.channels)
+        .filter(|&v| v > 0)
+        .ok_or("Matroska PCM track frame size overflow")?;
+    let mut samples = Vec::with_capacity(total_bytes / bytes_per_sample);
+    for packet in packets {
+        let usable = (packet.len() / frame_bytes) * frame_bytes;
+        for raw in packet[..usable].chunks_exact(bytes_per_sample) {
+            let sample = if is_float {
+                match bits {
+                    32 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    64 => {
+                        let mut buf = [0u8; 8];
+                        buf.copy_from_slice(raw);
+                        f64::from_le_bytes(buf) as f32
+                    }
+                    _ => return Err(format!("Unsupported Matroska float PCM bit depth {bits}")),
+                }
+            } else {
+                match bits {
+                    8 => (f32::from(raw[0]) - 128.0) / 128.0,
+                    16 => {
+                        let v = if big_endian {
+                            i16::from_be_bytes([raw[0], raw[1]])
+                        } else {
+                            i16::from_le_bytes([raw[0], raw[1]])
+                        };
+                        f32::from(v) / 32768.0
+                    }
+                    24 => {
+                        let v = if big_endian {
+                            ((raw[0] as i32) << 16) | ((raw[1] as i32) << 8) | (raw[2] as i32)
+                        } else {
+                            (raw[0] as i32) | ((raw[1] as i32) << 8) | ((raw[2] as i32) << 16)
+                        };
+                        let signed = if v & 0x0080_0000 != 0 { v | !0x00FF_FFFF } else { v };
+                        signed as f32 / 8388608.0
+                    }
+                    32 => {
+                        let v = if big_endian {
+                            i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+                        } else {
+                            i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                        };
+                        v as f32 / 2147483648.0
+                    }
+                    _ => return Err(format!("Unsupported Matroska integer PCM bit depth {bits}")),
+                }
+            };
+            samples.push(sample);
+        }
+    }
+    if samples.len() < audio.channels {
+        return Err("Matroska PCM track decoded to zero audio frames".into());
+    }
+    let mut track = PcmTrack::new(audio.sample_rate, audio.channels, samples);
+    track.bit_depth = bits;
+    track.float = is_float;
     Ok(track)
 }

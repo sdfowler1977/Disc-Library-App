@@ -745,7 +745,8 @@ fn tag_round_trip_writes_merges_and_strips() {
         &[],
     );
     assert_eq!(ogg_tagged["tagged"], json!(true));
-    assert_eq!(ogg_tagged["fields_written"], json!(1));
+    // Pre-existing split TRACKNUMBER/TRACKTOTAL tags are preserved alongside TITLE=T1.
+    assert_eq!(ogg_tagged["fields_written"], json!(3));
     let ogg_stripped = split_request(
         root,
         &[&format!(
@@ -1148,4 +1149,112 @@ fn served_rpc_runs_the_operation() {
         status["structuredContent"]["defaults"]["silence_threshold_db"],
         json!(-47.5)
     );
+}
+
+#[test]
+fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
+    let scratch = Scratch::new("opus-m4a-tags");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+
+    // Split to Ogg Opus: tags carry TRACKNUMBER/TRACKTOTAL and no bogus TITLE=Sound.
+    let opus_dir = root.join("opus-out");
+    let opus_split = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"opus"}}"#,
+            opus_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(opus_split["output_format"], json!("opus"));
+    assert_eq!(opus_split["track_count"], json!(3));
+    let opus_first = Path::new(opus_split["files"][0]["path"].as_str().expect("first opus"));
+    let opus_bytes = fs::read(opus_first).expect("opus file bytes");
+    assert_eq!(
+        disc_library::audio_track_splitter::stream::detect_ogg_codec(&opus_bytes),
+        Some("opus")
+    );
+    let initial_opus_tags =
+        disc_library::audio_track_splitter::tags::parse_ogg_tags(&opus_bytes).expect("opus tags");
+    assert_eq!(initial_opus_tags.title, None, "Opus must not fabricate TITLE=Sound");
+    assert_eq!(initial_opus_tags.track_number, Some(1));
+    assert_eq!(initial_opus_tags.track_total, Some(3));
+
+    // Tagging an .opus file to a new .opus destination preserves existing tags AND stays Opus.
+    let opus_tagged_path = root.join("retagged.opus");
+    let opus_tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Opus Track","artist":"Studio Band"}}}}"#,
+            opus_first.display(),
+            opus_tagged_path.display()
+        )],
+        &[],
+    );
+    assert_eq!(opus_tagged["tagged"], json!(true));
+    assert_eq!(opus_tagged["fields_written"], json!(4));
+    let retagged_bytes = fs::read(&opus_tagged_path).expect("retagged opus bytes");
+    assert_eq!(
+        disc_library::audio_track_splitter::stream::detect_ogg_codec(&retagged_bytes),
+        Some("opus"),
+        "tagging .opus must keep the Opus codec instead of transcoding to Vorbis"
+    );
+    let merged_opus_tags =
+        disc_library::audio_track_splitter::tags::parse_ogg_tags(&retagged_bytes).unwrap();
+    assert_eq!(merged_opus_tags.title.as_deref(), Some("Opus Track"));
+    assert_eq!(merged_opus_tags.artist.as_deref(), Some("Studio Band"));
+    assert_eq!(merged_opus_tags.track_number, Some(1));
+    assert_eq!(merged_opus_tags.track_total, Some(3));
+
+    // Splitting an .opus input with output_format=source keeps .opus instead of transcoding to .ogg.
+    let opus_source_dir = root.join("opus-source-split");
+    let opus_resplit = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"source"}}"#,
+            opus_tagged_path.display(),
+            opus_source_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(opus_resplit["output_format"], json!("opus"));
+    let resplit_path = Path::new(opus_resplit["files"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        disc_library::audio_track_splitter::stream::detect_ogg_codec(&fs::read(resplit_path).unwrap()),
+        Some("opus")
+    );
+
+    // Split to M4A, then tag to a copy: pre-existing M4A tags (track_number/track_total) survive.
+    let m4a_dir = root.join("m4a-out");
+    let m4a_split = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"m4a"}}"#,
+            m4a_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(m4a_split["output_format"], json!("m4a"));
+    let m4a_first = Path::new(m4a_split["files"][0]["path"].as_str().expect("first m4a"));
+    let m4a_tagged_path = root.join("retagged.m4a");
+    let m4a_tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"M4A Cut","album":"Sessions"}}}}"#,
+            m4a_first.display(),
+            m4a_tagged_path.display()
+        )],
+        &[],
+    );
+    assert_eq!(m4a_tagged["tagged"], json!(true));
+    assert_eq!(m4a_tagged["fields_written"], json!(4));
+    let m4a_tags =
+        disc_library::audio_track_splitter::mp4_audio::read_mp4_tags(&fs::read(&m4a_tagged_path).unwrap())
+            .expect("m4a tags read back");
+    assert_eq!(m4a_tags.title.as_deref(), Some("M4A Cut"));
+    assert_eq!(m4a_tags.album.as_deref(), Some("Sessions"));
+    assert_eq!(m4a_tags.track_number, Some(1));
+    assert_eq!(m4a_tags.track_total, Some(3));
 }

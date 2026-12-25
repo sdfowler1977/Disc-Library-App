@@ -1709,6 +1709,53 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "audio_track_splitter" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
+                }
+            });
         }
         fields
     }
@@ -2436,6 +2483,7 @@ impl App {
                 "tag" => "tag",
                 _ => return Err("Unknown action".into()),
             };
+            self.operation.field_page = 0;
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -2482,7 +2530,7 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let folder = matches!(field, "directory" | "source_folder" | "root" | "destination")
+            let folder = matches!(field, "directory" | "source_folder" | "root" | "destination" | "output_dir")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
@@ -5158,5 +5206,59 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn audio_track_splitter_gui_filters_visible_fields_per_action() {
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+
+        // Default action is status: shows zero input fields.
+        assert_eq!(app.operation.action, "status");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "status action should show no fields: {:?}",
+            app.operation.visible_fields()
+        );
+
+        app.action("op:action:analyze").unwrap();
+        let analyze_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(analyze_keys.contains(&"input"));
+        assert!(analyze_keys.contains(&"silence_threshold_db"));
+        assert!(!analyze_keys.contains(&"output_dir"));
+        assert!(!analyze_keys.contains(&"title"));
+
+        app.action("op:action:split").unwrap();
+        let split_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(split_keys.contains(&"input"));
+        assert!(split_keys.contains(&"output_dir"));
+        assert!(split_keys.contains(&"output_format"));
+        assert!(!split_keys.contains(&"title"));
+
+        app.operation.field_page = 2;
+        app.action("op:action:tag").unwrap();
+        assert_eq!(app.operation.field_page, 0);
+        let tag_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(tag_keys.contains(&"input"));
+        assert!(tag_keys.contains(&"output"));
+        assert!(tag_keys.contains(&"title"));
+        assert!(!tag_keys.contains(&"output_dir"));
+        assert!(!tag_keys.contains(&"silence_threshold_db"));
     }
 }

@@ -180,12 +180,13 @@ impl AudioFormat {
         })?;
         if let Some(raw) = format_opt {
             if let Some(explicit) = Self::parse_option(raw)? {
-                // `.m4a` and `.mp4` are the same ISO base media family, and
-                // `.aif`/`.aifc` are the same AIFF family; the encoded bytes
-                // match either extension of a compatible pair.
+                // `.m4a` and `.mp4` are the same ISO base media family,
+                // `.aif`/`.aifc` are the same AIFF family, and Ogg Opus
+                // rides in the same `OggS` container as `.ogg`/`.oga`.
                 let compatible = explicit == path_fmt
                     || (explicit == Self::Aiff && path_fmt == Self::Aifc)
                     || (explicit == Self::Aifc && path_fmt == Self::Aiff)
+                    || (explicit == Self::Opus && path_fmt == Self::Ogg)
                     || ((explicit == Self::M4a || explicit == Self::Mp4)
                         && (path_fmt == Self::M4a || path_fmt == Self::Mp4));
                 if !compatible {

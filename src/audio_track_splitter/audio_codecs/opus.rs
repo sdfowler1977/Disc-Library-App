@@ -3551,7 +3551,10 @@ fn build_opus_tags(language: [u8; 3], name: &str, extra: &[(String, String)]) ->
             comments.push(format!("LANGUAGE={}", s.to_ascii_lowercase()));
         }
     }
-    if !name.is_empty() {
+    let has_title = extra
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("title"));
+    if !name.is_empty() && name != "Sound" && !has_title {
         comments.push(format!("TITLE={name}"));
     }
     for (key, value) in extra {
@@ -3559,9 +3562,6 @@ fn build_opus_tags(language: [u8; 3], name: &str, extra: &[(String, String)]) ->
             continue;
         }
         let upper = key.to_ascii_uppercase();
-        if upper == "TITLE" && !name.is_empty() {
-            continue;
-        }
         comments.push(format!("{upper}={value}"));
     }
     let mut pkt = Vec::new();

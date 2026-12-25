@@ -1,8 +1,7 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
-#[path = "../src/audio_track_splitter/mod.rs"]
-pub mod audio_track_splitter;
+pub use disc_library::audio_track_splitter;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;

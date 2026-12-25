@@ -556,13 +556,14 @@ pub fn read_mp4_tags(bytes: &[u8]) -> Option<TrackTags> {
 /// Store the items of one item list into the playback tags.
 fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
     for (fourcc, item_body) in boxes(ilst) {
-        let Some((_, (data_start, data_end))) = boxes(&ilst[item_body.0..item_body.1])
+        let item_slice = &ilst[item_body.0..item_body.1];
+        let Some((_, (data_start, data_end))) = boxes(item_slice)
             .into_iter()
             .find(|(child, _)| *child == *b"data")
         else {
             continue;
         };
-        let data = &ilst[data_start..data_end];
+        let data = &item_slice[data_start..data_end];
         if data.len() < 8 {
             continue;
         }
@@ -911,6 +912,8 @@ pub fn write_m4a(
     // the size of everything before it. The chunk-offset box itself changes
     // that size between its 32-bit and 64-bit forms, so both forms are
     // computed and the one that agrees with its own offset is used.
+    let mdat_large = encoded.payload.len() as u64 + 8 > u64::from(u32::MAX);
+    let mdat_header_len = if mdat_large { 16u64 } else { 8u64 };
     let moov_len_with = |stco_len: usize, udta: &Option<Vec<u8>>| -> usize {
         8 + mvhd.len()
             + 8
@@ -931,7 +934,7 @@ pub fn write_m4a(
     };
     // stco is 8 header + 4 version/flags + 4 entry count + 4 offset bytes.
     let stco32_len = 20usize;
-    let chunk32 = ftyp.len() as u64 + moov_len_with(stco32_len, &udta) as u64 + 8;
+    let chunk32 = ftyp.len() as u64 + moov_len_with(stco32_len, &udta) as u64 + mdat_header_len;
     let stco = if chunk32 <= u64::from(u32::MAX) {
         let mut body = Vec::with_capacity(8);
         body.extend_from_slice(&1u32.to_be_bytes());
@@ -941,7 +944,8 @@ pub fn write_m4a(
         // co64 is 4 bytes longer than stco for the same single entry, so the
         // offset is recomputed against the wider box.
         let co64_len = 24usize;
-        let chunk64 = ftyp.len() as u64 + moov_len_with(co64_len, &udta) as u64 + 8;
+        let chunk64 =
+            ftyp.len() as u64 + moov_len_with(co64_len, &udta) as u64 + mdat_header_len;
         let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&1u32.to_be_bytes());
         body.extend_from_slice(&chunk64.to_be_bytes());
@@ -981,11 +985,19 @@ pub fn write_m4a(
     }
     let moov = box_wrap(b"moov", &moov_body);
 
-    let mut out = Vec::with_capacity(ftyp.len() + moov.len() + 8 + encoded.payload.len());
+    let mut out = Vec::with_capacity(
+        ftyp.len() + moov.len() + mdat_header_len as usize + encoded.payload.len(),
+    );
     out.extend_from_slice(&ftyp);
     out.extend_from_slice(&moov);
-    out.extend_from_slice(&(encoded.payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(b"mdat");
+    if mdat_large {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&(encoded.payload.len() as u64 + 16).to_be_bytes());
+    } else {
+        out.extend_from_slice(&((encoded.payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+    }
     out.extend_from_slice(&encoded.payload);
     Ok(out)
 }

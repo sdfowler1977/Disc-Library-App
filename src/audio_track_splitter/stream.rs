@@ -180,6 +180,21 @@ fn looks_like_mpeg_frame(bytes: &[u8]) -> bool {
     mpeg_audio::has_mpeg_frame(bytes)
 }
 
+/// Identify the codec carried in the first logical bitstream of an Ogg file.
+pub fn detect_ogg_codec(bytes: &[u8]) -> Option<&'static str> {
+    let packets = super::tags::first_stream_packets(bytes, 1)?;
+    let bos = packets.first()?;
+    if bos.len() >= 8 && &bos[..8] == b"OpusHead" {
+        Some("opus")
+    } else if bos.len() >= 7 && bos[0] == 1 && &bos[1..7] == b"vorbis" {
+        Some("vorbis")
+    } else if bos.len() >= 5 && &bos[..5] == b"\x7fFLAC" {
+        Some("flac")
+    } else {
+        None
+    }
+}
+
 /// Decode already-read bytes of a recognized format.
 pub fn decode_input(format: InputFormat, bytes: &[u8], path: &Path) -> R<PcmTrack> {
     let decoded = match format {
@@ -570,7 +585,11 @@ pub fn resolve_output_format(
             InputFormat::Wav => Ok(OutputFormat::Wav),
             InputFormat::Flac => Ok(OutputFormat::Flac),
             InputFormat::Mp3 => Ok(OutputFormat::Mp3),
-            InputFormat::Ogg => Ok(OutputFormat::Ogg),
+            InputFormat::Ogg => match source_codec {
+                Some("opus") => Ok(OutputFormat::Opus),
+                Some("flac") => Ok(OutputFormat::Flac),
+                _ => Ok(OutputFormat::Ogg),
+            },
             InputFormat::Aiff => Ok(OutputFormat::Aiff),
             InputFormat::Mp4 => match source_codec {
                 Some("alac") => Ok(OutputFormat::Alac),
@@ -584,6 +603,11 @@ pub fn resolve_output_format(
                 Some("A_OPUS") => Ok(OutputFormat::Opus),
                 Some("A_FLAC") => Ok(OutputFormat::Flac),
                 Some("A_AAC") => Ok(OutputFormat::M4a),
+                Some("A_MPEG/L3") => Ok(OutputFormat::Mp3),
+                Some("A_MPEG/L2") => Ok(OutputFormat::Mp2),
+                Some("A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE") => {
+                    Ok(OutputFormat::Wav)
+                }
                 other => Err(format!(
                     "Matroska audio codec {other:?} has no writable split container; pick an output format"
                 )),

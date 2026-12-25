@@ -264,13 +264,7 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
     }
     let major = bytes[3];
     let flags = bytes[5];
-    let size = if major == 2 {
-        ((bytes[6] as u32 & 0x7f) << 14)
-            | ((bytes[7] as u32 & 0x7f) << 7)
-            | (bytes[8] as u32 & 0x7f)
-    } else {
-        read_synchsafe(&bytes[6..10])
-    } as usize;
+    let size = read_synchsafe(&bytes[6..10]) as usize;
     if bytes.len() < 10 + size {
         return None;
     }
@@ -301,19 +295,23 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
     };
     let mut tags = TrackTags::default();
     let mut pos = 0usize;
-    while pos + (if major == 2 { 6 } else { 10 }) <= body.len() {
+    let header_len = if major == 2 { 6 } else { 10 };
+    while pos + header_len <= body.len() {
         let (id_len, size_len) = if major == 2 { (3, 3) } else { (4, 4) };
         let id = String::from_utf8_lossy(&body[pos..pos + id_len]).into_owned();
+        if id.bytes().all(|b| b == 0) {
+            break;
+        }
         let frame_size = if major == 4 {
             read_synchsafe(&body[pos + 4..pos + 8]) as usize
         } else {
             let mut value = 0usize;
             for i in 0..size_len {
-                value = (value << 8) | usize::from(body[pos + 4 + i]);
+                value = (value << 8) | usize::from(body[pos + id_len + i]);
             }
             value
         };
-        let payload_start = pos + id_len + size_len + 2;
+        let payload_start = pos + header_len;
         if payload_start > body.len() || payload_start + frame_size > body.len() {
             break;
         }
@@ -533,53 +531,78 @@ pub fn parse_flac_tags(bytes: &[u8]) -> Option<TrackTags> {
     None
 }
 
-/// Read the Vorbis comment packet of an Ogg input by walking the pages of the
-/// first stream: packet one is the identification header, packet two the
-/// comment.
+/// Read the Vorbis comment packet of an Ogg input (Vorbis, Opus, or Ogg FLAC)
+/// by walking the pages of the first stream: packet one is the identification
+/// header, packet two the comment header.
 pub fn parse_ogg_tags(bytes: &[u8]) -> Option<TrackTags> {
     let packets = first_stream_packets(bytes, 2)?;
     if packets.len() < 2 {
         return None;
     }
-    parse_vorbis_comment(&packets[1])
+    let comment_pkt = &packets[1];
+    if comment_pkt.len() >= 7 && comment_pkt[0] == 0x03 && &comment_pkt[1..7] == b"vorbis" {
+        return parse_vorbis_comment(&comment_pkt[7..]);
+    }
+    if comment_pkt.len() >= 8 && &comment_pkt[0..8] == b"OpusTags" {
+        return parse_vorbis_comment(&comment_pkt[8..]);
+    }
+    if packets[0].len() >= 5 && &packets[0][0..5] == b"\x7fFLAC" && comment_pkt.len() >= 4 {
+        let kind = comment_pkt[0] & 0x7f;
+        if kind == 4 {
+            return parse_vorbis_comment(&comment_pkt[4..]);
+        }
+    }
+    parse_vorbis_comment(comment_pkt)
 }
 
-/// Collect the first `count` packets of the first Ogg stream.
-fn first_stream_packets(bytes: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
+/// Collect the first `count` complete packets of the first Ogg logical stream,
+/// properly assembling multi-segment packets spanning lacing runs and pages.
+pub(crate) fn first_stream_packets(bytes: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
     let mut pos = 0usize;
     let mut serial: Option<u32> = None;
     let mut payload: Vec<u8> = Vec::new();
     let mut packets: Vec<Vec<u8>> = Vec::new();
-    while pos + 27 <= bytes.len() {
+    while pos + 27 <= bytes.len() && packets.len() < count {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
         }
-        let page_serial = u32::from_le_bytes([bytes[pos + 14], bytes[pos + 15], bytes[pos + 16], bytes[pos + 17]]);
+        let page_serial = u32::from_le_bytes([
+            bytes[pos + 14],
+            bytes[pos + 15],
+            bytes[pos + 16],
+            bytes[pos + 17],
+        ]);
         let segment_count = usize::from(bytes[pos + 26]);
         if pos + 27 + segment_count > bytes.len() {
             break;
         }
+        let table = &bytes[pos + 27..pos + 27 + segment_count];
+        let body_len: usize = table.iter().map(|&s| usize::from(s)).sum();
+        let body_start = pos + 27 + segment_count;
+        if body_start + body_len > bytes.len() {
+            break;
+        }
         match serial {
             None => serial = Some(page_serial),
-            Some(value) if value != page_serial => break,
+            Some(value) if value != page_serial => {
+                pos = body_start + body_len;
+                continue;
+            }
             Some(_) => {}
         }
-        let table = &bytes[pos + 27..pos + 27 + segment_count];
-        pos += 27 + segment_count;
+        let mut cursor = body_start;
         for &segment in table {
-            let take = (segment as usize).min(bytes.len() - pos);
-            payload.extend_from_slice(&bytes[pos..pos + take]);
-            pos += take;
-            if segment < 255 && packets.len() + 1 < count + 1 {
-                packets.push(payload.split_off(payload.len() - take));
+            let take = usize::from(segment);
+            payload.extend_from_slice(&bytes[cursor..cursor + take]);
+            cursor += take;
+            if segment < 255 {
+                packets.push(std::mem::take(&mut payload));
                 if packets.len() >= count {
                     break;
                 }
             }
         }
-        if packets.len() >= count {
-            break;
-        }
+        pos = body_start + body_len;
     }
     Some(packets)
 }
