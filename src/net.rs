@@ -170,6 +170,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "restore_presets"
                 | "recording_pause"
                 | "streaming_outputs"
                 | "live_chapter_markers"
@@ -208,8 +209,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     key,
                     json!({"type":"array","items":{"type":"string","minLength":1}})
                 ),
-                "shortcut" | "scene" => {}
-                "preset" if name != "restore_presets" => {}
+                "shortcut" | "scene" | "preset" => {}
                 _ => {
                     let schema = match kind {
                         "uint" => json!({"type":"integer","minimum":0}),
@@ -223,16 +223,11 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     };
                     set_default_property(props, key, schema)
                 }
-            };
+            }
         }
         if name == "vhs_calibration" {
             props["delay_limit"] = json!({"type":"integer","minimum":1});
             props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-        }
-        if name == "restore_presets" {
-            for dim_key in ["width", "height", "target"] {
-                props[dim_key] = json!({"type":"integer","minimum":1});
-            }
         }
         if name == "vhs_restore" {
             props["head_switch"] = json!({"type":["number","string"]});
@@ -569,7 +564,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         let strict_vhs_op = matches!(
             k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+            "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
         if matches!(
             k,

@@ -102,6 +102,10 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "types.rs"]
     pub mod types;
+    #[path = "vorbis.rs"]
+    pub mod vorbis;
+    #[path = "vp8.rs"]
+    pub mod vp8;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};

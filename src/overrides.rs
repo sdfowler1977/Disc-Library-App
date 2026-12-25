@@ -851,6 +851,20 @@ pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
     Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
 }
 
+/// Whether hardware accelerators are enabled under the active CLI override
+/// (`--accelerator`) or persisted `adv.accelerator` setting.
+///
+/// Enabled by default (R20) unless explicitly disabled with `"cpu"`.
+pub fn accelerators_enabled() -> bool {
+    if let Some((_, value)) = get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    !load_extra_settings()
+        .accelerator
+        .trim()
+        .eq_ignore_ascii_case("cpu")
+}
+
 /// Saved grain handling for the local picture path.
 pub fn denoise_grain_mode() -> Result<String, String> {
     if let Some(value) = get_cli_override("denoise_grain_mode").map(|(_, value)| value) {
