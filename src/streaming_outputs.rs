@@ -3905,22 +3905,21 @@ impl WhipPublisher {
             timeout,
         } = *call;
         if use_tls {
-            let borrowed: Vec<(&str, &str)> = headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
-                verb,
-                host,
-                port,
-                path,
-                headers: &borrowed,
-                body,
-                connect_timeout: timeout,
-                timeout,
-                max_reply: 1024 * 1024,
-            })?;
-            return Ok((reply.code, Vec::new(), reply.body));
+            // The product's TLS client is a stream, so the request is written
+            // whole - the head and the body it describes - and the answer is
+            // read back as one. The answer's headers carry the WHIP session
+            // resource, so they are kept.
+            let mut encrypted = disc_os_ffi::tls_http::TlsStream::connect(host, port, timeout, true)
+                .map_err(|e| format!("WHIP TLS connect to {host}:{port} failed: {e}"))?;
+            let request = Self::request_bytes(verb, path, host, port, headers, body);
+            encrypted
+                .write_all(&request)
+                .map_err(|e| format!("WHIP request write failed: {e}"))?;
+            encrypted
+                .flush()
+                .map_err(|e| format!("WHIP flush failed: {e}"))?;
+            let raw = Self::read_reply(&mut encrypted)?;
+            return Self::parse_reply(&raw);
         }
 
         let addr = resolve_socket_addr(host, port)?;
@@ -3934,6 +3933,74 @@ impl WhipPublisher {
             .set_write_timeout(Some(timeout))
             .map_err(|e| format!("WHIP write timeout: {e}"))?;
 
+        let request = Self::request_bytes(verb, path, host, port, headers, body);
+        stream
+            .write_all(&request)
+            .map_err(|e| format!("WHIP request write failed: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("WHIP flush failed: {e}"))?;
+
+        let raw = Self::read_reply(&mut stream)?;
+        Self::parse_reply(&raw)
+    }
+
+    /// Read one HTTP answer from a peer: the head, the blank line and the
+    /// body. The read stops once the announced body has arrived, at the size
+    /// cap, or when the peer goes quiet, and whatever arrived is kept.
+    fn read_reply<Peer: Read>(peer: &mut Peer) -> R<Vec<u8>> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        while raw.len() < 1024 * 1024 {
+            if let Some(total) = expected_total {
+                if raw.len() >= total {
+                    break;
+                }
+            }
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if let Ok(head_s) = std::str::from_utf8(&raw[..sep]) {
+                                for line in head_s.split("\r\n").skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            if let Ok(cl) = v.trim().parse::<usize>() {
+                                                expected_total = Some(sep + 4 + cl);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || (e.kind() == std::io::ErrorKind::ConnectionReset
+                            && raw.windows(4).any(|w| w == b"\r\n\r\n")) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("WHIP response read failed: {e}")),
+            }
+        }
+        Ok(raw)
+    }
+
+    /// The bytes of one WHIP request: the head and the body it describes.
+    fn request_bytes(
+        verb: &str,
+        path: &str,
+        host: &str,
+        port: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Vec<u8> {
         let mut head = format!(
             "{verb} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
@@ -3942,22 +4009,13 @@ impl WhipPublisher {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("\r\n");
-        stream
-            .write_all(head.as_bytes())
-            .map_err(|e| format!("WHIP request write failed: {e}"))?;
-        if !body.is_empty() {
-            stream
-                .write_all(body)
-                .map_err(|e| format!("WHIP payload write failed: {e}"))?;
-        }
-        stream
-            .flush()
-            .map_err(|e| format!("WHIP flush failed: {e}"))?;
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
 
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("WHIP response read failed: {e}"))?;
+    /// The status, the headers and the body of one HTTP answer.
+    fn parse_reply(raw: &[u8]) -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")

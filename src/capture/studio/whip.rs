@@ -2942,28 +2942,32 @@ fn whip_http_request(
         .map(|t| format!("Bearer {t}"));
 
     if secure {
-        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        // The encrypted request is written whole - the head and the body it
+        // describes - so the SDP offer and the media reach the peer. The
+        // product's TLS client is a stream, so the answer is read back over
+        // the same connection.
+        let mut encrypted = disc_os_ffi::tls_http::TlsStream::connect(host, port, timeout, true)
+            .map_err(|e| format!("Connect WHIP server {host}:{port}: {e}"))?;
+        let mut req = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
         if let Some(ct) = content_type {
-            hdrs.push(("Content-Type", ct));
+            req.push_str(&format!("Content-Type: {ct}\r\n"));
         }
         if let Some(ref auth) = auth_hdr {
-            hdrs.push(("Authorization", auth.as_str()));
+            req.push_str(&format!("Authorization: {auth}\r\n"));
         }
-        let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
-            verb,
-            host,
-            port,
-            path,
-            headers: &hdrs,
-            body,
-            connect_timeout: timeout,
-            timeout,
-            max_reply: 256 * 1024,
-        })?;
-        let location = reply.header("location").map(str::to_owned);
-        let text = String::from_utf8_lossy(&reply.body).into_owned();
+        req.push_str("\r\n");
+        encrypted
+            .write_all(req.as_bytes())
+            .and_then(|_| encrypted.write_all(body))
+            .and_then(|_| encrypted.flush())
+            .map_err(|e| format!("Send WHIP HTTP request: {e}"))?;
+        let raw = read_whip_http_answer(&mut encrypted)?;
+        let (code, location, text) = parse_whip_http_answer(&raw)?;
         return Ok(HttpAnswer {
-            code: reply.code,
+            code,
             location,
             body: text,
         });
@@ -2997,6 +3001,19 @@ fn whip_http_request(
         .and_then(|_| tcp.flush())
         .map_err(|e| format!("Send WHIP HTTP request: {e}"))?;
 
+    let raw = read_whip_http_answer(&mut tcp)?;
+    let (code, location, body) = parse_whip_http_answer(&raw)?;
+    Ok(HttpAnswer {
+        code,
+        location,
+        body,
+    })
+}
+
+/// Read one HTTP answer from a peer: the head, the blank line and the body.
+/// The read stops once the announced body has arrived, at the size cap, or
+/// when the peer goes quiet, and whatever arrived is kept.
+fn read_whip_http_answer<Peer: Read>(peer: &mut Peer) -> R<Vec<u8>> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut expected_total: Option<usize> = None;
@@ -3006,7 +3023,7 @@ fn whip_http_request(
                 break;
             }
         }
-        match tcp.read(&mut chunk) {
+        match peer.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
@@ -3037,6 +3054,11 @@ fn whip_http_request(
             Err(e) => return Err(format!("Read WHIP HTTP reply: {e}")),
         }
     }
+    Ok(raw)
+}
+
+/// The status, the session resource and the body of one WHIP HTTP answer.
+fn parse_whip_http_answer(raw: &[u8]) -> R<(u16, Option<String>, String)> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -3058,11 +3080,7 @@ fn whip_http_request(
         }
     }
     let text = String::from_utf8_lossy(&raw[sep + 4..]).into_owned();
-    Ok(HttpAnswer {
-        code,
-        location,
-        body: text,
-    })
+    Ok((code, location, text))
 }
 
 fn resolve_whip_delete_target(
