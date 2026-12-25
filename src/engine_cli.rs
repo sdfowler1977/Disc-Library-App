@@ -7,8 +7,9 @@
 //! scene quality summary and a disc folder scan. Every entry reads its
 //! inputs, calls the engine and answers with one JSON document. Nothing here
 //! reaches outside the process, and every answer is a function of the
-//! recorded inputs; the only measured values are the read durations of a
-//! drive health scan, which come from the clock and nowhere else.
+//! recorded inputs; the exceptions are the read durations of a drive health
+//! scan, which come from the clock, and the monitor report a layout scaling
+//! run reads when the request names no display.
 
 use serde_json::{json, Value};
 use std::fs::File;
@@ -1322,6 +1323,31 @@ fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
+        "recording_pause" => {
+            for key in fields.keys() {
+                if !matches!(key.as_str(), "action" | "connection") {
+                    return Err(format!("Unknown recording_pause field {key:?}"));
+                }
+            }
+            if let Some(v) = fields.get("action") {
+                let text = v
+                    .as_str()
+                    .ok_or("The recording pause action must be text")?;
+                crate::recording_pause::PauseAction::parse(text)?;
+            }
+            if let Some(v) = fields.get("connection") {
+                if let Some(text) = v.as_str() {
+                    if text.len() > crate::recording_pause::MAX_CONNECTION_PATH_BYTES {
+                        return Err(format!(
+                            "The recording pause connection path exceeds {} bytes",
+                            crate::recording_pause::MAX_CONNECTION_PATH_BYTES
+                        ));
+                    }
+                } else if !v.is_null() {
+                    return Err("The recording pause connection must be a file path".into());
                 }
             }
         }
@@ -4350,6 +4376,10 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
+         --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
+         --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
+         --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
+         --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -4374,7 +4404,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4399,8 +4429,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
             | "audio_track_splitter"
+            | "recording_pause"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4701,9 +4735,30 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "layout_scaling" {
+        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+            &Value::Object(values.clone()),
+            false,
+        )?;
+    }
+    if name == "vhs_calibration" {
+        crate::vhs_calibration::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "vhs_restore" {
+        crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "legacy_intake" {
+        crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "restore_presets" {
+        crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
+    }
     Ok(values)
 }
 
+/// Validate an operation's persisted JSON defaults string before writing it
+/// to `studio.json` (shared across CLI `--settings-set`, MCP `settings_set`,
+/// and the Settings tab editor).
 pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
     operation_defaults(name, text).map(|_| ())
 }
@@ -4761,6 +4816,73 @@ pub(crate) fn stream_passphrase() -> R<Option<String>> {
     Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// Pause, resume, toggle or inspect a live recording.
+///
+/// Without `connection` the command drives the recording running in this
+/// process. With `connection` it sends the matching live studio RPC to the
+/// server that owns the recording.
+pub fn recording_pause_operation(x: &Value) -> R<Value> {
+    use crate::recording_pause::{self, PauseAction};
+    let action = match x.get("action") {
+        None | Some(Value::Null) => PauseAction::Status,
+        Some(Value::String(text)) => PauseAction::parse(text)?,
+        Some(_) => return Err("The recording pause action must be text".into()),
+    };
+    let connection = match x.get("connection") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("The recording pause connection must be a file path".into()),
+    };
+    if let Some(connection) = connection {
+        return remote_recording_pause(&connection, action);
+    }
+    let controller = recording_pause::active_controller()?;
+    let enabled = runtime_settings()?
+        .get_bool("recording.pause_enabled")
+        .unwrap_or(true);
+    let status = recording_pause::perform_action(&controller, action, enabled)?;
+    Ok(recording_pause::status_json(&status, Some(action)))
+}
+
+fn remote_recording_pause(
+    connection: &str,
+    action: crate::recording_pause::PauseAction,
+) -> R<Value> {
+    use crate::recording_pause::PauseAction;
+    match action {
+        PauseAction::Pause => call_studio_connection(connection, "capture_pause", json!({})),
+        PauseAction::Resume => call_studio_connection(connection, "capture_resume", json!({})),
+        PauseAction::Status => {
+            let status = call_studio_connection(connection, "studio_status", json!({}))?;
+            let pause = status.get("pause").cloned().unwrap_or(Value::Null);
+            if pause.is_null() {
+                return Err("No recording is active".into());
+            }
+            let mut pause = pause;
+            pause["action"] = json!("status");
+            Ok(pause)
+        }
+        PauseAction::Toggle => {
+            let status = call_studio_connection(connection, "studio_status", json!({}))?;
+            let paused = status
+                .get("pause")
+                .and_then(|pause| pause.get("paused"))
+                .and_then(Value::as_bool)
+                .ok_or("No recording is active")?;
+            if paused {
+                let mut result = call_studio_connection(connection, "capture_resume", json!({}))?;
+                result["action"] = json!("toggle");
+                Ok(result)
+            } else {
+                let mut result = call_studio_connection(connection, "capture_pause", json!({}))?;
+                result["action"] = json!("toggle");
+                Ok(result)
+            }
+        }
+    }
+}
+
 pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false)
 }
@@ -4784,9 +4906,18 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "audio_track_splitter"
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "audio_track_splitter"
+            | "recording_pause"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
+    }
+    if name == "layout_scaling" {
+        crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
+            explicit.clone(),
+        ))?;
     }
     let delivery_action = if name == "network_delivery" {
         explicit
@@ -4814,7 +4945,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved = defaults.to_json();
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
-                .map_err(|e| format!("studio.json: {name}: {e}"))?;
+                .map_err(|e| {
+                    let prefix = format!("{name}: ");
+                    let clean = e.strip_prefix(&prefix).unwrap_or(&e);
+                    format!("studio.json: {name}: {clean}")
+                })?;
         if matches!(
             name,
             "network_delivery" | "memory_budget" | "library_catalog" | "audio_track_splitter"
@@ -4856,6 +4991,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4926,6 +5062,273 @@ fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
     })
 }
 
+/// Resolve the live GUI window and canvas scaling target from `settings`
+/// (`layout.*` keys and saved `layout_scaling` defaults), environment overrides,
+/// and the active OS display density (`Xft.dpi` on Linux, monitor/system DPI on Windows).
+pub(crate) fn gui_layout_target_for(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> crate::layout_scaling::GuiLayoutTarget {
+    use crate::layout_scaling::{
+        GuiLayoutTarget, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE, MAX_DISPLAY_DPI,
+        MAX_LAYOUT_MARGIN, MAX_LAYOUT_SCALE, MAX_WINDOW_DIM, MIN_DISPLAY_DPI, MIN_LAYOUT_MARGIN,
+        MIN_LAYOUT_SCALE, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    };
+    use crate::settings_registry::Origin;
+
+    let saved_op: serde_json::Map<String, Value> = settings
+        .get_with_origin("layout_scaling")
+        .ok()
+        .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+        .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        .and_then(|raw| operation_defaults("layout_scaling", &raw).ok())
+        .unwrap_or_default();
+
+    let read_u32 = |key: &str, field: &str, fallback: u32, min: u32, max: u32| -> u32 {
+        if let Ok(Some((_, raw))) = crate::overrides::studio_environment(key) {
+            if let Ok(v) = raw.trim().parse::<u32>() {
+                if (min..=max).contains(&v) {
+                    return v;
+                }
+            }
+        }
+        if let Ok((val, origin)) = settings.get_with_origin(key) {
+            if origin != Origin::BuiltInDefault {
+                if let Some(n) = val
+                    .as_int()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (min..=max).contains(n))
+                {
+                    return n;
+                }
+            }
+        }
+        if let Some(n) = saved_op
+            .get(field)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (min..=max).contains(n))
+        {
+            return n;
+        }
+        fallback
+    };
+
+    let logical_w = read_u32(
+        "layout.window_width",
+        "window_width",
+        DESIGN_WIDTH as u32,
+        MIN_WINDOW_WIDTH,
+        MAX_WINDOW_DIM,
+    );
+    let logical_h = read_u32(
+        "layout.window_height",
+        "window_height",
+        DESIGN_HEIGHT as u32,
+        MIN_WINDOW_HEIGHT,
+        MAX_WINDOW_DIM,
+    );
+    let margin = read_u32(
+        "layout.margin",
+        "margin",
+        24,
+        MIN_LAYOUT_MARGIN,
+        MAX_LAYOUT_MARGIN,
+    );
+
+    let pref_text: Option<String> = crate::overrides::studio_environment("layout.scale_preference")
+        .ok()
+        .flatten()
+        .map(|(_, raw)| raw)
+        .or_else(|| {
+            settings
+                .get_with_origin("layout.scale_preference")
+                .ok()
+                .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+                .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        })
+        .or_else(|| {
+            saved_op
+                .get("scale_preference")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let pinned_scale = pref_text.and_then(|text| {
+        if text.is_empty() || text.trim() != text || text.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            text.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (MIN_LAYOUT_SCALE..=MAX_LAYOUT_SCALE).contains(v))
+        }
+    });
+
+    let explicit_dpi: Option<f32> = crate::overrides::studio_environment("layout.display_dpi")
+        .ok()
+        .flatten()
+        .and_then(|(_, raw)| raw.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (MIN_DISPLAY_DPI..=MAX_DISPLAY_DPI).contains(v))
+        .or_else(|| {
+            settings
+                .get_with_origin("layout.display_dpi")
+                .ok()
+                .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+                .and_then(|(val, _)| val.as_float().map(|f| f as f32))
+                .filter(|v| v.is_finite() && (MIN_DISPLAY_DPI..=MAX_DISPLAY_DPI).contains(v))
+        })
+        .or_else(|| {
+            saved_op
+                .get("display_dpi")
+                .and_then(Value::as_f64)
+                .map(|f| f as f32)
+                .filter(|v| v.is_finite() && (MIN_DISPLAY_DPI..=MAX_DISPLAY_DPI).contains(v))
+        });
+
+    let dpi = explicit_dpi
+        .or_else(|| {
+            disc_os_ffi::capture_devices::desktop_dpi_x1000()
+                .filter(|&d| d > 0)
+                .map(|d| (d as f32 / 1000.0).clamp(MIN_DISPLAY_DPI, MAX_DISPLAY_DPI))
+        })
+        .unwrap_or(DPI_BASELINE);
+
+    GuiLayoutTarget::resolve(logical_w, logical_h, dpi, pinned_scale, margin)
+}
+
+/// Resolve the live GUI layout target from persisted `studio.json` settings,
+/// environment overrides, and live OS DPI, failing explicitly if `studio.json`
+/// is corrupt or if a `DISC_LIBRARY_LAYOUT_*` override is out of range.
+pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
+    let settings = runtime_settings()?;
+    for key in [
+        "layout.scale_preference",
+        "layout.display_dpi",
+        "layout.window_width",
+        "layout.window_height",
+        "layout.margin",
+    ] {
+        if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
+            if let Some(descriptor) = settings.descriptor(key) {
+                let value = crate::settings_registry::parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+            }
+        }
+    }
+    Ok(gui_layout_target_for(&settings))
+}
+
+/// Resolve the live desktop monitors and input payload for `layout_scaling`.
+///
+/// Honors explicit `displays` and explicit/saved `layout.display_dpi` overrides
+/// as synthetic profile evaluations. Otherwise enumerates the live desktop
+/// monitors with their exact physical framebuffer dimensions and `Xft.dpi` /
+/// per-monitor DPI so `profile`, `fit_window_to_screen`, and the live GUI
+/// window report identical geometry, scale, and physical metrics.
+fn live_layout_context(
+    request: &Value,
+    raw_input: &str,
+) -> R<(Value, Vec<crate::dazzle_scaling_widgets::LiveMonitor>)> {
+    use crate::dazzle_scaling_widgets::LiveMonitor;
+    use crate::layout_scaling::{
+        DisplayScale, DPI_BASELINE, MAX_DISPLAY_DPI, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
+        MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    };
+    use crate::settings_registry::Origin;
+
+    let explicit_map =
+        serde_json::from_str::<serde_json::Map<String, Value>>(raw_input).unwrap_or_default();
+
+    if request.get("displays").is_some() {
+        // An explicit `displays` request describes monitors, not the single
+        // window. The single-window defaults operation_input merged in are
+        // inert for it, and must not re-introduce the displays-versus-single
+        // window ambiguity the caller's raw request was validated against.
+        let mut resolved = request.clone();
+        if let Some(map) = resolved.as_object_mut() {
+            for field in ["display_dpi", "window_width", "window_height"] {
+                if !explicit_map.contains_key(field) {
+                    map.remove(field);
+                }
+            }
+        }
+        return Ok((resolved, Vec::new()));
+    }
+    let settings = runtime_settings()?;
+    let saved_op = settings
+        .get_with_origin("layout_scaling")
+        .ok()
+        .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+        .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        .and_then(|raw| operation_defaults("layout_scaling", &raw).ok())
+        .unwrap_or_default();
+
+    let custom_dpi = explicit_map.contains_key("display_dpi")
+        || saved_op.contains_key("display_dpi")
+        || crate::overrides::studio_environment("layout.display_dpi")?.is_some()
+        || settings
+            .get_with_origin("layout.display_dpi")
+            .map_err(|e| e.to_string())?
+            .1
+            != Origin::BuiltInDefault;
+
+    if custom_dpi {
+        return Ok((request.clone(), Vec::new()));
+    }
+
+    let bounds_physical =
+        crate::native::display_bounds_are_physical() || cfg!(target_os = "linux");
+    let monitors: Vec<LiveMonitor> = disc_os_ffi::capture_devices::enumerate_monitors()
+        .into_iter()
+        .filter_map(|monitor| {
+            let reported_dpi = if monitor.dpi_x1000 > 0 {
+                monitor.dpi_x1000 as f64 / 1000.0
+            } else {
+                f64::from(DPI_BASELINE) * f64::from(monitor.scale_percent.max(1)) / 100.0
+            };
+            let os_dpi =
+                reported_dpi.clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI)) as f32;
+            let density = DisplayScale::from_dpi(os_dpi).factor();
+            let physical = |edge: u32| -> u32 {
+                if bounds_physical {
+                    edge
+                } else {
+                    (f64::from(edge) * f64::from(density)).round().max(1.0) as u32
+                }
+            };
+            let pw = physical(monitor.bounds.width);
+            let ph = physical(monitor.bounds.height);
+            if (MIN_WINDOW_WIDTH..=MAX_WINDOW_DIM).contains(&pw)
+                && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_DIM).contains(&ph)
+            {
+                Some(LiveMonitor {
+                    physical_width: pw,
+                    physical_height: ph,
+                    dpi: os_dpi,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if monitors.is_empty() {
+        let mut input = request.clone();
+        if let Some(dpi_x1000) =
+            disc_os_ffi::capture_devices::desktop_dpi_x1000().filter(|&d| d > 0)
+        {
+            let os_dpi = (dpi_x1000 as f64 / 1000.0)
+                .clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI));
+            input["display_dpi"] = json!(os_dpi);
+        }
+        return Ok((input, Vec::new()));
+    }
+
+    Ok((request.clone(), monitors))
+}
+
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
@@ -4951,12 +5354,21 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "layout_scaling" => {
+            let (resolved, monitors) = live_layout_context(&x, input)?;
+            if monitors.is_empty() {
+                dazzle_scaling_widgets::operation(&resolved)
+            } else {
+                dazzle_scaling_widgets::operation_with_monitors(&resolved, &monitors)
+            }
+        }
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "audio_track_splitter" => crate::audio_track_splitter::operation(&x),
+        "recording_pause" => recording_pause_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
@@ -4966,6 +5378,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "vhs_calibration" => crate::vhs_calibration::operation(&x),
+        "vhs_restore" => crate::vhs_restore::operation(&x),
+        "legacy_intake" => crate::legacy_intake::operation(&x),
+        "restore_presets" => crate::restore_presets::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -5323,6 +5739,13 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
             let descriptor = probe
                 .descriptor(key)
                 .ok_or_else(|| format!("unknown setting: {key}"))?;
+            let text = if crate::settings_registry::OPERATIONS
+                .iter()
+                .any(|op| op.0 == key)
+                && json_value.is_object()
+            {
+                json_value.to_string()
+            } else {
             let typed = SettingValue::from_json(json_value, descriptor.kind).map_err(|_| {
                 let expected = match descriptor.kind {
                     ValueType::Bool => "a boolean",
@@ -5332,11 +5755,12 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
                 };
                 format!("Setting '{key}' expects {expected}")
             })?;
-            let text = match typed {
+            match typed {
                 SettingValue::Bool(v) => v.to_string(),
                 SettingValue::Int(v) => v.to_string(),
                 SettingValue::Float(v) => v.to_string(),
                 SettingValue::Text(v) => v,
+            }
             };
             settings_command(&["--settings-set".to_owned(), format!("{key}={text}")])?
         }
