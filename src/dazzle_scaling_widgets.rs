@@ -1099,7 +1099,6 @@ pub fn focus_order(document: &Value) -> FocusNavigator {
 /// The gauge fill for one budget axis: the resident share of the ceiling in
 /// percent. A zero or unbounded ceiling means the axis carries no finite
 /// bound, and the gauge reports no fill rather than a false zero.
-#[allow(dead_code)]
 pub fn gauge_percent(resident: u64, ceiling: u64) -> Option<f64> {
     if ceiling == 0 || ceiling == UNBOUNDED_CEILING {
         None
@@ -1111,7 +1110,6 @@ pub fn gauge_percent(resident: u64, ceiling: u64) -> Option<f64> {
 /// The steady state of the memory-budget widget. Priority: a ceiling the
 /// residency exceeds outranks an unmeasured capacity, which outranks a
 /// pending eviction report, which outranks the empty residency list.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetState {
     /// No module is resident.
@@ -1128,7 +1126,6 @@ pub enum BudgetState {
     Evicted,
 }
 
-#[allow(dead_code)]
 fn budget_state(
     over_budget: bool,
     measured: bool,
@@ -1149,7 +1146,6 @@ fn budget_state(
 }
 
 /// One resident module as the widget's residency list sees it.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleGauge {
     /// The module name.
@@ -1167,7 +1163,6 @@ pub struct ModuleGauge {
 
 /// The memory-budget widget view: the authoritative ledger state rendered
 /// for the widget's gauges, residency list and status surface.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryBudgetView {
     /// The active resource mode.
@@ -1214,7 +1209,6 @@ pub struct MemoryBudgetView {
 /// Derive the memory-budget widget view from the residency ledger. The view
 /// carries no eviction report memory: a bare capture reports the ledger's
 /// steady state only.
-#[allow(dead_code)]
 pub fn capture_memory_budget(ledger: &ResidencyLedger) -> MemoryBudgetView {
     let policy = ledger.policy();
     let capacity = ledger.capacity();
@@ -1265,7 +1259,6 @@ pub fn capture_memory_budget(ledger: &ResidencyLedger) -> MemoryBudgetView {
     }
 }
 
-#[allow(dead_code)]
 fn apply_report(view: &mut MemoryBudgetView, evicted: Vec<String>) {
     view.evicted = evicted;
     if !view.evicted.is_empty()
@@ -1277,7 +1270,6 @@ fn apply_report(view: &mut MemoryBudgetView, evicted: Vec<String>) {
 
 /// The widget's `select_memory_mode` action: switch the mode, enforce the
 /// new ceilings, and return the resulting view carrying any eviction report.
-#[allow(dead_code)]
 pub fn select_memory_mode(ledger: &mut ResidencyLedger, mode: ResourceMode) -> MemoryBudgetView {
     let report = ledger.set_mode(mode);
     let mut view = capture_memory_budget(ledger);
@@ -1286,7 +1278,6 @@ pub fn select_memory_mode(ledger: &mut ResidencyLedger, mode: ResourceMode) -> M
 }
 
 /// The binding budget's user-facing label.
-#[allow(dead_code)]
 pub fn binding_label(binding: BudgetBinding) -> &'static str {
     match binding {
         BudgetBinding::System => "System",
@@ -1298,7 +1289,6 @@ pub fn binding_label(binding: BudgetBinding) -> &'static str {
 /// A load that did not fit, as the widget's status surface reports it: the
 /// binding budget, its ceiling, the residency that stayed, and the modules
 /// the attempt would have released.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadFailureView {
     /// The module that failed to load.
@@ -1320,7 +1310,6 @@ pub struct LoadFailureView {
 }
 
 /// The outcome of the widget's `load_module` action.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadAttempt {
     /// Whether the module loaded.
@@ -1333,7 +1322,6 @@ pub struct LoadAttempt {
 
 /// The widget's `load_module` action: load a module under the budget and
 /// return the outcome as the widget reports it.
-#[allow(dead_code)]
 pub fn load_module(
     ledger: &mut ResidencyLedger,
     name: &str,
@@ -1369,7 +1357,6 @@ pub fn load_module(
 
 /// The widget's `release_module` action: release a resident module and
 /// return whether it was resident together with the resulting view.
-#[allow(dead_code)]
 pub fn release_module(ledger: &mut ResidencyLedger, name: &str) -> (bool, MemoryBudgetView) {
     let released = ledger.unload(name);
     (released, capture_memory_budget(ledger))
