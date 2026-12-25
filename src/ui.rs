@@ -911,6 +911,8 @@ impl App {
             || key.starts_with("lib:convert-")
             || key == "lib:stream"
             || key.starts_with("lib:stream-")
+            || key == "lib:resync"
+            || key.starts_with("lib:resync-")
             || (self.lib.convert_view
                 && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
             || (self.lib.stream_view
@@ -918,6 +920,8 @@ impl App {
                     key,
                     "lib:edit:stream-url" | "lib:edit:stream-title" | "lib:edit:stream-out"
                 ))
+            || (self.lib.resync_view
+                && matches!(key, "lib:edit:resync-src" | "lib:edit:resync-ref"))
             || (self.lib.library_view
                 && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
         if key.starts_with("lib:")
