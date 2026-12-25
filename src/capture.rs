@@ -373,6 +373,7 @@ fn wait_until_active(
     pause: &Arc<Mutex<PauseController>>,
     target_ns: u128,
     stop: &AtomicBool,
+    mut on_paused: impl FnMut(),
 ) -> bool {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -386,6 +387,7 @@ fn wait_until_active(
             Err(_) => (false, 0),
         };
         if paused {
+            on_paused();
             thread::sleep(Duration::from_millis(5));
             continue;
         }
@@ -560,6 +562,335 @@ fn cfr_final_frame_target(elapsed_ns: u128, fps_num: u128, fps_den: u128) -> u64
 }
 
 #[cfg(not(windows))]
+trait CaptureMediaOutput {
+    fn request_keyframe(&mut self);
+    fn push_bgra(&mut self, bgra: &[u8]) -> R<()>;
+    fn push_duplicate_frame(&mut self) -> R<()>;
+    fn push_bgra_vfr(&mut self, bgra: &[u8], pts_us: u64, dur_us: u64) -> R<()>;
+    fn push_audio(&mut self, samples: &[f32]) -> R<()>;
+}
+
+#[cfg(not(windows))]
+impl CaptureMediaOutput for crate::container_recording::ContainerMediaSink {
+    fn request_keyframe(&mut self) {
+        crate::container_recording::ContainerMediaSink::request_keyframe(self);
+    }
+
+    fn push_bgra(&mut self, bgra: &[u8]) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_bgra(self, bgra)
+    }
+
+    fn push_duplicate_frame(&mut self) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_duplicate_frame(self)
+    }
+
+    fn push_bgra_vfr(&mut self, bgra: &[u8], pts_us: u64, dur_us: u64) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_bgra_vfr(self, bgra, pts_us, dur_us)
+    }
+
+    fn push_audio(&mut self, samples: &[f32]) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_audio(self, samples)
+    }
+}
+
+#[cfg(not(windows))]
+trait Pcm48kStereoSource {
+    fn drain_stereo_48k_pcm(&mut self) -> Vec<u8>;
+}
+
+#[cfg(target_os = "linux")]
+impl Pcm48kStereoSource for disc_os_ffi::audio_linux::LinuxAudioCapture {
+    fn drain_stereo_48k_pcm(&mut self) -> Vec<u8> {
+        self.read_stereo_48k_pcm()
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+struct NoPcmSource;
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+impl Pcm48kStereoSource for NoPcmSource {
+    fn drain_stereo_48k_pcm(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+#[cfg(not(windows))]
+struct LoopbackAudioFifo {
+    sample_rate: u32,
+    channels: usize,
+    fifo: std::collections::VecDeque<f32>,
+}
+
+#[cfg(not(windows))]
+impl LoopbackAudioFifo {
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            fifo: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn discard_paused<S: Pcm48kStereoSource>(&mut self, source: Option<&mut S>) {
+        if let Some(cap) = source {
+            let _ = cap.drain_stereo_48k_pcm();
+        }
+        self.fifo.clear();
+    }
+
+    fn pull_block<S: Pcm48kStereoSource>(
+        &mut self,
+        source: Option<&mut S>,
+        frames: usize,
+    ) -> Vec<f32> {
+        let needed = frames * self.channels;
+        if let Some(cap) = source {
+            let bytes = cap.drain_stereo_48k_pcm();
+            if !bytes.is_empty() {
+                let raw_stereo: Vec<i16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let resampled = if self.sample_rate == 48_000 {
+                    raw_stereo
+                } else {
+                    resample_stereo_i16(&raw_stereo, 48_000, self.sample_rate)
+                };
+                for pair in resampled.chunks_exact(2) {
+                    let l = f32::from(pair[0]) / 32768.0;
+                    let r = f32::from(pair[1]) / 32768.0;
+                    if self.channels == 1 {
+                        self.fifo.push_back(0.5 * (l + r));
+                    } else {
+                        self.fifo.push_back(l);
+                        self.fifo.push_back(r);
+                        for _ in 2..self.channels {
+                            self.fifo.push_back(0.0);
+                        }
+                    }
+                }
+            }
+        }
+        let mut block = Vec::with_capacity(needed);
+        let take = needed.min(self.fifo.len());
+        block.extend(self.fifo.drain(..take));
+        if block.len() < needed {
+            block.resize(needed, 0.0f32);
+        }
+        block
+    }
+}
+
+#[cfg(not(windows))]
+fn emit_container_audio<O: CaptureMediaOutput, S: Pcm48kStereoSource>(
+    sink: &mut O,
+    source: Option<&mut S>,
+    fifo: &mut LoopbackAudioFifo,
+    audio_emitted: &mut u64,
+    target_frames: u64,
+) -> R<()> {
+    if fifo.sample_rate > 0 && fifo.channels > 0 && target_frames > *audio_emitted {
+        let delta = (target_frames - *audio_emitted) as usize;
+        let block = fifo.pull_block(source, delta);
+        sink.push_audio(&block)?;
+        *audio_emitted = target_frames;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+struct CaptureLoopConfig {
+    cfr: bool,
+    fps_num: u128,
+    fps_den: u128,
+    audio_rate: u32,
+    audio_channels: usize,
+}
+
+#[cfg(not(windows))]
+fn run_non_windows_capture_loop<O, S, F>(
+    sink: &mut O,
+    cfg: CaptureLoopConfig,
+    stop_c: &AtomicBool,
+    frames_c: &AtomicU64,
+    pause_c: &Arc<Mutex<PauseController>>,
+    mut audio_source: Option<S>,
+    mut grab_fitted: F,
+) -> R<(u64, u64)>
+where
+    O: CaptureMediaOutput,
+    S: Pcm48kStereoSource,
+    F: FnMut(u64) -> R<Vec<u8>>,
+{
+    let start_time = Instant::now();
+    let min_frame_us = ((1_000_000 * cfg.fps_den) / cfg.fps_num).max(1_000) as u64;
+    let min_frame_ns = ((1_000_000_000 * cfg.fps_den) / cfg.fps_num).max(1_000_000);
+    let mut count = 0u64;
+    let mut audio_emitted = 0u64;
+    let mut audio_fifo = LoopbackAudioFifo::new(cfg.audio_rate, cfg.audio_channels);
+
+    if cfg.cfr {
+        while !stop_c.load(Ordering::Relaxed) {
+            if count > 0 {
+                let next_ns = cfr_slot_time_ns(count, cfg.fps_num, cfg.fps_den);
+                if wait_until_active(pause_c, next_ns, stop_c, || {
+                    audio_fifo.discard_paused(audio_source.as_mut());
+                }) {
+                    break;
+                }
+            }
+            let (paused, resume_key, active) = pause_snapshot(pause_c);
+            if paused {
+                audio_fifo.discard_paused(audio_source.as_mut());
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if resume_key {
+                audio_fifo.discard_paused(audio_source.as_mut());
+                sink.request_keyframe();
+            }
+            let capture_elapsed = active;
+            if count > 0 {
+                let slots_before =
+                    cfr_elapsed_slots(capture_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
+                while count < slots_before {
+                    sink.push_duplicate_frame()?;
+                    count += 1;
+                    frames_c.store(count, Ordering::Relaxed);
+                }
+            }
+            let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
+            sink.push_bgra(&bgra)?;
+            count += 1;
+            frames_c.store(count, Ordering::Relaxed);
+
+            let target_audio =
+                ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num)
+                    as u64;
+            emit_container_audio(
+                sink,
+                audio_source.as_mut(),
+                &mut audio_fifo,
+                &mut audio_emitted,
+                target_audio,
+            )?;
+        }
+
+        if pause_c.lock().is_ok_and(|controller| controller.is_paused()) {
+            audio_fifo.discard_paused(audio_source.as_mut());
+        }
+        let final_elapsed = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration())
+            .unwrap_or_default();
+        if count == 0 {
+            let bgra = grab_fitted(0)?;
+            sink.push_bgra(&bgra)?;
+            count = 1;
+            frames_c.store(1, Ordering::Relaxed);
+        }
+        let final_target =
+            cfr_final_frame_target(final_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
+        while count < final_target {
+            sink.push_duplicate_frame()?;
+            count += 1;
+            frames_c.store(count, Ordering::Relaxed);
+        }
+        let target_audio =
+            ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num) as u64;
+        emit_container_audio(
+            sink,
+            audio_source.as_mut(),
+            &mut audio_fifo,
+            &mut audio_emitted,
+            target_audio,
+        )?;
+    } else {
+        let mut pending: Option<(Vec<u8>, u64)> = None;
+        let mut last_capture_ns: u128 = 0;
+
+        while !stop_c.load(Ordering::Relaxed) {
+            if pending.is_some()
+                && wait_until_active(pause_c, last_capture_ns + min_frame_ns, stop_c, || {
+                    audio_fifo.discard_paused(audio_source.as_mut());
+                })
+            {
+                break;
+            }
+            let (paused, resume_key, active) = pause_snapshot(pause_c);
+            if paused {
+                audio_fifo.discard_paused(audio_source.as_mut());
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if resume_key {
+                audio_fifo.discard_paused(audio_source.as_mut());
+                sink.request_keyframe();
+            }
+            let elapsed = active;
+            let capture_pts_us = if pending.is_none() {
+                0
+            } else {
+                elapsed.as_micros() as u64
+            };
+            last_capture_ns = elapsed.as_nanos();
+            let bgra = grab_fitted(elapsed.as_millis() as u64)?;
+            if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
+                let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                count += 1;
+                frames_c.store(count, Ordering::Relaxed);
+                let target_audio = (u128::from(prev_pts_us.saturating_add(dur_us))
+                    * u128::from(cfg.audio_rate)
+                    / 1_000_000) as u64;
+                emit_container_audio(
+                    sink,
+                    audio_source.as_mut(),
+                    &mut audio_fifo,
+                    &mut audio_emitted,
+                    target_audio,
+                )?;
+            }
+        }
+
+        if pause_c.lock().is_ok_and(|controller| controller.is_paused()) {
+            audio_fifo.discard_paused(audio_source.as_mut());
+        }
+        let end_us = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_micros() as u64)
+            .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
+        if pending.is_none() {
+            let bgra = grab_fitted(0)?;
+            pending = Some((bgra, 0));
+        }
+        if let Some((last_bgra, last_pts_us)) = pending {
+            let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            count += 1;
+            frames_c.store(count, Ordering::Relaxed);
+            let target_audio = (u128::from(last_pts_us.saturating_add(dur_us))
+                * u128::from(cfg.audio_rate)
+                / 1_000_000) as u64;
+            emit_container_audio(
+                sink,
+                audio_source.as_mut(),
+                &mut audio_fifo,
+                &mut audio_emitted,
+                target_audio,
+            )?;
+        }
+    }
+
+    let duration_ms = pause_c
+        .lock()
+        .map(|controller| controller.recorded_duration().as_millis() as u64)
+        .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+    Ok((count, duration_ms))
+}
+
+#[cfg(not(windows))]
 pub fn start_capture_with_container(
     source: &CaptureSource,
     out: PathBuf,
@@ -686,18 +1017,11 @@ pub fn start_capture_with_container(
     let out_worker = out_c.clone();
 
     let worker = thread::spawn(move || -> R<CaptureSummary> {
-        let start_time = Instant::now();
-        let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
-        let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
-        let mut count = 0u64;
-        let mut audio_emitted = 0u64;
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
         #[cfg(target_os = "linux")]
         let linux_audio = (a_rate > 0 && a_ch > 0)
             .then(disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback)
             .flatten();
-        #[cfg(target_os = "linux")]
-        let mut audio_fifo: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
         #[cfg(target_os = "linux")]
         let audio_backend_label = linux_audio
             .as_ref()
@@ -709,7 +1033,7 @@ pub fn start_capture_with_container(
         let mut live_vsr = use_live_vsr.then(|| {
             crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
         });
-        let mut grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
+        let grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
             #[cfg(target_os = "linux")]
             let (gw, gh, bgra) = x11_session.capture_region_bgra(rect)?;
             #[cfg(not(target_os = "linux"))]
@@ -742,168 +1066,24 @@ pub fn start_capture_with_container(
             }
         };
 
-        let mut emit_audio_to = |sink: &mut crate::container_recording::ContainerMediaSink,
-                                 audio_emitted: &mut u64,
-                                 target_frames: u64| -> R<()> {
-            if a_rate > 0 && a_ch > 0 && target_frames > *audio_emitted {
-                let delta = (target_frames - *audio_emitted) as usize;
-                let needed = delta * a_ch;
-                #[cfg(target_os = "linux")]
-                if let Some(ref cap) = linux_audio {
-                    let bytes = cap.read_stereo_48k_pcm();
-                    if !bytes.is_empty() {
-                        let raw_stereo: Vec<i16> = bytes
-                            .chunks_exact(2)
-                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let resampled = if a_rate == 48_000 {
-                            raw_stereo
-                        } else {
-                            resample_stereo_i16(&raw_stereo, 48_000, a_rate)
-                        };
-                        for pair in resampled.chunks_exact(2) {
-                            let l = f32::from(pair[0]) / 32768.0;
-                            let r = f32::from(pair[1]) / 32768.0;
-                            if a_ch == 1 {
-                                audio_fifo.push_back(0.5 * (l + r));
-                            } else {
-                                audio_fifo.push_back(l);
-                                audio_fifo.push_back(r);
-                                for _ in 2..a_ch {
-                                    audio_fifo.push_back(0.0);
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut block = Vec::with_capacity(needed);
-                #[cfg(target_os = "linux")]
-                {
-                    let take = needed.min(audio_fifo.len());
-                    block.extend(audio_fifo.drain(..take));
-                }
-                if block.len() < needed {
-                    block.resize(needed, 0.0f32);
-                }
-                sink.push_audio(&block)?;
-                *audio_emitted = target_frames;
-            }
-            Ok(())
-        };
-
-        if cfr {
-            while !stop_c.load(Ordering::Relaxed) {
-                if count > 0 {
-                    let next_ns = cfr_slot_time_ns(count, fps_num, fps_den);
-                    if wait_until_active(&pause_c, next_ns, &stop_c) {
-                        break;
-                    }
-                }
-                let (paused, resume_key, active) = pause_snapshot(&pause_c);
-                if paused {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                if resume_key {
-                    sink.request_keyframe();
-                }
-                let capture_elapsed = active;
-                if count > 0 {
-                    let slots_before = cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
-                    while count < slots_before {
-                        sink.push_duplicate_frame()?;
-                        count += 1;
-                        frames_c.store(count, Ordering::Relaxed);
-                    }
-                }
-                let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
-                sink.push_bgra(&bgra)?;
-                count += 1;
-                frames_c.store(count, Ordering::Relaxed);
-
-                let target_audio = ((u128::from(count) * u128::from(a_rate) * fps_den) / fps_num) as u64;
-                emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
-            }
-
-            let final_elapsed = pause_c
-                .lock()
-                .map(|controller| controller.recorded_duration())
-                .unwrap_or_default();
-            if count == 0 {
-                let bgra = grab_fitted(0)?;
-                sink.push_bgra(&bgra)?;
-                count = 1;
-                frames_c.store(1, Ordering::Relaxed);
-            }
-            let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
-            while count < final_target {
-                sink.push_duplicate_frame()?;
-                count += 1;
-                frames_c.store(count, Ordering::Relaxed);
-            }
-            let target_audio = ((u128::from(count) * u128::from(a_rate) * fps_den) / fps_num) as u64;
-            emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
-        } else {
-            let mut pending: Option<(Vec<u8>, u64)> = None;
-            let mut last_capture_ns: u128 = 0;
-
-            while !stop_c.load(Ordering::Relaxed) {
-                if pending.is_some()
-                    && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c)
-                {
-                    break;
-                }
-                let (paused, resume_key, active) = pause_snapshot(&pause_c);
-                if paused {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                if resume_key {
-                    sink.request_keyframe();
-                }
-                let elapsed = active;
-                let capture_pts_us = if pending.is_none() {
-                    0
-                } else {
-                    elapsed.as_micros() as u64
-                };
-                last_capture_ns = elapsed.as_nanos();
-                let bgra = grab_fitted(elapsed.as_millis() as u64)?;
-                if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
-                    let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
-                    sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
-                    count += 1;
-                    frames_c.store(count, Ordering::Relaxed);
-                    let target_audio =
-                        (u128::from(prev_pts_us.saturating_add(dur_us)) * u128::from(a_rate) / 1_000_000) as u64;
-                    emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
-                }
-            }
-
-            let end_us = pause_c
-                .lock()
-                .map(|controller| controller.recorded_duration().as_micros() as u64)
-                .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
-            if pending.is_none() {
-                let bgra = grab_fitted(0)?;
-                pending = Some((bgra, 0));
-            }
-            if let Some((last_bgra, last_pts_us)) = pending {
-                let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
-                sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
-                count += 1;
-                frames_c.store(count, Ordering::Relaxed);
-                let target_audio =
-                    (u128::from(last_pts_us.saturating_add(dur_us)) * u128::from(a_rate) / 1_000_000) as u64;
-                emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
-            }
-        }
-
+        #[cfg(not(target_os = "linux"))]
+        let linux_audio: Option<NoPcmSource> = None;
+        let (count, duration_ms) = run_non_windows_capture_loop(
+            &mut sink,
+            CaptureLoopConfig {
+                cfr,
+                fps_num,
+                fps_den,
+                audio_rate: a_rate,
+                audio_channels: a_ch,
+            },
+            &stop_c,
+            &frames_c,
+            &pause_c,
+            linux_audio,
+            grab_fitted,
+        )?;
         sink.finish()?;
-        let duration_ms = pause_c
-            .lock()
-            .map(|controller| controller.recorded_duration().as_millis() as u64)
-            .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
         Ok(CaptureSummary {
             output: out_worker,
             frames: count,
@@ -1124,7 +1304,11 @@ pub fn start_capture_with_framing_and_container(
                 while !stop_c.load(Ordering::Relaxed) {
                     if v_idx > 0 {
                         let next_ns = cfr_slot_time_ns(v_idx, fps_num, fps_den);
-                        if wait_until_active(&pause_c, next_ns, &stop_c) {
+                        if wait_until_active(&pause_c, next_ns, &stop_c, || {
+                            if let Some(ref wa) = wasapi {
+                                let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                            }
+                        }) {
                             break;
                         }
                     }
@@ -1137,6 +1321,9 @@ pub fn start_capture_with_framing_and_container(
                         continue;
                     }
                     if resume_key {
+                        if let Some(ref wa) = wasapi {
+                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        }
                         sink.request_keyframe();
                     }
                     let capture_elapsed = active;
@@ -1181,7 +1368,11 @@ pub fn start_capture_with_framing_and_container(
                 let mut last_capture_ns: u128 = 0;
                 while !stop_c.load(Ordering::Relaxed) {
                     if pending.is_some()
-                        && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c)
+                        && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c, || {
+                            if let Some(ref wa) = wasapi {
+                                let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                            }
+                        })
                     {
                         break;
                     }
@@ -1194,6 +1385,9 @@ pub fn start_capture_with_framing_and_container(
                         continue;
                     }
                     if resume_key {
+                        if let Some(ref wa) = wasapi {
+                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        }
                         sink.request_keyframe();
                     }
                     let elapsed = active;
@@ -1815,5 +2009,181 @@ mod tests {
             clipped_err.contains("outside the live framebuffer"),
             "unexpected clipped refusal: {clipped_err}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_linux_capture_loop_drains_paused_audio(cfr: bool) {
+        use disc_os_ffi::audio_linux::{AudioRingBuffer, MAX_RING_SAMPLES};
+
+        struct RingPcmSource(Arc<Mutex<AudioRingBuffer>>);
+        impl Pcm48kStereoSource for RingPcmSource {
+            fn drain_stereo_48k_pcm(&mut self) -> Vec<u8> {
+                self.0.lock().unwrap().drain_le_bytes()
+            }
+        }
+
+        struct RecordingSink {
+            keyframes: Arc<AtomicU64>,
+            audio_blocks: Arc<Mutex<Vec<Vec<f32>>>>,
+        }
+        impl CaptureMediaOutput for RecordingSink {
+            fn request_keyframe(&mut self) {
+                self.keyframes.fetch_add(1, Ordering::SeqCst);
+            }
+            fn push_bgra(&mut self, _bgra: &[u8]) -> R<()> {
+                Ok(())
+            }
+            fn push_duplicate_frame(&mut self) -> R<()> {
+                Ok(())
+            }
+            fn push_bgra_vfr(&mut self, _bgra: &[u8], _pts_us: u64, _dur_us: u64) -> R<()> {
+                Ok(())
+            }
+            fn push_audio(&mut self, samples: &[f32]) -> R<()> {
+                self.audio_blocks.lock().unwrap().push(samples.to_vec());
+                Ok(())
+            }
+        }
+
+        const PRE_PAUSE_I16: i16 = 8_192; // +0.25
+        const PAUSED_STALE_I16: i16 = -29_491; // ~-0.90
+        const POST_RESUME_I16: i16 = 16_384; // +0.50
+
+        let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
+        // Seed 3.5 frames (5600 stereo frames) of pre-pause audio so audio_fifo retains
+        // leftover pre-pause samples after the first frame is emitted.
+        ring.lock().unwrap().push_stereo(&vec![PRE_PAUSE_I16; 5600 * 2]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicU64::new(0));
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+        let keyframes = Arc::new(AtomicU64::new(0));
+        let audio_blocks: Arc<Mutex<Vec<Vec<f32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let resumed_live = Arc::new(AtomicBool::new(false));
+
+        let stop_w = stop.clone();
+        let frames_w = frames.clone();
+        let pause_w = pause.clone();
+        let ring_w = ring.clone();
+        let ring_grab = ring.clone();
+        let resumed_grab = resumed_live.clone();
+        let keyframes_w = keyframes.clone();
+        let audio_blocks_w = audio_blocks.clone();
+
+        let worker = thread::spawn(move || {
+            let mut sink = RecordingSink {
+                keyframes: keyframes_w,
+                audio_blocks: audio_blocks_w,
+            };
+            run_non_windows_capture_loop(
+                &mut sink,
+                CaptureLoopConfig {
+                    cfr,
+                    fps_num: 30,
+                    fps_den: 1,
+                    audio_rate: 48_000,
+                    audio_channels: 2,
+                },
+                &stop_w,
+                &frames_w,
+                &pause_w,
+                Some(RingPcmSource(ring_w)),
+                move |_pts_ms| {
+                    if resumed_grab.load(Ordering::Acquire) {
+                        // Simulate fresh live audio arriving concurrently with post-resume frames.
+                        ring_grab
+                            .lock()
+                            .unwrap()
+                            .push_stereo(&vec![POST_RESUME_I16; 1600 * 2]);
+                    }
+                    Ok(vec![0u8; 4 * 4 * 4])
+                },
+            )
+        });
+
+        // Wait for at least one active frame and audio block before pausing.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while frames.load(Ordering::Relaxed) < 1 || audio_blocks.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for pre-pause frame (cfr={cfr})");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Pause the recording.
+        pause.lock().unwrap().pause().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let blocks_before_resume = audio_blocks.lock().unwrap().len();
+
+        // Fill the full 250 ms Linux loopback ring buffer with distinctive stale paused audio.
+        ring.lock()
+            .unwrap()
+            .push_stereo(&vec![PAUSED_STALE_I16; MAX_RING_SAMPLES]);
+        thread::sleep(Duration::from_millis(30));
+
+        // The paused loop must actively drain the loopback ring buffer while paused.
+        let queued_while_paused = ring.lock().unwrap().len();
+        assert_eq!(
+            queued_while_paused, 0,
+            "Linux loopback ring must be drained while paused (cfr={cfr}), still queued {queued_while_paused} samples"
+        );
+
+        // Also inject stale paused audio right before resume to verify the resume_key drain.
+        ring.lock()
+            .unwrap()
+            .push_stereo(&vec![PAUSED_STALE_I16; 1600 * 2]);
+        resumed_live.store(true, Ordering::Release);
+        pause.lock().unwrap().resume().unwrap();
+
+        // Wait for at least 2 post-resume audio blocks.
+        let resume_deadline = Instant::now() + Duration::from_secs(3);
+        while audio_blocks.lock().unwrap().len() < blocks_before_resume + 2 {
+            assert!(
+                Instant::now() < resume_deadline,
+                "timed out waiting for post-resume audio blocks (cfr={cfr})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let (total_frames, _dur_ms) = worker.join().unwrap().unwrap();
+        assert!(total_frames >= 3, "expected at least 3 frames (cfr={cfr}), got {total_frames}");
+        assert!(
+            keyframes.load(Ordering::SeqCst) >= 1,
+            "resume must request a keyframe (cfr={cfr})"
+        );
+
+        let all_blocks = audio_blocks.lock().unwrap();
+        let post_resume = &all_blocks[blocks_before_resume..];
+        assert!(!post_resume.is_empty(), "expected post-resume audio blocks (cfr={cfr})");
+        let mut saw_live_post_resume = false;
+        for (idx, block) in post_resume.iter().enumerate() {
+            for &sample in block {
+                assert!(
+                    sample > -0.5,
+                    "stale paused audio leaked into post-resume block {idx} (cfr={cfr}): sample={sample}"
+                );
+                assert!(
+                    !(0.15..=0.35).contains(&sample),
+                    "leftover pre-pause audio_fifo leaked into post-resume block {idx} (cfr={cfr}): sample={sample}"
+                );
+                if (0.45..=0.55).contains(&sample) {
+                    saw_live_post_resume = true;
+                }
+            }
+        }
+        assert!(
+            saw_live_post_resume,
+            "expected live post-resume audio (+0.5) immediately after resume (cfr={cfr})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
+        assert_linux_capture_loop_drains_paused_audio(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_vfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
+        assert_linux_capture_loop_drains_paused_audio(false);
     }
 }

@@ -164,7 +164,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "recording_pause"
         ) {
             continue;
         }
@@ -324,17 +329,25 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "recording_pause"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+        let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
         let ok = match d["type"].as_str() {
-            Some("string") => v
-                .as_str()
-                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
+            Some("string") => v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s.chars().any(char::is_control)
+            }),
             Some("integer") => {
                 if d.get("minimum").and_then(V::as_i64) == Some(0) {
                     v.is_u64()
@@ -353,7 +366,11 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
+                Some("string") => v.as_str().is_some_and(|s| {
+                    s.len() >= min_len
+                        && max_len.is_none_or(|limit| s.len() <= limit)
+                        && !s.chars().any(char::is_control)
+                }),
                 Some("number") => v.is_number(),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
@@ -508,6 +525,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "memory_budget" | "library_catalog"
                             | "workload_scheduler"
                             | "accel_kernels"
+                            | "recording_pause"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

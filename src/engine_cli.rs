@@ -1297,7 +1297,14 @@ fn validate_strict_operation_fields(
                 crate::recording_pause::PauseAction::parse(text)?;
             }
             if let Some(v) = fields.get("connection") {
-                if !v.is_string() && !v.is_null() {
+                if let Some(text) = v.as_str() {
+                    if text.len() > crate::recording_pause::MAX_CONNECTION_PATH_BYTES {
+                        return Err(format!(
+                            "The recording pause connection path exceeds {} bytes",
+                            crate::recording_pause::MAX_CONNECTION_PATH_BYTES
+                        ));
+                    }
+                } else if !v.is_null() {
                     return Err("The recording pause connection must be a file path".into());
                 }
             }

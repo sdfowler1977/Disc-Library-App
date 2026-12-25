@@ -10,6 +10,9 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+/// Maximum length in bytes accepted for a `recording_pause` connection file path.
+pub const MAX_CONNECTION_PATH_BYTES: usize = 4096;
+
 /// The state a live recording is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseState {
@@ -174,6 +177,21 @@ impl PauseController {
 pub fn format_clock(duration: Duration) -> String {
     let total = duration.as_secs();
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+/// Structured studio event kind emitted for a pause control outcome.
+///
+/// `Toggle` maps to the resulting recording state (`capture_paused` or
+/// `capture_resumed`) so event playbooks listening for pause/resume transitions
+/// fire identically for hotkeys and explicit pause/resume commands.
+pub fn event_kind(action: PauseAction, state: PauseState) -> &'static str {
+    match (action, state) {
+        (PauseAction::Pause, _) | (PauseAction::Toggle, PauseState::Paused) => "capture_paused",
+        (PauseAction::Resume, _) | (PauseAction::Toggle, PauseState::Recording) => {
+            "capture_resumed"
+        }
+        (PauseAction::Status, _) => "capture_pause_status",
+    }
 }
 
 /// The JSON receipt shared by the CLI and RPC pause commands.
@@ -350,5 +368,33 @@ mod tests {
         let active = active_controller().unwrap();
         assert!(Arc::ptr_eq(&active, &controller));
         clear_active(&controller);
+    }
+
+    #[test]
+    fn event_kind_maps_toggle_to_resulting_state() {
+        assert_eq!(
+            event_kind(PauseAction::Pause, PauseState::Paused),
+            "capture_paused"
+        );
+        assert_eq!(
+            event_kind(PauseAction::Resume, PauseState::Recording),
+            "capture_resumed"
+        );
+        assert_eq!(
+            event_kind(PauseAction::Toggle, PauseState::Paused),
+            "capture_paused"
+        );
+        assert_eq!(
+            event_kind(PauseAction::Toggle, PauseState::Recording),
+            "capture_resumed"
+        );
+        assert_eq!(
+            event_kind(PauseAction::Status, PauseState::Paused),
+            "capture_pause_status"
+        );
+        assert_eq!(
+            event_kind(PauseAction::Status, PauseState::Recording),
+            "capture_pause_status"
+        );
     }
 }

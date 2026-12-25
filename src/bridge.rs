@@ -2131,11 +2131,7 @@ impl Studio {
         );
         let event = {
             let mut st = self.lock();
-            let kind = match action {
-                crate::recording_pause::PauseAction::Pause => "capture_paused",
-                crate::recording_pause::PauseAction::Resume => "capture_resumed",
-                _ => "capture_pause_status",
-            };
+            let kind = crate::recording_pause::event_kind(action, status.state);
             self.log(&mut st, kind, &detail)
         };
         self.evaluate_event_playbooks(&event);
@@ -4993,6 +4989,16 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "recording_pause" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["pause", "resume", "toggle", "status"]},
+                    "connection": {
+                        "type": "string",
+                        "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
+                    }
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5129,7 +5135,12 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "workload_scheduler"
+                    | "accel_kernels"
+                    | "recording_pause"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -6956,5 +6967,160 @@ mod tests {
 
         drop(peer_server);
         drop(server);
+    }
+
+    #[test]
+    fn capture_pause_toggle_logs_paused_and_resumed_event_kinds_and_fires_playbooks() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pause-toggle-events");
+        let pb_dir = data.path.join("capture-playbooks");
+        fs::create_dir_all(&pb_dir).unwrap();
+        let pause_playbook = "\
+# Pause Toggle Automation
+
+```trigger
+name: on-pause
+when: event.kind == \"capture_paused\"
+```
+
+```action
+audio_mute track=1 mute=true
+```
+";
+        let resume_playbook = "\
+# Resume Toggle Automation
+
+```trigger
+name: on-resume
+when: event.kind == \"capture_resumed\"
+```
+
+```action
+audio_mute track=1 mute=false
+```
+";
+        fs::write(pb_dir.join("on_pause.md"), pause_playbook).unwrap();
+        fs::write(pb_dir.join("on_resume.md"), resume_playbook).unwrap();
+
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio.scene_new("toggle-scene", Some(160), Some(90)).unwrap();
+        studio.scene_switch("toggle-scene").unwrap();
+        studio
+            .source_switch("color", Some("c1"), Some("backdrop"), Some("toggle-scene"))
+            .unwrap();
+        studio.capture_start(Some("toggle-test"), Some("toggle-scene")).unwrap();
+
+        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+Shift+P").unwrap();
+        let key_event = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke,
+        };
+
+        // First toggle pauses the recording and must emit `capture_paused`, firing on_pause playbook.
+        let before_pause_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
+        let first = studio
+            .dispatch_key_event(&key_event, &json!({"focused": true}))
+            .unwrap();
+        assert_eq!(first["matched"], json!(true), "{first}");
+        assert_eq!(first["builtin_action"], json!("toggle_record_pause"), "{first}");
+        assert_eq!(first["results"][0]["state"], json!("paused"), "{first}");
+
+        let pause_events: Vec<(String, String)> = studio
+            .lock()
+            .events
+            .iter()
+            .filter(|e| e.seq > before_pause_seq)
+            .map(|e| (e.kind.clone(), e.detail.clone()))
+            .collect();
+        assert!(
+            pause_events
+                .iter()
+                .any(|(kind, detail)| kind == "capture_paused"
+                    && detail.contains("action=toggle")
+                    && detail.contains("state=paused")),
+            "expected capture_paused event on toggle-to-pause, got: {pause_events:?}"
+        );
+        assert!(
+            !pause_events
+                .iter()
+                .any(|(kind, _)| kind == "capture_pause_status"),
+            "toggle-to-pause must not log capture_pause_status: {pause_events:?}"
+        );
+        assert!(
+            pause_events
+                .iter()
+                .any(|(kind, detail)| kind == "playbook_auto_ran"
+                    && detail.contains("name=on_pause")
+                    && detail.contains("event=capture_paused")),
+            "expected on_pause playbook to fire on toggle-to-pause, got: {pause_events:?}"
+        );
+        assert!(
+            studio.lock().audio.get(&1).is_some_and(|t| t.muted),
+            "on_pause playbook should have muted track 1"
+        );
+
+        // Second toggle resumes the recording and must emit `capture_resumed`, firing on_resume playbook.
+        let before_resume_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
+        let second = studio
+            .dispatch_key_event(&key_event, &json!({"focused": true}))
+            .unwrap();
+        assert_eq!(second["matched"], json!(true), "{second}");
+        assert_eq!(second["builtin_action"], json!("toggle_record_pause"), "{second}");
+        assert_eq!(second["results"][0]["state"], json!("recording"), "{second}");
+
+        let resume_events: Vec<(String, String)> = studio
+            .lock()
+            .events
+            .iter()
+            .filter(|e| e.seq > before_resume_seq)
+            .map(|e| (e.kind.clone(), e.detail.clone()))
+            .collect();
+        assert!(
+            resume_events
+                .iter()
+                .any(|(kind, detail)| kind == "capture_resumed"
+                    && detail.contains("action=toggle")
+                    && detail.contains("state=recording")),
+            "expected capture_resumed event on toggle-to-resume, got: {resume_events:?}"
+        );
+        assert!(
+            !resume_events
+                .iter()
+                .any(|(kind, _)| kind == "capture_pause_status"),
+            "toggle-to-resume must not log capture_pause_status: {resume_events:?}"
+        );
+        assert!(
+            resume_events
+                .iter()
+                .any(|(kind, detail)| kind == "playbook_auto_ran"
+                    && detail.contains("name=on_resume")
+                    && detail.contains("event=capture_resumed")),
+            "expected on_resume playbook to fire on toggle-to-resume, got: {resume_events:?}"
+        );
+        assert!(
+            studio.lock().audio.get(&1).is_some_and(|t| !t.muted),
+            "on_resume playbook should have unmuted track 1"
+        );
+
+        // Read-only Status still logs `capture_pause_status`.
+        let before_status_seq = studio.lock().events.back().map(|e| e.seq).unwrap_or(0);
+        let status_receipt = studio
+            .capture_pause_control(crate::recording_pause::PauseAction::Status)
+            .unwrap();
+        assert_eq!(status_receipt["state"], json!("recording"));
+        let status_events: Vec<String> = studio
+            .lock()
+            .events
+            .iter()
+            .filter(|e| e.seq > before_status_seq)
+            .map(|e| e.kind.clone())
+            .collect();
+        assert!(
+            status_events.iter().any(|k| k == "capture_pause_status"),
+            "status action should still log capture_pause_status: {status_events:?}"
+        );
+
+        let _ = studio.capture_stop();
     }
 }

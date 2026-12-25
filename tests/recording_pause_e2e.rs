@@ -939,17 +939,31 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let server = Serve::start(data.clone());
     let connection = server.connection_file();
 
-    // tools/list advertises the pause controls and the operation catalog.
+    // tools/list advertises the pause controls and the strict recording_pause schema.
     let listed = server.rpc("tools/list", json!({}));
-    let names: Vec<String> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<String> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
     assert!(names.contains(&"capture_pause".to_string()), "tools: {names:?}");
     assert!(names.contains(&"capture_resume".to_string()), "tools: {names:?}");
     assert!(names.contains(&"recording_pause".to_string()), "tools: {names:?}");
+    let pause_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("recording_pause"))
+        .expect("recording_pause tool present in tools/list");
+    let pause_schema = &pause_tool["inputSchema"];
+    assert_eq!(pause_schema["additionalProperties"], json!(false), "{pause_schema}");
+    assert_eq!(
+        pause_schema["properties"],
+        json!({
+            "input": {"type": ["object", "string"]},
+            "action": {"type": "string", "enum": ["pause", "resume", "toggle", "status"]},
+            "connection": {"type": "string", "maxLength": 4096}
+        }),
+        "{pause_schema}"
+    );
 
     // Honest refusal when nothing records, in both RPC and CLI.
     let no_capture = server.fails("capture_pause", json!({}));
@@ -1256,6 +1270,118 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["capture"]["running"], json!(false));
     assert_eq!(status["capture"]["pause"], Value::Null);
+}
+
+#[test]
+fn mcp_recording_pause_strict_schema_and_validation() {
+    let data = scratch("pause-schema");
+    let server = Serve::start(data.clone());
+    let connection = server.connection_file();
+
+    let listed = server.rpc("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let pause_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("recording_pause"))
+        .expect("recording_pause listed in tools/list");
+    let schema = &pause_tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    assert_eq!(
+        schema["properties"],
+        json!({
+            "input": {"type": ["object", "string"]},
+            "action": {"type": "string", "enum": ["pause", "resume", "toggle", "status"]},
+            "connection": {"type": "string", "maxLength": 4096}
+        }),
+        "{schema}"
+    );
+
+    // Unknown field rejected on MCP tools/call, wrapped input, and direct JSON-RPC.
+    let bad_direct = server.fails("recording_pause", json!({"action": "status", "bogus": 1}));
+    assert!(
+        bad_direct.contains("bogus") || bad_direct.contains("Invalid"),
+        "expected unknown field refusal: {bad_direct}"
+    );
+    let bad_wrapped = server.fails(
+        "recording_pause",
+        json!({"input": {"action": "status", "bogus": 1}}),
+    );
+    assert!(
+        bad_wrapped.contains("Unknown recording_pause field \"bogus\""),
+        "expected wrapped unknown field refusal: {bad_wrapped}"
+    );
+    let bad_mixed = server.fails(
+        "recording_pause",
+        json!({"input": {"action": "status"}, "action": "pause"}),
+    );
+    assert!(
+        bad_mixed.contains("Use either input or direct operation arguments"),
+        "expected mixed input refusal: {bad_mixed}"
+    );
+
+    // Oversized connection path exceeding maxLength (4096) rejected across MCP, RPC, wrapped input, and CLI.
+    let too_long = "a".repeat(4097);
+    let bad_len_mcp = server.fails(
+        "recording_pause",
+        json!({"action": "status", "connection": too_long}),
+    );
+    assert!(
+        bad_len_mcp.contains("Invalid connection") || bad_len_mcp.contains("4096"),
+        "expected maxLength refusal on MCP tools/call: {bad_len_mcp}"
+    );
+    let bad_len_wrapped = server.fails(
+        "recording_pause",
+        json!({"input": {"action": "status", "connection": too_long}}),
+    );
+    assert!(
+        bad_len_wrapped.contains("4096"),
+        "expected maxLength refusal on wrapped input: {bad_len_wrapped}"
+    );
+    let (cli_ok, _stdout, cli_err) = run_cli(
+        &data,
+        &[
+            "--recording-pause",
+            &json!({"action": "status", "connection": too_long}).to_string(),
+        ],
+    );
+    assert!(!cli_ok, "CLI must reject oversized connection path");
+    assert!(cli_err.contains("4096"), "{cli_err}");
+
+    // Direct JSON-RPC method `recording_pause` remains routable (not -32601) and enforces schema.
+    let direct_unknown = server.rpc(
+        "recording_pause",
+        json!({"action": "status", "bogus": 1}),
+    );
+    assert_eq!(
+        direct_unknown["error"]["code"],
+        json!(-32602),
+        "direct JSON-RPC unknown field must fail with -32602, not -32601: {direct_unknown}"
+    );
+    let direct_long = server.rpc(
+        "recording_pause",
+        json!({"action": "status", "connection": too_long}),
+    );
+    assert_eq!(
+        direct_long["error"]["code"],
+        json!(-32602),
+        "direct JSON-RPC oversized connection must fail with -32602: {direct_long}"
+    );
+    let direct_idle = server.rpc(
+        "recording_pause",
+        json!({"action": "status", "connection": connection.display().to_string()}),
+    );
+    assert_eq!(
+        direct_idle["error"]["code"],
+        json!(-32602),
+        "direct JSON-RPC recording_pause remains routable when idle: {direct_idle}"
+    );
+    assert!(
+        direct_idle["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No recording is active"),
+        "{direct_idle}"
+    );
 }
 
 #[test]
