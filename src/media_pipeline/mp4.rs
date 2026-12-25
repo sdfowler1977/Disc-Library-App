@@ -107,8 +107,16 @@ impl AudioTrackSpec {
     }
 }
 
-/// Everything the writer needs to know about one selectable DVD VobSub (`mp4s`)
-/// subtitle track.
+/// Subtitle track encoding inside MP4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    /// DVD VobSub (`subp` / `mp4s`).
+    VobSub,
+    /// 3GPP / QuickTime timed text (`sbtl` / `tx3g`).
+    Tx3g,
+}
+
+/// Everything the writer needs to know about one selectable subtitle track.
 #[derive(Debug, Clone)]
 pub struct SubtitleTrackSpec {
     pub name: String,
@@ -123,6 +131,7 @@ pub struct SubtitleTrackSpec {
 
 struct SubtitleState {
     spec: SubtitleTrackSpec,
+    format: SubtitleFormat,
     sizes: Vec<u32>,
     durations: Vec<u32>,
     cursor_ms: u64,
@@ -190,6 +199,7 @@ const VIDEO_SAMPLE_DELTA: u32 = 1000;
 /// order the samples arrive.
 pub struct Mp4Writer {
     target: PathBuf,
+    output_file: Option<File>,
     scratches: Vec<PathBuf>,
     video_scratch: PathBuf,
     video_file: Option<BufWriter<File>>,
@@ -204,6 +214,7 @@ pub struct Mp4Writer {
     brand: Mp4Brand,
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
+    color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
     video: VideoState,
     audio: Vec<AudioState>,
@@ -225,7 +236,31 @@ impl Mp4Writer {
         tags: &MediaTags,
         chapters: &[MarkerSpan],
     ) -> R<Self> {
-        Self::create_with_policy(target, width, height, fps, tags, chapters, false)
+        Self::create_with_policy(target, None, width, height, fps, tags, chapters, false)
+    }
+
+    /// Start a new MP4 file using an already exclusively-opened output file
+    /// descriptor so finalization writes directly into it without reopening
+    /// `target` by path (preventing TOCTOU overwrites and symlink clobbers).
+    pub fn create_with_file(
+        target: &Path,
+        output_file: File,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+    ) -> R<Self> {
+        Self::create_with_policy(
+            target,
+            Some(output_file),
+            width,
+            height,
+            fps,
+            tags,
+            chapters,
+            true,
+        )
     }
 
     /// Start a new MP4 or QuickTime `.mov` file that refuses any pre-existing
@@ -260,11 +295,13 @@ impl Mp4Writer {
                 ))
             }
         }
-        Self::create_with_policy(target, width, height, fps, tags, chapters, true)
+        Self::create_with_policy(target, None, width, height, fps, tags, chapters, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_policy(
         target: &Path,
+        mut output_file: Option<File>,
         width: u32,
         height: u32,
         fps: u32,
@@ -277,8 +314,16 @@ impl Mp4Writer {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("mov"));
+        if let Some(ref mut file) = output_file {
+            let initial_brand = if quicktime_brand { Mp4Brand::QuickTime } else { Mp4Brand::Isom };
+            let ftyp = build_ftyp(initial_brand);
+            file.write_all(&ftyp)
+                .and_then(|_| file.flush())
+                .map_err(|e| format!("Cannot write the initial file header: {e}"))?;
+        }
         Ok(Self {
             target: target.to_path_buf(),
+            output_file,
             scratches: vec![video_scratch.clone()],
             video_scratch,
             video_file: Some(BufWriter::new(scratch_file)),
@@ -290,9 +335,10 @@ impl Mp4Writer {
             height,
             fps: fps.max(1),
             picture_rate: None,
-            brand: Mp4Brand::Isom,
+            brand: if quicktime_brand { Mp4Brand::QuickTime } else { Mp4Brand::Isom },
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
+            color_nclx: None,
             avcc_record: Vec::new(),
             video: VideoState {
                 delay_ms: 0,
@@ -333,6 +379,17 @@ impl Mp4Writer {
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
     pub fn set_brand(&mut self, brand: Mp4Brand) {
         self.brand = brand;
+    }
+
+    /// Supply ISO BMFF `colr` (`nclx`) colourimetry metadata for the video track.
+    pub fn set_color_info(
+        &mut self,
+        primaries: u16,
+        transfer: u16,
+        matrix: u16,
+        full_range: bool,
+    ) {
+        self.color_nclx = Some((primaries, transfer, matrix, full_range));
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -488,6 +545,15 @@ impl Mp4Writer {
 
     /// Declare a selectable DVD VobSub (`subp` / `mp4s`) subtitle track.
     pub fn add_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
+        self.add_subtitle_with_format(spec, SubtitleFormat::VobSub)
+    }
+
+    /// Declare a selectable timed-text (`sbtl` / `tx3g`) subtitle track.
+    pub fn add_text_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
+        self.add_subtitle_with_format(spec, SubtitleFormat::Tx3g)
+    }
+
+    fn add_subtitle_with_format(&mut self, spec: SubtitleTrackSpec, format: SubtitleFormat) -> usize {
         let index = self.subtitles.len();
         match open_unique_scratch_file(&self.target, &format!("sub{index}")) {
             Ok((scratch, file)) => {
@@ -504,6 +570,7 @@ impl Mp4Writer {
         }
         self.subtitles.push(SubtitleState {
             spec,
+            format,
             sizes: Vec::new(),
             durations: Vec::new(),
             cursor_ms: 0,
@@ -669,19 +736,25 @@ impl Mp4Writer {
             return Err("The movie header changed size between passes".into());
         }
 
-        let final_file = if self.exclusive {
-            OpenOptions::new()
+        let final_file = match self.output_file.take() {
+            Some(mut file) => {
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.set_len(0))
+                    .map_err(|e| format!("Cannot rewind the output file: {e}"))?;
+                file
+            }
+            None if self.exclusive => OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&self.target)
-        } else {
-            OpenOptions::new()
+                .map_err(|e| format!("Cannot create the output file: {e}"))?,
+            None => OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(&self.target)
-        }
-        .map_err(|e| format!("Cannot create the output file: {e}"))?;
+                .map_err(|e| format!("Cannot create the output file: {e}"))?,
+        };
         let mut out = BufWriter::new(final_file);
         out.write_all(&ftyp)
             .map_err(|e| format!("Cannot write the file header: {e}"))?;
@@ -980,6 +1053,15 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
+        if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
+            let mut colr_body = Vec::with_capacity(11);
+            colr_body.extend_from_slice(b"nclx");
+            colr_body.extend_from_slice(&primaries.to_be_bytes());
+            colr_body.extend_from_slice(&transfer.to_be_bytes());
+            colr_body.extend_from_slice(&matrix.to_be_bytes());
+            colr_body.push(if full_range { 0x80 } else { 0x00 });
+            vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
+        }
         let avc1 = box_wrap(&self.video_fourcc, &vis_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -1248,16 +1330,47 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"subp", &spec.name);
+        let (hdlr, sample_entry) = match state.format {
+            SubtitleFormat::VobSub => {
+                let hdlr = write_hdlr(b"subp", &spec.name);
+                let esds = write_esds_vobsub(&spec.palette_yuv);
+                let mut entry_body = Vec::with_capacity(8 + esds.len());
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&1u16.to_be_bytes());
+                entry_body.extend_from_slice(&esds);
+                (hdlr, box_wrap(b"mp4s", &entry_body))
+            }
+            SubtitleFormat::Tx3g => {
+                let hdlr = write_hdlr(b"sbtl", &spec.name);
+                let mut tx3g = Vec::with_capacity(64);
+                tx3g.extend_from_slice(&[0u8; 6]); // reserved
+                tx3g.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+                tx3g.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
+                tx3g.push(1); // horizontal justification (center)
+                tx3g.push(0xFF); // vertical justification (bottom)
+                tx3g.extend_from_slice(&[0, 0, 0, 0]); // bg RGBA transparent
+                tx3g.extend_from_slice(&0i16.to_be_bytes()); // defaultTextBox top
+                tx3g.extend_from_slice(&0i16.to_be_bytes()); // left
+                tx3g.extend_from_slice(&(spec.height.min(u32::from(i16::MAX as u16)) as i16).to_be_bytes()); // bottom
+                tx3g.extend_from_slice(&(spec.width.min(u32::from(i16::MAX as u16)) as i16).to_be_bytes()); // right
+                tx3g.extend_from_slice(&0u16.to_be_bytes()); // startChar
+                tx3g.extend_from_slice(&0u16.to_be_bytes()); // endChar
+                tx3g.extend_from_slice(&1u16.to_be_bytes()); // fontID
+                tx3g.push(0); // faceStyleFlags
+                tx3g.push(18); // fontSize
+                tx3g.extend_from_slice(&[255, 255, 255, 255]); // textColor RGBA white
+                let mut ftab = Vec::new();
+                ftab.extend_from_slice(&1u16.to_be_bytes());
+                ftab.extend_from_slice(&1u16.to_be_bytes());
+                let font = b"Sans";
+                ftab.push(font.len() as u8);
+                ftab.extend_from_slice(font);
+                tx3g.extend_from_slice(&box_wrap(b"ftab", &ftab));
+                (hdlr, box_wrap(b"tx3g", &tx3g))
+            }
+        };
         let nmhd = full_box(b"nmhd", 0, 0, &[]);
         let dinf = write_dinf();
-
-        let esds = write_esds_vobsub(&spec.palette_yuv);
-        let mut entry_body = Vec::with_capacity(8 + esds.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&esds);
-        let sample_entry = box_wrap(b"mp4s", &entry_body);
 
         let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
@@ -1395,6 +1508,10 @@ impl Drop for Mp4Writer {
     fn drop(&mut self) {
         for scratch in &self.scratches {
             let _ = std::fs::remove_file(scratch);
+        }
+        if let Some(file) = self.output_file.take() {
+            drop(file);
+            let _ = std::fs::remove_file(&self.target);
         }
     }
 }
@@ -1775,7 +1892,7 @@ impl Mp4Track {
 
     /// True when the track holds a subtitle / subpicture stream.
     pub fn is_subtitle(&self) -> bool {
-        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text")
+        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp")
     }
 
     /// Raw AudioSpecificConfig bytes from `esds` (preserving any trailing
@@ -2435,7 +2552,7 @@ fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-pub(crate) fn is_generic_mp4_handler_name(s: &str) -> bool {
+pub fn is_generic_mp4_handler_name(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower.ends_with("handler")
         || lower.ends_with("media audio")
@@ -3640,6 +3757,50 @@ mod tests {
         assert_eq!(read_mp4_title(&trailing).unwrap().as_deref(), Some("Iron Man 2"));
         assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_writer_create_with_file_writes_directly_without_reopening_target() {
+        let dir = crate::media_pipeline::scratch_dir("mp4-exclusive", "direct");
+        let target = dir.join("exclusive.mp4");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .unwrap();
+        let (w, h) = (32, 32);
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 25, 400);
+        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let (sample, _) = enc.encode_yuv420p(
+            &topo,
+            &vec![128u8; w * h],
+            &vec![128u8; (w / 2) * (h / 2)],
+            &vec![128u8; (w / 2) * (h / 2)],
+            0,
+            true,
+        );
+        let mut writer = Mp4Writer::create_with_file(
+            &target,
+            file,
+            w as u32,
+            h as u32,
+            25,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("create_with_file");
+        writer.set_video_config(enc.avcc_record());
+        writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            crate::media_pipeline::analysis::count_decoded_frames(&target).unwrap(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

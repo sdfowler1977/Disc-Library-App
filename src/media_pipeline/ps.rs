@@ -786,7 +786,7 @@ pub fn extract_synced_ac3_stream_opt(
     if let Some(id) = stream_id {
         demuxer = demuxer.only_audio(id);
     }
-    let mut es_scanner = super::picture_clock::EsScanner::default();
+    let mut es_scanner = disc_library::media_pipeline::picture_clock::EsScanner::default();
     let mut seq_tail: Vec<u8> = Vec::new();
     let mut detected_pal: Option<bool> = None;
     let mut video_segs: Vec<VideoPtsSeg> = Vec::new();
