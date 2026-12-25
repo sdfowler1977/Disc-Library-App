@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The smallest side a source may have for a plan to be built.
 pub const MIN_DIM: u32 = 16;
@@ -168,6 +168,8 @@ pub const MAX_LABEL_LEN: usize = 128;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
 /// Maximum number of tags on a custom preset.
 pub const MAX_TAGS: usize = 16;
+/// Maximum number of presets accepted in a single import operation.
+pub const MAX_IMPORT_PRESETS: usize = 64;
 
 /// How a preset treats the field structure of its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -2399,21 +2401,63 @@ fn import_preset_operation(fields: &Value) -> R<Value> {
     } else {
         return Err("Provide a JSON preset file with source or inline preset_data".into());
     };
-    let raw_entries: Vec<&Value> = if let Some(arr) = payload.get("presets").and_then(Value::as_array)
-    {
-        arr.iter().collect()
+    let raw_entries: Vec<&Value> = if let Some(obj) = payload.as_object() {
+        if let Some(arr) = obj.get("presets") {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "presets") {
+                    return Err(format!("Unknown preset collection field {key:?}"));
+                }
+            }
+            if let Some(kind) = obj.get("kind") {
+                if kind.as_str() != Some("restore_presets_collection") {
+                    return Err(
+                        "Preset collection kind must be \"restore_presets_collection\"".into(),
+                    );
+                }
+            }
+            arr.as_array()
+                .ok_or("Preset collection presets field must be a JSON array")?
+                .iter()
+                .collect()
+        } else {
+            vec![&payload]
+        }
     } else if let Some(arr) = payload.as_array() {
         arr.iter().collect()
-    } else if payload.is_object() {
-        vec![&payload]
     } else {
         return Err("Imported preset data must be a preset object or preset list".into());
     };
     if raw_entries.is_empty() {
         return Err("Imported preset data contains no presets".into());
     }
+    if raw_entries.len() > MAX_IMPORT_PRESETS {
+        return Err(format!(
+            "Imported preset data exceeds the maximum of {MAX_IMPORT_PRESETS} presets"
+        ));
+    }
     let mut parsed = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
+        let obj = entry
+            .as_object()
+            .ok_or("Each imported preset must be a JSON object")?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "label"
+                    | "description"
+                    | "class"
+                    | "source_height"
+                    | "default_height"
+                    | "max_height"
+                    | "recipe"
+                    | "tags"
+                    | "based_on"
+                    | "custom"
+                    | "bounds"
+            ) {
+                return Err(format!("Unknown imported preset field {key:?}"));
+            }
+        }
         let preset = parse_custom_preset_value(entry, None)?;
         if by_id(&preset.id).is_some() {
             return Err(format!(
@@ -2501,9 +2545,7 @@ fn active_restore_topology() -> ComputeTopology {
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
     };
-    let accelerators_enabled = !crate::overrides::load_extra_settings()
-        .accelerator
-        .eq_ignore_ascii_case("cpu");
+    let accelerators_enabled = crate::overrides::accelerators_enabled();
     let ceiling_override = if policy == MemoryPolicy::Yolo {
         None
     } else {
@@ -2537,10 +2579,14 @@ fn streaming_working_set_bytes(sw: u32, sh: u32, ow: u32, oh: u32) -> u64 {
         .saturating_add(1 << 20)
 }
 
+/// Monotonic sequence counter for per-job R16 residency keys so concurrent
+/// `apply`/`preview` calls never overwrite or unload each other's reservation.
+static RESIDENCY_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// RAII residency guard registering the bounded streaming working set in the
 /// R16 memory ledger (`load_shared` -> `unload_shared` on Drop).
 struct ResidencyGuard {
-    module_name: Option<&'static str>,
+    module_name: Option<String>,
 }
 
 impl ResidencyGuard {
@@ -2554,9 +2600,11 @@ impl ResidencyGuard {
                 topology.memory.resident_ceiling_bytes, topology.memory.policy
             ));
         }
-        match crate::memory_budget::load_shared(name, bytes, 0) {
+        let seq = RESIDENCY_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key = format!("{name}#{seq}");
+        match crate::memory_budget::load_shared(&key, bytes, 0) {
             Ok(_) => Ok(Self {
-                module_name: Some(name),
+                module_name: Some(key),
             }),
             Err(fail) => Err(format!(
                 "R16 memory budget refused loading {name} ({bytes} bytes against {} byte ceiling)",
@@ -2569,7 +2617,7 @@ impl ResidencyGuard {
 impl Drop for ResidencyGuard {
     fn drop(&mut self) {
         if let Some(name) = self.module_name.take() {
-            let _ = crate::memory_budget::unload_shared(name);
+            let _ = crate::memory_budget::unload_shared(&name);
         }
     }
 }
@@ -2688,11 +2736,16 @@ fn decode_mp4_audio_tracks(file: &mut File, tracks: &[mp4::Mp4Track]) -> R<Vec<S
     let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
     sound_tracks.sort_by_key(|track| {
         let english = track.language.eq_ignore_ascii_case(b"eng");
-        match (english, track.enabled) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
+        let primary_group = track.alternate_group == 1;
+        match (english, track.enabled, primary_group) {
+            (true, true, true) => 0,
+            (true, true, false) => 1,
+            (true, false, true) => 2,
+            (true, false, false) => 3,
+            (false, true, true) => 4,
+            (false, true, false) => 5,
+            (false, false, true) => 6,
+            (false, false, false) => 7,
         }
     });
     let mut audio = Vec::with_capacity(sound_tracks.len());
@@ -2756,7 +2809,7 @@ fn extract_mp4_subtitles(
 ) -> R<Vec<PassthroughSubtitleConfig>> {
     let mut out = Vec::new();
     for track in tracks {
-        if !matches!(&track.handler, b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp") {
+        if !track.is_subtitle() {
             continue;
         }
         let scale = u64::from(track.timescale.max(1));
@@ -3308,13 +3361,13 @@ pub fn apply_operation_with_control(
     let mut aux = read_source_auxiliary(&source, &mut source_file, kind, &profile, &topology)?;
 
     // Determine effective deinterlacing mode and output frame rate.
-    let mut deinterlacer = field_policy_deinterlacer(recipe.field_policy, field_override);
     let bob_2x = recipe.field_policy == FieldPolicy::Bob
         && match field_override {
             FieldOrderOverride::Progressive => false,
             FieldOrderOverride::TopFirst | FieldOrderOverride::BottomFirst => true,
             FieldOrderOverride::Auto => aux.container_interlaced,
         };
+    let mut deinterlacer = effective_deinterlacer(recipe.field_policy, field_override, bob_2x);
     let output_fps = if bob_2x {
         (aux.fps.0.saturating_mul(2), aux.fps.1)
     } else {
@@ -3413,11 +3466,11 @@ pub fn apply_operation_with_control(
 
     let emit_deinterlaced = |sink_ref: &mut ContainerMediaSink,
                              deint: crate::media_pipeline::deinterlace::Deinterlaced,
-                             is_bob: bool,
+                             is_bob_stacked: bool,
                              state_ref: &mut PictureState,
                              written: &mut u64|
      -> R<()> {
-        if is_bob && deint.height % 2 == 0 {
+        if is_bob_stacked && deint.height % 2 == 0 {
             let fh = deint.height / 2;
             let fw = deint.width;
             let y_half = fw * fh;
@@ -3443,6 +3496,30 @@ pub fn apply_operation_with_control(
             )?;
             *written += 1;
             Ok(())
+        } else if bob_2x {
+            // Progressive picture inside a 2x-fps bob stream: emit twice to keep
+            // 2x CFR cadence locked without bob-stacking or combing a progressive frame.
+            emit_frame(
+                sink_ref,
+                &deint.y,
+                &deint.cb,
+                &deint.cr,
+                deint.width,
+                deint.height,
+                state_ref,
+            )?;
+            *written += 1;
+            emit_frame(
+                sink_ref,
+                &deint.y,
+                &deint.cb,
+                &deint.cr,
+                deint.width,
+                deint.height,
+                state_ref,
+            )?;
+            *written += 1;
+            Ok(())
         } else {
             emit_frame(
                 sink_ref,
@@ -3459,6 +3536,7 @@ pub fn apply_operation_with_control(
     };
 
     let mut deferred_aux_snapshot: Option<(Vec<Soundtrack>, (u32, u32))> = None;
+    let mut last_input_height = profile.height as usize;
     let stream_res = stream_source_frames(
         &source,
         &mut source_file,
@@ -3483,6 +3561,7 @@ pub fn apply_operation_with_control(
             }
             let sink_ref = sink.as_mut().ok_or("Output writer is not open")?;
             source_pictures += 1;
+            last_input_height = frame.height;
             let (is_progressive, top_first) = match field_override {
                 FieldOrderOverride::Progressive => (true, true),
                 FieldOrderOverride::TopFirst => (false, true),
@@ -3512,11 +3591,11 @@ pub fn apply_operation_with_control(
                         top_first,
                         is_progressive,
                     ) {
-                        let is_bob = bob_2x && !is_progressive && out_pic.height == frame.height * 2;
+                        let is_bob_stacked = bob_2x && out_pic.height == last_input_height * 2;
                         emit_deinterlaced(
                             sink_ref,
                             out_pic,
-                            is_bob,
+                            is_bob_stacked,
                             &mut state,
                             &mut pictures_written,
                         )?;
@@ -3561,10 +3640,14 @@ pub fn apply_operation_with_control(
 
     if let Some(deint) = deinterlacer.as_mut() {
         if let Some(out_pic) = deint.flush() {
-            let is_bob = bob_2x && out_pic.height == (profile.height as usize) * 2;
-            if let Err(err) =
-                emit_deinterlaced(&mut sink, out_pic, is_bob, &mut state, &mut pictures_written)
-            {
+            let is_bob_stacked = bob_2x && out_pic.height == last_input_height * 2;
+            if let Err(err) = emit_deinterlaced(
+                &mut sink,
+                out_pic,
+                is_bob_stacked,
+                &mut state,
+                &mut pictures_written,
+            ) {
                 drop(sink);
                 let _ = std::fs::remove_file(&output);
                 return Err(err);
@@ -3747,7 +3830,17 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
         .map_err(|e| format!("Cannot read the source {}: {e}", source.display()))?;
     let mut aux = read_source_auxiliary(&source, &mut source_file, kind, &profile, &topology)?;
 
+    let bob_2x = recipe.field_policy == FieldPolicy::Bob
+        && match field_override {
+            FieldOrderOverride::Progressive => false,
+            FieldOrderOverride::TopFirst | FieldOrderOverride::BottomFirst => true,
+            FieldOrderOverride::Auto => aux.container_interlaced,
+        };
+    let deinterlacer = effective_deinterlacer(recipe.field_policy, field_override, bob_2x);
+    let need_neighbor = deinterlacer.is_some();
+
     let mut chosen: Option<StreamFrame> = None;
+    let mut next_frame: Option<StreamFrame> = None;
     let mut seen = 0u64;
     stream_source_frames(
         &source,
@@ -3762,6 +3855,10 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
             seen += 1;
             if idx == frame_index {
                 chosen = Some(frame);
+                return Ok(need_neighbor);
+            }
+            if need_neighbor && idx == frame_index + 1 {
+                next_frame = Some(frame);
                 return Ok(false);
             }
             Ok(true)
@@ -3795,14 +3892,72 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
     let before_cb = before_cb.to_vec();
     let before_cr = before_cr.to_vec();
 
+    // Run the exact same deinterlacing decision as `apply_operation()` before
+    // restoration cleanup and scaling so preview pixels and metrics truthfully
+    // reflect `field_policy` and `field_order`.
+    let frame_flags = |f: &StreamFrame| match field_override {
+        FieldOrderOverride::Progressive => (true, true),
+        FieldOrderOverride::TopFirst => (false, true),
+        FieldOrderOverride::BottomFirst => (false, false),
+        FieldOrderOverride::Auto => (f.progressive_frame, f.top_field_first),
+    };
+    let mut deinterlace_applied = false;
+    let (after_src_y, after_src_cb, after_src_cr, after_src_w, after_src_h) =
+        if let Some(mut deint) = deinterlacer {
+            let orig_h = frame.height;
+            let (is_prog, top_first) = frame_flags(&frame);
+            let _ = deint.push_adaptive(
+                frame.y,
+                frame.cb,
+                frame.cr,
+                frame.width,
+                frame.height,
+                top_first,
+                is_prog,
+            );
+            let deint_out = if let Some(nf) = next_frame {
+                let (n_prog, n_top) = frame_flags(&nf);
+                deint
+                    .push_adaptive(nf.y, nf.cb, nf.cr, nf.width, nf.height, n_top, n_prog)
+                    .or_else(|| deint.flush())
+            } else {
+                deint.flush()
+            }
+            .ok_or("Deinterlacer yielded no preview picture")?;
+            deinterlace_applied = !is_prog;
+            if bob_2x && deint_out.height == orig_h * 2 && deint_out.height % 2 == 0 {
+                let fh = deint_out.height / 2;
+                let fw = deint_out.width;
+                let y_half = fw * fh;
+                let c_half = (fw / 2) * (fh / 2);
+                (
+                    deint_out.y[..y_half].to_vec(),
+                    deint_out.cb[..c_half].to_vec(),
+                    deint_out.cr[..c_half].to_vec(),
+                    fw,
+                    fh,
+                )
+            } else {
+                (
+                    deint_out.y,
+                    deint_out.cb,
+                    deint_out.cr,
+                    deint_out.width,
+                    deint_out.height,
+                )
+            }
+        } else {
+            (frame.y, frame.cb, frame.cr, frame.width, frame.height)
+        };
+
     let mut restore_state = PictureState::new(detail_enabled, grain_settings.clone(), None)
         .with_preserve_source_color(color.preserve_source_matrix);
     let (after_y, after_cb, after_cr) = prepare(
-        &frame.y,
-        &frame.cb,
-        &frame.cr,
-        frame.width,
-        frame.height,
+        &after_src_y,
+        &after_src_cb,
+        &after_src_cr,
+        after_src_w,
+        after_src_h,
         built.ow as usize,
         built.oh as usize,
         None,
@@ -3891,6 +4046,12 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
         },
         "color": color.to_json(),
         "field_order": field_override.name(),
+        "deinterlace": {
+            "policy": recipe.field_policy.name(),
+            "field_order": field_override.name(),
+            "applied": deinterlace_applied,
+            "bob_2x": bob_2x,
+        },
         "engines": {
             "detail": detail_enabled,
             "grain_dither": grain_settings.is_some(),
@@ -3912,6 +4073,25 @@ fn pipeline_resampler(policy: Resampler) -> crate::media_pipeline::scale::Resamp
         Resampler::Bicubic => crate::media_pipeline::scale::Resampler::Spline,
         Resampler::Lanczos3 => crate::media_pipeline::scale::Resampler::Lanczos,
     }
+}
+
+/// Resolve the effective deinterlacer for a stream given whether 2x bob frame
+/// doubling is active. When `policy == FieldPolicy::Bob` and `bob_2x == false`
+/// (e.g. `field_order == Auto` on a progressive or unflagged container), never
+/// instantiate `OutputMode::Bob` stacked output: pass progressive frames through
+/// untouched in `OutputMode::FrameRate` (or skip entirely for `Progressive`).
+fn effective_deinterlacer(
+    policy: FieldPolicy,
+    field_override: FieldOrderOverride,
+    bob_2x: bool,
+) -> Option<Deinterlacer> {
+    if policy == FieldPolicy::Bob && !bob_2x {
+        return match field_override {
+            FieldOrderOverride::Progressive => None,
+            _ => Some(Deinterlacer::new(Parity::Auto)),
+        };
+    }
+    field_policy_deinterlacer(policy, field_override)
 }
 
 /// The deinterlacer a recipe's field policy and field-order override drive.

@@ -1436,8 +1436,8 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 46,
-        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause, got {}",
+        controls.len() >= 47,
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + whep_studio, got {}",
         controls.len()
     );
     for expected in [
@@ -1457,6 +1457,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         "legacy_intake",
         "restore_presets",
         "recording_pause",
+        "whep_studio",
     ] {
         assert!(
             controls.contains_key(expected),

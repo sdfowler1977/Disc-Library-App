@@ -809,6 +809,8 @@ fn audit_family(container: &str) -> &'static str {
     match container {
         "mp4" | "hybrid_mp4" | "fmp4" | "mov" => "mp4",
         "mkv" | "webm" => "matroska",
+        "ts" => "mpeg-ts",
+        "flv" => "flv",
         _ => "unknown",
     }
 }
@@ -1099,7 +1101,7 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
             "{container}: the receipt digest pins the receipt the auditor wrote"
         );
         match container {
-            "mp4" | "hybrid_mp4" | "mov" | "mkv" | "webm" => {
+            "mp4" | "hybrid_mp4" | "fmp4" | "mov" | "mkv" | "webm" | "ts" | "flv" => {
                 assert_eq!(
                     audit["clean"],
                     json!(true),
@@ -1107,33 +1109,12 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
                     audit["findings"]
                 );
                 assert_eq!(audit["findings"], json!([]), "{container}");
-            }
-            "fmp4" => {
-                // The auditor reads progressive sample tables; a fragmented
-                // file keeps its samples in the fragments, and it says so.
-                assert_eq!(audit["clean"], json!(false), "{container}");
-                let findings = audit["findings"].as_array().unwrap();
-                assert!(
-                    findings
-                        .iter()
-                        .any(|f| f.as_str().unwrap_or("").contains("carries no samples")),
-                    "{container} reports its fragment samples honestly: {findings:?}"
-                );
-                assert!(
-                    bytes.windows(4).any(|w| w == b"moof"),
-                    "{container} writes real fragments"
-                );
-            }
-            "ts" | "flv" => {
-                assert_eq!(audit["clean"], json!(false), "{container}");
-                let findings = audit["findings"].as_array().unwrap();
-                assert!(
-                    findings.iter().any(|f| f
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("no media container the auditor knows")),
-                    "{container} reports the auditor's limit honestly: {findings:?}"
-                );
+                if container == "fmp4" {
+                    assert!(
+                        bytes.windows(4).any(|w| w == b"moof"),
+                        "{container} writes real fragments"
+                    );
+                }
             }
             other => panic!("uncovered container {other}"),
         }
@@ -2869,4 +2850,527 @@ fn custom_preset_crud_import_export_and_preview_end_to_end() {
         json!({"action": "show", "id": "custom-clean-archive"}),
     );
     assert_eq!(restored_show["id"], json!("custom-clean-archive"));
+}
+
+/// Write a progressive MP4 with four vertical luma bands so any solid-black
+/// corruption or geometry collapse is immediately caught on H.264 decodeback.
+fn write_banded_progressive_mp4(path: &Path, width: usize, height: usize, fps: u32, frames: usize) {
+    let cfg = h264::H264EncoderConfig::new(width, height, fps, 900);
+    let mut enc = h264::RealH264Encoder::with_config(cfg);
+    let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, true);
+    let mut writer = mp4::Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &types::MediaTags::default(),
+        &[],
+    )
+    .expect("banded MP4 writer creates");
+    writer.set_picture_rate(fps, 1).expect("picture rate");
+    writer.set_video_config(enc.avcc_record());
+    let bands: [u8; 4] = [28, 96, 168, 226];
+    let cw = width / 2;
+    let ch = height / 2;
+    for f in 0..frames {
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let band = (col * 4 / width).min(3);
+                y[row * width + col] = bands[band];
+            }
+        }
+        let u = vec![128u8; cw * ch];
+        let v = vec![128u8; cw * ch];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f as u64, f == 0);
+        writer
+            .write_video_sample(&encoded.avcc_sample, encoded.keyframe)
+            .expect("banded video sample");
+    }
+    writer.finish().expect("banded MP4 finishes");
+}
+
+/// Write a 4-frame MP4 carrying strong alternating-line combing that shifts
+/// between frames so progressive vs TFF vs BFF deinterlacing produce distinct
+/// spatial/temporal reconstructions.
+fn write_combed_motion_mp4(path: &Path, width: usize, height: usize, fps: u32) {
+    let cfg = h264::H264EncoderConfig::new(width, height, fps, 1200);
+    let mut enc = h264::RealH264Encoder::with_config(cfg);
+    let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, true);
+    let mut writer = mp4::Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &types::MediaTags::default(),
+        &[],
+    )
+    .expect("combed MP4 writer creates");
+    writer.set_picture_rate(fps, 1).expect("picture rate");
+    writer.set_video_config(enc.avcc_record());
+    let cw = width / 2;
+    let ch = height / 2;
+    for f in 0..4usize {
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            let even_field_val = if f % 2 == 0 { 220u8 } else { 36u8 };
+            let odd_field_val = if f % 2 == 0 { 36u8 } else { 220u8 };
+            let val = if row % 2 == 0 {
+                even_field_val
+            } else {
+                odd_field_val
+            };
+            for col in 0..width {
+                y[row * width + col] = val;
+            }
+        }
+        let u = vec![128u8; cw * ch];
+        let v = vec![128u8; cw * ch];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f as u64, true);
+        writer
+            .write_video_sample(&encoded.avcc_sample, encoded.keyframe)
+            .expect("combed video sample");
+    }
+    writer.finish().expect("combed MP4 finishes");
+}
+
+#[test]
+fn remediation_p0_bob_auto_progressive_preserves_pixel_fidelity() {
+    let scratch = Scratch::new("remediation-p0-bob-auto");
+    let data = scratch.data();
+    let src = data.join("banded-prog.mp4");
+    write_banded_progressive_mp4(&src, 128, 96, 25, 6);
+
+    let saved = restore(
+        &data,
+        json!({
+            "action": "save",
+            "id": "bob-auto-probe",
+            "label": "Bob auto probe",
+            "class": "film",
+            "max_height": 2160,
+            "default_height": 0,
+            "recipe": {
+                "block": 0,
+                "denoise_luma": 0.0,
+                "denoise_chroma": 0.0,
+                "denoise_temporal": 0.0,
+                "deband": 0.0,
+                "sharpen": 0.0,
+                "grain_preserved": false,
+                "resampler": "cubic",
+                "field_policy": "bob"
+            }
+        }),
+    );
+    assert_eq!(saved["saved"], json!(true));
+
+    // Default field_order: "auto" on a progressive MP4 must NOT corrupt frames to black.
+    let out_auto = data.join("bob-auto.mp4");
+    let res_auto = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "bob-auto-probe",
+            "source": src.to_str().unwrap(),
+            "output": out_auto.to_str().unwrap(),
+            "field_order": "auto",
+        }),
+    );
+    assert_eq!(res_auto["deinterlace"]["bob_2x"], json!(false));
+    assert_eq!(res_auto["output"]["pictures"], json!(6));
+    assert_eq!(res_auto["output"]["fps"], json!([25, 1]));
+    assert_eq!(res_auto["audit"]["clean"], json!(true));
+
+    // Decode the output MP4 back via our pure-Rust H.264 decoder and inspect luma bands.
+    let tracks = mp4::read_tracks(&out_auto).expect("output MP4 tracks read");
+    let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+    assert_eq!((vtrack.width, vtrack.height), (128, 96));
+    assert_eq!(vtrack.sizes.len(), 6);
+    let mut file = fs::File::open(&out_auto).expect("open output MP4");
+    let mut decoder =
+        h264::BaselineH264Decoder::from_avcc(&vtrack.avcc_record).expect("H.264 decoder");
+    let sample0 = mp4::read_sample(&mut file, vtrack, 0).expect("sample 0");
+    let pic = decoder
+        .decode_avcc_sample(&sample0)
+        .expect("decode sample 0");
+    let band_mean = |band: usize| -> f64 {
+        let x0 = band * 32 + 6;
+        let x1 = (band + 1) * 32 - 6;
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for row in 12..84 {
+            for col in x0..x1 {
+                sum += u64::from(pic.y[row * pic.width + col]);
+                count += 1;
+            }
+        }
+        sum as f64 / count.max(1) as f64
+    };
+    let b0 = band_mean(0);
+    let b1 = band_mean(1);
+    let b2 = band_mean(2);
+    let b3 = band_mean(3);
+    assert!(
+        b0 < b1 && b1 < b2 && b2 < b3 && b3 > 190.0 && b1 > 70.0,
+        "FieldPolicy::Bob + field_order=auto corrupted progressive frame bands: [{b0:.1}, {b1:.1}, {b2:.1}, {b3:.1}]"
+    );
+
+    // Forced field_order: "tff" still runs true 2x bob (12 frames @ 50 fps) cleanly.
+    let out_tff = data.join("bob-tff.mp4");
+    let res_tff = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "bob-auto-probe",
+            "source": src.to_str().unwrap(),
+            "output": out_tff.to_str().unwrap(),
+            "field_order": "tff",
+        }),
+    );
+    assert_eq!(res_tff["deinterlace"]["bob_2x"], json!(true));
+    assert_eq!(res_tff["output"]["pictures"], json!(12));
+    assert_eq!(res_tff["output"]["fps"], json!([50, 1]));
+    assert_eq!(res_tff["audit"]["clean"], json!(true));
+}
+
+#[test]
+fn remediation_p1_cli_accelerator_cpu_and_custom_default_preset_settings_parity() {
+    let scratch = Scratch::new("remediation-p1-accel-settings");
+    let data = scratch.data();
+    let source = source_clip(&data);
+    seed_settings(&data);
+
+    // 1. P1-1: CLI `--accelerator cpu` must disable accelerators across both
+    //    restore_presets and container_recording sink (R20 opt-out).
+    let out_cpu = data.join("cpu-optout.mp4");
+    let req = json!({
+        "action": "apply",
+        "id": "film-grain",
+        "source": source.to_str().unwrap(),
+        "output": out_cpu.to_str().unwrap(),
+    })
+    .to_string();
+    let cpu_res = cli_ok(
+        &data,
+        &["--accelerator", "cpu", "--restore-presets", &req],
+    );
+    assert_eq!(cpu_res["compute"]["accelerators_enabled"], json!(false));
+    assert_eq!(
+        cpu_res["compute"]["sink_accelerators_enabled"],
+        json!(false)
+    );
+    assert_eq!(cpu_res["audit"]["clean"], json!(true));
+
+    // Without `--accelerator cpu`, accelerators remain enabled by default (R20).
+    let out_default = data.join("accel-default.mp4");
+    let default_res = restore(
+        &data,
+        json!({
+            "action": "apply",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+            "output": out_default.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(default_res["compute"]["accelerators_enabled"], json!(true));
+    assert_eq!(
+        default_res["compute"]["sink_accelerators_enabled"],
+        json!(true)
+    );
+
+    // 2. P1-2: Dotted settings parity for user-authored custom default_preset.
+    let saved = restore(
+        &data,
+        json!({
+            "action": "save",
+            "id": "custom-parity-preset",
+            "label": "Custom parity preset",
+            "class": "film",
+            "max_height": 2160,
+            "default_height": 0,
+        }),
+    );
+    assert_eq!(saved["saved"], json!(true));
+
+    // Dotted CLI `--settings-set restore_presets.default_preset=<custom>` must succeed.
+    let set_cli = settings_set(&data, "restore_presets.default_preset=custom-parity-preset");
+    assert_eq!(set_cli["key"], json!("restore_presets.default_preset"));
+    assert_eq!(set_cli["value"], json!("custom-parity-preset"));
+
+    // MCP `settings_set` and dotted `settings.set` must also accept the saved custom preset.
+    let server = Server::start(&data);
+    server.handshake();
+    let set_mcp = server.call(
+        "settings_set",
+        json!({"key": "restore_presets.default_preset", "value": "custom-parity-preset"}),
+    );
+    assert_eq!(set_mcp["value"], json!("custom-parity-preset"));
+    let set_dotted = server.rpc(
+        "settings.set",
+        json!({"key": "restore_presets.default_preset", "value": "custom-parity-preset"}),
+    );
+    assert_eq!(set_dotted["value"], json!("custom-parity-preset"));
+
+    let status = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(
+        status["defaults"]["default_preset"],
+        json!("custom-parity-preset")
+    );
+    assert_eq!(status["defaults"]["default_preset_resolves"], json!(true));
+
+    // Non-existent preset names must still be refused with built-in choice guidance.
+    let bad_err = cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            "restore_presets.default_preset=does-not-exist-anywhere",
+        ],
+    );
+    assert!(bad_err.contains("use one of:"), "{bad_err:?}");
+}
+
+#[test]
+fn remediation_p2_closed_mcp_schemas_preview_deinterlace_and_all_8_container_audits() {
+    let scratch = Scratch::new("remediation-p2-all");
+    let data = scratch.data();
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // 1. P2-1: Inspect live MCP `tools/list` schema for strict closure & bounds
+    //    on nested `recipe`, `tags`, and `preset_data`.
+    let tools = server.rpc("tools/list", json!({}));
+    let tool = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "restore_presets")
+        .expect("restore_presets tool");
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
+
+    let recipe = &props["recipe"];
+    assert_eq!(recipe["type"], json!("object"));
+    assert_eq!(recipe["additionalProperties"], json!(false));
+    assert_eq!(recipe["properties"]["block"]["maximum"], json!(3));
+    assert_eq!(recipe["properties"]["deband"]["maximum"], json!(0.02));
+    assert_eq!(recipe["properties"]["sharpen"]["maximum"], json!(0.5));
+    assert_eq!(
+        recipe["properties"]["resampler"]["enum"],
+        json!(["cubic", "bicubic", "lanczos3"])
+    );
+    assert_eq!(
+        recipe["properties"]["field_policy"]["enum"],
+        json!(["progressive", "adaptive", "weave", "bob"])
+    );
+
+    let tags = &props["tags"];
+    assert_eq!(tags["type"], json!("array"));
+    assert_eq!(tags["maxItems"], json!(16));
+    assert_eq!(tags["items"]["maxLength"], json!(32));
+
+    let preset_data = &props["preset_data"];
+    let variants = preset_data["oneOf"]
+        .as_array()
+        .expect("preset_data must use bounded oneOf sub-schemas");
+    assert_eq!(variants.len(), 3);
+    assert_eq!(variants[0]["additionalProperties"], json!(false));
+    assert_eq!(variants[1]["maxItems"], json!(64));
+    assert_eq!(variants[1]["items"]["additionalProperties"], json!(false));
+    assert_eq!(variants[2]["additionalProperties"], json!(false));
+    assert_eq!(variants[2]["properties"]["presets"]["maxItems"], json!(64));
+
+    // Both MCP closed-schema validation and CLI runtime reject unknown nested keys,
+    // out-of-range recipe parameters, and >16 tags, while accepting valid single,
+    // array, and collection `preset_data` payloads!
+    let bad_import_mcp = server.fails(
+        "restore_presets",
+        json!({
+            "action": "import",
+            "preset_data": {
+                "id": "bad-nested-key",
+                "unexpected_nested_key": true
+            }
+        }),
+    );
+    assert!(
+        bad_import_mcp.contains("Invalid preset_data")
+            || bad_import_mcp.contains("Unknown imported preset field"),
+        "{bad_import_mcp:?}"
+    );
+    let bad_import_cli = cli_fails(
+        &data,
+        &[
+            "--restore-presets",
+            &json!({
+                "action": "import",
+                "preset_data": {
+                    "id": "bad-nested-key",
+                    "unexpected_nested_key": true
+                }
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        bad_import_cli.contains("Unknown imported preset field"),
+        "{bad_import_cli:?}"
+    );
+    let bad_recipe_mcp = server.fails(
+        "restore_presets",
+        json!({
+            "action": "save",
+            "id": "bad-recipe-schema",
+            "recipe": {"unknown_recipe_key": 1}
+        }),
+    );
+    assert!(bad_recipe_mcp.contains("Invalid recipe"), "{bad_recipe_mcp:?}");
+    let too_many_tags: Vec<String> = (0..17).map(|i| format!("tag-{i}")).collect();
+    let bad_tags_mcp = server.fails(
+        "restore_presets",
+        json!({
+            "action": "save",
+            "id": "too-many-tags",
+            "tags": too_many_tags
+        }),
+    );
+    assert!(bad_tags_mcp.contains("Invalid tags"), "{bad_tags_mcp:?}");
+
+    // Valid inline MCP `import` works for single preset, array, and collection envelope.
+    let imp_single = server.call(
+        "restore_presets",
+        json!({
+            "action": "import",
+            "preset_data": {
+                "id": "mcp-single-import",
+                "label": "Single MCP import",
+                "class": "film",
+                "recipe": {"block": 1, "sharpen": 0.1, "field_policy": "weave"}
+            }
+        }),
+    );
+    assert_eq!(imp_single["count"], json!(1));
+    let imp_arr = server.call(
+        "restore_presets",
+        json!({
+            "action": "import",
+            "preset_data": [
+                {"id": "mcp-array-import", "label": "Array MCP import", "class": "film"}
+            ]
+        }),
+    );
+    assert_eq!(imp_arr["count"], json!(1));
+    let imp_col = server.call(
+        "restore_presets",
+        json!({
+            "action": "import",
+            "preset_data": {
+                "kind": "restore_presets_collection",
+                "presets": [
+                    {"id": "mcp-col-import", "label": "Collection MCP import", "class": "film"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(imp_col["count"], json!(1));
+
+    // 2. P2-2: `preview` must run the deinterlacer and honor `field_order`.
+    let combed_src = data.join("combed-motion.mp4");
+    write_combed_motion_mp4(&combed_src, 128, 96, 25);
+    let ppm_prog = data.join("preview-prog.ppm");
+    let ppm_tff = data.join("preview-tff.ppm");
+    let ppm_bff = data.join("preview-bff.ppm");
+
+    let p_prog = server.call(
+        "restore_presets",
+        json!({
+            "action": "preview",
+            "id": "dvd-480-to-1080",
+            "source": combed_src.to_str().unwrap(),
+            "output": ppm_prog.to_str().unwrap(),
+            "target_height": 192,
+            "frame_index": 0,
+            "field_order": "progressive",
+        }),
+    );
+    let p_tff = server.call(
+        "restore_presets",
+        json!({
+            "action": "preview",
+            "id": "dvd-480-to-1080",
+            "source": combed_src.to_str().unwrap(),
+            "output": ppm_tff.to_str().unwrap(),
+            "target_height": 192,
+            "frame_index": 0,
+            "field_order": "tff",
+        }),
+    );
+    let p_bff = server.call(
+        "restore_presets",
+        json!({
+            "action": "preview",
+            "id": "dvd-480-to-1080",
+            "source": combed_src.to_str().unwrap(),
+            "output": ppm_bff.to_str().unwrap(),
+            "target_height": 192,
+            "frame_index": 0,
+            "field_order": "bff",
+        }),
+    );
+    assert_eq!(p_prog["deinterlace"]["applied"], json!(false));
+    assert_eq!(p_tff["deinterlace"]["applied"], json!(true));
+    assert_eq!(p_bff["deinterlace"]["applied"], json!(true));
+    let bytes_prog = fs::read(&ppm_prog).expect("prog ppm");
+    let bytes_tff = fs::read(&ppm_tff).expect("tff ppm");
+    let bytes_bff = fs::read(&ppm_bff).expect("bff ppm");
+    assert_ne!(
+        bytes_prog, bytes_tff,
+        "preview progressive and tff outputs must differ on moving combed frames"
+    );
+    assert_ne!(
+        bytes_prog, bytes_bff,
+        "preview progressive and bff outputs must differ on moving combed frames"
+    );
+    assert_ne!(
+        bytes_tff, bytes_bff,
+        "preview tff and bff outputs must differ on moving combed frames"
+    );
+
+    // 3. P2-3: All 8 supported containers must return `audit.clean == true`.
+    let src = source_clip(&data);
+    for (container, ext) in [
+        ("mp4", "mp4"),
+        ("hybrid_mp4", "mp4"),
+        ("fmp4", "mp4"),
+        ("mkv", "mkv"),
+        ("webm", "webm"),
+        ("mov", "mov"),
+        ("ts", "ts"),
+        ("flv", "flv"),
+    ] {
+        let out = data.join(format!("audit-all-{container}.{ext}"));
+        let res = restore(
+            &data,
+            json!({
+                "action": "apply",
+                "id": "film-grain",
+                "source": src.to_str().unwrap(),
+                "output": out.to_str().unwrap(),
+                "container": container,
+            }),
+        );
+        assert_eq!(
+            res["audit"]["clean"],
+            json!(true),
+            "container {container} must audit clean, got findings: {}",
+            res["audit"]["findings"]
+        );
+        assert_eq!(res["audit"]["findings"], json!([]));
+        assert_eq!(
+            res["audit"]["digest"].as_str(),
+            Some(receipt_digest(&res["audit"]).as_str()),
+            "container {container} audit digest mismatch"
+        );
+    }
 }

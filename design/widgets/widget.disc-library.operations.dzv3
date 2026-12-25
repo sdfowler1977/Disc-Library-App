@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e6c9fccfd3bbe79b04a12d65b955cc8d55dbfdc2f4bd530dc21cacbde70d6a7a",
+  "content_digest": "sha256:27c282827b910b5197a6c2fe19620ef0777a47b49fe3b76457c4eb9d4ca43083",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -95,6 +95,11 @@
         "overwrite:bool"
       ]
     },
-    "recording_pause": {"label":"Recording pause","actions":["pause","resume","toggle","status"],"fields":["connection:path"]}
+    "recording_pause": {"label":"Recording pause","actions":["pause","resume","toggle","status"],"fields":["connection:path"]},
+    "whep_studio": {
+      "label": "WHEP studio viewer",
+      "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
+      "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    }
   }
 }

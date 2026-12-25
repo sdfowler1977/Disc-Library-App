@@ -90,11 +90,7 @@ pub fn active_memory_policy() -> MemoryPolicy {
 /// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
     let shared = crate::memory_budget::shared_policy();
-    let policy = match shared.mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
+    let policy = active_memory_policy();
     let ceiling_override = if policy == MemoryPolicy::Yolo {
         None
     } else {

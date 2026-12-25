@@ -37,6 +37,10 @@ pub mod compositor;
 pub mod encoder;
 #[path = "studio/stream.rs"]
 pub mod stream;
+#[path = "studio/webrtc.rs"]
+pub mod webrtc;
+#[path = "studio/whep.rs"]
+pub mod whep;
 #[path = "studio/whip.rs"]
 pub mod whip;
 #[path = "studio/sdi.rs"]

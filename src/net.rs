@@ -173,6 +173,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "scene_collections"
+                | "whep_studio"
         ) {
             continue;
         }
@@ -322,6 +323,126 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     f.read_exact(&mut data).s()?;
     Ok((data, n))
 }
+fn schema_matches(d: &V, v: &V, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(variants) = d.get("oneOf").and_then(V::as_array) {
+        let matched = variants
+            .iter()
+            .filter(|sub| schema_matches(sub, v, depth + 1))
+            .count();
+        if matched != 1 {
+            return false;
+        }
+    }
+    let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+    let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+    let string_ok = |s: &str| {
+        s.len() >= min_len
+            && max_len.is_none_or(|limit| s.len() <= limit)
+            && !s.chars().any(char::is_control)
+    };
+    let integer_ok = || {
+        let min_ok = match d.get("minimum").and_then(V::as_i64) {
+            Some(0) => v.is_u64(),
+            Some(min) => {
+                v.as_i64().is_some_and(|n| n >= min)
+                    || (min >= 0 && v.as_u64().is_some_and(|n| n >= min as u64))
+            }
+            None => v.is_i64() || v.is_u64(),
+        };
+        let max_ok = match d.get("maximum").and_then(V::as_i64) {
+            Some(max) => {
+                v.as_i64().is_some_and(|n| n <= max)
+                    || (max >= 0 && v.as_u64().is_some_and(|n| n <= max as u64))
+            }
+            None => true,
+        };
+        min_ok && max_ok
+    };
+    let number_ok = || {
+        v.as_f64().is_some_and(|n| {
+            n.is_finite()
+                && d.get("exclusiveMinimum")
+                    .and_then(V::as_f64)
+                    .is_none_or(|min| n > min)
+                && d.get("minimum").and_then(V::as_f64).is_none_or(|min| n >= min)
+                && d.get("maximum").and_then(V::as_f64).is_none_or(|max| n <= max)
+        })
+    };
+    let array_ok = || {
+        v.as_array().is_some_and(|items| {
+            let min_ok = d
+                .get("minItems")
+                .and_then(V::as_u64)
+                .is_none_or(|min| items.len() >= min as usize);
+            let max_ok = d
+                .get("maxItems")
+                .and_then(V::as_u64)
+                .is_none_or(|max| items.len() <= max as usize);
+            let items_ok = d
+                .get("items")
+                .filter(|sub| sub.is_object())
+                .is_none_or(|sub| items.iter().all(|item| schema_matches(sub, item, depth + 1)));
+            min_ok && max_ok && items_ok
+        })
+    };
+    let object_ok = || {
+        v.as_object().is_some_and(|obj| {
+            if let Some(req) = d.get("required").and_then(V::as_array) {
+                if !req.iter().all(|rk| {
+                    rk.as_str()
+                        .is_some_and(|name| obj.get(name).is_some_and(|val| !val.is_null()))
+                }) {
+                    return false;
+                }
+            }
+            if let Some(props) = d.get("properties").and_then(V::as_object) {
+                let closed = d.get("additionalProperties") == Some(&json!(false));
+                for (pk, pv) in obj {
+                    match props.get(pk) {
+                        Some(prop_schema) => {
+                            if !schema_matches(prop_schema, pv, depth + 1) {
+                                return false;
+                            }
+                        }
+                        None if closed => return false,
+                        None => {}
+                    }
+                }
+            }
+            true
+        })
+    };
+    let type_ok = match d["type"].as_str() {
+        Some("string") => v.as_str().is_some_and(string_ok),
+        Some("integer") => integer_ok(),
+        Some("number") => number_ok(),
+        Some("boolean") => v.is_boolean(),
+        Some("array") => array_ok(),
+        Some("object") => object_ok(),
+        None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| {
+            types.iter().any(|kind| match kind.as_str() {
+                Some("string") => v.as_str().is_some_and(string_ok),
+                Some("number") => number_ok(),
+                Some("integer") => integer_ok(),
+                Some("boolean") => v.is_boolean(),
+                Some("array") => array_ok(),
+                Some("object") => object_ok(),
+                Some("null") => v.is_null(),
+                _ => false,
+            })
+        }),
+        None if d.get("oneOf").is_some() => true,
+        _ => false,
+    };
+    let enum_ok = d["enum"]
+        .as_array()
+        .is_none_or(|choices| choices.contains(v));
+    type_ok && enum_ok
+}
+
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     let schema_name = match k {
         "settings.get" => "settings_get",
@@ -385,76 +506,18 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         } else if d.is_null() {
             return Err(format!("Unknown {k} field '{key}'"));
         }
-        let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
-        let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
-        let string_ok = |s: &str| {
-            s.len() >= min_len
-                && max_len.is_none_or(|limit| s.len() <= limit)
-                && !s.chars().any(char::is_control)
+        let scene_format_ok = k == "scene_collections"
+            && matches!(key.as_str(), "format" | "export_format")
+            && v.as_str()
+                .and_then(disc_library::scene_collections::normalize_export_format)
+                .is_some();
+        let ok = if scene_format_ok {
+            true
+        } else {
+            schema_matches(d, v, 0)
         };
-        let integer_ok = || {
-            let min_ok = match d.get("minimum").and_then(V::as_i64) {
-                Some(0) => v.is_u64(),
-                Some(min) => {
-                    v.as_i64().is_some_and(|n| n >= min)
-                        || (min >= 0 && v.as_u64().is_some_and(|n| n >= min as u64))
-                }
-                None => v.is_i64() || v.is_u64(),
-            };
-            let max_ok = match d.get("maximum").and_then(V::as_i64) {
-                Some(max) => {
-                    v.as_i64().is_some_and(|n| n <= max)
-                        || (max >= 0 && v.as_u64().is_some_and(|n| n <= max as u64))
-                }
-                None => true,
-            };
-            min_ok && max_ok
-        };
-        let number_ok = || {
-            v.as_f64().is_some_and(|n| {
-                n.is_finite()
-                    && d.get("exclusiveMinimum")
-                        .and_then(V::as_f64)
-                        .is_none_or(|min| n > min)
-                    && d.get("minimum").and_then(V::as_f64).is_none_or(|min| n >= min)
-                    && d.get("maximum").and_then(V::as_f64).is_none_or(|max| n <= max)
-            })
-        };
-        let ok = match d["type"].as_str() {
-            Some("string") => v.as_str().is_some_and(string_ok),
-            Some("integer") => integer_ok(),
-            Some("number") => number_ok(),
-            Some("boolean") => v.is_boolean(),
-            Some("array") => v.as_array().is_some_and(|items| {
-                d.get("minItems")
-                    .and_then(V::as_u64)
-                    .is_none_or(|min| items.len() >= min as usize)
-            }),
-            Some("object") => v.is_object(),
-            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| {
-                types.iter().any(|kind| match kind.as_str() {
-                    Some("string") => v.as_str().is_some_and(string_ok),
-                    Some("number") => number_ok(),
-                    Some("integer") => integer_ok(),
-                    Some("boolean") => v.is_boolean(),
-                    Some("array") => v.is_array(),
-                    Some("object") => v.is_object(),
-                    Some("null") => v.is_null(),
-                    _ => false,
-                })
-            }),
-            _ => false,
-        };
-        let enum_ok = d["enum"].as_array().is_none_or(|choices| {
-            choices.contains(v)
-                || (k == "scene_collections"
-                    && matches!(key.as_str(), "format" | "export_format")
-                    && v.as_str()
-                        .and_then(disc_library::scene_collections::normalize_export_format)
-                        .is_some())
-        });
-        if !ok || !enum_ok {
-            if d["enum"].is_array() {
+        if !ok {
+            if d["enum"].as_array().is_some() {
                 return Err(format!("Invalid {key}: {v}"));
             }
             return Err(format!("Invalid {key}"));

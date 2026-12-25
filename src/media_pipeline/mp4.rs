@@ -72,11 +72,6 @@ impl AudioTrackSpec {
             codec: AudioCodec::Ac3,
         }
     }
-
-    #[allow(dead_code)]
-    fn is_ac3(&self) -> bool {
-        matches!(self.codec, AudioCodec::Ac3)
-    }
 }
 
 /// Subtitle track encoding inside MP4.
@@ -1728,7 +1723,6 @@ pub struct Mp4Track {
     pub language: [u8; 3],
     pub name: String,
     pub enabled: bool,
-    #[allow(dead_code)]
     pub alternate_group: u16,
     pub codec: String,
     pub width: u32,
@@ -1774,9 +1768,8 @@ impl Mp4Track {
     }
 
     /// True when the track holds a subtitle / subpicture stream.
-    #[allow(dead_code)]
     pub fn is_subtitle(&self) -> bool {
-        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text")
+        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp")
     }
 
     /// Raw AudioSpecificConfig bytes from `esds` (preserving any trailing

@@ -774,6 +774,83 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let endpoint = response["endpoint"].as_str().unwrap_or("default");
+    let state = response["state"].as_str().unwrap_or("active");
+    let role = response["role"].as_str();
+    let header = match role {
+        Some("viewer") => format!("WHEP studio viewer client: {state}  ·  Name: {endpoint}"),
+        _ => format!("WHEP studio viewer: {state}  ·  Endpoint: {endpoint}"),
+    };
+    push_wrapped(&mut lines, header);
+    if let Some(url) = response["url"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Stream URL: {url}"));
+    }
+    if let Some(loc) = response["location"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Session location: {loc}"));
+    }
+    if let Some(port) = response["http_port"].as_u64() {
+        push_wrapped(&mut lines, format!("Signaling port: {port}"));
+    }
+    if let (Some(whip), Some(whep)) = (
+        response["whip_path"].as_str(),
+        response["whep_path"].as_str(),
+    ) {
+        push_wrapped(&mut lines, format!("Routes: WHIP {whip}  ·  WHEP {whep}"));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(fingerprint) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("DTLS fingerprint: {fingerprint}"));
+    }
+    let sessions = response["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let viewers = response["viewers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if sessions.is_empty() && viewers.is_empty() {
+        push_wrapped(&mut lines, "Active streams: none connected".to_owned());
+        return lines;
+    }
+    for session in sessions {
+        if let Some(resource) = session.as_str() {
+            push_wrapped(&mut lines, format!("Stream: {resource}"));
+            continue;
+        }
+        let resource = session["resource"].as_str().unwrap_or("unknown");
+        let role_tag = session["role"].as_str().unwrap_or("stream");
+        let packets = session["packets"].as_u64().unwrap_or(0);
+        let lost = session["lost"].as_u64().unwrap_or(0);
+        let nacks = session["nacks"].as_u64().unwrap_or(0);
+        let plis = session["plis"].as_u64().unwrap_or(0);
+        let frames = session["frames"].as_u64().unwrap_or(0);
+        let audio = session["audio_chunks"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stream ({role_tag}): {resource}  ·  Frames: {frames}  ·  Audio: {audio}  ·  Packets: {packets}  ·  Lost: {lost}  ·  NACKs: {nacks}  ·  PLIs: {plis}"
+            ),
+        );
+    }
+    for viewer in viewers {
+        if let Some(id) = viewer.as_str() {
+            push_wrapped(&mut lines, format!("WHEP egress viewer: {id}"));
+            continue;
+        }
+        let vid = viewer["viewer_id"].as_str().unwrap_or("unknown");
+        let res = viewer["resource"].as_str().unwrap_or("unknown");
+        let vpkts = viewer["video_packets"].as_u64().unwrap_or(0);
+        let apkts = viewer["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("WHEP egress viewer: {res}/{vid}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"),
+        );
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -1808,7 +1885,10 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(&mut lines, format!("Error: {error}"));
         return lines;
     }
-    if let Some(presets) = response["presets"].as_array() {
+    if let Some(presets) = response["presets"]
+        .as_array()
+        .filter(|_| response["action"].as_str() != Some("export"))
+    {
         let count = response["count"].as_u64().unwrap_or(presets.len() as u64);
         lines.push(format!("Restoration presets: {count}"));
         for preset in presets {
@@ -2136,6 +2216,12 @@ fn operation_result_lines(
         }
         if kind == "workload_scheduler" {
             let lines = format_workload_scheduler_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "whep_studio" {
+            let lines = format_whep_studio_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -2485,6 +2571,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "recording_pause"
                 | "scene_collections"
+                | "whep_studio"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -2500,6 +2587,14 @@ impl OperationPanel {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
                     "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "whep_studio" {
+                match self.action {
+                    "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
+                    "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
+                    "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
                     _ => {}
                 }
             }
@@ -3266,6 +3361,11 @@ impl App {
                 "pause" => "pause",
                 "resume" => "resume",
                 "toggle" => "toggle",
+                "start" => "start",
+                "stop" => "stop",
+                "sessions" => "sessions",
+                "connect" => "connect",
+                "disconnect" => "disconnect",
                 _ => match widget_list(self.operation.kind, "actions")
                     .into_iter()
                     .find(|action| *action == value)
@@ -6760,6 +6860,15 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("a finding")), "{lines:?}");
+
+        // Inline export carries a `presets` array and must format as Exported, not list.
+        let inline_export = serde_json::json!({
+            "action": "export",
+            "count": 2,
+            "presets": [{"id": "a"}, {"id": "b"}],
+        });
+        let export_lines = format_restore_presets_lines(&inline_export);
+        assert_eq!(export_lines, vec!["Exported 2 preset(s)".to_owned()]);
     }
 
     #[test]
@@ -7856,6 +7965,137 @@ mod operation_tests {
         assert!(
             active_after == "Alpha Show" || active_after == "Beta Show",
             "Pro workspace switched to unexpected collection: {active_after:?}"
+        );
+    }
+
+    #[test]
+    fn whep_studio_viewer_control_starts_the_endpoint_and_reads_back_its_state() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("whep-studio-viewer");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. The operations page offers the WHEP studio viewer control.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:whep_studio").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:start",
+            "op:action:stop",
+            "op:action:status",
+            "op:action:sessions",
+            "op:action:connect",
+            "op:action:disconnect",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "the WHEP control offers {action}"
+            );
+        }
+        for field in [
+            "op:field:name",
+            "op:field:url",
+            "op:field:http_port",
+            "op:field:bind",
+            "op:field:token",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == field),
+                "the WHEP control offers {field}"
+            );
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:yolo"),
+            "the WHEP control offers the yolo toggle"
+        );
+
+        // 2. Populate ALL start fields (including bind, http_port, token, yolo)
+        //    and start the endpoint; later status/sessions/stop actions must
+        //    filter out start-only fields automatically (P2-3).
+        app.action("op:field:name").unwrap();
+        app.operation.input("ui-ep");
+        app.action("op:field:http_port").unwrap();
+        app.operation.input("0");
+        app.action("op:field:bind").unwrap();
+        app.operation.input("127.0.0.1");
+        app.action("op:field:token").unwrap();
+        app.operation.input("ui-secret");
+        app.action("op:toggle:yolo").unwrap();
+
+        app.action("op:action:start").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "start failed: {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP result formats human-readable lines");
+        assert!(lines[0].starts_with("WHEP studio viewer:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Signaling port:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // 3. Status works with start fields still populated and reports YOLO mode.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "status failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP status formats human-readable lines");
+        assert!(lines[0].contains("listening"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+
+        // 4. Sessions works with start fields still populated.
+        app.action("op:action:sessions").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "sessions failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+
+        // 5. Stop works with start fields still populated and restores standard mode.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "stop failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "whep_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the WHEP stop formats human-readable lines");
+        assert!(lines[0].contains("stopped"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
+            "{lines:?}"
         );
     }
 }

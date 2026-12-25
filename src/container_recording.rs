@@ -1694,9 +1694,7 @@ impl ContainerMediaSink {
                 }
             }
         };
-        let accelerators_enabled = !crate::overrides::load_extra_settings()
-            .accelerator
-            .eq_ignore_ascii_case("cpu");
+        let accelerators_enabled = crate::overrides::accelerators_enabled();
         let ceiling_override = if mem_policy == MemoryPolicy::Yolo {
             None
         } else {
@@ -5110,6 +5108,8 @@ mod tests {
                 RecordingContainer::FragmentedMp4 => {
                     assert_eq!(&bytes[4..8], b"ftyp");
                     assert!(bytes.windows(4).any(|w| w == b"moof"), "fmp4 must preserve moof fragments");
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "fmp4 must audit clean: {:?}", audit.findings);
                 }
                 RecordingContainer::Matroska => {
                     assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
@@ -5131,14 +5131,20 @@ mod tests {
                 RecordingContainer::QuickTime => {
                     assert_eq!(&bytes[4..12], b"ftypqt  ");
                     assert!(bytes.windows(4).any(|w| w == b"mhlr"));
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "QuickTime must audit clean: {:?}", audit.findings);
                 }
                 RecordingContainer::MpegTs => {
                     assert_eq!(bytes.len() % 188, 0);
                     assert_eq!(bytes[0], 0x47);
                     assert_eq!(bytes[188], 0x47);
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "MPEG-TS must audit clean: {:?}", audit.findings);
                 }
                 RecordingContainer::Flv => {
                     assert_eq!(&bytes[0..4], b"FLV\x01");
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "FLV must audit clean: {:?}", audit.findings);
                 }
             }
         }

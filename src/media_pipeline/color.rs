@@ -357,11 +357,13 @@ pub fn yuv420p_bt2020_to_rgb24(
     }
     let mut out = vec![0u8; width * height * 3];
     let chroma_width = width / 2;
-    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
-    let run_rows = |y0: usize, y1: usize| {
-        for row in y0..y1 {
+    let convert_band = |y0: usize, dst: &mut [u8]| {
+        let rows = dst.len() / (width * 3);
+        for local_row in 0..rows {
+            let row = y0 + local_row;
             let chroma_row = (row / 2) * chroma_width;
             let y_row = row * width;
+            let out_row = &mut dst[local_row * width * 3..(local_row + 1) * width * 3];
             for column in 0..width {
                 let chroma = chroma_row + column / 2;
                 let luma = i32::from(y[y_row + column]);
@@ -375,26 +377,28 @@ pub fn yuv420p_bt2020_to_rgb24(
                 let r = ((luma + red * 430) >> 8).clamp(0, 255);
                 let g = ((luma - blue * 48 - red * 167) >> 8).clamp(0, 255);
                 let b = ((luma + blue * 548) >> 8).clamp(0, 255);
-                let at = (y_row + column) * 3;
-                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
-                unsafe {
-                    *out_ptr.offset(at) = r as u8;
-                    *out_ptr.offset(at + 1) = g as u8;
-                    *out_ptr.offset(at + 2) = b as u8;
-                }
+                let at = column * 3;
+                out_row[at] = r as u8;
+                out_row[at + 1] = g as u8;
+                out_row[at + 2] = b as u8;
             }
         }
     };
     if height >= 32 {
-        let band = 16usize;
-        let bands = height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let y0 = b * band;
-            let y1 = (y0 + band).min(height);
-            run_rows(y0, y1);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let rows_per_chunk = height.div_ceil(workers).max(16);
+        let chunk_bytes = rows_per_chunk * width * 3;
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in out.chunks_mut(chunk_bytes).enumerate() {
+                let y0 = chunk_idx * rows_per_chunk;
+                scope.spawn(move || convert_band(y0, dst_chunk));
+            }
         });
     } else {
-        run_rows(0, height);
+        convert_band(0, &mut out);
     }
     Ok(out)
 }
@@ -417,23 +421,26 @@ pub fn rgb24_to_yuv420p_bt2020(
     let mut cr = vec![0u8; width * height / 4];
     let chroma_width = width / 2;
     let chroma_height = height / 2;
-    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
-    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
-    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
-    let run_chroma_rows = |cy0: usize, cy1: usize| {
-        for cy in cy0..cy1 {
+    let convert_band = |cy0: usize, y_band: &mut [u8], cb_band: &mut [u8], cr_band: &mut [u8]| {
+        let band_c_rows = cb_band.len() / chroma_width;
+        for local_cy in 0..band_c_rows {
+            let cy = cy0 + local_cy;
             let r0 = cy * 2;
             let r1 = r0 + 1;
-            let y0_off = r0 * width;
-            let y1_off = r1 * width;
-            let c_off = cy * chroma_width;
+            let y0_local = local_cy * 2 * width;
+            let y1_local = (local_cy * 2 + 1) * width;
+            let c_local = local_cy * chroma_width;
             for cx in 0..chroma_width {
                 let col0 = cx * 2;
                 let mut blue_total = 0i32;
                 let mut red_total = 0i32;
-                for (y_off, c_add) in [(y0_off, 0usize), (y0_off, 1), (y1_off, 0), (y1_off, 1)] {
-                    let px = y_off + col0 + c_add;
-                    let at = px * 3;
+                for (src_row, dst_row_off, c_add) in [
+                    (r0, y0_local, 0usize),
+                    (r0, y0_local, 1),
+                    (r1, y1_local, 0),
+                    (r1, y1_local, 1),
+                ] {
+                    let at = (src_row * width + col0 + c_add) * 3;
                     let r = i32::from(rgb[at]);
                     let g = i32::from(rgb[at + 1]);
                     let b = i32::from(rgb[at + 2]);
@@ -441,34 +448,35 @@ pub fn rgb24_to_yuv420p_bt2020(
                     // Y = 16 + (58*R + 149*G + 13*B + 128) >> 8
                     // Cb = 128 + (-31*R - 81*G + 112*B) / 256 (averaged over 4 pixels => >> 10)
                     // Cr = 128 + (112*R - 103*G - 9*B) / 256
-                    // SAFETY: chroma row bands [cy0..cy1) cover disjoint luma rows [2*cy0..2*cy1).
-                    unsafe {
-                        *y_ptr.offset(px) =
-                            (16 + ((r * 58 + g * 149 + b * 13 + 128) >> 8)).clamp(16, 235) as u8;
-                    }
+                    y_band[dst_row_off + col0 + c_add] =
+                        (16 + ((r * 58 + g * 149 + b * 13 + 128) >> 8)).clamp(16, 235) as u8;
                     blue_total += 112 * b - 31 * r - 81 * g;
                     red_total += 112 * r - 103 * g - 9 * b;
                 }
-                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
-                unsafe {
-                    *cb_ptr.offset(c_off + cx) =
-                        (128 + ((blue_total + 512) >> 10)).clamp(16, 240) as u8;
-                    *cr_ptr.offset(c_off + cx) =
-                        (128 + ((red_total + 512) >> 10)).clamp(16, 240) as u8;
-                }
+                cb_band[c_local + cx] = (128 + ((blue_total + 512) >> 10)).clamp(16, 240) as u8;
+                cr_band[c_local + cx] = (128 + ((red_total + 512) >> 10)).clamp(16, 240) as u8;
             }
         }
     };
     if chroma_height >= 16 {
-        let band = 8usize;
-        let bands = chroma_height.div_ceil(band);
-        super::compute::parallel_for(bands, |b| {
-            let cy0 = b * band;
-            let cy1 = (cy0 + band).min(chroma_height);
-            run_chroma_rows(cy0, cy1);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let c_rows_per_chunk = chroma_height.div_ceil(workers).max(8);
+        let y_chunks = y.chunks_mut(c_rows_per_chunk * 2 * width);
+        let cb_chunks = cb.chunks_mut(c_rows_per_chunk * chroma_width);
+        let cr_chunks = cr.chunks_mut(c_rows_per_chunk * chroma_width);
+        std::thread::scope(|scope| {
+            for (chunk_idx, ((y_band, cb_band), cr_band)) in
+                y_chunks.zip(cb_chunks).zip(cr_chunks).enumerate()
+            {
+                let cy0 = chunk_idx * c_rows_per_chunk;
+                scope.spawn(move || convert_band(cy0, y_band, cb_band, cr_band));
+            }
         });
     } else {
-        run_chroma_rows(0, chroma_height);
+        convert_band(0, &mut y, &mut cb, &mut cr);
     }
     Ok((y, cb, cr))
 }
@@ -498,6 +506,38 @@ mod tests {
         for pixel in rgb.chunks(3) {
             assert_eq!(pixel[0], pixel[1]);
             assert_eq!(pixel[1], pixel[2]);
+        }
+    }
+
+    #[test]
+    fn bt2020_safe_parallel_conversion_round_trips_cleanly() {
+        for (w, h) in [(8usize, 8usize), (64usize, 48usize)] {
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for row in 0..h {
+                for col in 0..w {
+                    // Use 2x2-block-uniform colours so 4:2:0 chroma subsampling is exact.
+                    let bx = col / 2;
+                    let by = row / 2;
+                    let bw = (w / 2).max(1);
+                    let bh = (h / 2).max(1);
+                    rgb.push(((bx * 255) / bw) as u8);
+                    rgb.push(((by * 255) / bh) as u8);
+                    rgb.push((((bx + by) * 200) / (bw + bh)) as u8);
+                }
+            }
+            let (y, cb, cr) = rgb24_to_yuv420p_bt2020(&rgb, w, h).expect("bt2020 encode");
+            let back = yuv420p_bt2020_to_rgb24(&y, &cb, &cr, w, h).expect("bt2020 decode");
+            assert_eq!(back.len(), rgb.len());
+            let max_diff = rgb
+                .iter()
+                .zip(back.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 3,
+                "bt2020 round-trip diff too large ({w}x{h}): {max_diff}"
+            );
         }
     }
 

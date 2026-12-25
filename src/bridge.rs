@@ -5040,6 +5040,131 @@ impl Desktop {
                 });
             } else if name == "restore_presets" {
                 let containers = crate::restore_presets::containers();
+                let recipe_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "block": {"type": "integer", "minimum": 0, "maximum": 3},
+                        "denoise_luma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "denoise_chroma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "denoise_temporal": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "deband": {"type": "number", "minimum": 0.0, "maximum": 0.02},
+                        "sharpen": {"type": "number", "minimum": 0.0, "maximum": 0.5},
+                        "grain_preserved": {"type": "boolean"},
+                        "resampler": {
+                            "type": "string",
+                            "enum": ["cubic", "bicubic", "lanczos3"]
+                        },
+                        "field_policy": {
+                            "type": "string",
+                            "enum": ["progressive", "adaptive", "weave", "bob"]
+                        }
+                    }
+                });
+                let tags_schema = json!({
+                    "type": "array",
+                    "maxItems": crate::restore_presets::MAX_TAGS,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 32}
+                });
+                let bound_pair = json!({
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2
+                });
+                let bounds_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "block": bound_pair,
+                        "denoise_luma": bound_pair,
+                        "denoise_chroma": bound_pair,
+                        "denoise_temporal": bound_pair,
+                        "deband": bound_pair,
+                        "sharpen": bound_pair
+                    }
+                });
+                let preset_item_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                        },
+                        "label": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_LABEL_LEN
+                        },
+                        "description": {
+                            "type": "string",
+                            "minLength": 0,
+                            "maxLength": crate::restore_presets::MAX_DESCRIPTION_LEN
+                        },
+                        "class": {
+                            "type": "string",
+                            "enum": ["dvd", "hd", "uhd", "tape", "film", "animation"],
+                            "minLength": 1,
+                            "maxLength": 32
+                        },
+                        "source_height": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
+                        },
+                        "default_height": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                        },
+                        "max_height": {
+                            "type": "integer",
+                            "minimum": crate::restore_presets::MIN_DIM,
+                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                        },
+                        "recipe": recipe_schema,
+                        "tags": tags_schema,
+                        "based_on": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                        },
+                        "custom": {"type": "boolean"},
+                        "bounds": bounds_schema
+                    }
+                });
+                let preset_data_schema = json!({
+                    "type": ["object", "array"],
+                    "oneOf": [
+                        preset_item_schema,
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
+                            "items": preset_item_schema
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["presets"],
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["restore_presets_collection"]
+                                },
+                                "presets": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
+                                    "items": preset_item_schema
+                                }
+                            }
+                        }
+                    ]
+                });
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {
@@ -5103,15 +5228,10 @@ impl Desktop {
                         "minimum": crate::restore_presets::MIN_DIM,
                         "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
                     },
-                    "recipe": {
-                        "type": "object"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string", "minLength": 1, "maxLength": 32}
-                    },
+                    "recipe": recipe_schema,
+                    "tags": tags_schema,
                     "overwrite": {"type": "boolean"},
-                    "preset_data": {"type": ["object", "array"]},
+                    "preset_data": preset_data_schema,
                     "source": {
                         "type": "string",
                         "minLength": 1,
@@ -5270,6 +5390,21 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "whep_studio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "status", "sessions", "connect", "disconnect"]
+                    },
+                    "name": {"type": "string", "minLength": 1},
+                    "url": {"type": "string", "minLength": 1},
+                    "http_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "bind": {"type": "string", "minLength": 1},
+                    "token": {"type": "string"},
+                    "yolo": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5418,6 +5553,7 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "scene_collections"
+                    | "whep_studio"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5436,6 +5572,7 @@ impl App for Desktop {
                             | "layout_scaling"
                             | "restore_presets"
                             | "scene_collections"
+                            | "whep_studio"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

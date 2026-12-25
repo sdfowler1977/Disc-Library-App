@@ -2961,12 +2961,93 @@ pub enum CliOutcome {
     Failed(String),
 }
 
+fn custom_restore_presets_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir).join("restore-presets.json"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let default_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?
+        .join("DiscLibrary");
+    #[cfg(windows)]
+    let default_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("DiscLibrary");
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let default_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".local/share"))?
+        .join("DiscLibrary");
+    if let Ok(text) = std::fs::read_to_string(default_dir.join("settings")) {
+        for line in text.lines().skip(16) {
+            if let Some(custom_dir) = line.strip_prefix("adv.data_dir=") {
+                let trimmed = custom_dir.trim();
+                if !trimmed.is_empty() {
+                    return Some(std::path::PathBuf::from(trimmed).join("restore-presets.json"));
+                }
+            }
+        }
+    }
+    Some(default_dir.join("restore-presets.json"))
+}
+
+fn custom_restore_preset_exists(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let Some(path) = custom_restore_presets_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(list) = doc
+        .get("presets")
+        .and_then(Value::as_array)
+        .or_else(|| doc.as_array())
+    else {
+        return false;
+    };
+    list.iter().any(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|saved_id| saved_id == trimmed)
+    })
+}
+
 /// Validate a parsed setting value against its descriptor rule and any
-/// key-specific bounds (such as `restore_presets.target_height`).
+/// key-specific bounds (such as `restore_presets.target_height` and
+/// user-authored custom presets for `restore_presets.default_preset`).
 pub fn validate_descriptor_value(
     descriptor: &SettingDescriptor,
     value: &SettingValue,
 ) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if let Some(text) = value.as_text() {
+            if custom_restore_preset_exists(text) {
+                return Ok(());
+            }
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
     descriptor.rule.check(descriptor.kind, value)?;
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
@@ -3288,6 +3369,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "recording_pause",
         "Pause, resume, toggle or inspect a live recording (action, connection)",
+        r#"{}"#,
+    ),
+    (
+        "whep_studio",
+        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
         r#"{}"#,
     ),
     (

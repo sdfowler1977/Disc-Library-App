@@ -1965,6 +1965,23 @@ fn register_scene_sources(
                     .registry_mut()
                     .register_network_stream(&id, &id, stop.clone())?;
             }
+            SourceKind::WhepStream if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                match super::whep::parse_source_target(&id)? {
+                    super::whep::WhepSourceTarget::Local { endpoint, resource } => {
+                        session
+                            .registry_mut()
+                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
+                    }
+                    super::whep::WhepSourceTarget::RemoteUrl(url) => {
+                        session
+                            .registry_mut()
+                            .register_whep_url(&id, &url, None, stop.clone())?;
+                    }
+                }
+            }
             _ => {}
         }
     }

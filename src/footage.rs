@@ -15,10 +15,7 @@ use std::path::Path;
 use crate::media_pipeline::transport;
 
 fn active_topology() -> ComputeTopology {
-    let accelerators_enabled = !crate::overrides::load_extra_settings()
-        .accelerator
-        .eq_ignore_ascii_case("cpu");
-    crate::media_pipeline::active_topology(accelerators_enabled)
+    crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled())
 }
 
 #[derive(Debug, Clone)]
