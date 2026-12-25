@@ -27,6 +27,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 type R<T> = Result<T, String>;
@@ -654,6 +656,13 @@ fn parse_tag_value(tag: &str, value: &Value) -> R<TagChange> {
     }
 }
 
+/// Validate a numeric tag (`track`, `season`, or `episode`) using the same
+/// whole-number / `count/total` rule enforced on `write`, so persisted settings
+/// defaults can be checked before writing `studio.json`.
+pub fn validate_tag_number(tag: &str, text: &str) -> R<String> {
+    parse_tag_number(tag, text)
+}
+
 /// A number tag names a count and may name the total beside it, as a track of
 /// "2/5" does. The count is always checked; the total is only kept where the
 /// container can carry it.
@@ -859,6 +868,207 @@ pub fn operation_with_defaults(
     run_operation(input, &default_tags)
 }
 
+fn batch_worker_count_for(limits: memory_budget::RuntimeLimits, task_count: usize) -> usize {
+    if task_count <= 1 {
+        return 1;
+    }
+    let cores = limits.cpu_cores.max(1);
+    let budget_workers = match limits.mode {
+        memory_budget::ResourceMode::Yolo => cores.max(limits.parallel_encodes),
+        memory_budget::ResourceMode::Performance => {
+            cores.saturating_sub(1).max(limits.parallel_encodes).min(cores)
+        }
+        memory_budget::ResourceMode::Standard => {
+            (cores / 2).max(limits.parallel_encodes).min(cores)
+        }
+    };
+    budget_workers.clamp(1, cores).min(task_count)
+}
+
+fn batch_worker_count(policy: BudgetPolicy, task_count: usize) -> usize {
+    let mut limits = policy.runtime_limits();
+    limits.cpu_cores = limits.cpu_cores.max(memory_budget::host_cpu_cores()).max(1);
+    batch_worker_count_for(limits, task_count)
+}
+
+/// Normalize a path into a collision key so duplicate or aliased output targets
+/// are detected deterministically before parallel batch workers start writing.
+fn path_collision_key(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)
+                .unwrap_or_else(|_| std::env::current_dir().map(|cwd| cwd.join(p)).unwrap_or_else(|_| p.to_path_buf())),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        match path.file_name() {
+            Some(name) => parent.join(name),
+            None => parent,
+        }
+    });
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Resolve batch output paths up front and reject colliding media targets,
+/// auto-exported NFO targets, or cross-source input/output collisions before
+/// dispatching parallel workers.
+fn check_batch_output_collisions(
+    sources: &[PathBuf],
+    output: Option<&Value>,
+    options: &Options,
+) -> R<()> {
+    let output_dir = match output {
+        None => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let path = checked_path(text, "output")?;
+            if !path.is_dir() {
+                return Err("Provide a folder output for multiple sources".into());
+            }
+            Some(path)
+        }
+        Some(Value::String(_)) => return Err("The output path is blank".into()),
+        Some(_) => return Err("The output field must be a path".into()),
+    };
+
+    let source_keys: Vec<PathBuf> = sources.iter().map(|s| path_collision_key(s)).collect();
+    let mut resolved_targets: Vec<(usize, PathBuf, PathBuf)> = Vec::with_capacity(sources.len());
+    let mut seen_targets: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut seen_nfos: BTreeMap<PathBuf, usize> = BTreeMap::new();
+
+    for (index, source) in sources.iter().enumerate() {
+        let target = match &output_dir {
+            None => source.clone(),
+            Some(dir) => {
+                let (Some(stem), Some(ext)) = (source.file_stem(), source.extension()) else {
+                    continue;
+                };
+                dir.join(format!(
+                    "{}.{}",
+                    stem.to_string_lossy(),
+                    ext.to_string_lossy()
+                ))
+            }
+        };
+        let target_key = path_collision_key(&target);
+        if let Some(&prev) = seen_targets.get(&target_key) {
+            return Err(format!(
+                "Batch sources {} and {} would write to the same output path {}",
+                prev + 1,
+                index + 1,
+                target.display()
+            ));
+        }
+        seen_targets.insert(target_key.clone(), index);
+        resolved_targets.push((index, target, target_key));
+    }
+
+    for (index, target, target_key) in &resolved_targets {
+        for (other_idx, other_key) in source_keys.iter().enumerate() {
+            if other_idx != *index && other_key == target_key {
+                return Err(format!(
+                    "Batch source {} output path {} collides with source {}",
+                    index + 1,
+                    target.display(),
+                    other_idx + 1
+                ));
+            }
+        }
+        if options.auto_export_nfo {
+            if let Some(stem) = target.file_stem() {
+                let nfo = target.with_file_name(format!("{}.nfo", stem.to_string_lossy()));
+                let nfo_key = path_collision_key(&nfo);
+                if let Some(&prev) = seen_nfos.get(&nfo_key) {
+                    return Err(format!(
+                        "Batch sources {} and {} would write to the same sidecar path {}",
+                        prev + 1,
+                        index + 1,
+                        nfo.display()
+                    ));
+                }
+                for (other_idx, other_key) in source_keys.iter().enumerate() {
+                    if *other_key == nfo_key {
+                        return Err(format!(
+                            "Batch source {} sidecar path {} collides with source {}",
+                            index + 1,
+                            nfo.display(),
+                            other_idx + 1
+                        ));
+                    }
+                }
+                seen_nfos.insert(nfo_key, *index);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch independent per-file batch tasks across a bounded `std::thread::scope`
+/// worker pool sized from the active `memory_budget` policy, assembling results
+/// deterministically in original source index order and reporting the lowest
+/// failing source index (`Source N: ...`) on error.
+fn run_batch_indexed<F>(sources: &[PathBuf], workers: usize, task: F) -> R<Vec<Value>>
+where
+    F: Fn(usize, &Path) -> R<Value> + Sync,
+{
+    let batch = sources.len();
+    if batch <= 1 || workers <= 1 {
+        let mut results = Vec::with_capacity(batch);
+        for (index, source) in sources.iter().enumerate() {
+            let value = task(index, source).map_err(|e| {
+                if batch > 1 {
+                    format!("Source {}: {e}", index + 1)
+                } else {
+                    e
+                }
+            })?;
+            results.push(value);
+        }
+        return Ok(results);
+    }
+
+    let slots: Vec<Mutex<Option<R<Value>>>> = (0..batch).map(|_| Mutex::new(None)).collect();
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
+                let index = next_index.fetch_add(1, Ordering::Relaxed);
+                if index >= batch {
+                    break;
+                }
+                let outcome = task(index, &sources[index]);
+                if outcome.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            });
+        }
+    });
+
+    let mut results = Vec::with_capacity(batch);
+    for (index, slot) in slots.into_iter().enumerate() {
+        let outcome = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| format!("Source {}: worker produced no result", index + 1))?;
+        match outcome {
+            Ok(value) => results.push(value),
+            Err(e) => return Err(format!("Source {}: {e}", index + 1)),
+        }
+    }
+    Ok(results)
+}
+
 fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
     reject_unknown_fields(input)?;
     let action = match input.get("action") {
@@ -876,117 +1086,94 @@ fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
     }
     let budget = IoBudget::from_shared();
     let options = parse_options(input)?;
-    let changes = parse_changes(input)?;
     let sources = parse_sources(input, action)?;
     let batch = sources.len();
+    let workers = batch_worker_count(budget.policy, batch);
     let output = input.get("output");
-    let mut results: Vec<Value> = Vec::with_capacity(sources.len());
-    match action {
-        "inspect" => {
-            for (index, source) in sources.iter().enumerate() {
-                let outcome = (|| -> R<Value> {
-                    let (container, _) = detect_file(source, &budget)?;
-                    let tags = read_tags_path(container, source, &budget)?;
-                    Ok(json!({
-                        "operation": "metadata_tag_editor",
-                        "action": "inspect",
-                        "container": container.name(),
-                        "source": source.display().to_string(),
-                        "tags": tags_json(&tags),
-                        "tag_count": tags.len(),
-                    }))
-                })();
-                results.push(outcome.map_err(|e| {
-                    if batch > 1 {
-                        format!("Source {}: {e}", index + 1)
-                    } else {
-                        e
-                    }
-                })?);
-            }
-        }
+    let results: Vec<Value> = match action {
+        "inspect" => run_batch_indexed(&sources, workers, |_, source| {
+            let (container, _) = detect_file(source, &budget)?;
+            let tags = read_tags_path(container, source, &budget)?;
+            Ok(json!({
+                "operation": "metadata_tag_editor",
+                "action": "inspect",
+                "container": container.name(),
+                "source": source.display().to_string(),
+                "tags": tags_json(&tags),
+                "tag_count": tags.len(),
+            }))
+        })?,
         "write" => {
-            for (index, source) in sources.iter().enumerate() {
-                let outcome = (|| -> R<Value> {
-                    let (container, _) = detect_file(source, &budget)?;
-                    let mut effective = changes.clone();
-                    effective.retain(|tag, _| {
-                        !(default_tags.contains(tag) && !container.supports(tag))
-                    });
-                    reject_unsupported(container, &effective)?;
-                    let target = resolve_output(source, container, output, batch)?;
-                    refuse_existing_output(source, &target, &options)?;
-                    let nfo_target = prepare_auto_nfo(&target, &options)?;
-                    let (output_bytes, final_tags) = write_streamed_verified(
-                        source,
-                        &target,
-                        &options,
-                        |dst| apply_tags_stream(container, source, dst, &effective, &options, &budget),
-                        |temp| verify_written_path(container, temp, &effective, &budget),
-                    )?;
-                    let mut result = json!({
-                        "operation": "metadata_tag_editor",
-                        "action": "write",
-                        "container": container.name(),
-                        "source": source.display().to_string(),
-                        "output": target.display().to_string(),
-                        "applied": tags_json(&applied_map(&effective)),
-                        "removed": removed_list(&effective),
-                        "output_bytes": output_bytes,
-                    });
-                    if let Some(nfo) = nfo_target {
-                        write_sidecar(&nfo, "nfo", &final_tags)?;
-                        result["nfo"] = json!(nfo.display().to_string());
-                    }
-                    Ok(result)
-                })();
-                results.push(outcome.map_err(|e| {
-                    if batch > 1 {
-                        format!("Source {}: {e}", index + 1)
-                    } else {
-                        e
-                    }
-                })?);
+            let changes = parse_changes(input)?;
+            if batch > 1 {
+                check_batch_output_collisions(&sources, output, &options)?;
             }
+            run_batch_indexed(&sources, workers, |_, source| {
+                let (container, _) = detect_file(source, &budget)?;
+                let mut effective = changes.clone();
+                effective.retain(|tag, _| {
+                    !(default_tags.contains(tag) && !container.supports(tag))
+                });
+                reject_unsupported(container, &effective)?;
+                let target = resolve_output(source, container, output, batch)?;
+                refuse_existing_output(source, &target, &options)?;
+                let nfo_target = prepare_auto_nfo(&target, &options)?;
+                let (output_bytes, final_tags) = write_streamed_verified(
+                    source,
+                    &target,
+                    &options,
+                    |dst| apply_tags_stream(container, source, dst, &effective, &options, &budget),
+                    |temp| verify_written_path(container, temp, &effective, &budget),
+                )?;
+                let mut result = json!({
+                    "operation": "metadata_tag_editor",
+                    "action": "write",
+                    "container": container.name(),
+                    "source": source.display().to_string(),
+                    "output": target.display().to_string(),
+                    "applied": tags_json(&applied_map(&effective)),
+                    "removed": removed_list(&effective),
+                    "output_bytes": output_bytes,
+                });
+                if let Some(nfo) = nfo_target {
+                    write_sidecar(&nfo, "nfo", &final_tags)?;
+                    result["nfo"] = json!(nfo.display().to_string());
+                }
+                Ok(result)
+            })?
         }
         "strip" => {
-            for (index, source) in sources.iter().enumerate() {
-                let outcome = (|| -> R<Value> {
-                    let (container, _) = detect_file(source, &budget)?;
-                    let present = read_tags_path(container, source, &budget)?;
-                    let target = resolve_output(source, container, output, batch)?;
-                    refuse_existing_output(source, &target, &options)?;
-                    let nfo_target = prepare_auto_nfo(&target, &options)?;
-                    let (output_bytes, _) = write_streamed_verified(
-                        source,
-                        &target,
-                        &options,
-                        |dst| strip_tags_stream(container, source, dst, &budget),
-                        |temp| verify_stripped_path(container, temp, &present, &budget),
-                    )?;
-                    let mut result = json!({
-                        "operation": "metadata_tag_editor",
-                        "action": "strip",
-                        "container": container.name(),
-                        "source": source.display().to_string(),
-                        "output": target.display().to_string(),
-                        "removed": present.keys().cloned().collect::<Vec<String>>(),
-                        "output_bytes": output_bytes,
-                    });
-                    if let Some(nfo) = nfo_target {
-                        write_sidecar(&nfo, "nfo", &TagMap::new())?;
-                        result["nfo"] = json!(nfo.display().to_string());
-                    }
-                    Ok(result)
-                })();
-                results.push(outcome.map_err(|e| {
-                    if batch > 1 {
-                        format!("Source {}: {e}", index + 1)
-                    } else {
-                        e
-                    }
-                })?);
+            if batch > 1 {
+                check_batch_output_collisions(&sources, output, &options)?;
             }
+            run_batch_indexed(&sources, workers, |_, source| {
+                let (container, _) = detect_file(source, &budget)?;
+                let present = read_tags_path(container, source, &budget)?;
+                let target = resolve_output(source, container, output, batch)?;
+                refuse_existing_output(source, &target, &options)?;
+                let nfo_target = prepare_auto_nfo(&target, &options)?;
+                let (output_bytes, _) = write_streamed_verified(
+                    source,
+                    &target,
+                    &options,
+                    |dst| strip_tags_stream(container, source, dst, &budget),
+                    |temp| verify_stripped_path(container, temp, &present, &budget),
+                )?;
+                let mut result = json!({
+                    "operation": "metadata_tag_editor",
+                    "action": "strip",
+                    "container": container.name(),
+                    "source": source.display().to_string(),
+                    "output": target.display().to_string(),
+                    "removed": present.keys().cloned().collect::<Vec<String>>(),
+                    "output_bytes": output_bytes,
+                });
+                if let Some(nfo) = nfo_target {
+                    write_sidecar(&nfo, "nfo", &TagMap::new())?;
+                    result["nfo"] = json!(nfo.display().to_string());
+                }
+                Ok(result)
+            })?
         }
         "export_sidecar" => {
             let source = &sources[0];
@@ -996,7 +1183,7 @@ fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
             let (target, format) = resolve_sidecar_target(&sidecar, &options)?;
             check_sidecar_target(&target, options.overwrite)?;
             write_sidecar(&target, &format, &tags)?;
-            results.push(json!({
+            vec![json!({
                 "operation": "metadata_tag_editor",
                 "action": "export_sidecar",
                 "container": container.name(),
@@ -1005,7 +1192,7 @@ fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
                 "format": format,
                 "tags": tags_json(&tags),
                 "tag_count": tags.len(),
-            }));
+            })]
         }
         "import_sidecar" => {
             let source = &sources[0];
@@ -1045,10 +1232,10 @@ fn run_operation(input: &Value, default_tags: &BTreeSet<String>) -> R<Value> {
                 write_sidecar(&nfo, "nfo", &final_tags)?;
                 result["nfo"] = json!(nfo.display().to_string());
             }
-            results.push(result);
+            vec![result]
         }
         _ => return Err(format!("Unknown metadata_tag_editor action {action:?}")),
-    }
+    };
     if sources.len() == 1 {
         results
             .into_iter()
@@ -1206,6 +1393,8 @@ fn removed_list(changes: &TagChanges) -> Vec<String> {
 // Output writing and timestamps
 // ---------------------------------------------------------------------------
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn create_temp_file(target: &Path) -> R<(PathBuf, File)> {
     let folder = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -1215,9 +1404,13 @@ fn create_temp_file(target: &Path) -> R<(PathBuf, File)> {
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| format!("The output path {} has no file name", target.display()))?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut counter = 0u32;
     loop {
-        let candidate = folder.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
+        let candidate = folder.join(format!(
+            ".{name}.{}.{seq}.{counter}.tmp",
+            std::process::id()
+        ));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2158,7 +2351,22 @@ fn id3_tag(id: &str, version: u8) -> Option<&'static str> {
     })
 }
 
-fn v22_to_v24(id: &str) -> Option<String> {
+fn id3_v22_atom(tag: &str) -> &'static str {
+    match tag {
+        "title" => "TT2",
+        "artist" => "TP1",
+        "album" => "TAL",
+        "date" => "TYE",
+        "genre" => "TCO",
+        "track" => "TRK",
+        "language" => "TLA",
+        "copyright" => "TCR",
+        "comment" => "COM",
+        _ => "",
+    }
+}
+
+fn v22_to_v24(id: &str) -> Option<&'static str> {
     Some(match id {
         "TT2" => "TIT2",
         "TP1" => "TPE1",
@@ -2170,9 +2378,108 @@ fn v22_to_v24(id: &str) -> Option<String> {
         "TCR" => "TCOP",
         "COM" => "COMM",
         "TXX" => "TXXX",
+        "TT1" => "TIT1",
+        "TT3" => "TIT3",
+        "TP2" => "TPE2",
+        "TP3" => "TPE3",
+        "TP4" => "TPE4",
+        "TCM" => "TCOM",
+        "TXT" => "TEXT",
+        "TPA" => "TPOS",
+        "TBP" => "TBPM",
+        "TPB" => "TPUB",
+        "TEN" => "TENC",
+        "TSS" => "TSSE",
+        "TKE" => "TKEY",
+        "TLE" => "TLEN",
+        "TMT" => "TMED",
+        "TDY" => "TDLY",
+        "TFT" => "TFLT",
+        "TRC" => "TSRC",
+        "TOA" => "TOPE",
+        "TOF" => "TOFN",
+        "TOL" => "TOLY",
+        "TOR" => "TDOR",
+        "TOT" => "TOAL",
+        "IPL" => "TIPL",
+        "TDA" => "TDAT",
+        "TIM" => "TIME",
+        "TRD" => "TRDA",
+        "TSI" => "TSIZ",
+        "ULT" => "USLT",
+        "SLT" => "SYLT",
+        "GEO" => "GEOB",
+        "UFI" => "UFID",
+        "MCI" => "MCDI",
+        "MLL" => "MLLT",
+        "ETC" => "ETCO",
+        "STC" => "SYTC",
+        "CNT" => "PCNT",
+        "POP" => "POPM",
+        "BUF" => "RBUF",
+        "CRA" => "AENC",
+        "REV" => "RVRB",
+        "WAF" => "WOAF",
+        "WAR" => "WOAR",
+        "WAS" => "WOAS",
+        "WCM" => "WCOM",
+        "WCP" => "WCOP",
+        "WPB" => "WPUB",
+        "WXX" => "WXXX",
+        "TCP" => "TCMP",
+        "TST" => "TSOT",
+        "TSP" => "TSOP",
+        "TSA" => "TSOA",
+        "TS2" => "TSO2",
+        "TSC" => "TSOC",
+        "PCS" => "PCST",
+        "TDS" => "TDES",
+        "TID" => "TGID",
+        "WFD" => "WFED",
+        "TKD" => "TKWD",
+        "MVN" => "MVNM",
+        "MVI" => "MVIN",
+        "GP1" => "GRP1",
         _ => return None,
     })
-    .map(str::to_owned)
+}
+
+/// Convert an ID3v2.2 `PIC` payload (`[enc][3B fmt][pic_type][desc+term][data]`)
+/// into an ID3v2.4 `APIC` payload (`[enc][mime\0][pic_type][desc+term][data]`).
+fn convert_v22_pic_to_apic(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 5 {
+        return None;
+    }
+    let enc = payload[0];
+    let fmt_str = std::str::from_utf8(&payload[1..4]).ok()?;
+    let trimmed = fmt_str.trim_matches(|ch: char| ch == '\0' || ch.is_ascii_whitespace());
+    let mime = match trimmed.to_ascii_uppercase().as_str() {
+        "JPG" | "JPE" | "JPEG" => "image/jpeg".to_owned(),
+        "PNG" => "image/png".to_owned(),
+        "GIF" => "image/gif".to_owned(),
+        "BMP" => "image/bmp".to_owned(),
+        "TIF" | "TIFF" => "image/tiff".to_owned(),
+        "-->" => "-->".to_owned(),
+        "" => String::new(),
+        other if other.bytes().all(|b| b.is_ascii_graphic()) => {
+            format!("image/{}", other.to_ascii_lowercase())
+        }
+        _ => return None,
+    };
+    let mut apic = Vec::with_capacity(1 + mime.len() + 1 + (payload.len() - 4));
+    apic.push(enc);
+    apic.extend_from_slice(mime.as_bytes());
+    apic.push(0);
+    apic.extend_from_slice(&payload[4..]);
+    Some(apic)
+}
+
+fn convert_v22_frame_to_v24(frame: &Id3Frame) -> Option<(String, Vec<u8>)> {
+    if frame.id == "PIC" {
+        let payload = convert_v22_pic_to_apic(&frame.payload)?;
+        return Some(("APIC".to_owned(), payload));
+    }
+    v22_to_v24(&frame.id).map(|id| (id.to_owned(), frame.payload.clone()))
 }
 
 fn synchsafe_size(bytes: &[u8]) -> usize {
@@ -2946,6 +3253,53 @@ fn rebuild_frame(id: &str, flags: &[u8; 2], payload: &[u8]) -> Vec<u8> {
     out
 }
 
+fn encode_id3_v22_text(value: &str) -> (u8, Vec<u8>) {
+    if value.chars().all(|ch| (ch as u32) <= 0xFF) {
+        (0u8, value.chars().map(|ch| ch as u8).collect())
+    } else {
+        let mut bytes = Vec::with_capacity(2 + value.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in value.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (1u8, bytes)
+    }
+}
+
+fn rebuild_v22_frame(id: &str, payload: &[u8]) -> R<Vec<u8>> {
+    if payload.len() > 0x00FF_FFFF {
+        return Err(format!(
+            "The ID3v2.2 {id} frame ({} bytes) exceeds the 16 MiB ID3v2.2 frame size limit",
+            payload.len()
+        ));
+    }
+    let len = payload.len();
+    let mut out = Vec::with_capacity(6 + len);
+    out.extend_from_slice(id.as_bytes());
+    out.push(((len >> 16) & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push((len & 0xFF) as u8);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn build_v22_frame(tag: &str, value: &str, language: &str) -> R<Vec<u8>> {
+    let id = id3_v22_atom(tag);
+    let (enc, text_bytes) = encode_id3_v22_text(value);
+    let mut payload = Vec::with_capacity(6 + text_bytes.len());
+    payload.push(enc);
+    if tag == "comment" {
+        payload.extend_from_slice(language.as_bytes());
+        if enc == 1 {
+            payload.extend_from_slice(&[0, 0]);
+        } else {
+            payload.push(0);
+        }
+    }
+    payload.extend_from_slice(&text_bytes);
+    rebuild_v22_frame(id, &payload)
+}
+
 fn write_mp3_stream(
     src: &mut File,
     file_len: u64,
@@ -2960,33 +3314,41 @@ fn write_mp3_stream(
         .as_ref()
         .map(read_id3v1_tags)
         .unwrap_or_default();
-    let mut existing_language: Option<String> = None;
+    let mut existing_tlan: Option<String> = None;
+    let mut existing_comm_lang: Option<String> = None;
     for frame in &image.frames {
         match id3_tag(&frame.id, image.version) {
-            Some("language") if frame.payload.len() >= 4 => {
-                existing_language = Some(decode_id3_text(
-                    frame.payload[0],
-                    &frame.payload[1..],
-                    image.version,
-                ));
-                break;
+            Some("language") if existing_tlan.is_none() && frame.payload.len() >= 2 => {
+                let raw = decode_id3_text(frame.payload[0], &frame.payload[1..], image.version);
+                if let Ok(norm) = normalize_language(&raw) {
+                    existing_tlan = Some(norm);
+                }
             }
-            Some("comment") if frame.payload.len() >= 4 => {
-                existing_language =
-                    Some(String::from_utf8_lossy(&frame.payload[1..4]).into_owned());
-                break;
+            Some("comment") if existing_comm_lang.is_none() && frame.payload.len() >= 4 => {
+                let raw = String::from_utf8_lossy(&frame.payload[1..4]);
+                if let Ok(norm) = normalize_language(&raw) {
+                    existing_comm_lang = Some(norm);
+                }
             }
             _ => {}
         }
     }
+    let existing_language = existing_tlan.or(existing_comm_lang);
     let language = match changes.get("language") {
         Some(TagChange::Set(value)) => normalize_language(value)?,
-        _ => existing_language
-            .as_deref()
-            .map(normalize_language)
-            .transpose()?
-            .unwrap_or_else(|| language_default.to_owned()),
+        _ => existing_language.unwrap_or_else(|| language_default.to_owned()),
     };
+
+    // Upgrade ID3v2.2 to ID3v2.4 whenever every preserved frame maps losslessly
+    // (including PIC -> APIC MIME conversion and all standard v2.2 frames). If
+    // any preserved v2.2 frame cannot be mapped losslessly, keep ID3v2.2 framing
+    // so zero metadata or artwork bytes are ever silently dropped.
+    let keep_v22 = image.version == 2
+        && image.frames.iter().any(|frame| match id3_frame_tag(frame, 2) {
+            Some(tag) => changes.get(tag).is_none() && convert_v22_frame_to_v24(frame).is_none(),
+            None => convert_v22_frame_to_v24(frame).is_none(),
+        });
+
     let mut out_frames: Vec<Vec<u8>> = Vec::new();
     let mut emitted: Vec<&str> = Vec::new();
     let mut final_tags = TagMap::new();
@@ -2996,35 +3358,44 @@ fn write_mp3_stream(
                 Some(TagChange::Set(value)) => {
                     if !emitted.contains(&tag) {
                         let frame_value = id3_frame_value(tag, value, &language);
-                        out_frames.push(build_frame(tag, &frame_value, &language));
+                        let built = if keep_v22 {
+                            build_v22_frame(tag, &frame_value, &language)?
+                        } else {
+                            build_frame(tag, &frame_value, &language)
+                        };
+                        out_frames.push(built);
                         final_tags.insert(tag.to_owned(), frame_value);
                         emitted.push(tag);
                     }
                 }
                 Some(TagChange::Remove) => {}
                 None => {
-                    let id = if image.version == 2 {
-                        v22_to_v24(&frame.id).unwrap_or_else(|| frame.id.clone())
-                    } else {
-                        frame.id.clone()
-                    };
                     if let Some(val) = decode_id3_frame_text(frame, tag, image.version) {
                         final_tags.entry(tag.to_owned()).or_insert(val);
                     }
                     if !emitted.contains(&tag) {
                         emitted.push(tag);
                     }
-                    out_frames.push(rebuild_frame(&id, &frame.flags, &frame.payload));
+                    if keep_v22 {
+                        out_frames.push(rebuild_v22_frame(&frame.id, &frame.payload)?);
+                    } else if image.version == 2 {
+                        let (id, payload) = convert_v22_frame_to_v24(frame)
+                            .unwrap_or_else(|| (frame.id.clone(), frame.payload.clone()));
+                        out_frames.push(rebuild_frame(&id, &[0, 0], &payload));
+                    } else {
+                        out_frames.push(rebuild_frame(&frame.id, &frame.flags, &frame.payload));
+                    }
                 }
             },
             None => {
-                let id = if image.version == 2 {
-                    v22_to_v24(&frame.id)
+                if keep_v22 {
+                    out_frames.push(rebuild_v22_frame(&frame.id, &frame.payload)?);
+                } else if image.version == 2 {
+                    if let Some((id, payload)) = convert_v22_frame_to_v24(frame) {
+                        out_frames.push(rebuild_frame(&id, &[0, 0], &payload));
+                    }
                 } else {
-                    Some(frame.id.clone())
-                };
-                if let Some(id) = id {
-                    out_frames.push(rebuild_frame(&id, &frame.flags, &frame.payload));
+                    out_frames.push(rebuild_frame(&frame.id, &frame.flags, &frame.payload));
                 }
             }
         }
@@ -3033,34 +3404,49 @@ fn write_mp3_stream(
         if let Some(TagChange::Set(value)) = changes.get(tag) {
             if !emitted.contains(&tag) {
                 let frame_value = id3_frame_value(tag, value, &language);
-                out_frames.push(build_frame(tag, &frame_value, &language));
+                let built = if keep_v22 {
+                    build_v22_frame(tag, &frame_value, &language)?
+                } else {
+                    build_frame(tag, &frame_value, &language)
+                };
+                out_frames.push(built);
                 final_tags.insert(tag.to_owned(), frame_value);
                 emitted.push(tag);
             }
         } else if !matches!(changes.get(tag), Some(TagChange::Remove)) && !emitted.contains(&tag) {
-            // Migrate untouched ID3v1 tags into ID3v2.4 so they survive
+            // Migrate untouched ID3v1 tags into ID3v2 so they survive
             // consistently even if the ID3v1 block is updated or dropped.
             if let Some(v1_val) = v1_existing.get(tag) {
                 let frame_value = id3_frame_value(tag, v1_val, &language);
-                out_frames.push(build_frame(tag, &frame_value, &language));
+                let built = if keep_v22 {
+                    build_v22_frame(tag, &frame_value, &language)?
+                } else {
+                    build_frame(tag, &frame_value, &language)
+                };
+                out_frames.push(built);
                 final_tags.insert(tag.to_owned(), frame_value);
                 emitted.push(tag);
             }
         }
     }
     let body_len: usize = out_frames.iter().map(Vec::len).sum();
+    if body_len > 0x0FFF_FFFF {
+        return Err(format!(
+            "The ID3v2 tag ({body_len} bytes) exceeds the 256 MiB ID3v2 size limit"
+        ));
+    }
     let mut header = [0u8; 10];
     header[0..3].copy_from_slice(b"ID3");
-    header[3] = 4;
+    header[3] = if keep_v22 { 2 } else { 4 };
     header[4] = 0;
     header[5] = 0;
     header[6..10].copy_from_slice(&write_synchsafe(body_len));
     dst.write_all(&header)
-        .map_err(|e| format!("Failed to write ID3v2.4 header: {e}"))?;
+        .map_err(|e| format!("Failed to write ID3v2 header: {e}"))?;
     let mut written = 10u64;
     for frame in &out_frames {
         dst.write_all(frame)
-            .map_err(|e| format!("Failed to write ID3v2.4 frame: {e}"))?;
+            .map_err(|e| format!("Failed to write ID3v2 frame: {e}"))?;
         written += frame.len() as u64;
     }
     // Stream MPEG audio plus any preserved APEv2/Lyrics3 trailers verbatim.
@@ -5394,5 +5780,133 @@ mod unit_tests {
             decode_frame_text("comment", b"\x00engdesc\x00Note", 2).as_deref(),
             Some("Note")
         );
+    }
+
+    #[test]
+    fn id3v22_pic_converts_to_apic_for_jpeg_png_gif_and_link() {
+        // JPEG front cover with ISO-8859-1 description.
+        let mut jpg_pic = vec![0x00, b'J', b'P', b'G', 0x03];
+        jpg_pic.extend_from_slice(b"Cover\0");
+        jpg_pic.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+        let apic = convert_v22_pic_to_apic(&jpg_pic).expect("JPG PIC converts");
+        assert_eq!(apic[0], 0x00);
+        assert_eq!(&apic[1..12], b"image/jpeg\0");
+        assert_eq!(apic[12], 0x03);
+        assert_eq!(&apic[13..19], b"Cover\0");
+        assert_eq!(&apic[19..], &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+
+        // PNG with UTF-16LE description.
+        let mut png_pic = vec![0x01, b'P', b'N', b'G', 0x04, 0xFF, 0xFE, b'A', 0x00, 0x00, 0x00];
+        png_pic.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47]);
+        let png_apic = convert_v22_pic_to_apic(&png_pic).expect("PNG PIC converts");
+        assert_eq!(png_apic[0], 0x01);
+        assert_eq!(&png_apic[1..11], b"image/png\0");
+        assert_eq!(&png_apic[11..], &png_pic[4..]);
+
+        // External URL link ("-->") per ID3v2.2 §4.15.
+        let link_pic = b"\x00-->\x03\x00https://example.com/art.jpg";
+        let link_apic = convert_v22_pic_to_apic(link_pic).expect("URL PIC converts");
+        assert_eq!(&link_apic[1..5], b"-->\0");
+        assert_eq!(&link_apic[5..], &link_pic[4..]);
+
+        // Truncated PIC payload returns None so caller retains v2.2 instead of corrupting.
+        assert!(convert_v22_pic_to_apic(&[0x00, b'J', b'P', b'G']).is_none());
+    }
+
+    #[test]
+    fn id3v22_standard_frame_mapping_covers_common_frames_and_guards_incompatible() {
+        assert_eq!(v22_to_v24("TCM"), Some("TCOM"));
+        assert_eq!(v22_to_v24("TPA"), Some("TPOS"));
+        assert_eq!(v22_to_v24("TBP"), Some("TBPM"));
+        assert_eq!(v22_to_v24("ULT"), Some("USLT"));
+        assert_eq!(v22_to_v24("GEO"), Some("GEOB"));
+        assert_eq!(v22_to_v24("TP2"), Some("TPE2"));
+        assert_eq!(v22_to_v24("IPL"), Some("TIPL"));
+        assert_eq!(v22_to_v24("TCP"), Some("TCMP"));
+        // Incompatible binary payloads or unknown frames must not be blindly renamed.
+        assert_eq!(v22_to_v24("CRM"), None);
+        assert_eq!(v22_to_v24("RVA"), None);
+        assert_eq!(v22_to_v24("EQU"), None);
+        assert_eq!(v22_to_v24("LNK"), None);
+        assert_eq!(v22_to_v24("XYZ"), None);
+    }
+
+    #[test]
+    fn batch_worker_count_respects_r4_topology_and_r16_modes() {
+        let mk = |mode: ResourceMode, cores: usize| memory_budget::RuntimeLimits {
+            mode,
+            cpu_cores: cores,
+            parallel_encodes: if mode.is_yolo() { cores } else { 2 },
+            queue_memory_capped: !mode.is_yolo(),
+            replay_ring_bytes: 256 << 20,
+            io_chunk_bytes: 1 << 20,
+            io_sync_each_chunk: !mode.is_yolo(),
+            accelerators_uncapped: mode.is_yolo(),
+            software_caps_lifted: mode.is_yolo(),
+        };
+
+        // Single task or single core stays 1 (no oversubscription).
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 16), 1), 1);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 1), 10), 1);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Yolo, 1), 10), 1);
+
+        // Multi-core Standard uses multicore by default (>= 2, half cores on >=4-core hosts).
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 2), 8), 2);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 4), 8), 2);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 8), 16), 4);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 16), 32), 8);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Standard, 16), 3), 3);
+
+        // Performance scales up while leaving 1 core headroom on >=3-core hosts.
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Performance, 8), 16), 7);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Performance, 16), 32), 15);
+
+        // YOLO maxes out all available cores without exceeding task count.
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Yolo, 8), 16), 8);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Yolo, 16), 32), 16);
+        assert_eq!(batch_worker_count_for(mk(ResourceMode::Yolo, 16), 5), 5);
+    }
+
+    #[test]
+    fn run_batch_indexed_is_concurrent_deterministic_and_reports_lowest_error() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+
+        let sources: Vec<PathBuf> = (0..8).map(|i| PathBuf::from(format!("f{i}.wav"))).collect();
+        let seen_threads = Mutex::new(HashSet::new());
+        let results = run_batch_indexed(&sources, 4, |idx, path| {
+            seen_threads
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+            // Reverse sleep delays so later indices finish before earlier indices.
+            std::thread::sleep(Duration::from_millis(((8 - idx) * 6) as u64));
+            Ok(json!({ "idx": idx, "path": path.display().to_string() }))
+        })
+        .expect("batch succeeds");
+
+        assert_eq!(results.len(), 8);
+        for (idx, item) in results.iter().enumerate() {
+            assert_eq!(item["idx"], json!(idx), "deterministic index ordering");
+            assert_eq!(item["path"], json!(format!("f{idx}.wav")));
+        }
+        assert!(
+            seen_threads.lock().unwrap().len() >= 2,
+            "multicore batch must execute across multiple worker threads"
+        );
+
+        // Index 2 fails slowly while index 4 fails immediately: lowest failing index (Source 3) must win.
+        let err = run_batch_indexed(&sources, 4, |idx, _| {
+            if idx == 2 {
+                std::thread::sleep(Duration::from_millis(30));
+                return Err("slow fail".into());
+            }
+            if idx == 4 {
+                return Err("fast fail".into());
+            }
+            Ok(json!({ "idx": idx }))
+        })
+        .expect_err("failing batch returns error");
+        assert_eq!(err, "Source 3: slow fail");
     }
 }

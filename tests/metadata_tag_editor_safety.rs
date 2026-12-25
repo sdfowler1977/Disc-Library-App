@@ -14,8 +14,7 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn scratch(label: &str) -> PathBuf {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+    let path = std::env::temp_dir()
         .join("metadata-tag-editor-safety-scratch")
         .join(format!("{label}-{}-{seq}", std::process::id()));
     fs::create_dir_all(&path).expect("the scratch folder is created");

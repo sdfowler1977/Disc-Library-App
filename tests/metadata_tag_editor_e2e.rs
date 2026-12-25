@@ -26,8 +26,7 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn scratch(label: &str) -> PathBuf {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+    let path = std::env::temp_dir()
         .join("metadata-tag-editor-e2e-scratch")
         .join(format!("{label}-{}-{seq}", std::process::id()));
     fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -3866,4 +3865,443 @@ fn mp3_id3v22_layer1_padding_and_apev2_lyrics3_trailers() {
     let l1_inspect = op_ok(json!({"action": "inspect", "source": l1_path.display().to_string()}));
     assert_eq!(l1_inspect["container"], "mp3");
     assert_eq!(l1_inspect["tag_count"], 0);
+}
+
+#[test]
+fn mp3_id3v22_preserves_pic_artwork_and_unmapped_frames_on_write() {
+    let dir = scratch("mp3-v22-pic");
+    let v22_frame = |id: &[u8; 3], payload: &[u8]| -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(6 + len);
+        out.extend_from_slice(id);
+        out.push((len >> 16) as u8);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+        out.extend_from_slice(payload);
+        out
+    };
+    let build_v22 = |frames: &[(&[u8; 3], &[u8])]| -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, payload) in frames {
+            body.extend_from_slice(&v22_frame(id, payload));
+        }
+        let mut mp3 = b"ID3".to_vec();
+        mp3.push(2);
+        mp3.push(0);
+        mp3.push(0);
+        mp3.extend_from_slice(&synchsafe(body.len()));
+        mp3.extend_from_slice(&body);
+        mp3.extend_from_slice(&mp3_audio());
+        mp3
+    };
+
+    // Case 1: Standard ID3v2.2 frames (PIC JPG + PIC PNG + TCM + TPA + TBP + ULT)
+    // upgrade cleanly to ID3v2.4 with APIC MIME conversion and zero dropped frames.
+    let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9];
+    let mut pic_jpg = vec![0x00, b'J', b'P', b'G', 0x03];
+    pic_jpg.extend_from_slice(b"Front\0");
+    pic_jpg.extend_from_slice(&jpeg_bytes);
+
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD, 0xBE, 0xEF];
+    let mut pic_png = vec![0x01, b'P', b'N', b'G', 0x04, 0xFF, 0xFE, b'B', 0x00, 0x00, 0x00];
+    pic_png.extend_from_slice(&png_bytes);
+
+    let src1 = dir.join("v22-standard.mp3");
+    write_file(
+        &src1,
+        &build_v22(&[
+            (b"TT2", b"\x00Old V22 Title"),
+            (b"PIC", &pic_jpg),
+            (b"PIC", &pic_png),
+            (b"TCM", b"\x00J. S. Bach"),
+            (b"TPA", b"\x001/2"),
+            (b"TBP", b"\x00120"),
+            (b"ULT", b"\x00eng\x00La la la"),
+        ]),
+    );
+
+    let out1 = dir.join("v22-standard-edited.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": src1.display().to_string(),
+        "output": out1.display().to_string(),
+        "title": "New V22 Title"
+    }));
+    let reread1 = op_ok(json!({"action": "inspect", "source": out1.display().to_string()}));
+    assert_eq!(reread1["tags"]["title"], "New V22 Title");
+
+    let out1_bytes = read_file(&out1);
+    assert_eq!(out1_bytes[3], 4, "standard v2.2 upgrades cleanly to v2.4");
+    let frames1 = mp3_frames(&out1_bytes);
+    let apics: Vec<&Vec<u8>> = frames1
+        .iter()
+        .filter(|(id, _)| id == "APIC")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(apics.len(), 2, "both PIC cover art frames must survive as APIC");
+    assert_eq!(apics[0][0], 0x00);
+    assert_eq!(&apics[0][1..12], b"image/jpeg\0");
+    assert_eq!(apics[0][12], 0x03);
+    assert_eq!(&apics[0][13..19], b"Front\0");
+    assert_eq!(&apics[0][19..], jpeg_bytes.as_slice());
+
+    assert_eq!(apics[1][0], 0x01);
+    assert_eq!(&apics[1][1..11], b"image/png\0");
+    assert_eq!(apics[1][11], 0x04);
+    assert!(apics[1].ends_with(&png_bytes), "PNG artwork bytes survive verbatim");
+
+    let find_frame = |id: &str| {
+        frames1
+            .iter()
+            .find(|(fid, _)| fid == id)
+            .map(|(_, p)| p.clone())
+    };
+    assert_eq!(find_frame("TCOM").as_deref(), Some(&b"\x00J. S. Bach"[..]));
+    assert_eq!(find_frame("TPOS").as_deref(), Some(&b"\x001/2"[..]));
+    assert_eq!(find_frame("TBPM").as_deref(), Some(&b"\x00120"[..]));
+    assert_eq!(find_frame("USLT").as_deref(), Some(&b"\x00eng\x00La la la"[..]));
+
+    // Case 2: Unmappable v2.2 frames (proprietary XYZ + RVA) force lossless v2.2
+    // retention so PIC, TCM, XYZ, and RVA all survive verbatim alongside Unicode edits.
+    let src2 = dir.join("v22-custom.mp3");
+    write_file(
+        &src2,
+        &build_v22(&[
+            (b"TT2", b"\x00Custom V22"),
+            (b"PIC", &pic_jpg),
+            (b"TCM", b"\x00Composer Name"),
+            (b"RVA", &[0x01, 0x02, 0x03, 0x04]),
+            (b"XYZ", b"\x00opaque-custom-payload"),
+        ]),
+    );
+    let out2 = dir.join("v22-custom-edited.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": src2.display().to_string(),
+        "output": out2.display().to_string(),
+        "title": "V22 T\u{00ee}tle \u{2713}",
+        "comment": "Note \u{2713}"
+    }));
+    let reread2 = op_ok(json!({"action": "inspect", "source": out2.display().to_string()}));
+    assert_eq!(reread2["tags"]["title"], "V22 T\u{00ee}tle \u{2713}");
+    assert_eq!(reread2["tags"]["comment"], "Note \u{2713}");
+
+    let out2_bytes = read_file(&out2);
+    assert_eq!(out2_bytes[3], 2, "unmappable v2.2 frames retain ID3v2.2 container");
+    assert!(
+        out2_bytes.windows(pic_jpg.len()).any(|w| w == pic_jpg.as_slice()),
+        "PIC artwork payload survives verbatim in ID3v2.2 retention mode"
+    );
+    assert!(
+        out2_bytes.windows(b"Composer Name".len()).any(|w| w == b"Composer Name"),
+        "TCM survives verbatim in ID3v2.2 retention mode"
+    );
+    assert!(
+        out2_bytes
+            .windows(b"opaque-custom-payload".len())
+            .any(|w| w == b"opaque-custom-payload"),
+        "custom XYZ frame survives verbatim in ID3v2.2 retention mode"
+    );
+    assert!(
+        out2_bytes.windows(7).any(|w| w == b"RVA\x00\x00\x04\x01"),
+        "RVA frame survives verbatim in ID3v2.2 retention mode"
+    );
+}
+
+#[test]
+fn mp3_blank_or_null_comm_language_and_non_three_letter_tlan_survive_unrelated_edits() {
+    let dir = scratch("mp3-lang-resilience");
+    let build_v24 = |frames: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, payload) in frames {
+            body.extend_from_slice(&id3_frame(id, payload));
+        }
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[4, 0, 0]);
+        out.extend_from_slice(&synchsafe(body.len()));
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&mp3_audio());
+        out
+    };
+
+    // 1. COMM with null language bytes (\0\0\0).
+    let null_comm = dir.join("null-comm.mp3");
+    write_file(
+        &null_comm,
+        &build_v24(&[
+            ("TIT2", b"\x03Old Title"),
+            ("COMM", b"\x00\x00\x00\x00\x00Legacy null-lang comment"),
+        ]),
+    );
+    let null_out = dir.join("null-comm-edited.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": null_comm.display().to_string(),
+        "output": null_out.display().to_string(),
+        "title": "New Title"
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": null_out.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "New Title");
+    assert_eq!(reread["tags"]["comment"], "Legacy null-lang comment");
+
+    // Editing comment on the null-lang file also succeeds, writing a valid default language.
+    let null_comment_out = dir.join("null-comm-recommented.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": null_comm.display().to_string(),
+        "output": null_comment_out.display().to_string(),
+        "comment": "Updated comment"
+    }));
+    let reread_c = op_ok(json!({"action": "inspect", "source": null_comment_out.display().to_string()}));
+    assert_eq!(reread_c["tags"]["comment"], "Updated comment");
+
+    // 2. COMM with space language bytes ("   ").
+    let space_comm = dir.join("space-comm.mp3");
+    write_file(
+        &space_comm,
+        &build_v24(&[
+            ("TIT2", b"\x03Space Title"),
+            ("COMM", b"\x00   \x00Space-lang comment"),
+        ]),
+    );
+    let space_out = dir.join("space-comm-edited.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": space_comm.display().to_string(),
+        "output": space_out.display().to_string(),
+        "title": "Space Updated"
+    }));
+    assert_eq!(
+        op_ok(json!({"action": "inspect", "source": space_out.display().to_string()}))["tags"]["title"],
+        "Space Updated"
+    );
+
+    // 3. Non-3-letter TLAN ("en" and "English") does not block unrelated title edit.
+    for (fname, raw_tlan) in [("tlan-en.mp3", &b"\x03en"[..]), ("tlan-english.mp3", &b"\x03English"[..])] {
+        let src = dir.join(fname);
+        write_file(&src, &build_v24(&[("TIT2", b"\x03Orig"), ("TLAN", raw_tlan)]));
+        let out = dir.join(format!("edited-{fname}"));
+        op_ok(json!({
+            "action": "write",
+            "source": src.display().to_string(),
+            "output": out.display().to_string(),
+            "title": "Title OK"
+        }));
+        let reread = op_ok(json!({"action": "inspect", "source": out.display().to_string()}));
+        assert_eq!(reread["tags"]["title"], "Title OK");
+
+        // Explicit invalid language change is still strictly refused.
+        let err = op_err(json!({
+            "action": "write",
+            "source": src.display().to_string(),
+            "language": "english"
+        }));
+        assert!(err.contains("must be three letters"), "{err}");
+    }
+}
+
+#[test]
+fn batch_multicore_inspect_write_strip_deterministic_order_and_collision_detection() {
+    let dir = scratch("batch-multicore");
+    let in_dir = dir.join("in");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Create 12 distinct multi-container sources with distinct original titles.
+    let mut sources = Vec::new();
+    for i in 0..12usize {
+        let (ext, base): (&str, Vec<u8>) = match i % 4 {
+            0 => ("wav", wav_fixture()),
+            1 => ("flac", flac_fixture()),
+            2 => ("mp3", mp3_fixture()),
+            _ => ("mkv", mkv_fixture("matroska", "Old Song")),
+        };
+        let p = in_dir.join(format!("item-{i:02}.{ext}"));
+        write_file(&p, &base);
+        op_ok(json!({
+            "action": "write",
+            "source": p.display().to_string(),
+            "title": format!("Initial {i:02}")
+        }));
+        sources.push(p.display().to_string());
+    }
+
+    // 1. Batch inspect preserves exact 0..12 index order.
+    let inspected = op_ok(json!({
+        "action": "inspect",
+        "sources": sources
+    }));
+    let rows = inspected["results"].as_array().expect("results array");
+    assert_eq!(rows.len(), 12);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["source"], sources[i]);
+        assert_eq!(row["tags"]["title"], format!("Initial {i:02}"));
+    }
+
+    // 2. Batch write to output folder + auto_export_nfo preserves exact 0..12 order.
+    let written = op_ok(json!({
+        "action": "write",
+        "sources": sources,
+        "output": out_dir.display().to_string(),
+        "artist": "Multicore Artist",
+        "auto_export_nfo": true
+    }));
+    let wrows = written["results"].as_array().expect("write results");
+    assert_eq!(wrows.len(), 12);
+    let mut out_sources = Vec::new();
+    for (i, row) in wrows.iter().enumerate() {
+        assert_eq!(row["source"], sources[i]);
+        let out_path = PathBuf::from(row["output"].as_str().unwrap());
+        assert!(out_path.is_file(), "written output exists: {}", out_path.display());
+        let nfo_path = PathBuf::from(row["nfo"].as_str().unwrap());
+        assert!(nfo_path.is_file(), "auto NFO exists: {}", nfo_path.display());
+        let check = op_ok(json!({"action": "inspect", "source": out_path.display().to_string()}));
+        assert_eq!(check["tags"]["title"], format!("Initial {i:02}"));
+        assert_eq!(check["tags"]["artist"], "Multicore Artist");
+        out_sources.push(out_path.display().to_string());
+    }
+
+    // 3. Batch strip across all 12 outputs preserves exact 0..12 order.
+    let stripped = op_ok(json!({
+        "action": "strip",
+        "sources": out_sources
+    }));
+    let srows = stripped["results"].as_array().expect("strip results");
+    assert_eq!(srows.len(), 12);
+    for (i, row) in srows.iter().enumerate() {
+        assert_eq!(row["source"], out_sources[i]);
+        let check = op_ok(json!({"action": "inspect", "source": out_sources[i]}));
+        assert_eq!(check["tag_count"], 0);
+    }
+
+    // 4. Up-front collision detection prevents concurrent corruption before writing any bytes.
+    let col_a = dir.join("col_a");
+    let col_b = dir.join("col_b");
+    let col_out = dir.join("col_out");
+    fs::create_dir_all(&col_a).unwrap();
+    fs::create_dir_all(&col_b).unwrap();
+    fs::create_dir_all(&col_out).unwrap();
+    let dup1 = col_a.join("same.wav");
+    let dup2 = col_b.join("same.wav");
+    let same_stem_mp3 = col_b.join("same.mp3");
+    write_file(&dup1, &wav_fixture());
+    write_file(&dup2, &wav_fixture());
+    write_file(&same_stem_mp3, &mp3_fixture());
+
+    // Duplicate target path into output directory.
+    let err = op_err(json!({
+        "action": "write",
+        "sources": [dup1.display().to_string(), dup2.display().to_string()],
+        "output": col_out.display().to_string(),
+        "title": "Collide"
+    }));
+    assert!(err.contains("same output path"), "{err}");
+    assert_eq!(fs::read_dir(&col_out).unwrap().count(), 0, "no output written on collision");
+
+    // Duplicate in-place source.
+    let err = op_err(json!({
+        "action": "strip",
+        "sources": [dup1.display().to_string(), dup1.display().to_string()]
+    }));
+    assert!(err.contains("same output path"), "{err}");
+
+    // Auto-exported NFO stem collision across different container extensions.
+    let err = op_err(json!({
+        "action": "write",
+        "sources": [dup1.display().to_string(), same_stem_mp3.display().to_string()],
+        "output": col_out.display().to_string(),
+        "title": "Collide NFO",
+        "auto_export_nfo": true
+    }));
+    assert!(err.contains("same sidecar path"), "{err}");
+    assert_eq!(fs::read_dir(&col_out).unwrap().count(), 0, "no output written on NFO collision");
+}
+
+#[test]
+fn cli_invalid_numeric_tag_defaults_rejected_and_readonly_actions_ignore_tag_fields() {
+    let dir = scratch("numeric-defaults-readonly");
+    let wav = dir.join("sample.wav");
+    write_file(&wav, &wav_fixture());
+    let studio = dir.join("studio.json");
+
+    // Seed valid defaults so we can prove failed updates leave studio.json intact.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &[
+            "--settings-set",
+            "metadata_tag_editor={\"track\":\"3/10\",\"season\":\"2\",\"episode\":\"5\"}",
+        ],
+    );
+    assert!(ok, "valid numeric tag defaults must be accepted: {stderr}");
+    let saved_before = fs::read(&studio).expect("studio.json exists");
+
+    for (field, bad) in [
+        ("track", "not-a-number"),
+        ("track", "1/2/3"),
+        ("season", "abc"),
+        ("episode", "2/bad"),
+    ] {
+        let (ok, _, stderr) = cli(
+            &dir,
+            &[
+                "--settings-set",
+                &format!("metadata_tag_editor={{\"{field}\":\"{bad}\"}}"),
+            ],
+        );
+        assert!(!ok, "invalid {field}={bad} default must be rejected");
+        assert!(
+            stderr.contains("whole number"),
+            "rejection explains numeric rule for {field}={bad}: {stderr}"
+        );
+        assert_eq!(
+            fs::read(&studio).expect("studio.json readable"),
+            saved_before,
+            "refused default leaves studio.json untouched"
+        );
+    }
+
+    // Read-only / non-write actions ignore tag fields (never bricked by parse_changes).
+    let inspect = op_ok(json!({
+        "action": "inspect",
+        "source": wav.display().to_string(),
+        "track": "not-a-number"
+    }));
+    assert_eq!(inspect["tags"]["title"], "Old Title");
+
+    let sidecar = dir.join("out.json");
+    let exported = op_ok(json!({
+        "action": "export_sidecar",
+        "source": wav.display().to_string(),
+        "sidecar": sidecar.display().to_string(),
+        "track": "not-a-number"
+    }));
+    assert_eq!(exported["tag_count"], 2);
+
+    let imported_out = dir.join("imported.wav");
+    let imported = op_ok(json!({
+        "action": "import_sidecar",
+        "source": wav.display().to_string(),
+        "output": imported_out.display().to_string(),
+        "sidecar": sidecar.display().to_string(),
+        "track": "not-a-number"
+    }));
+    assert_eq!(imported["applied"]["title"], "Old Title");
+
+    let stripped_out = dir.join("stripped.wav");
+    let stripped = op_ok(json!({
+        "action": "strip",
+        "source": wav.display().to_string(),
+        "output": stripped_out.display().to_string(),
+        "track": "not-a-number"
+    }));
+    assert_eq!(stripped["action"], "strip");
+
+    // Explicit write still strictly rejects invalid numeric tag values.
+    let err = op_err(json!({
+        "action": "write",
+        "source": wav.display().to_string(),
+        "track": "not-a-number"
+    }));
+    assert!(err.contains("whole number"), "{err}");
 }

@@ -9,12 +9,12 @@
 #[path = "../src/media_pipeline/mp2.rs"] mod mp2;
 #[path = "../src/media_pipeline/ac3.rs"] mod ac3;
 #[path = "../src/media_pipeline/mpeg2.rs"] mod mpeg2;
-#[path = "../src/media_pipeline/picture_clock.rs"] mod picture_clock;
 #[path = "../src/media_pipeline/legacy.rs"] mod legacy;
 #[path = "../src/media_pipeline/transport.rs"] mod transport;
 #[path = "../src/media_pipeline/source.rs"] mod source;
 #[path = "../src/media_pipeline/profile.rs"] mod profile;
 #[path = "../src/media_pipeline/containers.rs"] mod containers;
+#[path = "../src/media_pipeline/picture_clock.rs"] mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"] mod ps;
 #[path = "../src/media_pipeline/analysis.rs"] mod analysis;
 mod media_pipeline {

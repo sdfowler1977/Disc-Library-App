@@ -54,8 +54,6 @@ mod mp4;
 mod mp2;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 mod mpeg2;
-#[path = "../src/media_pipeline/picture_clock.rs"]
-mod picture_clock;
 #[path = "../src/media_pipeline/ac3.rs"]
 mod ac3;
 #[path = "../src/media_pipeline/legacy.rs"]
@@ -67,6 +65,8 @@ mod source;
 mod profile;
 #[path = "../src/media_pipeline/containers.rs"]
 mod containers;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 mod ps;
 #[path = "../src/media_pipeline/analysis.rs"]
