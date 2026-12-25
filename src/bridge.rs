@@ -4960,6 +4960,35 @@ impl Desktop {
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
+                            "oneOf": [
+                                {
+                                    "required": ["source"],
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["color"]},
+                                            {"required": ["pattern"]}
+                                        ]
+                                    }
+                                },
+                                {
+                                    "required": ["color"],
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["source"]},
+                                            {"required": ["pattern"]}
+                                        ]
+                                    }
+                                },
+                                {
+                                    "required": ["pattern"],
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["source"]},
+                                            {"required": ["color"]}
+                                        ]
+                                    }
+                                }
+                            ],
                             "properties": {
                                 "source": {"type": "string", "minLength": 1, "pattern": "\\S"},
                                 "label": {"type": "string", "minLength": 1, "pattern": "\\S"},

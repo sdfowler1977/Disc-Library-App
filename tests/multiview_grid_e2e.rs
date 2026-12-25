@@ -957,6 +957,10 @@ fn served_rpc_lists_and_calls_the_multiview_tool() {
     assert_eq!(properties["scenes"]["type"], "array");
     assert_eq!(properties["scenes"]["minItems"], json!(1));
     assert_eq!(properties["scenes"]["items"]["additionalProperties"], json!(false));
+    assert!(
+        properties["scenes"]["items"]["oneOf"].is_array(),
+        "multiview_grid scenes items must declare oneOf requiring exactly one of source, color or pattern"
+    );
     assert_eq!(properties["input"]["type"], json!(["object", "string"]));
 
     // The status call answers through the served surface, carrying the saved

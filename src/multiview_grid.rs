@@ -21,11 +21,11 @@
 //! Independent scene decoding and disjoint tile rendering execute across a
 //! bounded multicore CPU worker pool with deterministic assembly. No
 //! subprocess is started, no font is loaded and no image library beyond this
-//! module and the repository's own `snapshot_png` code is used.
+//! module's own codecs is used.
 
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -73,8 +73,17 @@ pub const MAX_CANVAS_EDGE: u32 = 16384;
 pub const MAX_SCENE_PIXELS: u64 = 8192 * 4320;
 /// The maximum pixels a single canvas or safe-area frame may carry (64 MiPx, 8192×8192).
 pub const MAX_SAFE_AREA_PIXELS: u64 = 8192 * 8192;
+/// The maximum pixels any single frame may carry when the R16 memory budget
+/// is unbounded (YOLO mode lifts every software memory ceiling): the largest
+/// canvas this compositor can address, 16384×16384.
+pub const MAX_CONTAINER_PIXELS: u64 = 16384 * 16384;
 /// The default Standard-mode working-set memory ceiling for one multiview operation (512 MiB).
 pub const DEFAULT_MULTIVIEW_BUDGET_BYTES: u64 = 512 << 20;
+/// The unbounded budget ceiling the R16 YOLO mode publishes for every
+/// software memory cap — the bin-only memory_budget module's
+/// `UNBOUNDED_CEILING`, mirrored here because this module compiles into the
+/// library independently of that module.
+const UNBOUNDED_BUDGET_BYTES: u64 = u64::MAX;
 /// The size of a pattern frame when a descriptor does not name one.
 const PATTERN_WIDTH: u32 = 640;
 const PATTERN_HEIGHT: u32 = 360;
@@ -157,6 +166,17 @@ fn validate_pixel_budget(
         ));
     }
     Ok(pixels)
+}
+
+/// The pixel cap one frame may carry under an R16 memory budget: the bounded
+/// safety cap in Standard and Performance mode, and the container maximum in
+/// YOLO mode, where every software memory ceiling is lifted.
+fn pixel_cap(bounded: u64, budget_bytes: u64) -> u64 {
+    if budget_bytes == UNBOUNDED_BUDGET_BYTES {
+        MAX_CONTAINER_PIXELS
+    } else {
+        bounded
+    }
 }
 
 /// The role a tile of a layout plays in the multiview.
@@ -644,6 +664,56 @@ fn png_pixel_size(color: u8, depth: u8, path: &Path) -> R<usize> {
 /// uncompressed deflate output strictly at the IHDR-declared scanline byte
 /// count (`height * (1 + width * pixel_size)`), rejects trailing inflate garbage,
 /// and reverses the five PNG scanline filters.
+/// The working bytes one PNG decode peaks at: the RGBA frame it produces,
+/// the inflated raw scanlines, and the defiltered samples buffer that
+/// `defilter` allocates while the raw buffer is still live.
+fn png_working_bytes(pixels: u64, pixel_size: usize, expected_raw_len: usize) -> u64 {
+    pixels
+        .saturating_mul(4)
+        .saturating_add(expected_raw_len as u64)
+        .saturating_add(pixels.saturating_mul(pixel_size as u64))
+}
+
+/// True when a grayscale tRNS chunk marks a pixel transparent. `significant`
+/// is the pixel's significant sample byte; `full` carries both sample bytes
+/// at sixteen bit depth. The PNG spec stores the key as a two-byte
+/// big-endian sample; older encoders write the one-byte form, and
+/// sixteen-bit encoders left-justify or byte-scale the key.
+fn gray_transparency_matches(transparency: &[u8], significant: u8, full: Option<[u8; 2]>) -> bool {
+    match transparency.len() {
+        1 => transparency[0] == significant,
+        2 => {
+            if let Some([high, low]) = full {
+                let key = u16::from_be_bytes([transparency[0], transparency[1]]);
+                if key == ((u16::from(high) << 8) | u16::from(low)) {
+                    return true;
+                }
+            }
+            transparency.contains(&significant)
+        }
+        _ => false,
+    }
+}
+
+/// True when an RGB tRNS chunk marks a pixel transparent. `significant`
+/// carries the significant byte of each of the three channels. The PNG spec
+/// stores the key as three two-byte big-endian samples; older encoders write
+/// the three-byte form, and sixteen-bit encoders left-justify or byte-scale
+/// each channel.
+fn rgb_transparency_matches(transparency: &[u8], significant: [u8; 3]) -> bool {
+    match transparency.len() {
+        3 => transparency
+            .iter()
+            .zip(significant)
+            .all(|(key, sample)| *key == sample),
+        6 => transparency
+            .chunks_exact(2)
+            .zip(significant)
+            .all(|(key, sample)| key.contains(&sample)),
+        _ => false,
+    }
+}
+
 fn decode_png_bounded(
     bytes: &[u8],
     path: &Path,
@@ -742,9 +812,7 @@ fn decode_png_bounded(
                     .and_then(|row| row.checked_add(1))
                     .and_then(|stride| stride.checked_mul(height as usize))
                     .ok_or_else(|| format!("{}: PNG scanline dimensions overflow", path.display()))?;
-                let working_bytes = pixels
-                    .saturating_mul(4)
-                    .saturating_add(expected_raw_len as u64);
+                let working_bytes = png_working_bytes(pixels, pixel_size, expected_raw_len);
                 if working_bytes > budget_bytes {
                     return Err(format!(
                         "{}: PNG dimensions {}x{} require {working_bytes} bytes, exceeding memory budget of {budget_bytes} bytes",
@@ -820,7 +888,8 @@ fn decode_png_bounded(
             let (red, green, blue, alpha) = match color {
                 0 => {
                     let value = high(0);
-                    let alpha = if transparency.len() == 1 && transparency[0] == value {
+                    let full = (bytes_per_sample == 2).then(|| [value, samples[sample_base + 1]]);
+                    let alpha = if gray_transparency_matches(&transparency, value, full) {
                         0
                     } else {
                         255
@@ -829,11 +898,7 @@ fn decode_png_bounded(
                 }
                 2 => {
                     let (r, g, b) = (high(0), high(1), high(2));
-                    let alpha = if transparency.len() == 3
-                        && transparency[0] == r
-                        && transparency[1] == g
-                        && transparency[2] == b
-                    {
+                    let alpha = if rgb_transparency_matches(&transparency, [r, g, b]) {
                         0
                     } else {
                         255
@@ -1663,6 +1728,380 @@ fn load_image_file_bounded(
     Ok(frame)
 }
 
+/// The header bytes one file scene probe reads to size its decode without
+/// decoding the frame.
+const SCENE_PROBE_BYTES: usize = 64 << 10;
+
+/// Probe one scene's working bytes before decoding: the exact size for
+/// pattern and solid scenes, and a header-sized read for file scenes. The
+/// parallel decode pool reserves these bytes atomically before allocating,
+/// so concurrent workers cannot collectively overshoot the budget.
+fn probe_scene_working_bytes(
+    content: &SceneContent,
+    max_pixels: u64,
+    budget_bytes: u64,
+) -> R<u64> {
+    match content {
+        SceneContent::Solid { .. } => Ok(64 * 36 * 4),
+        SceneContent::Pattern { size, .. } => {
+            validate_pixel_budget(size.0, size.1, max_pixels, "Pattern scene")?;
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            if bytes > budget_bytes {
+                return Err(format!(
+                    "Pattern scene {}x{} requires {bytes} bytes, exceeding memory budget of {budget_bytes} bytes",
+                    size.0, size.1
+                ));
+            }
+            Ok(bytes)
+        }
+        SceneContent::File { path, expected } => {
+            probe_file_working_bytes(path, *expected, max_pixels, budget_bytes)
+        }
+    }
+}
+
+/// Probe one file scene's working bytes by reading its header, mirroring
+/// each decoder's header checks without inflating, defiltering or decoding
+/// any pixel. The figure matches the working bytes the decoder gates on.
+fn probe_file_working_bytes(
+    path: &Path,
+    expected: Option<(u32, u32)>,
+    max_pixels: u64,
+    budget_bytes: u64,
+) -> R<u64> {
+    if !path.is_file() {
+        return Err(format!("Scene file not found: {}", path.display()));
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "png" => {
+            let head = read_file_head(path)?;
+            probe_png_working_bytes(&head, path, max_pixels, budget_bytes)
+        }
+        "ppm" => {
+            let head = read_file_head(path)?;
+            probe_ppm_working_bytes(&head, path, max_pixels, budget_bytes)
+        }
+        "bmp" => {
+            let head = read_file_head(path)?;
+            probe_bmp_working_bytes(&head, path, max_pixels, budget_bytes)
+        }
+        "rgba" | "raw" => {
+            let (width, height) = expected.ok_or_else(|| {
+                format!(
+                    "The raw RGBA scene {} needs width and height in its descriptor",
+                    path.display()
+                )
+            })?;
+            if width == 0 || width > MAX_CANVAS_EDGE || height == 0 || height > MAX_CANVAS_EDGE {
+                return Err(format!(
+                    "The raw RGBA scene {} dimensions {}x{} must be between 1 and {MAX_CANVAS_EDGE} pixels",
+                    path.display(),
+                    width,
+                    height
+                ));
+            }
+            validate_pixel_budget(
+                width,
+                height,
+                max_pixels,
+                &format!("The raw RGBA scene {}", path.display()),
+            )?;
+            let needed = u64::from(width) * u64::from(height) * 4;
+            let file_len =
+                fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+            if file_len != needed {
+                return Err(format!(
+                    "The raw RGBA scene {} carries {file_len} bytes, expected {needed}",
+                    path.display()
+                ));
+            }
+            if needed > budget_bytes {
+                return Err(format!(
+                    "The raw RGBA scene {} needs {needed} bytes, exceeding memory budget of {budget_bytes} bytes",
+                    path.display()
+                ));
+            }
+            Ok(needed)
+        }
+        other => Err(format!(
+            "Unsupported scene image format '{other}' for {}; expected png, ppm, bmp or raw rgba",
+            path.display()
+        )),
+    }
+}
+
+/// Read the first bytes of a file for header probing, bounded by
+/// [`SCENE_PROBE_BYTES`].
+fn read_file_head(path: &Path) -> R<Vec<u8>> {
+    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = meta.len().min(SCENE_PROBE_BYTES as u64) as usize;
+    let mut head = try_alloc_zeroed(len, "scene header probe")?;
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.read_exact(&mut head)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(head)
+}
+
+/// Probe a PNG header for its working bytes, mirroring the decoder's IHDR
+/// checks without inflating or defiltering anything.
+fn probe_png_working_bytes(
+    head: &[u8],
+    path: &Path,
+    max_pixels: u64,
+    budget_bytes: u64,
+) -> R<u64> {
+    if head.len() < 8 || head[..8] != PNG_SIGNATURE {
+        return Err(format!("{}: not a PNG file", path.display()));
+    }
+    let mut position = 8usize;
+    while position + 8 <= head.len() {
+        let length = be_u32(&head[position..position + 4]) as usize;
+        let kind = [
+            head[position + 4],
+            head[position + 5],
+            head[position + 6],
+            head[position + 7],
+        ];
+        let data_start = position + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .and_then(|end| end.checked_add(4))
+            .ok_or_else(|| {
+                format!(
+                    "{}: the {} chunk length overflows",
+                    path.display(),
+                    chunk_name(&kind)
+                )
+            })?;
+        if data_end > head.len() {
+            return Err(format!(
+                "{}: the {} chunk is truncated",
+                path.display(),
+                chunk_name(&kind)
+            ));
+        }
+        let data = &head[data_start..data_end - 4];
+        let stored_crc = be_u32(&head[data_end - 4..data_end]);
+        if crc32_chunk(&kind, data) != stored_crc {
+            return Err(format!(
+                "{}: the {} chunk fails its CRC check",
+                path.display(),
+                chunk_name(&kind)
+            ));
+        }
+        if &kind == b"IHDR" {
+            if length != 13 {
+                return Err(format!("{}: the IHDR chunk is malformed", path.display()));
+            }
+            let width = be_u32(&data[0..4]);
+            let height = be_u32(&data[4..8]);
+            let depth = data[8];
+            let color = data[9];
+            if width == 0 || height == 0 {
+                return Err(format!("{}: the PNG carries a zero edge", path.display()));
+            }
+            if width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE {
+                return Err(format!(
+                    "{}: PNG dimensions {}x{} exceed maximum edge {MAX_CANVAS_EDGE}",
+                    path.display(),
+                    width,
+                    height
+                ));
+            }
+            let pixels = validate_pixel_budget(
+                width,
+                height,
+                max_pixels,
+                &format!("{}: PNG", path.display()),
+            )?;
+            let pixel_size = png_pixel_size(color, depth, path)?;
+            let expected_raw_len = (width as usize)
+                .checked_mul(pixel_size)
+                .and_then(|row| row.checked_add(1))
+                .and_then(|stride| stride.checked_mul(height as usize))
+                .ok_or_else(|| {
+                    format!("{}: PNG scanline dimensions overflow", path.display())
+                })?;
+            let working_bytes = png_working_bytes(pixels, pixel_size, expected_raw_len);
+            if working_bytes > budget_bytes {
+                return Err(format!(
+                    "{}: PNG dimensions {}x{} require {working_bytes} bytes, exceeding memory budget of {budget_bytes} bytes",
+                    path.display(),
+                    width,
+                    height
+                ));
+            }
+            return Ok(working_bytes);
+        }
+        if &kind == b"IEND" {
+            break;
+        }
+        position = data_end;
+    }
+    Err(format!("{}: the PNG has no IHDR chunk", path.display()))
+}
+
+/// Probe a PPM header for its working bytes, mirroring the decoder's header
+/// checks without reading pixel data.
+fn probe_ppm_working_bytes(
+    head: &[u8],
+    path: &Path,
+    max_pixels: u64,
+    budget_bytes: u64,
+) -> R<u64> {
+    let mut cursor = Cursor::new(head);
+    let mut pending = None;
+    let mut header_budget = 4096usize;
+    let mut read_token = || -> R<String> {
+        read_ppm_header_token(&mut cursor, &mut pending, &mut header_budget)
+            .map(|(text, _)| text)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let magic = read_token()?;
+    if magic != "P6" {
+        return Err(format!("{}: only binary P6 PPM is supported", path.display()));
+    }
+    let width_tok = read_token()?;
+    let width = width_tok
+        .parse::<u32>()
+        .map_err(|_| format!("{}: invalid width", path.display()))?;
+    let height_tok = read_token()?;
+    let height = height_tok
+        .parse::<u32>()
+        .map_err(|_| format!("{}: invalid height", path.display()))?;
+    let (maxval, sep) = read_ppm_header_token(&mut cursor, &mut pending, &mut header_budget)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if maxval != "255" {
+        return Err(format!("{}: only 8-bit PPM is supported", path.display()));
+    }
+    if pending.is_some() || !sep.is_ascii_whitespace() {
+        return Err(format!("{}: invalid PPM data separator", path.display()));
+    }
+    if width == 0 || height == 0 {
+        return Err(format!("{}: empty picture", path.display()));
+    }
+    if width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE {
+        return Err(format!(
+            "{}: PPM dimensions {}x{} exceed maximum edge {MAX_CANVAS_EDGE}",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    let pixels = validate_pixel_budget(
+        width,
+        height,
+        max_pixels,
+        &format!("{}: PPM", path.display()),
+    )?;
+    let rgba_bytes = pixels * 4;
+    if rgba_bytes > budget_bytes {
+        return Err(format!(
+            "{}: PPM dimensions {}x{} require {rgba_bytes} bytes, exceeding memory budget of {budget_bytes} bytes",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    Ok(rgba_bytes)
+}
+
+/// Probe a BMP header for its working bytes, mirroring the decoder's header
+/// checks without decoding any pixel.
+fn probe_bmp_working_bytes(
+    head: &[u8],
+    path: &Path,
+    max_pixels: u64,
+    budget_bytes: u64,
+) -> R<u64> {
+    if head.len() < 26 || &head[0..2] != b"BM" {
+        return Err(format!("{}: not a BMP file", path.display()));
+    }
+    let data_offset = le_u32(&head[10..14]) as usize;
+    let header_size = le_u32(&head[14..18]) as usize;
+    if header_size < 40 {
+        return Err(format!(
+            "{}: unsupported BMP header size {header_size}",
+            path.display()
+        ));
+    }
+    if head.len() < 34 {
+        return Err(format!("{}: truncated BMP header", path.display()));
+    }
+    let width_signed = le_i32(&head[18..22]);
+    let height_signed = le_i32(&head[22..26]);
+    let planes = le_u16(&head[26..28]);
+    let bits_per_pixel = le_u16(&head[28..30]);
+    let compression = le_u32(&head[30..34]);
+    if planes != 1 {
+        return Err(format!(
+            "{}: unsupported BMP plane count {planes}",
+            path.display()
+        ));
+    }
+    if width_signed <= 0 || height_signed == 0 {
+        return Err(format!("{}: the BMP carries a zero edge", path.display()));
+    }
+    let width = width_signed as u32;
+    let height = height_signed.unsigned_abs();
+    if width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE {
+        return Err(format!(
+            "{}: BMP dimensions {}x{} exceed maximum edge {MAX_CANVAS_EDGE}",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    let pixels = validate_pixel_budget(
+        width,
+        height,
+        max_pixels,
+        &format!("{}: BMP", path.display()),
+    )?;
+    let rgba_bytes = pixels * 4;
+    if rgba_bytes > budget_bytes {
+        return Err(format!(
+            "{}: BMP dimensions {}x{} exceed memory budget of {budget_bytes} bytes",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    if compression != 0 && compression != 3 {
+        return Err(format!(
+            "{}: unsupported BMP compression {compression}",
+            path.display()
+        ));
+    }
+    if bits_per_pixel != 24 && bits_per_pixel != 32 {
+        return Err(format!(
+            "{}: unsupported BMP depth {bits_per_pixel} bits",
+            path.display()
+        ));
+    }
+    let masks_at = 14 + header_size;
+    if compression == 3 && head.len() < masks_at.saturating_add(16) {
+        return Err(format!(
+            "{}: the BMP colour masks are truncated",
+            path.display()
+        ));
+    }
+    let stride = (width as usize * bits_per_pixel as usize + 31) / 32 * 4;
+    let pixel_end = data_offset
+        .checked_add(stride.saturating_mul(height as usize))
+        .ok_or_else(|| format!("{}: the BMP pixel data overflows", path.display()))?;
+    let file_len = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if pixel_end as u64 > file_len {
+        return Err(format!("{}: the BMP pixel data is truncated", path.display()));
+    }
+    Ok(rgba_bytes)
+}
+
 /// Generate a test pattern frame with fallible allocation.
 fn pattern_frame(pattern: Pattern, width: u32, height: u32) -> R<Frame> {
     let len = (width as usize)
@@ -2333,7 +2772,7 @@ fn validate_source_path(raw: &str) -> R<()> {
     Ok(())
 }
 
-fn same_path_or_inode(a: &Path, b: &Path) -> bool {
+fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -2346,7 +2785,7 @@ fn same_path_or_inode(a: &Path, b: &Path) -> bool {
 fn validate_output_writable(output: &str, overwrite: bool, sources: &[&Path]) -> R<OutputFormat> {
     let format = parse_output_format(output)?;
     let target = Path::new(output);
-    if !overwrite && sources.iter().any(|src| same_path_or_inode(target, src)) {
+    if !overwrite && sources.iter().any(|src| same_path(target, src)) {
         return Err(format!(
             "Output path '{output}' already exists and matches source; pass overwrite: true to replace it"
         ));
@@ -2712,7 +3151,12 @@ struct Scene {
     tile: Option<usize>,
 }
 
-fn read_scenes(map: &Map<String, Value>, layout: &str, tiles: &[Tile]) -> R<Vec<Scene>> {
+fn read_scenes(
+    map: &Map<String, Value>,
+    layout: &str,
+    tiles: &[Tile],
+    scene_cap: u64,
+) -> R<Vec<Scene>> {
     let scenes = match map.get("scenes") {
         None => return Err("The render action needs a scenes array".into()),
         Some(Value::Null) => return Err("Field 'scenes' must not be null".into()),
@@ -2799,7 +3243,7 @@ fn read_scenes(map: &Map<String, Value>, layout: &str, tiles: &[Tile]) -> R<Vec<
                     validate_pixel_budget(
                         w,
                         h,
-                        MAX_SCENE_PIXELS,
+                        scene_cap,
                         &format!("Scene {position}"),
                     )?;
                     Some((w, h))
@@ -2851,7 +3295,7 @@ fn read_scenes(map: &Map<String, Value>, layout: &str, tiles: &[Tile]) -> R<Vec<
                     validate_pixel_budget(
                         w,
                         h,
-                        MAX_SCENE_PIXELS,
+                        scene_cap,
                         &format!("Scene {position} pattern"),
                     )?;
                     (w, h)
@@ -3167,8 +3611,8 @@ fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> R<()> {
 }
 
 /// Stream-encode an RGB24 canvas into a genuine compressed PNG with adaptive
-/// scanline filtering (None / Sub / Up / Paeth), zero metadata/trail chunks,
-/// and no intermediate full-frame copies.
+/// scanline filtering (None / Sub / Up / Average / Paeth), zero metadata/trail
+/// chunks, and no intermediate full-frame copies.
 fn encode_compressed_rgb_png(width: u32, height: u32, canvas: &[u8]) -> R<Vec<u8>> {
     let row_bytes = (width as usize)
         .checked_mul(3)
@@ -3192,7 +3636,7 @@ fn encode_compressed_rgb_png(width: u32, height: u32, canvas: &[u8]) -> R<Vec<u8
             &canvas[(y - 1) * row_bytes..y * row_bytes]
         };
         let mut best_score = u64::MAX;
-        for filter in [0u8, 1, 2, 4] {
+        for filter in [0u8, 1, 2, 3, 4] {
             cand_line[0] = filter;
             let mut score = 0u64;
             for x in 0..row_bytes {
@@ -3203,6 +3647,7 @@ fn encode_compressed_rgb_png(width: u32, height: u32, canvas: &[u8]) -> R<Vec<u8
                     0 => 0,
                     1 => left,
                     2 => up,
+                    3 => (left + up) / 2,
                     _ => paeth_predictor(left, up, ul),
                 };
                 let diff = (row[x] as i32 - pred) as u8;
@@ -3543,9 +3988,15 @@ fn render(map: &Map<String, Value>, budget_bytes: u64) -> R<Value> {
     // Validate output format, path traversal, and symlink escape before touching scenes.
     let _ = parse_output_format(&output)?;
     let tiles = layout_tiles(&layout, width, height)?;
-    let scenes = read_scenes(map, &layout, &tiles)?;
+    let scene_cap = pixel_cap(MAX_SCENE_PIXELS, budget_bytes);
+    let scenes = read_scenes(map, &layout, &tiles, scene_cap)?;
 
-    let canvas_pixels = validate_pixel_budget(width, height, MAX_SAFE_AREA_PIXELS, "Multiview canvas")?;
+    let canvas_pixels = validate_pixel_budget(
+        width,
+        height,
+        pixel_cap(MAX_SAFE_AREA_PIXELS, budget_bytes),
+        "Multiview canvas",
+    )?;
     let canvas_rgb_bytes = canvas_pixels.saturating_mul(3);
     // Peak compositing working set holds disjoint tile buffers + final RGB canvas.
     let canvas_peak_bytes = canvas_rgb_bytes.saturating_mul(2);
@@ -3562,7 +4013,7 @@ fn render(map: &Map<String, Value>, budget_bytes: u64) -> R<Value> {
         .collect();
     if !overwrite {
         let out_path = Path::new(&output);
-        if source_paths.iter().any(|src| same_path_or_inode(out_path, src)) {
+        if source_paths.iter().any(|src| same_path(out_path, src)) {
             return Err(format!(
                 "Output path '{output}' already exists and matches scene source; pass overwrite: true to replace it"
             ));
@@ -3587,26 +4038,55 @@ fn render(map: &Map<String, Value>, budget_bytes: u64) -> R<Value> {
     }
 
     // Decode all assigned scenes across the bounded multicore CPU pool with
-    // deterministic error ordering and shared aggregate byte accounting.
+    // deterministic error ordering and shared aggregate byte accounting: each
+    // worker probes its scene's working bytes from the container header,
+    // reserves them atomically before allocating, then settles the
+    // reservation to the frame's real size, so concurrent workers cannot
+    // collectively overshoot the budget.
     let decoded_bytes = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let decode_one = |idx: usize| -> R<Frame> {
-        let current = decoded_bytes.load(Ordering::Relaxed);
-        let remaining = scene_budget.saturating_sub(current);
-        if remaining == 0 {
-            stop.store(true, Ordering::Relaxed);
-            return Err(format!(
-                "Scene {idx}: aggregate scene memory exceeds memory budget ({scene_budget} bytes)"
-            ));
+        let working = probe_scene_working_bytes(&scenes[idx].content, scene_cap, scene_budget)?;
+        let remaining = scene_budget.saturating_sub(decoded_bytes.load(Ordering::Acquire));
+        let mut current = decoded_bytes.load(Ordering::Acquire);
+        loop {
+            let reserved_total = current.saturating_add(working);
+            if reserved_total > scene_budget {
+                stop.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "Scene {idx}: aggregate scene memory ({reserved_total} bytes) exceeds memory budget ({scene_budget} bytes)"
+                ));
+            }
+            match decoded_bytes.compare_exchange_weak(
+                current,
+                reserved_total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
-        let frame = scenes[idx].content.load(MAX_SCENE_PIXELS, remaining)?;
+        let frame = match scenes[idx].content.load(scene_cap, remaining) {
+            Ok(frame) => frame,
+            Err(err) => {
+                decoded_bytes.fetch_sub(working, Ordering::AcqRel);
+                stop.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+        // Settle the reservation to the frame's real size.
         let frame_bytes = frame.rgba.len() as u64;
-        let prev = decoded_bytes.fetch_add(frame_bytes, Ordering::Relaxed);
-        if prev.saturating_add(frame_bytes) > scene_budget {
+        if frame_bytes >= working {
+            decoded_bytes.fetch_add(frame_bytes - working, Ordering::AcqRel);
+        } else {
+            decoded_bytes.fetch_sub(working - frame_bytes, Ordering::AcqRel);
+        }
+        let total = decoded_bytes.load(Ordering::Acquire);
+        if total > scene_budget {
             stop.store(true, Ordering::Relaxed);
             return Err(format!(
-                "Scene {idx}: aggregate scene memory ({} bytes) exceeds memory budget ({scene_budget} bytes)",
-                prev.saturating_add(frame_bytes)
+                "Scene {idx}: aggregate scene memory ({total} bytes) exceeds memory budget ({scene_budget} bytes)"
             ));
         }
         Ok(frame)
@@ -3813,7 +4293,7 @@ fn safe_areas(map: &Map<String, Value>, budget_bytes: u64) -> R<Value> {
     validate_source_path(&source)?;
     let (guide_color, guide_opacity) = read_guides(map)?;
     let path = Path::new(&source);
-    if !overwrite && same_path_or_inode(Path::new(&output), path) {
+    if !overwrite && same_path(Path::new(&output), path) {
         return Err(format!(
             "Output path '{output}' already exists and matches source; pass overwrite: true to replace it"
         ));
@@ -3822,8 +4302,21 @@ fn safe_areas(map: &Map<String, Value>, budget_bytes: u64) -> R<Value> {
         return Err(format!("Scene file not found: {}", path.display()));
     }
     let _ = validate_output_writable(&output, overwrite, &[path])?;
-    let frame = load_image_file_bounded(path, None, MAX_SAFE_AREA_PIXELS, budget_bytes)?;
+    let frame = load_image_file_bounded(
+        path,
+        None,
+        pixel_cap(MAX_SAFE_AREA_PIXELS, budget_bytes),
+        budget_bytes,
+    )?;
     let (width, height) = (frame.width, frame.height);
+    // The RGB canvas allocates while the RGBA frame is still live, so hold
+    // both buffers against the budget before converting.
+    let peak_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(7);
+    if peak_bytes > budget_bytes {
+        return Err(format!(
+            "The safe_areas source {width}x{height} requires {peak_bytes} bytes (RGBA frame plus RGB canvas), exceeding memory budget of {budget_bytes} bytes"
+        ));
+    }
     let mut canvas = frame.to_rgb()?;
     drop(frame);
     draw_safe_guides(
@@ -4897,6 +5390,405 @@ mod tests {
         }))
         .expect("1x1 24_scenes renders without panic");
         assert_eq!(tiny_res["scenes"], 0, "0-area tile must report 0 rendered scenes");
+    }
+
+    #[test]
+    fn png_working_bytes_counts_the_defilter_samples_buffer() {
+        // The working set of one PNG decode carries the RGBA frame, the
+        // inflated raw scanlines and the defiltered samples buffer.
+        assert_eq!(png_working_bytes(256, 3, 784), 256 * 4 + 784 + 256 * 3);
+        assert_eq!(png_working_bytes(0, 3, 0), 0);
+    }
+
+    #[test]
+    fn scene_probes_match_the_decoder_budget_gate() {
+        let directory = scratch_dir("scene-probes");
+
+        // Solid and pattern scenes report their exact frame size.
+        let solid = SceneContent::Solid { rgb: [1, 2, 3] };
+        assert_eq!(
+            probe_scene_working_bytes(&solid, MAX_SCENE_PIXELS, UNBOUNDED_BUDGET_BYTES).unwrap(),
+            64 * 36 * 4
+        );
+        let pattern = SceneContent::Pattern {
+            pattern: Pattern::Bars,
+            size: (16, 8),
+        };
+        assert_eq!(
+            probe_scene_working_bytes(&pattern, MAX_SCENE_PIXELS, UNBOUNDED_BUDGET_BYTES)
+                .unwrap(),
+            16 * 8 * 4
+        );
+
+        // A PPM file scene reports the RGBA frame size from its header alone.
+        let ppm = directory.join("scene.ppm");
+        let mut ppm_bytes = b"P6\n4 2\n255\n".to_vec();
+        ppm_bytes.resize(ppm_bytes.len() + 4 * 2 * 3, 0x70);
+        fs::write(&ppm, &ppm_bytes).unwrap();
+        let ppm_content = SceneContent::File {
+            path: ppm.clone(),
+            expected: None,
+        };
+        let ppm_working = 4 * 2 * 4;
+        assert_eq!(
+            probe_scene_working_bytes(&ppm_content, MAX_SCENE_PIXELS, UNBOUNDED_BUDGET_BYTES)
+                .unwrap(),
+            ppm_working
+        );
+        // The decoder accepts exactly the probed budget and one byte less refuses.
+        let decoded = load_image_file_bounded(&ppm, None, MAX_SCENE_PIXELS, ppm_working).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let tight =
+            load_image_file_bounded(&ppm, None, MAX_SCENE_PIXELS, ppm_working - 1).unwrap_err();
+        assert!(tight.contains("exceeding memory budget"), "{tight}");
+
+        // A PNG file scene reports frame + raw + samples from its IHDR alone.
+        let png = directory.join("scene.png");
+        let mut encoder = ZlibFixedEncoder::new().unwrap();
+        for _ in 0..2 {
+            let mut line = vec![0u8];
+            line.extend(std::iter::repeat(0x5A).take(4 * 3));
+            encoder.push(&line).unwrap();
+        }
+        let idat = encoder.finish().unwrap();
+        let mut png_bytes = PNG_SIGNATURE.to_vec();
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        append_png_chunk(&mut png_bytes, b"IHDR", &ihdr).unwrap();
+        append_png_chunk(&mut png_bytes, b"IDAT", &idat).unwrap();
+        append_png_chunk(&mut png_bytes, b"IEND", &[]).unwrap();
+        fs::write(&png, &png_bytes).unwrap();
+        let png_content = SceneContent::File {
+            path: png.clone(),
+            expected: None,
+        };
+        let png_working = png_working_bytes(8, 3, 2 * (4 * 3 + 1));
+        assert_eq!(
+            probe_scene_working_bytes(&png_content, MAX_SCENE_PIXELS, UNBOUNDED_BUDGET_BYTES)
+                .unwrap(),
+            png_working
+        );
+        let decoded = load_image_file_bounded(&png, None, MAX_SCENE_PIXELS, png_working).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let tight =
+            load_image_file_bounded(&png, None, MAX_SCENE_PIXELS, png_working - 1).unwrap_err();
+        assert!(tight.contains("exceeding memory budget"), "{tight}");
+    }
+
+    #[test]
+    fn parallel_scene_decode_reserves_before_allocating() {
+        let directory = scratch_dir("reservation");
+        let scene = |name: &str, level: u8| {
+            let path = directory.join(name);
+            let mut encoder = ZlibFixedEncoder::new().unwrap();
+            for _ in 0..64 {
+                let mut line = vec![0u8];
+                line.extend(std::iter::repeat(level).take(64 * 3));
+                encoder.push(&line).unwrap();
+            }
+            let idat = encoder.finish().unwrap();
+            let mut png = PNG_SIGNATURE.to_vec();
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&64u32.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&64u32.to_be_bytes());
+            ihdr[8] = 8;
+            ihdr[9] = 2;
+            append_png_chunk(&mut png, b"IHDR", &ihdr).unwrap();
+            append_png_chunk(&mut png, b"IDAT", &idat).unwrap();
+            append_png_chunk(&mut png, b"IEND", &[]).unwrap();
+            fs::write(&path, &png).unwrap();
+            path
+        };
+        let first = scene("first.png", 0x40);
+        let second = scene("second.png", 0x80);
+
+        // One 64x64 RGB scene works at 64*64*4 RGBA + 64*(64*3+1) raw +
+        // 64*64*3 defiltered samples = 41024 bytes.
+        let working = 64 * 64 * 4 + 64 * (64 * 3 + 1) + 64 * 64 * 3;
+        assert_eq!(working, 41024);
+        // A 64x36 canvas costs 6912 bytes of RGB and 13824 bytes of peak.
+        let canvas_rgb = 64 * 36 * 3;
+
+        let input = |output: &Path| {
+            json!({
+                "action": "render",
+                "layout": "2x2",
+                "width": 64,
+                "height": 36,
+                "scenes": [
+                    {"source": first.to_str().unwrap()},
+                    {"source": second.to_str().unwrap()}
+                ],
+                "output": output.to_str().unwrap(),
+            })
+        };
+
+        // A pool budget that carries exactly one scene's working bytes: the
+        // second worker's reservation must fail without allocating.
+        let tight = directory.join("tight.png");
+        let err = operation_with_budget(&input(&tight), Some(canvas_rgb + working + 1000))
+            .unwrap_err();
+        assert!(err.contains("aggregate scene memory"), "{err}");
+        assert!(!tight.exists());
+
+        // The same scenes render when the pool carries both reservations.
+        let roomy = operation_with_budget(&input(&tight), Some(canvas_rgb + 2 * working))
+            .expect("both scenes reserve within the roomy budget");
+        assert_eq!(roomy["scenes"], 2);
+        assert!(tight.exists());
+    }
+
+    #[test]
+    fn yolo_budget_lifts_the_pixel_caps_to_the_container_maximum() {
+        // The helper lifts a bounded cap only under an unbounded budget.
+        assert_eq!(
+            pixel_cap(MAX_SCENE_PIXELS, DEFAULT_MULTIVIEW_BUDGET_BYTES),
+            MAX_SCENE_PIXELS
+        );
+        assert_eq!(
+            pixel_cap(MAX_SAFE_AREA_PIXELS, DEFAULT_MULTIVIEW_BUDGET_BYTES),
+            MAX_SAFE_AREA_PIXELS
+        );
+        assert_eq!(
+            pixel_cap(MAX_SCENE_PIXELS, UNBOUNDED_BUDGET_BYTES),
+            MAX_CONTAINER_PIXELS
+        );
+        assert_eq!(
+            pixel_cap(MAX_SAFE_AREA_PIXELS, UNBOUNDED_BUDGET_BYTES),
+            MAX_CONTAINER_PIXELS
+        );
+
+        let directory = scratch_dir("yolo-caps");
+        // 9000x4000 = 36000000 pixels: above the bounded scene cap
+        // (8192*4320 = 35389440) and below the container maximum.
+        let out = directory.join("yolo.png");
+        let input = json!({
+            "action": "render",
+            "layout": "2x2",
+            "width": 64,
+            "height": 36,
+            "scenes": [{"pattern": "bars", "width": 9000, "height": 4000}],
+            "output": out.to_str().unwrap(),
+        });
+        let bounded = operation_with_budget(&input, Some(DEFAULT_MULTIVIEW_BUDGET_BYTES))
+            .unwrap_err();
+        assert!(bounded.contains("exceed maximum budget"), "{bounded}");
+        assert!(!out.exists());
+        let yolo = operation_with_budget(&input, Some(UNBOUNDED_BUDGET_BYTES))
+            .expect("YOLO lifts the scene pixel cap to the container maximum");
+        assert_eq!(yolo["scenes"], 1);
+        assert!(out.exists());
+    }
+
+    #[test]
+    fn safe_areas_holds_the_rgb_canvas_against_the_budget() {
+        let directory = scratch_dir("safe-areas-peak");
+        let source = directory.join("source.ppm");
+        // 4096x2048: the RGBA frame is 33554432 bytes and the RGB canvas
+        // 25165824, so the pair peaks at 58720256 bytes.
+        let mut ppm = b"P6\n4096 2048\n255\n".to_vec();
+        ppm.resize(ppm.len() + 4096 * 2048 * 3, 0x30);
+        fs::write(&source, &ppm).unwrap();
+        let output = directory.join("safe.png");
+        let input = json!({
+            "action": "safe_areas",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+        });
+
+        // 50 MiB carries the frame alone but not the frame plus canvas.
+        let err = operation_with_budget(&input, Some(50 << 20)).unwrap_err();
+        assert!(err.contains("RGBA frame plus RGB canvas"), "{err}");
+        assert!(!output.exists());
+
+        // 60 MiB carries both and renders.
+        let result = operation_with_budget(&input, Some(60 << 20))
+            .expect("60 MiB carries the frame plus the canvas");
+        assert_eq!(result["width"], 4096);
+        assert_eq!(result["height"], 2048);
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn safe_areas_refuses_a_source_above_the_bounded_pixel_cap() {
+        let directory = scratch_dir("safe-areas-cap");
+        let source = directory.join("source.ppm");
+        // 8193x8193 exceeds the bounded safe-area cap (8192x8192); the header
+        // alone is enough because the cap refuses before any pixel is read.
+        fs::write(&source, b"P6\n8193 8193\n255\n").unwrap();
+        let err = operation_with_budget(
+            &json!({
+                "action": "safe_areas",
+                "source": source.to_str().unwrap(),
+                "output": directory.join("safe.png").to_str().unwrap(),
+            }),
+            Some(DEFAULT_MULTIVIEW_BUDGET_BYTES),
+        )
+        .unwrap_err();
+        assert!(err.contains("exceed maximum budget"), "{err}");
+        assert!(!directory.join("safe.png").exists());
+    }
+
+    #[test]
+    fn png_trns_accepts_spec_two_byte_and_six_byte_keys() {
+        let directory = scratch_dir("trns-spec");
+        let store_rows = |rows: &[&[u8]]| -> Vec<u8> {
+            let mut encoder = ZlibFixedEncoder::new().unwrap();
+            for row in rows {
+                let mut line = vec![0u8];
+                line.extend_from_slice(row);
+                encoder.push(&line).unwrap();
+            }
+            encoder.finish().unwrap()
+        };
+        let build_png = |width: u32, height: u32, depth: u8, color: u8, trns: &[u8], idat: &[u8]| {
+            let mut png = PNG_SIGNATURE.to_vec();
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+            ihdr[8] = depth;
+            ihdr[9] = color;
+            append_png_chunk(&mut png, b"IHDR", &ihdr).unwrap();
+            append_png_chunk(&mut png, b"tRNS", trns).unwrap();
+            append_png_chunk(&mut png, b"IDAT", idat).unwrap();
+            append_png_chunk(&mut png, b"IEND", &[]).unwrap();
+            png
+        };
+        let decode = |bytes: &[u8], name: &str| {
+            let path = directory.join(name);
+            fs::write(&path, bytes).unwrap();
+            decode_png_bounded(
+                &fs::read(&path).unwrap(),
+                &path,
+                MAX_SAFE_AREA_PIXELS,
+                DEFAULT_MULTIVIEW_BUDGET_BYTES,
+            )
+            .expect("the PNG decodes")
+        };
+
+        // Grayscale, spec two-byte tRNS key in the right-justified form.
+        let gray = decode(
+            &build_png(2, 1, 8, 0, &[0x00, 0x2A], &store_rows(&[&[0x2A, 0x77]])),
+            "gray_trns.png",
+        );
+        assert_eq!(gray.rgba[3], 0, "the two-byte key must make 0x2A transparent");
+        assert_eq!(gray.rgba[7], 255, "the other sample stays opaque");
+
+        // The same key in the left-justified and byte-scaled forms.
+        for key in [&[0x2A, 0x00][..], &[0x2A, 0x2A][..]] {
+            let frame = decode(
+                &build_png(2, 1, 8, 0, key, &store_rows(&[&[0x2A, 0x77]])),
+                "gray_trns_left.png",
+            );
+            assert_eq!(frame.rgba[3], 0, "the key must match the sample");
+        }
+
+        // Sixteen-bit grayscale, spec two-byte key equal to the full sample.
+        let gray16 = decode(
+            &build_png(
+                2,
+                1,
+                16,
+                0,
+                &[0x12, 0x34],
+                &store_rows(&[&[0x12, 0x34, 0x56, 0x78]]),
+            ),
+            "gray16_trns.png",
+        );
+        assert_eq!(gray16.rgba[3], 0);
+        assert_eq!(gray16.rgba[7], 255);
+
+        // RGB, spec six-byte tRNS key, one two-byte channel per pair.
+        let rgb = decode(
+            &build_png(
+                2,
+                1,
+                8,
+                2,
+                &[0x00, 0x11, 0x00, 0x22, 0x00, 0x33],
+                &store_rows(&[&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]]),
+            ),
+            "rgb_trns.png",
+        );
+        assert_eq!(rgb.rgba[3], 0, "the six-byte key must make the first pixel transparent");
+        assert_eq!(rgb.rgba[7], 255, "the other pixel stays opaque");
+
+        // The legacy one-byte and three-byte forms keep working.
+        let legacy_gray = decode(
+            &build_png(2, 1, 8, 0, &[0x2A], &store_rows(&[&[0x2A, 0x77]])),
+            "gray_legacy.png",
+        );
+        assert_eq!(legacy_gray.rgba[3], 0);
+        let legacy_rgb = decode(
+            &build_png(
+                2,
+                1,
+                8,
+                2,
+                &[0x11, 0x22, 0x33],
+                &store_rows(&[&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]]),
+            ),
+            "rgb_legacy.png",
+        );
+        assert_eq!(legacy_rgb.rgba[3], 0);
+        assert_eq!(legacy_rgb.rgba[7], 255);
+
+        // A key that matches nothing leaves every pixel opaque.
+        let opaque = decode(
+            &build_png(
+                2,
+                1,
+                8,
+                2,
+                &[0x00, 0x99, 0x00, 0x99, 0x00, 0x99],
+                &store_rows(&[&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]]),
+            ),
+            "rgb_nomatch.png",
+        );
+        assert_eq!(opaque.rgba[3], 255);
+        assert_eq!(opaque.rgba[7], 255);
+    }
+
+    #[test]
+    fn the_encoder_emits_the_average_filter_when_it_wins() {
+        let directory = scratch_dir("avg-filter");
+        // Row 0 keeps red 200 over black; row 1 keeps red 100 over black.
+        // On row 1 the Average predictor (left+up)/2 = 100 matches the pixel
+        // exactly while Sub, Up and Paeth each miss by 100.
+        let canvas: [u8; 18] = [
+            200, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let png = encode_compressed_rgb_png(3, 2, &canvas).expect("the PNG encodes");
+        let path = directory.join("avg.png");
+        fs::write(&path, &png).unwrap();
+        let decoded = decode_png_file(&path).expect("the PNG decodes");
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(&decoded.rgba[0..4], &[200, 0, 0, 255]);
+        assert_eq!(&decoded.rgba[12..16], &[100, 0, 0, 255]);
+
+        // The second scanline carries filter byte 3 (Average).
+        let mut idat = Vec::new();
+        let mut position = 8usize;
+        while position + 8 <= png.len() {
+            let length =
+                u32::from_be_bytes(png[position..position + 4].try_into().unwrap()) as usize;
+            let kind = [
+                png[position + 4],
+                png[position + 5],
+                png[position + 6],
+                png[position + 7],
+            ];
+            if &kind == b"IDAT" {
+                idat.extend_from_slice(&png[position + 8..position + 8 + length]);
+            }
+            position += 12 + length;
+        }
+        let raw = inflate_zlib(&idat, 2 * (1 + 9)).expect("the IDAT inflates");
+        assert_eq!(raw[0], 0, "the first row uses the None filter");
+        assert_eq!(raw[1 + 9], 3, "the second row uses the Average filter");
     }
 
     fn hex(text: &str) -> Vec<u8> {
