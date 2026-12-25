@@ -1077,12 +1077,28 @@ impl VsrSession {
                 let margin = self.config.occlusion_margin.max(0.02);
                 let mut fused = vec![0.0f32; cur_chw.len()];
                 for i in 0..plane {
-                    let dr = (cur_chw[i] - aligned_prev[i]).abs();
-                    let dg = (cur_chw[plane + i] - aligned_prev[plane + i]).abs();
-                    let db = (cur_chw[2 * plane + i] - aligned_prev[2 * plane + i]).abs();
-                    let diff = (dr + dg + db) * (1.0 / 3.0);
-                    let gate = (diff / margin).clamp(0.0, 1.0);
-                    let alpha = w_cur + (1.0 - w_cur) * gate;
+                    let cr = cur_chw[i];
+                    let cg = cur_chw[plane + i];
+                    let cb = cur_chw[2 * plane + i];
+                    let pr = aligned_prev[i];
+                    let pg = aligned_prev[plane + i];
+                    let pb = aligned_prev[2 * plane + i];
+                    let cur_luma = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+                    let prev_luma = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                    let diff = (cr - pr)
+                        .abs()
+                        .max((cg - pg).abs())
+                        .max((cb - pb).abs())
+                        .max((cur_luma - prev_luma).abs());
+                    // Match RecurrentSrEngine's dark-scene luminance-aware
+                    // occlusion cap so discrete GPU DeformableMamba never
+                    // smears dim moving subjects over dark backgrounds.
+                    let eff_margin = margin
+                        .min(0.045 + 0.14 * cur_luma.max(prev_luma))
+                        .max(0.02);
+                    let lin = (1.0 - diff / eff_margin).clamp(0.0, 1.0);
+                    let consistency = lin * lin;
+                    let alpha = w_cur + (1.0 - w_cur) * (1.0 - consistency);
                     for c in 0..3 {
                         let p = c * plane + i;
                         fused[p] = cur_chw[p] * alpha + aligned_prev[p] * (1.0 - alpha);
@@ -1665,6 +1681,56 @@ mod tests {
                 }
             }
             assert_eq!(session.frames_processed(), 5);
+        }
+    }
+
+    #[test]
+    fn deformable_mamba_dark_scene_occlusion_leaves_zero_tracers() {
+        let (sw, sh) = (48usize, 32usize);
+        let cfg = VsrConfig {
+            architecture: VsrArchitecture::DeformableMamba,
+            ..VsrConfig::default()
+        };
+        let mut session = VsrSession::new(
+            cfg,
+            HardwareProfile::default(),
+            None,
+            None,
+            ModelBackend::Cpu,
+            None,
+        );
+        // Dark background (18) with a dim purple-tinted object (42, 34, 54)
+        // jumping 18 px right (past local shift range).
+        let make = |x0: usize| -> Vec<u8> {
+            let mut f = vec![18u8; sw * sh * 3];
+            for y in 6..26 {
+                for x in x0..(x0 + 12).min(sw) {
+                    let p = (y * sw + x) * 3;
+                    f[p] = 42;
+                    f[p + 1] = 34;
+                    f[p + 2] = 54;
+                }
+            }
+            f
+        };
+        let f0 = make(4);
+        let f1 = make(22);
+        let _ = session.prepare_stage1_input(&f0, sw, sh).unwrap();
+        let (fused, _) = session.prepare_stage1_input(&f1, sw, sh).unwrap();
+        // Vacated area (x = 6..14) must return cleanly to background ~18 with
+        // no dark-scene purple ghost tracer.
+        for y in 8..24 {
+            for x in 6..14 {
+                let p = (y * sw + x) * 3;
+                let max_ch = fused[p].max(fused[p + 1]).max(fused[p + 2]);
+                assert!(
+                    max_ch <= 24,
+                    "DeformableMamba left dark-scene tracer at ({x},{y}): rgb=({},{},{})",
+                    fused[p],
+                    fused[p + 1],
+                    fused[p + 2]
+                );
+            }
         }
     }
 }

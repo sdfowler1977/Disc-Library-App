@@ -27,6 +27,7 @@ pub mod interchange_atoms;
 pub mod live_chapter_markers;
 pub mod media_organizer;
 pub mod motion_graphics;
+pub mod audio_codecs;
 pub mod audio_restoration;
 pub mod render_queue;
 pub mod stream_ingest;

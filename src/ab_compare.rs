@@ -3155,6 +3155,7 @@ mod tests {
 
     #[test]
     fn commit_pair_rolls_back_main_output_when_sidecar_commit_fails() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("ab-compare-rollback");
         let output = dir.path.join("cmp.png");
         let sidecar = dir.path.join("cmp.metrics.json");

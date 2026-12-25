@@ -1844,14 +1844,14 @@ fn denoise(
     }
 
     if cleanup.denoise_temporal > 0.0 && !luma.is_empty() && state.luma.len() == luma.len() {
-        // Bounded temporal weight: gentle on standard film (<=3.0 capped around
-        // 0.44-0.54 on stationary pixels only, smoothly gated to 0 on motion),
-        // stronger for explicit heavy-grain settings (>3.0) while still capped
-        // and strictly residual-bounded to prevent ghost tails.
-        let (weight, limit_cap) = if cleanup.denoise_temporal > 3.0 {
+        // Bounded temporal weight: standard film and Grain preset (<=3.6) stay
+        // under the strict cinema protection envelope (weight <= 0.59, residual
+        // ceiling 11.0, tight Gaussian pixel gate) so dark fast motion on CPU /
+        // Fast SOTA / Blu-ray / Grain mode can never stamp mosaic blocks.
+        let (weight, limit_cap) = if cleanup.denoise_temporal >= 4.0 {
             ((cleanup.denoise_temporal / (1.5 + cleanup.denoise_temporal)).min(0.86), 18.0)
         } else {
-            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.50), 11.0)
+            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.55), 11.0)
         };
         let luma_field = measure_motion_with_cap(
             &luma,
@@ -2930,6 +2930,28 @@ mod tests {
         let light = spatial_blur(&edge, w, h, 0.4);
         assert_eq!(light[10 * w + 47], 20, "sharp edge left side must not blur");
         assert_eq!(light[10 * w + 48], 140, "sharp edge right side must not blur");
+
+        // Grain preset (denoise_temporal = 3.6) must also keep strict dark-scene protection.
+        let grain_cleanup = Cleanup {
+            block: 0,
+            denoise_luma: 2.2,
+            denoise_chroma: 1.9,
+            denoise_temporal: 3.6,
+            deband: 0.008,
+            sharpen: 0.0,
+        };
+        let mut grain_state = TemporalState::default();
+        let _ = clean(&grain_cleanup, &f0, &cb0, &cr0, w, h, &mut grain_state);
+        let grain_out = clean(&grain_cleanup, &f1, &cb1, &cr1, w, h, &mut grain_state);
+        for y in 4..h - 4 {
+            for x in 30..68 {
+                let v = grain_out.luma[y * w + x];
+                assert!(
+                    v <= 30,
+                    "grain preset leaked ghost wall block into dark armor at ({x},{y}): got {v}"
+                );
+            }
+        }
     }
 }
 
