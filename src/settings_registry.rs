@@ -1666,7 +1666,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Recurrent occlusion anti-smear margin",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.22),
+            SettingValue::Float(0.08),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -1716,7 +1716,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal AI motion anchor threshold",
             ValueType::Float,
             Unit::Level,
-            SettingValue::Float(7.5),
+            SettingValue::Float(5.5),
             Rule::Positive,
             PROFESSIONAL_ONLY,
             2,
@@ -1746,7 +1746,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal anti-flicker strength",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.45),
+            SettingValue::Float(0.25),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -3278,6 +3278,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "whep_studio",
+        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
@@ -3360,6 +3365,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "streaming_outputs",
         "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "{}",
+    ),
+    (
+        "live_chapter_markers",
+        "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
 ];
@@ -4158,6 +4168,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
         ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
         ("nle.chapter_markers", "Embed chapter markers and text track", true),
+        (
+            "recording.chapter_markers_enabled",
+            "Drop chapter markers while recording",
+            true,
+        ),
+        (
+            "recording.embed_chapters_on_stop",
+            "Write the dropped markers into the recording as chapters",
+            true,
+        ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
@@ -4276,6 +4296,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
+        (
+            "recording.chapter_marker_hotkey",
+            "Hotkey: Add chapter marker",
+            "Ctrl+Shift+C",
+        ),
+        (
+            "recording.split_hotkey",
+            "Hotkey: Split recording",
+            "Ctrl+Shift+X",
+        ),
+        (
+            "recording.chapter_default_label",
+            "Default label for a chapter marker",
+            "",
+        ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
@@ -4334,6 +4369,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("recording.")
         || key == MODE_KEY
     {
         "broadcast_output"

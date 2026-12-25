@@ -536,6 +536,35 @@ pub fn flv_aac_frame_payload(aac_raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Enhanced RTMP v2 Multitrack Audio Sequence Start (`ExAudioTagHeader`
+/// `SoundFormat=9 | AudioPacketType=5 (Multitrack)`, `AvMultitrackType=0 (OneTrack) |
+/// AudioPacketType=0 (SequenceStart)`, FourCC `mp4a`, `trackId`, AudioSpecificConfig).
+pub fn flv_enhanced_audio_multitrack_sequence_header(
+    track_id: u8,
+    audio_specific_config: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + audio_specific_config.len());
+    out.push(0x95); // SoundFormat=9 (ExHeader) | AudioPacketType=5 (Multitrack)
+    out.push(0x00); // AvMultitrackType=0 (OneTrack) | AudioPacketType=0 (SequenceStart)
+    out.extend_from_slice(b"mp4a");
+    out.push(track_id);
+    out.extend_from_slice(audio_specific_config);
+    out
+}
+
+/// Enhanced RTMP v2 Multitrack Audio Coded Frame (`ExAudioTagHeader`
+/// `SoundFormat=9 | AudioPacketType=5 (Multitrack)`, `AvMultitrackType=0 (OneTrack) |
+/// AudioPacketType=1 (CodedFrames)`, FourCC `mp4a`, `trackId`, raw AAC-LC frame).
+pub fn flv_enhanced_audio_multitrack_frame(track_id: u8, aac_raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + aac_raw.len());
+    out.push(0x95); // SoundFormat=9 (ExHeader) | AudioPacketType=5 (Multitrack)
+    out.push(0x01); // AvMultitrackType=0 (OneTrack) | AudioPacketType=1 (CodedFrames)
+    out.extend_from_slice(b"mp4a");
+    out.push(track_id);
+    out.extend_from_slice(aac_raw);
+    out
+}
+
 // -- AMF0 -------------------------------------------------------------------
 
 /// AMF0 number: marker 0x00 plus a big-endian double.
@@ -1242,6 +1271,18 @@ impl RtmpConnection {
     /// sequence, announcing `fourCcList` (`["hvc1", "av01"]`) in the `connect` command
     /// object whenever streaming HEVC or AV1.
     pub fn publish_with_codec(&mut self, endpoint: &Endpoint, codec: RtmpVideoCodec) -> R<()> {
+        self.publish_with_capabilities(endpoint, codec, false)
+    }
+
+    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// sequence, announcing `fourCcList` in the `connect` command object whenever
+    /// streaming HEVC, AV1, or Enhanced RTMP v2 multitrack AAC audio (`mp4a`).
+    pub fn publish_with_capabilities(
+        &mut self,
+        endpoint: &Endpoint,
+        codec: RtmpVideoCodec,
+        multitrack_audio: bool,
+    ) -> R<()> {
         let (app, stream) = endpoint
             .rtmp_parts()
             .ok_or("The SRT endpoint does not carry an RTMP application")?;
@@ -1263,11 +1304,16 @@ impl RtmpConnection {
             ("videoCodecs", amf0_number(0x0080 as f64)), // SUPPORT_VID_H264
             ("videoFunction", amf0_number(1.0)),
         ];
-        if codec.enhanced_fourcc().is_some() {
-            connect_fields.push((
-                "fourCcList",
-                amf0_strict_array(&[amf0_string("hvc1"), amf0_string("av01")]),
-            ));
+        if codec.enhanced_fourcc().is_some() || multitrack_audio {
+            let mut fourccs = Vec::new();
+            if codec.enhanced_fourcc().is_some() {
+                fourccs.push(amf0_string("hvc1"));
+                fourccs.push(amf0_string("av01"));
+            }
+            if multitrack_audio {
+                fourccs.push(amf0_string("mp4a"));
+            }
+            connect_fields.push(("fourCcList", amf0_strict_array(&fourccs)));
         }
         self.command(
             "connect",
@@ -1349,8 +1395,10 @@ pub struct RtmpStreamSink {
     tracks: StreamTracks,
     metadata: RtmpStreamMetadata,
     audio_mode: RtmpAudioMode,
+    audio_tracks: u32,
     aac_encoder: crate::media_pipeline::aac::AacPcmStream,
     aac_config_sent: bool,
+    aux_audio_tracks: std::collections::BTreeMap<u8, (crate::media_pipeline::aac::AacPcmStream, bool)>,
     video_config_cache: Option<Vec<u8>>,
     needs_keyframe: bool,
     recovery: crate::streaming_outputs::ReconnectController,
@@ -1403,13 +1451,44 @@ impl RtmpStreamSink {
         audio_mode: RtmpAudioMode,
         timeout: Duration,
     ) -> R<Self> {
+        Self::connect_with_metadata_and_audio_tracks(
+            endpoint,
+            tracks,
+            metadata,
+            audio_mode,
+            if tracks.audio { 1 } else { 0 },
+            timeout,
+        )
+    }
+
+    pub fn connect_with_metadata_and_audio_tracks(
+        endpoint: &Endpoint,
+        tracks: StreamTracks,
+        metadata: RtmpStreamMetadata,
+        audio_mode: RtmpAudioMode,
+        audio_tracks: u32,
+        timeout: Duration,
+    ) -> R<Self> {
         let mut connection = RtmpConnection::connect_endpoint(endpoint, timeout)?;
-        connection.publish_with_codec(endpoint, metadata.video_codec)?;
+        connection.publish_with_capabilities(
+            endpoint,
+            metadata.video_codec,
+            tracks.audio && audio_tracks > 1,
+        )?;
         connection.send_metadata(tracks, metadata)?;
         let aac_bitrate = metadata.audio_bitrate_kbps.max(64);
         let aac = crate::media_pipeline::aac::AacPcmStream::new(
             crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
         );
+        let mut aux_audio_tracks = std::collections::BTreeMap::new();
+        if tracks.audio && audio_tracks > 1 {
+            for track_idx in 1..audio_tracks.min(8) {
+                let aux_aac = crate::media_pipeline::aac::AacPcmStream::new(
+                    crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
+                );
+                aux_audio_tracks.insert(track_idx as u8, (aux_aac, false));
+            }
+        }
         Ok(Self {
             endpoint: endpoint.clone(),
             timeout,
@@ -1417,8 +1496,10 @@ impl RtmpStreamSink {
             tracks,
             metadata,
             audio_mode,
+            audio_tracks,
             aac_encoder: aac,
             aac_config_sent: false,
+            aux_audio_tracks,
             video_config_cache: None,
             needs_keyframe: false,
             recovery: crate::streaming_outputs::ReconnectController::new(
@@ -1457,6 +1538,9 @@ impl RtmpStreamSink {
             conn.shutdown();
         }
         self.aac_config_sent = false;
+        for (_, sent) in self.aux_audio_tracks.values_mut() {
+            *sent = false;
+        }
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let _ = self.recovery.begin("rtmp", now_ms);
         self.dropped_packets += 1;
@@ -1473,6 +1557,9 @@ impl RtmpStreamSink {
                     self.connection = Some(conn);
                     self.recovery.reset("rtmp");
                     self.aac_config_sent = false;
+                    for (_, sent) in self.aux_audio_tracks.values_mut() {
+                        *sent = false;
+                    }
                     self.needs_keyframe = self.tracks.video;
                     return Ok(());
                 }
@@ -1497,6 +1584,7 @@ impl RtmpStreamSink {
                 let endpoint = self.endpoint.clone();
                 let tracks = self.tracks;
                 let meta = self.metadata;
+                let multitrack_audio = tracks.audio && self.audio_tracks > 1;
                 let timeout = self.timeout;
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 std::thread::Builder::new()
@@ -1504,7 +1592,7 @@ impl RtmpStreamSink {
                     .spawn(move || {
                         let res = (|| -> R<RtmpConnection> {
                             let mut conn = RtmpConnection::connect_endpoint(&endpoint, timeout)?;
-                            conn.publish_with_codec(&endpoint, meta.video_codec)?;
+                            conn.publish_with_capabilities(&endpoint, meta.video_codec, multitrack_audio)?;
                             conn.send_metadata(tracks, meta)?;
                             Ok(conn)
                         })();
@@ -1602,6 +1690,50 @@ impl RtmpStreamSink {
             },
         }
     }
+
+    /// Encode and send one auxiliary audio track (`track_id >= 1`) as Enhanced
+    /// RTMP v2 Multitrack AAC-LC (`ExAudioTagHeader` + `mp4a` + `track_id`).
+    pub fn send_aux_audio_pcm(&mut self, track_id: u8, pts_ms: u64, pcm_le: &[u8]) -> R<()> {
+        if !self.tracks.audio || track_id == 0 {
+            return Ok(());
+        }
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        let timestamp = u32::try_from(pts_ms).unwrap_or(u32::MAX);
+        let aac_bitrate = self.metadata.audio_bitrate_kbps.max(64);
+        let (asc_opt, frames) = {
+            let entry = self.aux_audio_tracks.entry(track_id).or_insert_with(|| {
+                (
+                    crate::media_pipeline::aac::AacPcmStream::new(
+                        crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
+                    ),
+                    false,
+                )
+            });
+            let asc = if !entry.1 {
+                entry.1 = true;
+                Some(entry.0.audio_specific_config())
+            } else {
+                None
+            };
+            let samples: Vec<i16> = pcm_le
+                .chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            (asc, entry.0.push(&samples))
+        };
+        if let Some(asc) = asc_opt {
+            let seq = flv_enhanced_audio_multitrack_sequence_header(track_id, &asc);
+            self.write_rtmp(RTMP_MSG_AUDIO, 4, timestamp, &seq)?;
+        }
+        for frame in frames {
+            let aac_ts = u32::try_from(frame.pts_us / 1_000).unwrap_or(timestamp);
+            let payload = flv_enhanced_audio_multitrack_frame(track_id, &frame.data);
+            self.write_rtmp(RTMP_MSG_AUDIO, 4, aac_ts, &payload)?;
+        }
+        Ok(())
+    }
 }
 
 impl PacketSink for RtmpStreamSink {
@@ -1623,6 +1755,30 @@ impl PacketSink for RtmpStreamSink {
                 let aac_ts = u32::try_from(frame.pts_us / 1_000).unwrap_or(0);
                 let payload = flv_aac_frame_payload(&frame.data);
                 let _ = self.write_rtmp(RTMP_MSG_AUDIO, 4, aac_ts, &payload);
+            }
+            let aux_ids: Vec<u8> = self.aux_audio_tracks.keys().copied().collect();
+            for track_id in aux_ids {
+                let (asc_opt, tail) = if let Some((enc, sent)) = self.aux_audio_tracks.get_mut(&track_id) {
+                    let tail = enc.finish();
+                    let asc = if !tail.is_empty() && !*sent {
+                        *sent = true;
+                        Some(enc.audio_specific_config())
+                    } else {
+                        None
+                    };
+                    (asc, tail)
+                } else {
+                    (None, Vec::new())
+                };
+                if let Some(asc) = asc_opt {
+                    let seq = flv_enhanced_audio_multitrack_sequence_header(track_id, &asc);
+                    let _ = self.write_rtmp(RTMP_MSG_AUDIO, 4, 0, &seq);
+                }
+                for frame in tail {
+                    let aac_ts = u32::try_from(frame.pts_us / 1_000).unwrap_or(0);
+                    let payload = flv_enhanced_audio_multitrack_frame(track_id, &frame.data);
+                    let _ = self.write_rtmp(RTMP_MSG_AUDIO, 4, aac_ts, &payload);
+                }
             }
         }
         if let Some(conn) = self.connection.as_mut() {
@@ -1949,10 +2105,42 @@ impl SrtStreamSink {
     }
 
     fn send_encoded(&mut self, packet: &Packet) -> R<()> {
-        let live = crate::stream::LivePacket { kind: match packet.kind {
-            PacketKind::Config => 0, PacketKind::KeyFrame => 1,
-            PacketKind::DeltaFrame => 2, PacketKind::Audio => 3,
-        }, pts_ms: packet.pts_ms, payload: packet.bytes.clone() };
+        self.send_live_kind(
+            match packet.kind {
+                PacketKind::Config => 0,
+                PacketKind::KeyFrame => 1,
+                PacketKind::DeltaFrame => 2,
+                PacketKind::Audio => 3,
+            },
+            packet.pts_ms,
+            packet.bytes.clone(),
+        )
+    }
+
+    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=7`) using
+    /// the product's canonical high-bit audio track kind (`0x80 | track_id`).
+    pub fn send_aux_audio(&mut self, track_id: u8, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        if !self.tracks.audio || track_id == 0 {
+            return Ok(());
+        }
+        if self.link.is_none() {
+            if let Err(reason) = self.poll_reconnect() {
+                self.dropped_packets += 1;
+                return Err(reason);
+            }
+            if self.link.is_none() {
+                self.dropped_packets += 1;
+                return Err("SRT_RETRYABLE: reconnect pending".into());
+            }
+        }
+        if self.needs_keyframe {
+            return Ok(());
+        }
+        self.send_live_kind(0x80 | track_id.min(7), pts_ms, bytes)
+    }
+
+    fn send_live_kind(&mut self, kind: u8, pts_ms: u64, payload: Vec<u8>) -> R<()> {
+        let live = crate::stream::LivePacket { kind, pts_ms, payload };
         match self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
             Ok(written) => {
                 self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(written as u64);

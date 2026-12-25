@@ -257,6 +257,8 @@ struct RtmpCapture {
     app: String,
     tc_url: String,
     published_key: String,
+    connect_has_fourcc: bool,
+    connect_payload: Vec<u8>,
     video_messages: Vec<(u32, u32, Vec<u8>)>,
     audio_messages: Vec<(u32, u32, Vec<u8>)>,
 }
@@ -393,6 +395,8 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
         let mut app = String::new();
         let mut tc_url = String::new();
         let mut published_key = String::new();
+        let mut connect_has_fourcc = false;
+        let mut connect_payload = Vec::new();
         let mut video_messages = Vec::new();
         let mut audio_messages = Vec::new();
 
@@ -483,6 +487,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
                     let cmd = tokens.first().map(String::as_str).unwrap_or("");
                     match cmd {
                         "connect" => {
+                            connect_has_fourcc = payload
+                                .windows(b"fourCcList".len())
+                                .any(|w| w == b"fourCcList");
+                            connect_payload = payload.clone();
                             for tok in &tokens {
                                 if let Some(v) = tok.strip_prefix("app=") {
                                     app = v.to_string();
@@ -538,6 +546,8 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
             app,
             tc_url,
             published_key,
+            connect_has_fourcc,
+            connect_payload,
             video_messages,
             audio_messages,
         }
@@ -667,8 +677,9 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(listing["targets"], json!([]));
 
     let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(7);
-    // 1 avcC config + 3 H.264 video (1 IDR + 2 P) + 4 AAC-LC audio packets = 8
-    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_key, 8);
+    // 1 avcC config + 3 H.264 video (1 IDR + 2 P) + 4 Track 0 AAC-LC (kind 3)
+    // + 4 Track 1 AAC-LC (kind 0x81) = 12 packets for audio_tracks=2!
+    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_key, 12);
     let (whip_port, whip_server) = whip_loopback::spawn_loopback_whip_server(3);
 
     // 1. Add RTMP destination (320x180, audio_tracks: 2) pointing at the real loopback RTMP listener.
@@ -820,12 +831,20 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(fanout["targets"][0]["state"], json!("live"));
     assert_eq!(fanout["targets"][0]["frames_sent"], json!(3));
     assert_eq!(fanout["targets"][0]["bytes_sent"], json!(3 * big_frame_bytes));
+    assert_eq!(fanout["targets"][0]["codec"], json!("h264"));
+    assert_eq!(fanout["targets"][0]["audio_source"], json!("digital_silence"));
+    assert_eq!(fanout["targets"][0]["audio_tracks_configured"], json!(2));
+    assert_eq!(fanout["targets"][0]["audio_tracks_transmitted"], json!(2));
     assert_eq!(fanout["targets"][1]["state"], json!("live"));
     assert_eq!(fanout["targets"][1]["frames_sent"], json!(3));
     assert_eq!(fanout["targets"][1]["bytes_sent"], json!(3 * small_frame_bytes));
+    assert_eq!(fanout["targets"][1]["audio_tracks_configured"], json!(2));
+    assert_eq!(fanout["targets"][1]["audio_tracks_transmitted"], json!(2));
     assert_eq!(fanout["targets"][2]["state"], json!("live"));
     assert_eq!(fanout["targets"][2]["frames_sent"], json!(3));
     assert_eq!(fanout["targets"][2]["bytes_sent"], json!(3 * big_frame_bytes));
+    assert_eq!(fanout["targets"][2]["audio_tracks_configured"], json!(2));
+    assert_eq!(fanout["targets"][2]["audio_tracks_transmitted"], json!(1));
     let fanout_str = fanout.to_string();
     assert!(
         !fanout_str.contains(rtmp_key)
@@ -868,12 +887,32 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         );
     }
     assert!(
-        rtmp_cap.audio_messages.len() >= 2,
-        "RTMP stream with audio_tracks=2 must carry AAC sequence header + AAC-LC audio frames, got {}",
+        rtmp_cap.audio_messages.len() >= 4,
+        "RTMP stream with audio_tracks=2 must carry Track 0 AAC + Track 1 Enhanced RTMP v2 multitrack AAC, got {}",
         rtmp_cap.audio_messages.len()
     );
-    assert_eq!(&rtmp_cap.audio_messages[0].2[..2], &[0xAF, 0x00], "FLV AAC AudioSpecificConfig");
-    assert_eq!(&rtmp_cap.audio_messages[1].2[..2], &[0xAF, 0x01], "FLV AAC-LC raw frame");
+    assert!(
+        rtmp_cap.connect_has_fourcc
+            && rtmp_cap
+                .connect_payload
+                .windows(4)
+                .any(|w| w == b"mp4a"),
+        "RTMP connect with audio_tracks=2 must announce mp4a in fourCcList"
+    );
+    assert_eq!(&rtmp_cap.audio_messages[0].2[..2], &[0xAF, 0x00], "FLV AAC AudioSpecificConfig (Track 0)");
+    assert_eq!(&rtmp_cap.audio_messages[1].2[..2], &[0xAF, 0x01], "FLV AAC-LC raw frame (Track 0)");
+    assert!(
+        rtmp_cap.audio_messages.iter().any(|(_, _, p)| {
+            p.len() >= 7 && p[0] == 0x95 && p[1] == 0x00 && &p[2..6] == b"mp4a" && p[6] == 1
+        }),
+        "RTMP stream with audio_tracks=2 must emit Enhanced RTMP v2 Multitrack SequenceStart for track 1"
+    );
+    assert!(
+        rtmp_cap.audio_messages.iter().any(|(_, _, p)| {
+            p.len() >= 7 && p[0] == 0x95 && p[1] == 0x01 && &p[2..6] == b"mp4a" && p[6] == 1
+        }),
+        "RTMP stream with audio_tracks=2 must emit Enhanced RTMP v2 Multitrack CodedFrames for track 1"
+    );
 
     // Verify wire packets received by `disc-library --transport-srt` `LiveLink`!
     let srt_out = srt_child
@@ -886,7 +925,11 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let srt_json: Value = serde_json::from_slice(&srt_out.stdout).expect("SRT receipt JSON");
     let srt_packets = srt_json["packets"].as_array().expect("SRT packets array");
-    assert_eq!(srt_packets.len(), 8, "1 avcC + 3 H.264 video + 4 AAC-LC audio packets");
+    assert_eq!(
+        srt_packets.len(),
+        12,
+        "1 avcC + 3 H.264 video + 4 Track 0 AAC-LC + 4 Track 1 AAC-LC packets"
+    );
     assert_eq!(srt_packets[0]["kind"], json!(0));
     let avcc = base64::engine::general_purpose::STANDARD
         .decode(srt_packets[0]["payload_base64"].as_str().unwrap())
@@ -896,12 +939,17 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         .iter()
         .filter(|p| p["kind"] == json!(1) || p["kind"] == json!(2))
         .collect();
-    let srt_audio_pkts: Vec<&Value> = srt_packets
+    let srt_audio_t0_pkts: Vec<&Value> = srt_packets
         .iter()
         .filter(|p| p["kind"] == json!(3))
         .collect();
+    let srt_audio_t1_pkts: Vec<&Value> = srt_packets
+        .iter()
+        .filter(|p| p["kind"] == json!(0x81))
+        .collect();
     assert_eq!(srt_video_pkts.len(), 3, "3 H.264 Annex-B video packets");
-    assert_eq!(srt_audio_pkts.len(), 4, "4 AAC-LC audio packets");
+    assert_eq!(srt_audio_t0_pkts.len(), 4, "4 Track 0 AAC-LC audio packets");
+    assert_eq!(srt_audio_t1_pkts.len(), 4, "4 Track 1 auxiliary AAC-LC audio packets");
     let first_srt_vid = base64::engine::general_purpose::STANDARD
         .decode(srt_video_pkts[0]["payload_base64"].as_str().unwrap())
         .unwrap();
@@ -1857,5 +1905,205 @@ fn the_operations_widget_carries_the_streaming_contract() {
         canonical_digest(source),
         stored,
         "the declaration digest is stale"
+    );
+}
+
+#[test]
+fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
+    let scratch = Scratch::new("audit-remediation");
+    let data = scratch.data();
+    seed_settings(&data); // enc.device = cpu
+    let server = server(&data);
+
+    // -----------------------------------------------------------------------
+    // P1-2: MCP `ext` enum matches backend `RECORDING_EXTENSIONS` 1:1 (including
+    // `m4a` and rejecting `webm`/`m4v`/`avi`), and every advertised enum succeeds.
+    // -----------------------------------------------------------------------
+    let tools = server.tools();
+    let tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "streaming_outputs")
+        .expect("streaming_outputs tool");
+    let ext_enum: Vec<String> = tool["inputSchema"]["properties"]["ext"]["enum"]
+        .as_array()
+        .expect("ext enum")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let expected_exts = ["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
+    assert_eq!(ext_enum, expected_exts, "MCP ext enum must match backend 1:1");
+
+    server.call(
+        "streaming_outputs",
+        json!({"action": "record_template", "name": "rec", "pattern": "{title}.{ext}"}),
+    );
+    for ext in expected_exts {
+        let res = server.call(
+            "streaming_outputs",
+            json!({
+                "action": "record_template",
+                "name": "rec",
+                "render": true,
+                "title": format!("clip_{ext}"),
+                "ext": ext
+            }),
+        );
+        assert_eq!(res["rendered"], json!(format!("clip_{ext}.{ext}")));
+    }
+    for unsupported in ["webm", "m4v", "avi"] {
+        let err = server.fails(
+            "streaming_outputs",
+            json!({
+                "action": "record_template",
+                "name": "rec",
+                "render": true,
+                "title": "bad",
+                "ext": unsupported
+            }),
+        );
+        assert!(!err.is_empty(), "MCP must reject unsupported ext {unsupported}");
+    }
+
+    // -----------------------------------------------------------------------
+    // P1-1: Configured `hevc`/`av1` NEVER silently streams legacy H.264.
+    // Under enc.device=cpu, HEVC/AV1 truthfully refuses while sibling H.264
+    // target in the same fan-out still succeeds (scoped failure isolation).
+    // -----------------------------------------------------------------------
+    let (rtmp_h264_port, rtmp_h264_srv) = spawn_loopback_rtmp_server(5);
+    let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unused_port = unused_listener.local_addr().unwrap().port();
+    drop(unused_listener);
+
+    server.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "hevc_probe",
+            "name": "hevc_probe",
+            "url": format!("rtmp://127.0.0.1:{unused_port}/live"),
+            "stream_key": "sk_hevc_secret_11",
+            "codec": "hevc",
+            "width": 320,
+            "height": 180,
+            "audio_tracks": 1
+        }),
+    );
+    server.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "av1_probe",
+            "name": "av1_probe",
+            "url": format!("rtmp://127.0.0.1:{unused_port}/live"),
+            "stream_key": "sk_av1_secret_22",
+            "codec": "av1",
+            "width": 320,
+            "height": 180,
+            "audio_tracks": 1
+        }),
+    );
+    server.call(
+        "streaming_outputs",
+        json!({
+            "action": "add",
+            "id": "h264_ok",
+            "name": "h264_ok",
+            "url": format!("rtmp://127.0.0.1:{rtmp_h264_port}/live"),
+            "stream_key": "sk_h264_secret_33",
+            "codec": "h264",
+            "width": 320,
+            "height": 180,
+            "audio_tracks": 1
+        }),
+    );
+
+    let hevc_only_err = server.fails(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1}),
+    );
+    assert!(
+        hevc_only_err.contains("hevc") && hevc_only_err.contains("delivered 0 frames"),
+        "HEVC must truthfully fail instead of sending H.264: {hevc_only_err}"
+    );
+    assert!(!hevc_only_err.contains("sk_hevc_secret_11"));
+
+    let av1_only_err = server.fails(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1}),
+    );
+    assert!(
+        av1_only_err.contains("av1") && av1_only_err.contains("delivered 0 frames"),
+        "AV1 must truthfully fail instead of sending H.264: {av1_only_err}"
+    );
+
+    // Mixed fan-out: hevc_probe fails locally while h264_ok delivers all frames cleanly!
+    let mixed = server.call(
+        "streaming_outputs",
+        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2}),
+    );
+    assert_eq!(mixed["published"], json!(2));
+    assert_eq!(mixed["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed["refused"][0]["id"], json!("hevc_probe"));
+    let h264_target = mixed["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "h264_ok")
+        .unwrap();
+    assert_eq!(h264_target["codec"], json!("h264"));
+    assert_eq!(h264_target["audio_tracks_configured"], json!(1));
+    assert_eq!(h264_target["audio_tracks_transmitted"], json!(1));
+    assert_eq!(h264_target["audio_source"], json!("digital_silence"));
+    let cap = rtmp_h264_srv.join().unwrap();
+    assert!(!cap.connect_has_fourcc, "1-track H.264 RTMP uses standard legacy connect");
+    assert_eq!(cap.video_messages.len(), 3, "1 AVC seq header + 2 frames");
+    // 1-track RTMP must NOT emit Enhanced RTMP v2 multitrack audio (0x95).
+    assert!(
+        cap.audio_messages.iter().all(|(_, _, p)| p[0] == 0xAF),
+        "audio_tracks=1 RTMP must carry only Track 0 AAC-LC"
+    );
+
+    // -----------------------------------------------------------------------
+    // P2-1: MCP `settings_set` prunes orphaned secrets from
+    // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
+    // -----------------------------------------------------------------------
+    let secret_file = data.join("secrets").join("streaming_outputs.keys");
+    let before_keys: Value =
+        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    assert_eq!(before_keys.as_object().unwrap().len(), 3);
+
+    // Partial prune via MCP settings_set keeping only h264_ok:
+    let partial_doc = json!({
+        "targets": [{
+            "id": "h264_ok",
+            "name": "h264_ok",
+            "protocol": "rtmp",
+            "url": format!("rtmp://127.0.0.1:{rtmp_h264_port}/live"),
+            "has_stream_key": true
+        }]
+    })
+    .to_string();
+    server.call(
+        "settings_set",
+        json!({"key": "streaming_outputs", "value": partial_doc}),
+    );
+    let mid_keys: Value =
+        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let mid_map = mid_keys.as_object().unwrap();
+    assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
+    assert!(mid_map.contains_key("h264_ok"));
+
+    // Full clear via MCP settings_set ("{}"):
+    server.call(
+        "settings_set",
+        json!({"key": "streaming_outputs", "value": "{}"}),
+    );
+    let after_keys: Value =
+        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    assert!(
+        after_keys.as_object().unwrap().is_empty(),
+        "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"
     );
 }

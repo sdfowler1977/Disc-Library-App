@@ -482,6 +482,20 @@ impl Frame {
     }
 }
 
+/// Truthful runtime negotiation telemetry reported by a connected
+/// [`FrameSink`] (actual video codec, encoder backend, hardware acceleration
+/// flag, audio source provenance, and configured vs transmitted audio tracks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SinkNegotiation {
+    pub requested_codec: String,
+    pub codec: String,
+    pub encoder: String,
+    pub hardware_accelerated: bool,
+    pub audio_source: String,
+    pub audio_tracks_configured: u32,
+    pub audio_tracks_transmitted: u32,
+}
+
 /// A destination's sink: what one output does with a picture.
 pub trait FrameSink: Send {
     /// Take one picture. The picture is borrowed for the call, so a sink that
@@ -500,6 +514,11 @@ pub trait FrameSink: Send {
     /// picture footprint).
     fn picture_bytes(&self, frame: &Frame) -> usize {
         frame.as_slice().len()
+    }
+
+    /// Truthful runtime codec/encoder/audio negotiation metadata.
+    fn negotiation(&self) -> Option<SinkNegotiation> {
+        None
     }
 }
 
@@ -600,6 +619,13 @@ pub struct TargetSlot {
     /// destination whose transport does not measure its wire carries none.
     pub wire_bytes: u64,
     sink: Box<dyn FrameSink>,
+}
+
+impl TargetSlot {
+    /// Truthful runtime negotiation metadata from this destination's sink.
+    pub fn negotiation(&self) -> Option<SinkNegotiation> {
+        self.sink.negotiation()
+    }
 }
 
 /// What happened while the manager was told the time had passed.
@@ -1707,16 +1733,12 @@ impl FileNameTemplate {
                 "ext" => {
                     let extension = ctx.extension.trim().trim_start_matches('.');
                     let lowered = extension.to_ascii_lowercase();
-                    match lowered.as_str() {
-                        // Every container the unified recording pipeline writes:
-                        // MP4, Matroska, QuickTime, FLV and MPEG-TS for pictures,
-                        // WAV, FLAC and M4A for sound.
-                        "mp4" | "mkv" | "mov" | "flv" | "ts" | "wav" | "flac" | "m4a" => lowered,
-                        other => {
-                            return Err(format!(
-                                "the recording file name template extension '{other}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
-                            ));
-                        }
+                    if RECORDING_EXTENSIONS.contains(&lowered.as_str()) {
+                        lowered
+                    } else {
+                        return Err(format!(
+                            "the recording file name template extension '{lowered}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
+                        ));
                     }
                 }
                 other => {
@@ -2912,6 +2934,12 @@ pub const MAX_BUFFER_FRAMES: u32 = 1_024;
 pub const MAX_FANOUT_FRAMES: u32 = 10_000;
 pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
 pub const MAX_AUDIO_TRACKS: u32 = 8;
+
+/// Every recording container extension accepted by the unified recording
+/// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
+/// QuickTime, FLV and MPEG-TS for video, plus WAV, FLAC and M4A for audio.
+pub const RECORDING_EXTENSIONS: &[&str] =
+    &["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
 
 /// Truthful result returned by the persistent virtual camera sink after a
 /// publish call.
@@ -4590,6 +4618,7 @@ pub struct TargetFanoutResult {
     pub wire_bytes: u64,
     pub reconnect_attempts: u32,
     pub last_error: String,
+    pub negotiation: Option<SinkNegotiation>,
 }
 
 /// Completed network fan-out execution result ready to be merged atomically
@@ -5362,6 +5391,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 wire_bytes: slot.wire_bytes,
                 reconnect_attempts: slot.attempt,
                 last_error: slot.last_error.clone().unwrap_or_default(),
+                negotiation: slot.negotiation(),
             })
         })
         .collect();
@@ -5387,15 +5417,25 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
 /// and return the redacted response JSON.
 pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) -> Value {
     let mut per_target_json = Vec::with_capacity(execution.per_target.len());
+    let mut top_audio_source: Option<&str> = None;
     for result in &execution.per_target {
-        if let Some(target) = state.find_target_mut(&result.id) {
+        if let Some(ref neg) = result.negotiation {
+            if top_audio_source.is_none()
+                || (top_audio_source == Some("disabled") && neg.audio_source != "disabled")
+                || (top_audio_source == Some("digital_silence")
+                    && matches!(neg.audio_source.as_str(), "live_studio_mixer" | "studio_replay_buffer"))
+            {
+                top_audio_source = Some(neg.audio_source.as_str());
+            }
+        }
+        let mut entry = if let Some(target) = state.find_target_mut(&result.id) {
             target.frames_sent = target.frames_sent.saturating_add(result.frames_sent);
             target.bytes_sent = target.bytes_sent.saturating_add(result.bytes_sent);
             target.wire_bytes = target.wire_bytes.saturating_add(result.wire_bytes);
             target.state = result.state;
             target.last_error = result.last_error.clone();
             target.reconnect_attempts = result.reconnect_attempts;
-            per_target_json.push(json!({
+            json!({
                 "id": target.id,
                 "name": target.name,
                 "state": target.state.id(),
@@ -5403,9 +5443,9 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": target.frames_sent,
                 "bytes_sent": target.bytes_sent,
                 "wire_bytes": target.wire_bytes,
-            }));
+            })
         } else {
-            per_target_json.push(json!({
+            json!({
                 "id": result.id,
                 "name": result.name,
                 "state": result.state.id(),
@@ -5413,8 +5453,23 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": result.frames_sent,
                 "bytes_sent": result.bytes_sent,
                 "wire_bytes": result.wire_bytes,
-            }));
+            })
+        };
+        if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
+            obj.insert("codec".into(), json!(neg.codec));
+            obj.insert("encoder".into(), json!(neg.encoder));
+            obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
+            obj.insert("audio_source".into(), json!(neg.audio_source));
+            obj.insert(
+                "audio_tracks_configured".into(),
+                json!(neg.audio_tracks_configured),
+            );
+            obj.insert(
+                "audio_tracks_transmitted".into(),
+                json!(neg.audio_tracks_transmitted),
+            );
         }
+        per_target_json.push(entry);
     }
     state.fanout.frames_published = state
         .fanout
@@ -5430,34 +5485,35 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         * 100.0;
     let snap = &execution.telemetry;
     let redactor = state.redactor();
-    redact_value(
-        &json!({
-            "action": "fanout",
-            "frames": execution.frames,
-            "published": execution.published,
-            "bytes": execution.bytes,
-            "wire_bytes": execution.wire_bytes,
-            "coverage_percent": (coverage * 10.0).round() / 10.0,
-            "targets": per_target_json,
-            "refused": execution
-                .refused
-                .iter()
-                .map(|(id, reason)| json!({"id": id, "reason": reason}))
-                .collect::<Vec<Value>>(),
-            "frames_published": state.fanout.frames_published,
-            "bytes_published": state.fanout.bytes_published,
-            "wire_bytes_published": state.fanout.wire_bytes_published,
-            "telemetry": {
-                "frame_time_ms": snap.frame_time_ms,
-                "frame_time_p95_ms": snap.frame_time_p95_ms,
-                "frame_time_p99_ms": snap.frame_time_p99_ms,
-                "network_dropped_frames": snap.network_dropped_frames,
-                "rolling_bitrate_kbps": snap.rolling_bitrate_kbps,
-                "samples": snap.samples,
-            },
-        }),
-        &redactor,
-    )
+    let mut response = json!({
+        "action": "fanout",
+        "frames": execution.frames,
+        "published": execution.published,
+        "bytes": execution.bytes,
+        "wire_bytes": execution.wire_bytes,
+        "coverage_percent": (coverage * 10.0).round() / 10.0,
+        "targets": per_target_json,
+        "refused": execution
+            .refused
+            .iter()
+            .map(|(id, reason)| json!({"id": id, "reason": reason}))
+            .collect::<Vec<Value>>(),
+        "frames_published": state.fanout.frames_published,
+        "bytes_published": state.fanout.bytes_published,
+        "wire_bytes_published": state.fanout.wire_bytes_published,
+        "telemetry": {
+            "frame_time_ms": snap.frame_time_ms,
+            "frame_time_p95_ms": snap.frame_time_p95_ms,
+            "frame_time_p99_ms": snap.frame_time_p99_ms,
+            "network_dropped_frames": snap.network_dropped_frames,
+            "rolling_bitrate_kbps": snap.rolling_bitrate_kbps,
+            "samples": snap.samples,
+        },
+    });
+    if let (Some(obj), Some(src)) = (response.as_object_mut(), top_audio_source) {
+        obj.insert("audio_source".into(), json!(src));
+    }
+    redact_value(&response, &redactor)
 }
 
 /// Walk the bitrate ladder one step.
