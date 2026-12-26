@@ -70,6 +70,70 @@ fn program_saved(dir: &Path, out: &Record) -> Option<Job> {
             .is_some_and(|n| n > 0 && n == file_count(&done.saved)))
     .then_some(done)
 }
+/// Programs this disc already saved in an earlier job that still sit verified at
+/// the same destination are adopted into the current job. Re-inserting a disc to
+/// redo one title then resumes the remaining titles instead of stopping on the
+/// existing title.
+fn adopt_prior_programs(job: &Job, plan: &Record, outputs: &[Record]) {
+    let Some(identity) = plan["identity"].as_str().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let Ok(list) = fs::read_dir(home().join("cache")) else {
+        return;
+    };
+    let mut priors: Vec<(PathBuf, Record)> = Vec::new();
+    for entry in list.flatten() {
+        let dir = entry.path();
+        if dir == job.local() {
+            continue;
+        }
+        let Ok(v) = record(&dir.join("disc-plan.json")) else {
+            continue;
+        };
+        if v["identity"] == serde_json::json!(identity) {
+            priors.push((dir, v));
+        }
+    }
+    for (index, out) in outputs.iter().enumerate() {
+        let dest = job.local().join("programs").join((index + 1).to_string());
+        if program_saved(&dest, out).is_some() {
+            continue;
+        }
+        let (Some(folder), Some(name)) = (out["dest"].as_str(), out["name"].as_str()) else {
+            continue;
+        };
+        if !Path::new(folder)
+            .join(format!("{name}.mp4"))
+            .try_exists()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        for (dir, v) in &priors {
+            let Some(items) = v["outputs"].as_array() else {
+                continue;
+            };
+            let Some((old_index, old)) = items.iter().enumerate().find(|(_, item)| {
+                item["name"] == out["name"] && item["dest"] == out["dest"]
+            }) else {
+                continue;
+            };
+            let from = dir.join("programs").join((old_index + 1).to_string());
+            if program_saved(&from, old).is_none() {
+                continue;
+            }
+            if fs::create_dir_all(&dest).is_ok() {
+                let mut copied = true;
+                for file in ["job", "queen-proof.json"] {
+                    copied &= fs::copy(from.join(file), dest.join(file)).is_ok();
+                }
+                if copied && program_saved(&dest, out).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+}
 impl Job {
     pub fn batch_file(&self) -> PathBuf {
         self.local().join("disc-plan.json")
@@ -101,6 +165,7 @@ impl Job {
         }
         let s = crate::library::Settings::load(Path::new(&cfg.dest));
         let outputs = crate::series::outputs(v, &s)?;
+        adopt_prior_programs(self, v, &outputs);
         validate_programs(self, &outputs, v["tv"] == true)?;
         let mut next = v.clone();
         next["outputs"] = serde_json::json!(outputs);
@@ -177,15 +242,23 @@ impl Job {
             plan["confident"] = false.into();
             plan["ended"] = true.into();
         }
+        let mut review_note: Option<String> = None;
         if plan["confident"] == true && !s.review {
             if let Ok(outputs) = crate::series::outputs(&plan, &s) {
-                if validate_programs(self, &outputs, plan["tv"] == true).is_ok() {
-                    plan["approved"] = true.into();
-                    plan["outputs"] = serde_json::json!(outputs);
+                adopt_prior_programs(self, &plan, &outputs);
+                match validate_programs(self, &outputs, plan["tv"] == true) {
+                    Ok(()) => {
+                        plan["approved"] = true.into();
+                        plan["outputs"] = serde_json::json!(outputs);
+                    }
+                    Err(e) => {
+                        crate::reliability::step(self, "disc_title_conflict", &e);
+                        review_note = Some(e);
+                    }
                 }
             }
         }
-        if plan["approved"] != true && plan["tv"] == false && !s.review {
+        if plan["approved"] != true && plan["tv"] == false && !s.review && review_note.is_none() {
             self.event(
                 tx,
                 "Checking",
@@ -193,8 +266,12 @@ impl Job {
                 "The configured AI is checking movie names for review",
             );
             if let Err(e) = crate::series::suggest(&mut plan) {
-                crate::reliability::step(self, "disc_names_pending", &e)
+                crate::reliability::step(self, "disc_names_pending", &e);
+                review_note = Some(e);
             }
+        }
+        if let Some(note) = review_note {
+            plan["review_note"] = note.into();
         }
         self.check()?;
         save(&file, &plan.to_string())?;
@@ -202,12 +279,11 @@ impl Job {
     }
     fn run_batch(&mut self, tx: &Sender<Job>, cfg: &Config, d: &Drive, plan: Record) -> R<()> {
         if plan["approved"] != true {
-            self.event(
-                tx,
-                "Review",
-                0.,
-                "Open this disc to confirm programs, names and order.",
-            );
+            let note = plan["review_note"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("Open this disc to confirm programs, names and order.");
+            self.event(tx, "Review", 0., note);
             return Ok(());
         }
         let s = crate::library::Settings::load(Path::new(&cfg.dest));

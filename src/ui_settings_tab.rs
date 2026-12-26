@@ -5,6 +5,11 @@
 // Included inside ui.rs.
 impl App {
     fn start_settings_accelerator_probe(&mut self) {
+        // Never spawn a contending NPU/HTP hardware probe while a local job
+        // is actively rendering on the accelerator.
+        if self.jobs.iter().any(|j| j.active()) {
+            return;
+        }
         let requested = crate::accelerator::options().accelerator;
         let status = crate::dazzle_viewport::accelerator_status();
         let pending_compute = status
@@ -68,9 +73,11 @@ impl App {
             }
             4 => {
                 if v.key.starts_with("disc.") { 0 }
-                else if v.key.starts_with("vhs.") { 1 }
-                else if v.key.starts_with("compute.") || v.key.starts_with("accelerator") { 2 }
-                else { 3 }
+                else if v.key.starts_with("upscale.") { 1 }
+                else if v.key.starts_with("enc.") { 2 }
+                else if v.key.starts_with("compute.") || v.key.starts_with("accelerator") { 3 }
+                else if v.key.starts_with("vhs.") { 4 }
+                else { 5 }
             }
             _ => 0,
         });
@@ -116,6 +123,13 @@ impl App {
             };
             self.studio_settings = updated;
         } else {
+            if key == "pipeline.steps" {
+                crate::planner::pipeline_steps(Some(raw))?;
+            }
+            if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                crate::engine_cli::validate_operation_defaults(key, raw)?;
+            }
+            crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
                 && crate::settings_registry::is_valid_compute_device_id(raw)
@@ -139,13 +153,48 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
+        if key == "streaming_outputs" {
+            if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
+                let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
+            }
+        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;
             self.connect();
         }
+        if key == "disc.movie_folder" {
+            if let Ok(folder) = self.studio_settings.get_text("disc.movie_folder") {
+                let trimmed = folder.trim().to_owned();
+                if self.cfg == self.edit {
+                    self.cfg.dest = trimmed.clone();
+                }
+                self.edit.dest = trimmed;
+            }
+        }
+        if key == "upscale.mode" {
+            if let Ok(mode) = self.studio_settings.get_text("upscale.mode") {
+                let norm = mode.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "auto" | "fast" | "temporal_ai" | "deep_ai") {
+                    self.edit.extra.upscale_mode = norm.clone();
+                    if self.cfg.extra.upscale_mode != norm {
+                        let _ = save(&home().join("settings"), &self.edit.data());
+                        self.cfg.extra.upscale_mode = norm;
+                    }
+                }
+            }
+        }
         if crate::capture_select::is_capture_setting_key(key) {
             self.load_cap_selection();
+        }
+        if key == "memory_budget.mode" {
+            crate::overrides::remove_cli_override("memory_budget_mode");
+        }
+        if key.starts_with("memory_budget.") {
+            crate::engine_cli::sync_memory_budget_settings()?;
+        }
+        if key.starts_with("layout.") || key == "layout_scaling" {
+            self.sync_window_scale();
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
@@ -213,7 +262,7 @@ impl App {
                 ("cfg:tab:2", "Audio & Video", self.settings_tab == 2),
                 ("cfg:tab:3", "NLE & Color", self.settings_tab == 3),
                 ("cfg:tab:4", "Disc, Tape & Compute", self.settings_tab == 4),
-                ("cfg:tab:5", "Studio JSON", self.settings_tab == 5),
+                ("cfg:tab:5", "All Settings", self.settings_tab == 5),
             ],
         );
 
@@ -335,7 +384,7 @@ impl App {
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
             let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
-            let devices = crate::accelerator::devices();
+            let devices = crate::accelerator::cached_devices();
             for device in &devices {
                 if device["available"] == true {
                     if let Some(id) = device["id"].as_str() {
@@ -362,9 +411,17 @@ impl App {
             let status = crate::dazzle_viewport::accelerator_status();
             let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
             let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-            c.txt(x, lb + 306, sw, &format!("Current engine: {actual}"), 12, true, CYAN);
+            let busy_reason = active > 0 && reason.contains("probe pending");
+            let engine_line = if busy_reason {
+                "Current engine: active render".to_owned()
+            } else {
+                format!("Current engine: {actual}")
+            };
+            c.txt(x, lb + 306, sw, &engine_line, 12, true, CYAN);
             if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
                 c.txt(x, lb + 324, sw, &format!("Invalid saved {key} value {value:?}"), 11, true, AMBER);
+            } else if busy_reason {
+                c.txt(x, lb + 324, sw, "Accelerator is currently in use by an active job", 11, false, MUTED);
             } else {
                 c.txt(x, lb + 324, sw, reason, 11, false, MUTED);
             }
@@ -401,25 +458,25 @@ impl App {
             }
 
             // Right Top Dock: Automation & Enhancement
-            let top_rh = 276;
+            let top_rh = 320;
             let rb1 = c.dock_pane(rx, top, rw, top_rh, "AUTOMATION & ENHANCEMENT", "", SOFT);
             let x2 = rx + 16;
             let sw2 = rw - 32;
-            c.txt(x2, rb1 + 6, sw2, "Automation", 12, true, SOFT);
-            self.toggle(c, x2, rb1 + 22, sw2, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
+            c.txt(x2, rb1 + 4, sw2, "Automation", 12, true, SOFT);
+            self.toggle(c, x2, rb1 + 18, sw2, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
             self.toggle(
                 c,
                 x2,
-                rb1 + 54,
+                rb1 + 48,
                 sw2,
                 "eject",
                 if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
                 self.edit.eject,
             );
-            self.toggle(c, x2, rb1 + 86, sw2, "hw", "Prefer hardware encoding", self.edit.hw);
+            self.toggle(c, x2, rb1 + 78, sw2, "hw", "Prefer hardware encoding", self.edit.hw);
 
-            c.fill_rect(x2, rb1 + 122, sw2, 1, LINE);
-            c.txt(x2, rb1 + 130, sw2, "Enhancement", 12, true, WHITE);
+            c.fill_rect(x2, rb1 + 111, sw2, 1, LINE);
+            c.txt(x2, rb1 + 116, sw2, "Enhancement", 12, true, WHITE);
             let mode = if self.edit.queen {
                 3
             } else if self.edit.remote {
@@ -427,17 +484,17 @@ impl App {
             } else {
                 self.edit.detail as usize
             };
-            let mode_y = rb1 + 148;
-            c.seg_track(x2, mode_y, sw2, 28);
+            let mode_y = rb1 + 132;
+            c.seg_track(x2, mode_y, sw2, 26);
             let mode_labels = ["Standard", "Adaptive", "AI worker", "AI DVD"];
             for (i, s) in mode_labels.iter().enumerate() {
                 let sx = x2 + (i as i32 * sw2) / 4;
                 let nx = x2 + ((i as i32 + 1) * sw2) / 4;
-                self.seg_btn(c, sx, mode_y, nx - sx, 28, &format!("mode{i}"), s, mode == i, i == 0);
+                self.seg_btn(c, sx, mode_y, nx - sx, 26, &format!("mode{i}"), s, mode == i, i == 0);
             }
             c.txt(
                 x2,
-                rb1 + 180,
+                rb1 + 161,
                 sw2,
                 [
                     "Resize without extra sharpening.",
@@ -450,9 +507,9 @@ impl App {
                 MUTED,
             );
 
-            c.txt(x2, rb1 + 198, sw2, "Grain handling", 12, true, WHITE);
-            let grain_y = rb1 + 216;
-            c.seg_track(x2, grain_y, sw2, 28);
+            c.txt(x2, rb1 + 178, sw2, "Grain handling", 12, true, WHITE);
+            let grain_y = rb1 + 194;
+            c.seg_track(x2, grain_y, sw2, 26);
             for (i, (value, label)) in [("off", "Off"), ("remove", "Remove"), ("preserve", "Preserve"), ("synthesize", "Synthesize")].iter().enumerate() {
                 let sx = x2 + (i as i32 * sw2) / 4;
                 let nx = x2 + ((i as i32 + 1) * sw2) / 4;
@@ -461,13 +518,45 @@ impl App {
                     sx,
                     grain_y,
                     nx - sx,
-                    28,
+                    26,
                     &format!("grain:{value}"),
                     label,
                     self.edit.extra.denoise_grain_mode == *value,
                     i == 0,
                 );
             }
+
+            c.txt(x2, rb1 + 227, sw2, "AI enhancement level (quality / speed)", 12, true, WHITE);
+            let um_y = rb1 + 243;
+            c.seg_track(x2, um_y, sw2, 26);
+            let um_items = [
+                ("auto", "Auto"),
+                ("fast", "Fast ~20m"),
+                ("temporal_ai", "Smart AI ~35m"),
+                ("deep_ai", "Max AI"),
+            ];
+            for (i, (value, label)) in um_items.iter().enumerate() {
+                let sx = x2 + (i as i32 * sw2) / 4;
+                let nx = x2 + ((i as i32 + 1) * sw2) / 4;
+                self.seg_btn(
+                    c,
+                    sx,
+                    um_y,
+                    nx - sx,
+                    26,
+                    &format!("upscale_mode:{value}"),
+                    label,
+                    self.edit.extra.upscale_mode == *value,
+                    i == 0,
+                );
+            }
+            let um_desc = match self.edit.extra.upscale_mode.as_str() {
+                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
+                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on RTX/Spark).",
+                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on RTX/Spark, full neural on NPU.",
+                _ => "Auto: Recurrent NPU-VSR on Hexagon, Deform+Mamba / FlashVSR on RTX/Spark, Fast on CPU.",
+            };
+            c.txt(x2, rb1 + 272, sw2, um_desc, 11, false, MUTED);
 
             // Right Bottom Dock: Runtime Settings Summary (studio.json)
             let lc_y = top + top_rh + 10;
@@ -482,81 +571,194 @@ impl App {
                 if self.settings_validation.starts_with("Valid") { GREEN } else { AMBER },
             );
             let path_str = crate::engine_cli::studio_settings_path().display().to_string();
-            c.txt(x2, lb2 + 6, sw2, &self.settings_validation, 12, true, CYAN);
-            c.txt(x2, lb2 + 23, sw2, &format!("File: {path_str}"), 11, false, MUTED);
+            c.txt(x2, lb2 + 4, sw2, &self.settings_validation, 12, true, CYAN);
+            c.txt(x2, lb2 + 20, sw2, &format!("File: {path_str}"), 11, false, MUTED);
 
             // Live quick-toggle summary rows reading & editing real `studio.json` keys
+            // (all existing controls preserved alongside new Disc Format & Auto-repair toggles).
             let cur_container = self.studio_settings.get_text("output.container").unwrap_or_else(|_| "mp4".into());
             let cur_timing = self.studio_settings.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into());
+            let cur_disc_fmt = self.studio_settings.get_text("disc.output_container").unwrap_or_else(|_| "auto".into());
+            let cur_auto_repair = self.studio_settings.get_bool("disc.auto_damage_recovery").unwrap_or(true);
             let cur_space = self.studio_settings.get_text("video.color_space").unwrap_or_else(|_| "rec709".into());
             let cur_layout = self.studio_settings.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into());
             let cur_audio_hz = self.studio_settings.get_int("audio.sample_rate_hz").unwrap_or(48000);
             let cur_tbc = self.studio_settings.get_bool("vhs.tbc_enabled").unwrap_or(false);
+            let cur_intent = self
+                .studio_settings
+                .get_text("upscale.quality_intent")
+                .unwrap_or_else(|_| "auto".into());
+            let cur_live_vsr = self
+                .studio_settings
+                .get_bool("upscale.capture_live_vsr")
+                .unwrap_or(true);
+            let intent_label = match cur_intent.as_str() {
+                "archival_fidelity" => "Archival",
+                "cinema_generative" => "Cinema 4K",
+                _ => "Auto",
+            };
 
-            let qrow_y = lb2 + 44;
-            let qw = (sw2 - 8) / 2;
+            let qrow_y = lb2 + 38;
+            let qw3 = (sw2 - 12) / 3;
             self.btn(
                 c,
                 x2,
                 qrow_y,
-                qw,
-                26,
+                qw3,
+                25,
                 "cfg:cycle:output.container",
-                &format!("Container: {}", cur_container.replace('_', " ").to_uppercase()),
+                &format!("Cap: {}", cur_container.replace('_', " ").to_uppercase()),
                 0,
             );
             self.btn(
                 c,
-                x2 + qw + 8,
+                x2 + qw3 + 6,
                 qrow_y,
-                qw,
-                26,
+                qw3,
+                25,
                 "cfg:cycle:nle.frame_timing",
-                &format!("NLE Timing: {}", cur_timing.to_uppercase()),
+                &format!("NLE: {}", cur_timing.to_uppercase()),
                 0,
+            );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow_y,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:cycle:disc.output_container",
+                &format!("Disc: {}", cur_disc_fmt.to_uppercase()),
+                if cur_disc_fmt == "mkv" { 2 } else { 0 },
             );
             self.btn(
                 c,
                 x2,
-                qrow_y + 32,
-                qw,
-                26,
+                qrow_y + 30,
+                qw3,
+                25,
                 "cfg:cycle:video.color_space",
                 &format!("Color: {}", cur_space.replace('_', " ").to_uppercase()),
                 0,
             );
             self.btn(
                 c,
-                x2 + qw + 8,
-                qrow_y + 32,
-                qw,
-                26,
+                x2 + qw3 + 6,
+                qrow_y + 30,
+                qw3,
+                25,
                 "cfg:cycle:pro.layout",
-                &format!("Pro Layout: {}", cur_layout.replace('_', " ")),
+                &format!("Pro: {}", cur_layout.replace('_', " ")),
                 0,
             );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow_y + 30,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:toggle:disc.auto_damage_recovery",
+                &format!("Repair: {}", if cur_auto_repair { "On" } else { "Off" }),
+                if cur_auto_repair { 2 } else { 0 },
+            );
 
-            let qrow3_y = qrow_y + 64;
+            let qrow3_y = qrow_y + 60;
             self.btn(
                 c,
                 x2,
                 qrow3_y,
-                qw,
-                26,
-                "cfg:toggle:vhs.tbc_enabled",
-                &format!("VHS TBC: {}  ·  {} Hz", if cur_tbc { "On" } else { "Off" }, cur_audio_hz),
-                if cur_tbc { 2 } else { 0 },
+                qw3,
+                25,
+                "cfg:cycle:upscale.quality_intent",
+                &format!("VSR: {intent_label}"),
+                if cur_intent == "cinema_generative" { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x2 + qw + 8,
+                x2 + qw3 + 6,
                 qrow3_y,
-                qw,
-                26,
+                qw3,
+                25,
+                "cfg:toggle:upscale.capture_live_vsr",
+                &format!("Live VSR: {}", if cur_live_vsr { "On" } else { "Off" }),
+                if cur_live_vsr { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow3_y,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:toggle:vhs.tbc_enabled",
+                &format!("TBC: {} · {}k", if cur_tbc { "On" } else { "Off" }, cur_audio_hz / 1000),
+                if cur_tbc { 2 } else { 0 },
+            );
+
+            // R16 Resource Budget segmented control (Standard | Performance | YOLO) + All Settings
+            let budget_y = qrow3_y + 30;
+            let cur_budget_mode = self
+                .studio_settings
+                .get_text("memory_budget.mode")
+                .unwrap_or_else(|_| crate::memory_budget::shared_config().mode.key().to_owned());
+            c.txt(x2, budget_y, sw2, "Resource budget", 12, true, WHITE);
+            self.seg_row(
+                c,
+                x2,
+                budget_y + 16,
+                sw2 - 140,
+                24,
+                &[
+                    (
+                        "cfg:set:memory_budget.mode:standard",
+                        "Standard",
+                        cur_budget_mode == "standard",
+                    ),
+                    (
+                        "cfg:set:memory_budget.mode:performance",
+                        "Performance",
+                        cur_budget_mode == "performance",
+                    ),
+                    (
+                        "cfg:set:memory_budget.mode:yolo",
+                        "YOLO",
+                        cur_budget_mode == "yolo",
+                    ),
+                ],
+            );
+            self.btn(
+                c,
+                x2 + sw2 - 134,
+                budget_y + 16,
+                134,
+                24,
                 "cfg:tab:5",
-                "Open Full Studio JSON Editor",
+                "All Settings",
                 1,
             );
+            let live_budget = crate::memory_budget::shared_status();
+            let rt = live_budget.runtime_limits;
+            let budget_line_1 = format!(
+                "Mode: {}  ·  Ceiling: {}  ·  Reserve: {}",
+                live_budget.mode.label(),
+                format_ceiling_human(live_budget.system_ceiling),
+                format_bytes_human(live_budget.effective_reserve),
+            );
+            let budget_line_2 = format!(
+                "Runtime: {} cores  ·  Encodes: {}  ·  Replay: {}  ·  I/O: {}",
+                rt.cpu_cores,
+                rt.parallel_encodes,
+                format_ceiling_human(rt.replay_ring_bytes),
+                format_bytes_human(rt.io_chunk_bytes as u64),
+            );
+            c.txt(
+                x2,
+                budget_y + 44,
+                sw2,
+                &budget_line_1,
+                11,
+                true,
+                if live_budget.mode.is_yolo() { AMBER } else { CYAN },
+            );
+            c.txt(x2, budget_y + 59, sw2, &budget_line_2, 11, false, SOFT);
         } else {
             // =================================================================
             // TABS 1..5: FULL SETTINGS CATEGORY EDITOR & STUDIO JSON VIEW
@@ -643,8 +845,79 @@ impl App {
         self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
         self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
 
+        // Blu-ray AACS KEYDB.cfg & BD+ Manager strip on Tab 4 (Disc, Tape & Compute).
+        let mut rows_y = body + 40;
+        if self.settings_tab == 4 {
+            let custom_keydb = self
+                .studio_settings
+                .get_text("disc.aacs_keydb_path")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if self.aacs_status.is_none() {
+                self.aacs_status = Some(crate::aacs::keydb_status(custom_keydb.as_deref()));
+            }
+            let st = self.aacs_status.as_ref().unwrap();
+            let bar_y = body + 38;
+            let bar_h = 46;
+            c.panel(
+                ix,
+                bar_y,
+                iw,
+                bar_h,
+                6,
+                FIELD,
+                if st.ready() { GREEN } else { AMBER },
+            );
+            let title_line = if st.ready() {
+                format!(
+                    "Blu-ray AACS Key Database · Ready ({} discs · {} unit keys · {} VUK · {} PK · {} BD+)",
+                    st.total_discs,
+                    st.unit_key_discs,
+                    st.vuk_discs,
+                    st.processing_keys,
+                    st.bdplus_tables,
+                )
+            } else {
+                "Blu-ray AACS Key Database · Not installed (import KEYDB.cfg for encrypted Blu-ray)".into()
+            };
+            let sub_line = match &st.primary_path {
+                Some(p) => format!("Active file: {}", p.display()),
+                None => format!("Install path: {}", st.default_install_path.display()),
+            };
+            c.txt(
+                ix + 10,
+                bar_y + 6,
+                iw - 256,
+                &title_line,
+                12,
+                true,
+                if st.ready() { GREEN } else { AMBER },
+            );
+            c.txt(ix + 10, bar_y + 24, iw - 256, &sub_line, 11, false, SOFT);
+            self.btn(
+                c,
+                ix + iw - 242,
+                bar_y + 9,
+                156,
+                28,
+                "cfg:aacs_import",
+                "Import KEYDB.cfg...",
+                if st.ready() { 2 } else { 1 },
+            );
+            self.btn(
+                c,
+                ix + iw - 80,
+                bar_y + 9,
+                72,
+                28,
+                "cfg:aacs_refresh",
+                "Refresh",
+                0,
+            );
+            rows_y = bar_y + bar_h + 8;
+        }
+
         // Paged editable rows
-        let rows_y = body + 40;
         let foot_h = 34;
         let row_h = 36;
         let per_page = ((y + h - foot_h - rows_y) / row_h).max(1) as usize;
@@ -707,6 +980,33 @@ impl App {
                             if on { 2 } else { 0 },
                         );
                     }
+                    crate::settings_registry::Rule::Choice(_) if view.key == "memory_budget.mode" => {
+                        let cur_mode = view.value.as_text().unwrap_or("standard");
+                        self.seg_row(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            &[
+                                (
+                                    "cfg:set:memory_budget.mode:standard",
+                                    "Standard",
+                                    cur_mode == "standard",
+                                ),
+                                (
+                                    "cfg:set:memory_budget.mode:performance",
+                                    "Performance",
+                                    cur_mode == "performance",
+                                ),
+                                (
+                                    "cfg:set:memory_budget.mode:yolo",
+                                    "YOLO",
+                                    cur_mode == "yolo",
+                                ),
+                            ],
+                        );
+                    }
                     crate::settings_registry::Rule::Choice(_) => {
                         self.btn(
                             c,
@@ -721,13 +1021,24 @@ impl App {
                     }
                     crate::settings_registry::Rule::Positive
                     | crate::settings_registry::Rule::PositiveU32
+                    | crate::settings_registry::Rule::NonNegativeU32
+                    | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
-                    | crate::settings_registry::Rule::SoundLevel => {
+                    | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::SilenceThresholdDb
+                    | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::MonitorIndex
+                    | crate::settings_registry::Rule::DisplayDpi
+                    | crate::settings_registry::Rule::PixelExtent { .. }
+                    | crate::settings_registry::Rule::AudioBitrate
+                    | crate::settings_registry::Rule::LimiterAttackMs
+                    | crate::settings_registry::Rule::LimiterReleaseMs
+                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -750,8 +1061,10 @@ impl App {
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
                     }
                     crate::settings_registry::Rule::Text
+                    | crate::settings_registry::Rule::OutputFolder
                     | crate::settings_registry::Rule::Accelerator
-                    | crate::settings_registry::Rule::ComputeDevice => {
+                    | crate::settings_registry::Rule::ComputeDevice
+                    | crate::settings_registry::Rule::LayoutScalePreference => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -797,25 +1110,105 @@ impl App {
         self.btn(c, ix + iw - 120, fy, 56, 26, if self.settings_page > 0 { "cfg:prev" } else { "" }, "Prev", 0);
         self.btn(c, ix + iw - 58, fy, 58, 26, if self.settings_page + 1 < pages { "cfg:next" } else { "" }, "Next", 0);
 
-        // Right-side live studio.json document preview pane on Tab 5 ("Studio JSON")
+        // Right-side formatted configuration summary pane on Tab 5 ("All Settings"):
+        // human-readable labeled lines only, zero raw JSON rendered on canvas.
         if is_json_tab {
             let gap = 10;
             let jx = x + list_w + gap;
             let jw = w - list_w - gap;
-            let jb = c.dock_pane(jx, y, jw, h, "LIVE studio.json DOCUMENT", "ATOMIC JSON", GREEN);
-            let pretty = serde_json::to_string_pretty(&self.studio_settings.to_json())
-                .unwrap_or_else(|_| self.studio_settings.to_json_string());
-            let max_lines = ((y + h - jb - 16) / 16).max(4) as usize;
-            for (idx, line) in pretty.lines().take(max_lines).enumerate() {
+            let jb = c.dock_pane(jx, y, jw, h, "CONFIGURATION SUMMARY", "VALIDATED", GREEN);
+            let live_budget = crate::memory_budget::shared_status();
+            let rt = live_budget.runtime_limits;
+            let mut summary_lines: Vec<(String, u32, bool)> = vec![
+                (
+                    format!("Product mode: {}", self.studio_settings.mode().label()),
+                    WHITE,
+                    true,
+                ),
+                (
+                    format!(
+                        "Resource budget: {}  ·  Ceiling: {}",
+                        live_budget.mode.label(),
+                        format_ceiling_human(live_budget.system_ceiling),
+                    ),
+                    if live_budget.mode.is_yolo() { AMBER } else { CYAN },
+                    true,
+                ),
+                (
+                    format!(
+                        "Accelerator ceiling: {}  ·  Reserve: {}",
+                        format_ceiling_human(live_budget.accelerator_ceiling),
+                        format_bytes_human(live_budget.effective_reserve),
+                    ),
+                    SOFT,
+                    false,
+                ),
+                (
+                    format!(
+                        "Runtime: {} cores  ·  Encodes: {}  ·  Replay: {}  ·  I/O: {}",
+                        rt.cpu_cores,
+                        rt.parallel_encodes,
+                        format_ceiling_human(rt.replay_ring_bytes),
+                        format_bytes_human(rt.io_chunk_bytes as u64),
+                    ),
+                    SOFT,
+                    false,
+                ),
+                (format!("Status: {}", self.settings_validation), CYAN, false),
+                (
+                    format!(
+                        "Active overrides ({}):",
+                        self.studio_settings.override_count()
+                    ),
+                    WHITE,
+                    true,
+                ),
+            ];
+            let mut override_rows = 0usize;
+            for item in self.studio_settings.describe() {
+                if item.origin == crate::settings_registry::Origin::UserOverride
+                    && item.key != crate::settings_registry::MODE_KEY
+                {
+                    let val_display = match &item.value {
+                        crate::settings_registry::SettingValue::Bool(b) => {
+                            if *b { "On".to_owned() } else { "Off".to_owned() }
+                        }
+                        crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                        crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
+                        crate::settings_registry::SettingValue::Text(s) => {
+                            if s.is_empty() {
+                                "(empty)".to_owned()
+                            } else {
+                                s.chars().take(28).collect()
+                            }
+                        }
+                    };
+                    summary_lines.push((
+                        format!("{} = {}", item.label, val_display),
+                        SOFT,
+                        false,
+                    ));
+                    override_rows += 1;
+                }
+            }
+            if override_rows == 0 {
+                summary_lines.push((
+                    "All settings at mode presets and defaults.".to_owned(),
+                    MUTED,
+                    false,
+                ));
+            }
+            let max_lines = ((y + h - jb - 16) / 18).max(4) as usize;
+            for (idx, (line, color, bold)) in summary_lines.iter().take(max_lines).enumerate() {
                 let clipped: String = line.chars().take(54).collect();
                 c.txt(
                     jx + 10,
-                    jb + 8 + idx as i32 * 16,
+                    jb + 8 + idx as i32 * 18,
                     jw - 20,
                     &clipped,
                     11,
-                    false,
-                    if line.contains(':') { CYAN } else { SOFT },
+                    *bold,
+                    *color,
                 );
             }
         }
@@ -863,6 +1256,46 @@ impl App {
                 self.all = true;
                 return Some(Ok(()));
             }
+            "cfg:aacs_refresh" => {
+                let custom = self
+                    .studio_settings
+                    .get_text("disc.aacs_keydb_path")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
+                let st = crate::aacs::keydb_status(custom.as_deref());
+                let msg = if st.ready() {
+                    format!(
+                        "Blu-ray AACS ready: {} discs ({} unit keys, {} VUK, {} PK).",
+                        st.total_discs, st.unit_key_discs, st.vuk_discs, st.processing_keys
+                    )
+                } else {
+                    format!(
+                        "No KEYDB.cfg found yet (default folder: {}).",
+                        st.default_install_path.display()
+                    )
+                };
+                self.aacs_status = Some(st);
+                self.status = msg;
+                return Some(Ok(()));
+            }
+            "cfg:aacs_import" => {
+                let Some(picked) = crate::native::pick(self.win, false, "Select Blu-ray AACS KEYDB.cfg") else {
+                    return Some(Ok(()));
+                };
+                match crate::aacs::import_keydb(&picked) {
+                    Ok(st) => {
+                        let installed = st.default_install_path.display().to_string();
+                        let _ = self.apply_studio_json_setting("disc.aacs_keydb_path", &installed);
+                        self.status = format!(
+                            "Imported KEYDB.cfg ({} discs, {} processing keys) to {installed}.",
+                            st.total_discs, st.processing_keys
+                        );
+                        self.aacs_status = Some(st);
+                        return Some(Ok(()));
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            }
             "cfg:search_clear" => {
                 self.settings_search.clear();
                 self.settings_editing = None;
@@ -886,11 +1319,12 @@ impl App {
             }
             "cfg:reload" => {
                 self.settings_editing = None;
-                return Some(crate::engine_cli::runtime_settings().map(|reg| {
-                    self.studio_settings = reg;
+                return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_window_scale();
                     self.refresh_settings_validation();
-                    self.status = "Reloaded live studio.json configuration from disk.".into();
+                    self.status = "Reloaded settings configuration from disk.".into();
                 }));
             }
             "cfg:save" => {
@@ -898,9 +1332,10 @@ impl App {
                     return Some(Err(e));
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
-                        "Saved live studio.json ({}).",
+                        "Saved settings configuration ({}).",
                         crate::engine_cli::studio_settings_path().display()
                     );
                 }));
@@ -911,6 +1346,7 @@ impl App {
                 }
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
+                crate::overrides::remove_cli_override("memory_budget_mode");
                 for cap_key in [
                     crate::capture_select::SOURCE_KEY,
                     crate::capture_select::REGION_KEY,
@@ -924,11 +1360,19 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     self.load_cap_selection();
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_window_scale();
                     self.refresh_settings_validation();
-                    self.status = "Reset studio.json overrides to mode presets and defaults.".into();
+                    self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
             }
             _ => {}
+        }
+        if let Some(rest) = key.strip_prefix("cfg:set:") {
+            let Some((setting_key, setting_val)) = rest.split_once(':') else {
+                return Some(Err("Invalid setting assignment".into()));
+            };
+            return Some(self.apply_studio_json_setting(setting_key, setting_val));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:toggle:") {
             let cur = self.studio_settings.get_bool(setting_key).unwrap_or(false);
@@ -953,12 +1397,51 @@ impl App {
             let next_str = match (desc.kind, desc.rule, val) {
                 (
                     crate::settings_registry::ValueType::Int,
+                    _,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) if setting_key == "restore_presets.target_height" => {
+                    let next = if inc {
+                        if n < 16 { 16 } else { (n + 16).min(4320) }
+                    } else if n <= 16 {
+                        0
+                    } else {
+                        n - 16
+                    };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
                     let step = 16i64;
                     let next = if inc { n.saturating_add(step) } else { (n - step).max(2) };
                     next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
+                    crate::settings_registry::Rule::PixelExtent { min, max },
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    let step = if max <= 512 { 4i64 } else { 40i64 };
+                    let next = if inc { n.saturating_add(step) } else { n.saturating_sub(step) }
+                        .clamp(i64::from(min), i64::from(max));
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
+                    crate::settings_registry::Rule::Mpeg1Layer3Bitrate,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    const RATES: [i64; 14] =
+                        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+                    let pos = RATES.iter().position(|&r| r >= n).unwrap_or(10);
+                    let next_idx = if inc {
+                        (pos + 1).min(RATES.len() - 1)
+                    } else {
+                        pos.saturating_sub(1)
+                    };
+                    RATES[next_idx].to_string()
                 }
                 (
                     crate::settings_registry::ValueType::Int,
@@ -970,19 +1453,40 @@ impl App {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
-                        crate::settings_registry::Rule::NonNegative => 0,
+                        crate::settings_registry::Rule::AudioBitrate => 16,
+                        crate::settings_registry::Rule::NonNegative
+                        | crate::settings_registry::Rule::NonNegativeU32
+                        | crate::settings_registry::Rule::MonitorIndex => 0,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc {
+                    let mut next = if inc {
                         let next = n.saturating_add(step);
-                        if rule == crate::settings_registry::Rule::PositiveU32 {
+                        if matches!(
+                            rule,
+                            crate::settings_registry::Rule::PositiveU32
+                                | crate::settings_registry::Rule::NonNegativeU32
+                        ) {
                             next.min(i64::from(u32::MAX))
+                        } else if rule == crate::settings_registry::Rule::AudioBitrate {
+                            next.min(2304)
+                        } else if let crate::settings_registry::Rule::BoundedInt { max, .. } = rule
+                        {
+                            next.min(max)
+                        } else if rule == crate::settings_registry::Rule::MonitorIndex {
+                            next.min(
+                                disc_library::projector_limits::live_display_count()
+                                    .saturating_sub(1) as i64,
+                            )
                         } else {
                             next
                         }
                     } else {
                         (n - step).max(floor)
                     };
+                    if setting_key == "audio_track_splitter.padding_ms" {
+                        next = next.clamp(0, 10_000);
+                    }
                     next.to_string()
                 }
                 (
@@ -990,17 +1494,37 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
-                        _ => 1.0,
+                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        if f < 2.0 { 0.1 } else { 0.5 }
+                    } else {
+                        match rule {
+                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::DisplayDpi => 24.0,
+                            _ => 1.0,
+                        }
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
-                        next = next.min(0.0);
+                        next = next.clamp(-70.0, 0.0);
+                    } else if rule == crate::settings_registry::Rule::SilenceThresholdDb {
+                        next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::DisplayDpi {
+                        next = next.clamp(48.0, 384.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterAttackMs {
+                        next = next.clamp(0.5, 1000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterReleaseMs {
+                        next = next.clamp(0.5, 5000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
+                        next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
+                    }
+                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                        next = next.clamp(-120.0, 0.0);
+                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        next = next.clamp(0.1, 30.0);
                     }
                     format!("{next:.2}")
                 }
@@ -1038,9 +1562,18 @@ impl App {
                 self.studio_settings
                     .clear_layer(crate::settings_registry::Origin::CliOrServeSession, setting_key);
             }
+            if setting_key == "memory_budget.mode" {
+                crate::overrides::remove_cli_override("memory_budget_mode");
+            }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                 if crate::capture_select::is_capture_setting_key(setting_key) {
                     self.load_cap_selection();
+                }
+                if setting_key.starts_with("memory_budget.") {
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
+                }
+                if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
+                    self.sync_window_scale();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

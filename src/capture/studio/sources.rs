@@ -8,6 +8,12 @@
 //! display.
 
 use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
+use std::thread;
 
 use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, SdiDevice};
 
@@ -38,6 +44,10 @@ pub enum SourceKind {
     Color,
     /// A live encoded feed received through the protected transport.
     Srt,
+    /// A live network stream URL (HLS, MPEG-DASH, RTSP, or MPEG-TS).
+    NetworkStream,
+    /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
+    WhepStream,
 }
 
 impl SourceKind {
@@ -52,6 +62,8 @@ impl SourceKind {
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
+            SourceKind::NetworkStream => "network_stream",
+            SourceKind::WhepStream => "whep_stream",
         }
     }
 
@@ -65,6 +77,8 @@ impl SourceKind {
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
+            "network_stream" => SourceKind::NetworkStream,
+            "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
     }
@@ -108,6 +122,13 @@ pub fn list_sources() -> Vec<SourceInfo> {
             id: format!("sdi:{}", sdi.vendor),
             kind: SourceKind::Sdi,
             name: format!("{} {}", sdi.vendor, sdi.model),
+        });
+    }
+    for (endpoint, resource) in super::whep::established_sessions() {
+        out.push(SourceInfo {
+            id: format!("whep:{endpoint}/{resource}"),
+            kind: SourceKind::WhepStream,
+            name: format!("WHEP {resource}"),
         });
     }
     out
@@ -232,6 +253,126 @@ impl FrameSource for ColorSource {
     }
 }
 
+/// Pure-Rust live network stream scene source (`HLS`, `MPEG-DASH`, `RTSP`,
+/// `MPEG-TS`) decoding incoming H.264 Annex-B bitstreams into BGRA frames on
+/// a background thread so the Studio compositor never stalls on network I/O.
+pub struct NetworkStreamFrameSource {
+    rx: Receiver<Vec<u8>>,
+    packer: disc_os_ffi::h264_annexb::H264AnnexBPacker,
+    decoder: Option<BaselineH264Decoder>,
+    picture: Option<Frame>,
+    pts_ms: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl NetworkStreamFrameSource {
+    /// Construct from an Annex-B bitstream chunk receiver (also used directly in unit tests).
+    pub fn from_annex_b_receiver(rx: Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            rx,
+            packer: disc_os_ffi::h264_annexb::H264AnnexBPacker::new(),
+            decoder: None,
+            picture: None,
+            pts_ms: 0,
+            stop,
+        }
+    }
+
+    /// Connect to a live network stream URL (`rtsp://`, `http(s)://...m3u8`,
+    /// `http(s)://...ts`, `udp://`) and pump H.264 Annex-B access units into
+    /// Studio compositing frames using `disc_library::stream_ingest`.
+    pub fn connect(url: &str, stop: Arc<AtomicBool>) -> R<Self> {
+        let proto = disc_library::stream_ingest::StreamProtocol::detect(url)?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let url_owned = url.trim().to_owned();
+        let stop_bg = stop.clone();
+        thread::spawn(move || {
+            let tmp = std::env::temp_dir().join(format!(
+                "disc-studio-net-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let mut cfg = disc_library::stream_ingest::StreamIngestConfig::new(
+                tmp.clone(),
+                "StudioNetworkSource",
+            );
+            cfg.episode_auto_split = false;
+            cfg.max_segments = Some(1);
+            cfg.max_bytes = Some(2 * 1024 * 1024);
+            cfg.timeout = Duration::from_secs(6);
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok(summary) =
+                    disc_library::stream_ingest::capture_stream(&url_owned, &cfg, &stop_bg)
+                {
+                    for path in &summary.output_files {
+                        if let Ok(bytes) = std::fs::read(path) {
+                            let annex_b = match proto {
+                                disc_library::stream_ingest::StreamProtocol::Rtsp => bytes,
+                                _ => {
+                                    let extracted = disc_library::stream_ingest::extract_h264_annex_b_from_mpegts(&bytes);
+                                    if extracted.is_empty() { bytes } else { extracted }
+                                }
+                            };
+                            if !annex_b.is_empty() {
+                                let _ = tx.try_send(annex_b);
+                            }
+                        }
+                        let _ = std::fs::remove_file(path);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+        Ok(Self::from_annex_b_receiver(rx, stop))
+    }
+}
+
+impl Drop for NetworkStreamFrameSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl FrameSource for NetworkStreamFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        while let Ok(chunk) = self.rx.try_recv() {
+            if let Some(packed) = self.packer.pack_annex_b(&chunk) {
+                if let Some(avcc) = packed.avcc_record {
+                    if let Ok(dec) = BaselineH264Decoder::from_avcc(&avcc) {
+                        self.decoder = Some(dec);
+                    }
+                }
+                if let Some(dec) = self.decoder.as_mut() {
+                    if let Ok(decoded) = dec.decode_avcc_sample(&packed.avcc_sample) {
+                        if let Ok(rgb) = yuv420p_to_rgb24(
+                            &decoded.y,
+                            &decoded.u,
+                            &decoded.v,
+                            decoded.width,
+                            decoded.height,
+                        ) {
+                            if let Ok(frame) = Frame::from_bgra(
+                                decoded.width as u32,
+                                decoded.height as u32,
+                                self.pts_ms,
+                                upscale::rgb24_to_bgra(&rgb),
+                            ) {
+                                self.pts_ms = self.pts_ms.saturating_add(33);
+                                self.picture = Some(frame);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.picture.clone())
+    }
+}
+
 /// The registry the engine resolves layer sources through.
 #[derive(Default)]
 pub struct SourceRegistry {
@@ -249,6 +390,43 @@ impl SourceRegistry {
 
     pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
         self.register(id, Box::new(SrtFrameSource::new(source)));
+    }
+
+    pub fn register_network_stream(
+        &mut self,
+        id: &str,
+        url: &str,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = NetworkStreamFrameSource::connect(url, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a scene source fed by a local WHIP ingest session or named WHEP viewer.
+    pub fn register_whep(
+        &mut self,
+        id: &str,
+        endpoint_name: &str,
+        resource: &str,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = super::whep::WhepFrameSource::connect(endpoint_name, resource, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a scene source subscribed directly to a remote WHEP (`draft-ietf-wish-whep`) URL.
+    pub fn register_whep_url(
+        &mut self,
+        id: &str,
+        url: &str,
+        token: Option<&str>,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = super::whep::WhepFrameSource::connect_url(url, token, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
@@ -287,10 +465,60 @@ mod tests {
             SourceKind::MediaFile,
             SourceKind::Sdi,
             SourceKind::Color,
+            SourceKind::Srt,
+            SourceKind::NetworkStream,
+            SourceKind::WhepStream,
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }
         assert_eq!(SourceKind::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn network_stream_source_decodes_live_h264_annex_b_into_studio_bgra_frame() {
+        let (w, h) = (64usize, 64usize);
+        let topo = crate::media_pipeline::active_topology(false);
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
+        let y = vec![180u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let avcc = enc.avcc_record();
+        // Rebuild Annex-B stream from avcC SPS/PPS + AVCC sample.
+        let mut annex_b = Vec::new();
+        let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&avcc[8..8 + sps_len]);
+        let pps_off = 8 + sps_len + 1;
+        let pps_len = u16::from_be_bytes([avcc[pps_off], avcc[pps_off + 1]]) as usize;
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&avcc[pps_off + 2..pps_off + 2 + pps_len]);
+        let mut off = 0usize;
+        while off + 4 <= encoded.avcc_sample.len() {
+            let nlen = u32::from_be_bytes([
+                encoded.avcc_sample[off],
+                encoded.avcc_sample[off + 1],
+                encoded.avcc_sample[off + 2],
+                encoded.avcc_sample[off + 3],
+            ]) as usize;
+            off += 4;
+            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+            annex_b.extend_from_slice(&encoded.avcc_sample[off..off + nlen]);
+            off += nlen;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(annex_b).unwrap();
+        let mut src = NetworkStreamFrameSource::from_annex_b_receiver(
+            rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let frame = src
+            .read_frame()
+            .expect("NetworkStreamFrameSource decode must succeed")
+            .expect("must yield decoded Studio BGRA frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
     }
 
     #[test]

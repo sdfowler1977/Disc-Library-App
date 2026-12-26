@@ -99,7 +99,60 @@ pub(crate) fn alternate_tracks(idx: &serde_json::Value) -> Vec<(u64, &'static st
         .collect()
 }
 
+/// Resolve the user's configured preferred audio & subtitle languages from
+/// `studio.json` (`disc.preferred_languages`, defaulting to `["en"]`).
+pub(crate) fn preferred_languages() -> Vec<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        Some(match s.as_str() {
+            "eng" | "en" => "en".to_string(),
+            "spa" | "es" => "es".to_string(),
+            "fra" | "fre" | "fr" => "fr".to_string(),
+            "deu" | "ger" | "de" => "de".to_string(),
+            "ita" | "it" => "it".to_string(),
+            "por" | "pt" => "pt".to_string(),
+            "jpn" | "ja" => "ja".to_string(),
+            "zho" | "chi" | "zh" => "zh".to_string(),
+            "kor" | "ko" => "ko".to_string(),
+            "rus" | "ru" => "ru".to_string(),
+            "nld" | "dut" | "nl" => "nl".to_string(),
+            other if other.len() >= 2 => other[..2].to_string(),
+            _ => return None,
+        })
+    };
+    let extra = crate::overrides::load_extra_settings();
+    let studio_path = crate::overrides::resolve_data_dir(&extra)
+        .value
+        .join("studio.json");
+    if let Ok(text) = std::fs::read_to_string(&studio_path) {
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Ok(reg) =
+                disc_library::settings_registry::SettingsRegistry::from_json_value(&doc)
+            {
+                if let Ok(raw) = reg.get_text("disc.preferred_languages") {
+                    let langs: Vec<String> = raw
+                        .split([',', ';', ' '])
+                        .filter_map(normalize)
+                        .collect();
+                    if !langs.is_empty() {
+                        return langs;
+                    }
+                }
+            }
+        }
+    }
+    vec!["en".to_string()]
+}
+
 pub(crate) fn prefer_english(idx: &mut serde_json::Value) {
+    let preferred = preferred_languages();
+    prefer_languages(idx, &preferred);
+}
+
+pub(crate) fn prefer_languages(idx: &mut serde_json::Value, preferred: &[String]) {
     let tracks = idx["tracks"].as_array().cloned().unwrap_or_default();
     let resolved: Vec<crate::disc_optical::ifo::ResolvedAudioTrack> = tracks
         .iter()
@@ -129,25 +182,47 @@ pub(crate) fn prefer_english(idx: &mut serde_json::Value) {
             })
         })
         .collect();
-    let picked = crate::disc_optical::ifo::select_default_audio_track(&resolved, "en");
-    if let Some(best) = picked.filter(|t| t.track.language == "en") {
-        let n = (best.substream_id & 7) as u64;
-        idx["audio_id"] = json!(48512 + n);
-        idx["language"] = json!("eng");
-    } else if let Some(stream) = idx["audio_id"].as_u64().map(|x| x & 7) {
-        if let Some(lang) = tracks
-            .iter()
-            .find(|x| x["stream"].as_u64() == Some(stream))
-            .and_then(|x| x["lang"].as_u64())
-        {
-            idx["language"] = json!(iso639_2(lang));
+    let mut picked = None;
+    for lang in preferred {
+        if let Some(cand) = crate::disc_optical::ifo::select_default_audio_track(&resolved, lang) {
+            let is_main = matches!(
+                cand.track.role,
+                crate::disc_optical::ifo::AudioRole::Normal
+                    | crate::disc_optical::ifo::AudioRole::Unspecified
+            );
+            if cand.track.language == lang.as_str() && is_main {
+                picked = Some(cand);
+                break;
+            }
         }
-    } else if let Some(best) = picked {
+    }
+    if picked.is_none() {
+        let primary_lang = preferred.first().map(String::as_str).unwrap_or("en");
+        picked = crate::disc_optical::ifo::select_default_audio_track(&resolved, primary_lang);
+    }
+    let current_is_main = idx["audio_id"]
+        .as_u64()
+        .map(|x| x & 7)
+        .and_then(|stream| tracks.iter().find(|x| x["stream"].as_u64() == Some(stream)))
+        .is_some_and(|x| matches!(x["role"].as_u64().unwrap_or(0), 0 | 1));
+    let picked_matches_pref = picked
+        .is_some_and(|t| preferred.iter().any(|p| p == &t.track.language));
+    if let Some(best) = picked.filter(|_| picked_matches_pref || !current_is_main) {
         let n = (best.substream_id & 7) as u64;
         idx["audio_id"] = json!(48512 + n);
         if let Some(lang) = tracks
             .iter()
             .find(|x| x["stream"].as_u64() == Some(n))
+            .and_then(|x| x["lang"].as_u64())
+        {
+            idx["language"] = json!(iso639_2(lang));
+        } else if best.track.language == "en" {
+            idx["language"] = json!("eng");
+        }
+    } else if let Some(stream) = idx["audio_id"].as_u64().map(|x| x & 7) {
+        if let Some(lang) = tracks
+            .iter()
+            .find(|x| x["stream"].as_u64() == Some(stream))
             .and_then(|x| x["lang"].as_u64())
         {
             idx["language"] = json!(iso639_2(lang));

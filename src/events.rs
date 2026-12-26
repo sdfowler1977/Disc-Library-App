@@ -7,9 +7,17 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
     crate::dazzle_monitor_picker::validate_shipped_declaration()
         .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    let win = start(snapshot.is_some());
+    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
+        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
+    let startup_target = crate::engine_cli::gui_layout_target()?;
+    let win = start_scaled(
+        snapshot.is_some(),
+        startup_target.physical_width,
+        startup_target.physical_height,
+        startup_target.physical_margin,
+    );
     let mut a = App::try_new(win)?;
-    let mut c = Canvas::new(1200, 750);
+    let mut c = a.create_canvas();
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -36,7 +44,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
@@ -146,6 +154,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -193,6 +203,53 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             }
                         }
                         down = None
+                    }
+                }
+                0x020A => {
+                    // Mouse wheel scroll (Windows WM_MOUSEWHEEL & Linux X11 Button4/Button5).
+                    let delta = ((msg.wp >> 16) as u16) as i16;
+                    let scroll_down = delta < 0;
+                    if a.pb_open {
+                        if scroll_down {
+                            a.pb_scroll = a.pb_scroll.saturating_add(1);
+                        } else {
+                            a.pb_scroll = a.pb_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.hk_open {
+                        if scroll_down {
+                            a.hk_scroll = a.hk_scroll.saturating_add(1);
+                        } else {
+                            a.hk_scroll = a.hk_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Settings && a.settings_tab > 0 {
+                        if scroll_down {
+                            a.settings_page = a.settings_page.saturating_add(1);
+                        } else {
+                            a.settings_page = a.settings_page.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Main {
+                        if scroll_down {
+                            a.offset = a.offset.saturating_add(1);
+                        } else {
+                            a.offset = a.offset.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Capture {
+                        if a.hover.0 < 380 {
+                            if scroll_down {
+                                a.pro_scene_page = a.pro_scene_page.saturating_add(1);
+                            } else {
+                                a.pro_scene_page = a.pro_scene_page.saturating_sub(1);
+                            }
+                        } else if scroll_down {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_add(1);
+                        } else {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_sub(1);
+                        }
+                        dirty = true;
                     }
                 }
                 0x0312 => {
@@ -279,13 +336,28 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if a.page == Page::Operations {
+                            a.operation.preview = None;
+                            a.operation.last_response = None;
+                            a.operation.menu_frame = None;
+                            a.operation.job_page = 0;
+                            a.operation.result = format!("Error: {}", a.status);
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }
                     dirty = true
                 }
             }
+        }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
         }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
@@ -349,8 +421,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
-                if c.w != r.r || c.h != r.b {
-                    c = Canvas::new(r.r, r.b)
+                let target = a.layout_target();
+                let desired_scale = target.effective_scale_for_client(r.r as u32, r.b as u32);
+                if c.w != r.r || c.h != r.b || (c.scale - desired_scale).abs() > 1e-4 {
+                    c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
                 c.show(win)
@@ -363,6 +437,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else {
             16
         }));
+    }
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
     }
     Ok(())
 }

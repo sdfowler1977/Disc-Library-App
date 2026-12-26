@@ -37,6 +37,12 @@ pub mod compositor;
 pub mod encoder;
 #[path = "studio/stream.rs"]
 pub mod stream;
+#[path = "studio/webrtc.rs"]
+pub mod webrtc;
+#[path = "studio/whep.rs"]
+pub mod whep;
+#[path = "studio/whip.rs"]
+pub mod whip;
 #[path = "studio/sdi.rs"]
 pub mod sdi;
 #[path = "studio/effects.rs"]
@@ -99,6 +105,8 @@ pub struct StudioVideoProcessing {
     pub chroma_shift_x: i32,
     pub chroma_shift_y: i32,
     pub restore_preset: String,
+    pub filter_preset: String,
+    pub overlay_lower_third: String,
     pub output_size: Option<(u32, u32)>,
     pub downscale_filter: String,
 }
@@ -113,6 +121,8 @@ impl Default for StudioVideoProcessing {
             chroma_shift_x: 0,
             chroma_shift_y: 0,
             restore_preset: "none".into(),
+            filter_preset: "none".into(),
+            overlay_lower_third: String::new(),
             output_size: None,
             downscale_filter: "lanczos".into(),
         }
@@ -146,6 +156,8 @@ impl StudioVideoProcessing {
             chroma_shift_x: reg.get_int("vhs.chroma_shift_x").unwrap_or(0).clamp(-32, 32) as i32,
             chroma_shift_y: reg.get_int("vhs.chroma_shift_y").unwrap_or(0).clamp(-32, 32) as i32,
             restore_preset: reg.get_text("vhs.restore_preset").unwrap_or_else(|_| "none".into()),
+            filter_preset: reg.get_text("video.filter_preset").unwrap_or_else(|_| "none".into()),
+            overlay_lower_third: reg.get_text("video.overlay_lower_third").unwrap_or_default(),
             output_size,
             downscale_filter: reg.get_text("video.downscale_filter").unwrap_or_else(|_| "lanczos".into()),
         }
@@ -165,7 +177,7 @@ pub struct StudioSession {
     sinks: Vec<Box<dyn PacketSink>>,
     camera_fx: CameraEffects,
     mic_fx: MicEffects,
-    model: Option<SrModel>,
+    live_vsr: upscale::LiveVsrUpscaler,
     sdi: SdiSurface,
     frames: u64,
     pictures: FrameRing,
@@ -173,6 +185,7 @@ pub struct StudioSession {
     active_transition: Option<ActiveTransition>,
     video_processing: StudioVideoProcessing,
     prev_processed_frame: Option<Frame>,
+    cached_lower_third: Option<(String, u32, u32, disc_library::motion_graphics::Surface)>,
 }
 
 /// The encoder geometry: the scene canvas, or the shared upscale plan's
@@ -209,7 +222,7 @@ impl StudioSession {
             sinks: Vec::new(),
             camera_fx: CameraEffects::default(),
             mic_fx: MicEffects::default(),
-            model: None,
+            live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             sdi,
             frames: 0,
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
@@ -217,6 +230,7 @@ impl StudioSession {
             active_transition: None,
             video_processing: StudioVideoProcessing::default(),
             prev_processed_frame: None,
+            cached_lower_third: None,
         })
     }
 
@@ -365,6 +379,10 @@ impl StudioSession {
         self.frames
     }
 
+    pub fn video_processing_mut(&mut self) -> &mut StudioVideoProcessing {
+        &mut self.video_processing
+    }
+
     pub fn camera_effects(&self) -> &CameraEffects {
         &self.camera_fx
     }
@@ -389,10 +407,10 @@ impl StudioSession {
         Ok(())
     }
 
-    /// Install the super-resolution model the shared upscaling hook uses -
-    /// the same model slot the Basic mode feeds.
+    /// Install the super-resolution model the shared live VSR hook uses -
+    /// the exact same unified VSR runtime Basic Mode and Disc/File use.
     pub fn set_model(&mut self, model: Option<SrModel>) {
-        self.model = model;
+        self.live_vsr.set_model(model);
     }
 
     /// Attach an output: a recording file, a stream connection or a test
@@ -460,9 +478,12 @@ impl StudioSession {
         // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
         apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
 
+        // Apply live 16-bit broadcast video filter grade (`disc_library::video_filters::FilterChain`).
+        apply_broadcast_filter_preset(&mut canvas, &self.video_processing.filter_preset);
+
         // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.downscale_filter`)
-        // or the shared upscaling hook.
-        let canvas = if let Some((ow, oh)) = self.video_processing.output_size {
+        // or the shared unified multi-architecture Live VSR hook.
+        let mut canvas = if let Some((ow, oh)) = self.video_processing.output_size {
             if ow != canvas.width || oh != canvas.height {
                 resize_bgra_frame(&canvas, ow, oh, &self.video_processing.downscale_filter)?
             } else {
@@ -474,14 +495,29 @@ impl StudioSession {
                 canvas.height,
                 self.settings.studio.upscale_target,
             )? {
-                Some(_) => upscale::upscale_frame(
-                    &canvas,
-                    self.settings.studio.upscale_target,
-                    self.model.as_ref(),
-                )?,
+                Some(_) => self
+                    .live_vsr
+                    .upscale_frame(&canvas, self.settings.studio.upscale_target)?,
                 None => canvas,
             }
         };
+
+        // Composite live programmatic 16-bit motion-graphics lower-third overlay at final output resolution.
+        let overlay_text = self.video_processing.overlay_lower_third.trim().to_owned();
+        if !overlay_text.is_empty() {
+            let need_rebuild = !matches!(
+                &self.cached_lower_third,
+                Some((t, w, h, _)) if t == &overlay_text && *w == canvas.width && *h == canvas.height
+            );
+            if need_rebuild {
+                if let Ok(surf) = render_lower_third_surface(&overlay_text, canvas.width, canvas.height) {
+                    self.cached_lower_third = Some((overlay_text, canvas.width, canvas.height, surf));
+                }
+            }
+            if let Some((_, _, _, ref surf)) = self.cached_lower_third {
+                composite_motion_surface_bgra(&mut canvas, surf);
+            }
+        }
         self.prev_processed_frame = Some(canvas.clone());
 
         let kind = self.packetizer.next_video(pts_ms)?;
@@ -624,6 +660,196 @@ pub fn blend_transition_frames(
     let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
     let blended = change.render(elapsed_ms);
     Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+}
+
+/// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`.
+pub fn apply_broadcast_filter_preset(frame: &mut Frame, preset: &str) {
+    use disc_library::video_filters::{
+        ColorCorrectionSettings, Effect, FilterChain, Frame16, SharpenSettings,
+    };
+    let mut chain = FilterChain::new();
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => return,
+        "cinema_warm" => {
+            if let Ok(cc) = ColorCorrectionSettings::new(1.04, 1.12, -0.02, 1.10, -4.0, 1.0) {
+                chain.push(Effect::ColorCorrection(cc));
+            }
+            if let Ok(sh) = SharpenSettings::new(0.22, 1, 0.02) {
+                chain.push(Effect::Sharpen(sh));
+            }
+        }
+        "broadcast_crisp" => {
+            if let Ok(cc) = ColorCorrectionSettings::new(1.0, 1.08, 0.01, 1.06, 0.0, 1.0) {
+                chain.push(Effect::ColorCorrection(cc));
+            }
+            if let Ok(sh) = SharpenSettings::new(0.38, 1, 0.015) {
+                chain.push(Effect::Sharpen(sh));
+            }
+        }
+        "noir" => {
+            if let Ok(cc) = ColorCorrectionSettings::new(0.95, 1.28, -0.04, 0.0, 0.0, 1.0) {
+                chain.push(Effect::ColorCorrection(cc));
+            }
+            if let Ok(sh) = SharpenSettings::new(0.30, 1, 0.02) {
+                chain.push(Effect::Sharpen(sh));
+            }
+        }
+        "hdr_punch" => {
+            if let Ok(cc) = ColorCorrectionSettings::new(1.06, 1.18, 0.02, 1.24, 0.0, 1.0) {
+                chain.push(Effect::ColorCorrection(cc));
+            }
+            if let Ok(sh) = SharpenSettings::new(0.32, 1, 0.01) {
+                chain.push(Effect::Sharpen(sh));
+            }
+        }
+        "vintage_film" => {
+            if let Ok(cc) = ColorCorrectionSettings::new(1.10, 0.94, 0.03, 0.80, -8.0, 1.0) {
+                chain.push(Effect::ColorCorrection(cc));
+            }
+        }
+        _ => return,
+    }
+    if chain.is_empty() {
+        return;
+    }
+    let rgba = bgra_to_rgba_bytes(&frame.bgra);
+    if let Ok(mut f16) = Frame16::from_rgba8(frame.width, frame.height, &rgba) {
+        if chain.apply(&mut f16).is_ok() {
+            frame.bgra = rgba_to_bgra_bytes(&f16.to_rgba8());
+        }
+    }
+}
+
+/// Render a 16-bit premultiplied analytic broadcast lower-third banner using
+/// `disc_library::motion_graphics` (`"Headline | Subtitle"` or `"Headline"`).
+pub fn render_lower_third_surface(
+    text: &str,
+    width: u32,
+    height: u32,
+) -> R<disc_library::motion_graphics::Surface> {
+    use disc_library::motion_graphics::{
+        Color, FontBook, Layer, Paint, Rect, RenderOptions, ShapeLayer, ShapeSpec, Template,
+        TextAlignment, TextBaseline, TextLayer, TextLayout,
+    };
+    if width < 32 || height < 32 {
+        return Err("Canvas too small for motion graphics lower-third".into());
+    }
+    let (headline, subtitle) = match text.split_once('|') {
+        Some((h, s)) => (h.trim(), s.trim()),
+        None => (text.trim(), ""),
+    };
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let margin_x = (w * 0.04).clamp(10.0, 72.0);
+    let margin_y = (h * 0.06).clamp(8.0, 64.0);
+    let box_h = (h * (if subtitle.is_empty() { 0.09 } else { 0.13 })).clamp(24.0, 148.0);
+    let box_w = (w * 0.48).clamp(80.0, w - margin_x * 2.0);
+    let box_y = (h - margin_y - box_h).max(4.0);
+    let accent_w = (w * 0.006).clamp(3.0, 8.0);
+    let radius = (box_h * 0.14).clamp(3.0, 14.0);
+
+    let plate = ShapeSpec::RoundedRectangle {
+        rect: Rect::new(margin_x, box_y, box_w, box_h),
+        radius,
+    };
+    let accent = ShapeSpec::Rectangle(Rect::new(margin_x, box_y, accent_w, box_h));
+    let head_size = (box_h * if subtitle.is_empty() { 0.44 } else { 0.36 }).clamp(10.0, 44.0);
+    let head_scale = head_size / 7.0;
+
+    let mut layers = vec![
+        Layer::Shape(ShapeLayer {
+            shape: plate,
+            fill: Some(Paint::Solid(Color::bytes(14, 22, 34, 216))),
+            stroke: None,
+            shadow: None,
+            opacity: 1.0,
+        }),
+        Layer::Shape(ShapeLayer {
+            shape: accent,
+            fill: Some(Paint::Solid(Color::bytes(38, 206, 226, 255))),
+            stroke: None,
+            shadow: None,
+            opacity: 1.0,
+        }),
+        Layer::Text(TextLayer {
+            text: headline.to_owned(),
+            font: "default".into(),
+            area: Rect::new(
+                margin_x + accent_w + 12.0,
+                box_y + box_h * if subtitle.is_empty() { 0.24 } else { 0.14 },
+                (box_w - accent_w - 20.0).max(16.0),
+                box_h * 0.55,
+            ),
+            layout: TextLayout::new(
+                TextAlignment::Left,
+                TextBaseline::Top,
+                head_scale,
+                head_scale,
+                head_size * 1.2,
+            ),
+            color: Color::bytes(246, 250, 255, 255),
+            opacity: 1.0,
+        }),
+    ];
+    if !subtitle.is_empty() {
+        let sub_size = (head_size * 0.68).clamp(8.0, 28.0);
+        let sub_scale = sub_size / 7.0;
+        layers.push(Layer::Text(TextLayer {
+            text: subtitle.to_owned(),
+            font: "default".into(),
+            area: Rect::new(
+                margin_x + accent_w + 12.0,
+                box_y + box_h * 0.56,
+                (box_w - accent_w - 20.0).max(16.0),
+                box_h * 0.38,
+            ),
+            layout: TextLayout::new(
+                TextAlignment::Left,
+                TextBaseline::Top,
+                sub_scale,
+                sub_scale,
+                sub_size * 1.2,
+            ),
+            color: Color::bytes(150, 228, 240, 240),
+            opacity: 1.0,
+        }));
+    }
+    let template = Template {
+        name: "live_lower_third".into(),
+        width,
+        height,
+        parameters: Default::default(),
+        layers,
+    };
+    disc_library::motion_graphics::render_template(
+        &template,
+        &FontBook::new(),
+        &RenderOptions::new(0.35, 0.35)?,
+        &Default::default(),
+    )
+}
+
+/// Blend a premultiplied 16-bit `motion_graphics::Surface` directly over a BGRA frame.
+pub fn composite_motion_surface_bgra(
+    frame: &mut Frame,
+    surface: &disc_library::motion_graphics::Surface,
+) {
+    if surface.width() != frame.width || surface.height() != frame.height {
+        return;
+    }
+    for (dst, src) in frame.bgra.chunks_exact_mut(4).zip(surface.pixels()) {
+        let a = u32::from(src.a);
+        if a == 0 {
+            continue;
+        }
+        let inv_a = 65_535 - a;
+        let b = (u32::from(src.b) + (u32::from(dst[0]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        let g = (u32::from(src.g) + (u32::from(dst[1]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        let r = (u32::from(src.r) + (u32::from(dst[2]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        dst[0] = (b / 257) as u8;
+        dst[1] = (g / 257) as u8;
+        dst[2] = (r / 257) as u8;
+    }
 }
 
 fn apply_studio_video_filters(
@@ -1361,5 +1587,49 @@ mod tests {
         let session = StudioSession::load(&EngineSettings::default()).unwrap();
         assert!(session.scenes().validate().is_ok());
         assert!(session.scenes().active_scene().is_some());
+    }
+
+    #[test]
+    fn live_16bit_broadcast_filter_preset_and_motion_graphics_lower_third_render_onto_program() {
+        let mut settings = EngineSettings::default();
+        settings.studio.upscale_target = None;
+        let mut scenes = SceneSet::default_set();
+        scenes.scenes[0].width = 160;
+        scenes.scenes[0].height = 96;
+        scenes.scenes[0].layers.push(scene::Layer::full_canvas(
+            "Backdrop",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "bg".into(),
+            },
+            160,
+            96,
+        ));
+        let mut session = StudioSession::new(&settings, scenes).unwrap();
+        session
+            .registry_mut()
+            .register("bg", Box::new(backdrop_source([40, 120, 200, 255], 160, 96)));
+        session.video_processing_mut().filter_preset = "noir".into();
+        session.video_processing_mut().overlay_lower_third = "LIVE BROADCAST | Disc Library Studio".into();
+
+        let step = session.step(0, None).unwrap();
+        let top = step.canvas.pixel(4, 4);
+        assert!(
+            top[0].abs_diff(top[1]) <= 2 && top[1].abs_diff(top[2]) <= 2,
+            "noir FilterChain must desaturate color backdrop, got {top:?}"
+        );
+        let mut cyan_accent_pixels = 0usize;
+        for y in 64..94 {
+            for x in 4..40 {
+                let px = step.canvas.pixel(x, y);
+                if px[0] > 160 && px[1] > 150 && px[2] < 100 {
+                    cyan_accent_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            cyan_accent_pixels > 16,
+            "motion_graphics lower-third cyan accent bar must composite onto program canvas, got {cyan_accent_pixels} px"
+        );
     }
 }

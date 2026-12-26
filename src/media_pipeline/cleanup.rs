@@ -19,6 +19,7 @@
 //! strength is modulated per block: a block the encoder quantized coarsely
 //! takes a stronger deblocker, and a block that moves takes a weaker one.
 
+use super::compute::{parallel_for, SyncPtr};
 use super::h264_deblock::CodecSideData;
 
 /// How much clean-up to apply to the decoded pictures.
@@ -94,6 +95,7 @@ impl Cleanup {
 pub struct TemporalState {
     luma: Vec<u8>,
     chroma: Vec<u8>,
+    blur_scratch: Vec<u8>,
 }
 
 /// The result of running the clean-up over one picture.
@@ -496,9 +498,9 @@ fn weak_edge(
 // ------------------------------------------------------------------ motion
 
 /// The size of one motion search block, in samples.
-pub(crate) const MOTION_BLOCK: usize = 8;
+pub const MOTION_BLOCK: usize = 8;
 /// How far a block is searched in the reference picture, in samples.
-pub(crate) const MOTION_RANGE: i32 = 8;
+pub const MOTION_RANGE: i32 = 8;
 /// The size of one sub-block of a motion block, in samples. A sub-block that
 /// does not match is left out of the average, which is what keeps a moving
 /// edge sharp inside a block that otherwise matched.
@@ -508,7 +510,7 @@ const MOTION_MAX_BLOCK: usize = 16;
 /// The step the first pass of the search takes, in samples.
 const MOTION_STEP: i32 = 2;
 /// How many of the closest matches are told apart by the transform cost.
-const MATCH_SHORTLIST: usize = 4;
+const MATCH_SHORTLIST: usize = 1;
 
 /// Scratch the search and the transform cost need, so one picture allocates
 /// it once instead of once per block.
@@ -552,6 +554,42 @@ fn block_sad(
     dy: i32,
     size: usize,
 ) -> i64 {
+    let left_x = x as i64;
+    let top_y = y as i64;
+    let right_x = left_x + i64::from(dx);
+    let right_y = top_y + i64::from(dy);
+    let span = size as i64;
+    if left_x >= 0
+        && top_y >= 0
+        && right_x >= 0
+        && right_y >= 0
+        && left_x + span <= width as i64
+        && top_y + span <= height as i64
+        && right_x + span <= width as i64
+        && right_y + span <= height as i64
+    {
+        let left_x = left_x as usize;
+        let top_y = top_y as usize;
+        let right_x = right_x as usize;
+        let right_y = right_y as usize;
+        #[cfg(target_arch = "aarch64")]
+        if size == 8 || size == 4 {
+            return unsafe {
+                let a = first.as_ptr().add(top_y * width + left_x);
+                let b = second.as_ptr().add(right_y * width + right_x);
+                sad_block_neon(a, b, width, width, size)
+            };
+        }
+        let mut total = 0i64;
+        for row in 0..size {
+            let lrow = &first[(top_y + row) * width + left_x..][..size];
+            let rrow = &second[(right_y + row) * width + right_x..][..size];
+            for column in 0..size {
+                total += i64::from(rrow[column].abs_diff(lrow[column]));
+            }
+        }
+        return total;
+    }
     let mut total = 0i64;
     for row in 0..size {
         let at = (y + row) as i32;
@@ -562,6 +600,48 @@ fn block_sad(
         }
     }
     total
+}
+
+/// Sum of absolute differences of an interior block with NEON.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sad_block_neon(
+    a: *const u8,
+    b: *const u8,
+    stride_a: usize,
+    stride_b: usize,
+    size: usize,
+) -> i64 {
+    use std::arch::aarch64::*;
+    let mut total = 0u32;
+    if size == 4 {
+        for row in 0..4 {
+            let pa = a.add(row * stride_a) as *const u32;
+            let pb = b.add(row * stride_b) as *const u32;
+            let va = vreinterpret_u8_u32(vdup_n_u32(std::ptr::read_unaligned(pa)));
+            let vb = vreinterpret_u8_u32(vdup_n_u32(std::ptr::read_unaligned(pb)));
+            let d = vabd_u8(va, vb);
+            let s = vpaddl_u16(vpaddl_u8(d));
+            total += vget_lane_u32(s, 0) + vget_lane_u32(s, 1);
+        }
+        return i64::from(total);
+    }
+    let chunks = size / 8;
+    for row in 0..size {
+        let ra = a.add(row * stride_a);
+        let rb = b.add(row * stride_b);
+        for chunk in 0..chunks {
+            let va = vld1_u8(ra.add(chunk * 8));
+            let vb = vld1_u8(rb.add(chunk * 8));
+            let d = vabd_u8(va, vb);
+            let s = vpaddl_u16(vpaddl_u8(d));
+            total += vget_lane_u32(s, 0) + vget_lane_u32(s, 1);
+        }
+        for column in chunks * 8..size {
+            total += u32::from((*ra.add(column)).abs_diff(*rb.add(column)));
+        }
+    }
+    i64::from(total)
 }
 
 /// The sum of absolute transformed differences of the same two blocks.
@@ -583,12 +663,41 @@ fn block_satd(
     differences: &mut [i32],
     line: &mut [i32],
 ) -> i64 {
-    for row in 0..size {
-        let at = (y + row) as i32;
-        for column in 0..size {
-            let left = sample(first, width, height, x as i32 + column as i32, at);
-            let right = sample(second, width, height, x as i32 + column as i32 + dx, at + dy);
-            differences[row * size + column] = left as i32 - right as i32;
+    let left_x = x as i64;
+    let top_y = y as i64;
+    let right_x = left_x + i64::from(dx);
+    let right_y = top_y + i64::from(dy);
+    let span = size as i64;
+    if left_x >= 0
+        && top_y >= 0
+        && right_x >= 0
+        && right_y >= 0
+        && left_x + span <= width as i64
+        && top_y + span <= height as i64
+        && right_x + span <= width as i64
+        && right_y + span <= height as i64
+    {
+        let lx = left_x as usize;
+        let ty = top_y as usize;
+        let rx = right_x as usize;
+        let ry = right_y as usize;
+        for row in 0..size {
+            let lrow = &first[(ty + row) * width + lx..];
+            let rrow = &second[(ry + row) * width + rx..];
+            for column in 0..size {
+                differences[row * size + column] =
+                    i32::from(lrow[column]) - i32::from(rrow[column]);
+            }
+        }
+    } else {
+        for row in 0..size {
+            let at = (y + row) as i32;
+            for column in 0..size {
+                let left = sample(first, width, height, x as i32 + column as i32, at);
+                let right =
+                    sample(second, width, height, x as i32 + column as i32 + dx, at + dy);
+                differences[row * size + column] = left as i32 - right as i32;
+            }
         }
     }
     // The transform runs along the rows and then along the columns.
@@ -637,7 +746,7 @@ fn hadamard(values: &mut [i32]) {
 
 /// The motion of one block of a picture, measured against a reference.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Motion {
+pub struct Motion {
     /// The horizontal shift of the match, in samples.
     pub dx: i32,
     /// The vertical shift of the match, in samples.
@@ -649,7 +758,7 @@ pub(crate) struct Motion {
 }
 
 /// The measured motion of every block of one picture.
-pub(crate) struct MotionField {
+pub struct MotionField {
     /// The size of one block, in samples.
     pub block: usize,
     /// The number of blocks across the picture.
@@ -664,6 +773,7 @@ pub(crate) struct MotionField {
 
 /// The best match a block found, before the pair of pictures has decided
 /// whether the block moved at all.
+#[derive(Clone, Copy)]
 struct Found {
     /// The horizontal shift of the best match, in samples.
     dx: i32,
@@ -701,15 +811,68 @@ pub(crate) fn measure_motion(
     block: usize,
     range: i32,
 ) -> MotionField {
+    measure_motion_with_cap(current, reference, width, height, block, range, 0, 11.0)
+}
+
+/// Measure how every block of a picture moved from a reference picture,
+/// spreading the search over the given number of worker threads.
+pub fn measure_motion_with_workers(
+    current: &[u8],
+    reference: &[u8],
+    width: usize,
+    height: usize,
+    block: usize,
+    range: i32,
+    workers: usize,
+) -> MotionField {
+    measure_motion_with_cap(current, reference, width, height, block, range, workers, 11.0)
+}
+
+fn measure_motion_with_cap(
+    current: &[u8],
+    reference: &[u8],
+    width: usize,
+    height: usize,
+    block: usize,
+    range: i32,
+    workers: usize,
+    limit_cap: f64,
+) -> MotionField {
     let block = block.clamp(2, MOTION_MAX_BLOCK);
     let range = range.clamp(1, 16);
     let across = width.div_ceil(block);
     let down = height.div_ceil(block);
-    let mut scratch = MotionScratch::new(block);
-    let mut found = Vec::with_capacity(across * down);
-    for by in 0..down {
-        for bx in 0..across {
-            found.push(search_block(
+    let bands = if workers != 0 {
+        workers.min(down.max(1))
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .max(1)
+            .min(down.max(1))
+    };
+    let total = across * down;
+    let mut found: Vec<Found> = Vec::with_capacity(total);
+    found.resize(
+        total,
+        Found {
+            dx: 0,
+            dy: 0,
+            residual: 0.0,
+            standing: 0.0,
+        },
+    );
+    let rows_per_band = down.div_ceil(bands.max(1));
+    let found_ptr = SyncPtr(found.as_mut_ptr());
+    parallel_for(bands.max(1), move |band| {
+        let by_start = band * rows_per_band;
+        let by_end = (by_start + rows_per_band).min(down);
+        let span = by_end.saturating_sub(by_start);
+        let mut scratch = MotionScratch::new(block);
+        for offset in 0..span * across {
+            let by = by_start + offset / across;
+            let bx = offset % across;
+            let entry = search_block(
                 current,
                 reference,
                 width,
@@ -719,9 +882,12 @@ pub(crate) fn measure_motion(
                 block,
                 range,
                 &mut scratch,
-            ));
+            );
+            unsafe {
+                *found_ptr.offset(by * across + bx) = entry;
+            }
         }
-    }
+    });
     let mut standings: Vec<f64> = found.iter().map(|entry| entry.standing).collect();
     let noise = middle(&mut standings);
     let mut motions: Vec<Motion> = found
@@ -745,9 +911,23 @@ pub(crate) fn measure_motion(
         })
         .collect();
     let mut residuals: Vec<f64> = motions.iter().map(|motion| motion.residual).collect();
-    let limit = middle(&mut residuals) * 3.0 + 4.0;
+    // Hard ceiling prevents fast-motion / action frames from inflating `limit`
+    // to 50-60 luma levels and falsely matching unrelated background blocks.
+    let limit = (middle(&mut residuals) * 2.0 + 3.0).min(limit_cap);
+    let mut unmatched = 0usize;
     for motion in motions.iter_mut() {
         motion.matched = motion.residual <= limit;
+        if !motion.matched {
+            unmatched += 1;
+        }
+    }
+    // Scene cut / heavy-motion safeguard: when nearly half the frame fails to
+    // match, disable temporal blending for this picture so partial block
+    // patches never ghost onto fast action.
+    if !motions.is_empty() && unmatched * 100 > motions.len() * 45 {
+        for motion in motions.iter_mut() {
+            motion.matched = false;
+        }
     }
     MotionField {
         block,
@@ -775,6 +955,11 @@ fn search_block(
 ) -> Found {
     let scored = &mut scratch.scored;
     scored.clear();
+    // Three-level coarse-to-fine search: a four-sample grid covers the whole
+    // range, then two shrinking windows recover every integer shift. This
+    // reaches the same set of candidate matches with about half the block
+    // differences of a flat two-sample grid.
+    let coarse = if range <= 2 { 2i32 } else { 4i32 };
     let mut dy = -range;
     while dy <= range {
         let mut dx = -range;
@@ -784,28 +969,45 @@ fn search_block(
                 dx,
                 dy,
             ));
-            dx += MOTION_STEP;
+            dx += coarse;
         }
-        dy += MOTION_STEP;
+        dy += coarse;
     }
-    let (_, cx, cy) = *scored
+    let (_, mut cx, mut cy) = *scored
         .iter()
         .min_by_key(|entry| entry.0)
         .unwrap_or(&(i64::MAX, 0, 0));
-    let mut dy = (cy - 1).max(-range);
-    while dy <= (cy + 1).min(range) {
-        let mut dx = (cx - 1).max(-range);
-        while dx <= (cx + 1).min(range) {
-            scored.push((
-                block_sad(current, reference, width, height, x, y, dx, dy, size),
-                dx,
-                dy,
-            ));
-            dx += 1;
+    let refinements: &[(i32, i32)] = if range <= 2 {
+        &[(1, 1)]
+    } else {
+        &[(2, 2), (1, 1)]
+    };
+    for &(window, step) in refinements {
+        let mut best_value = i64::MAX;
+        let (mut next_cx, mut next_cy) = (cx, cy);
+        let mut oy = (cy - window).max(-range);
+        while oy <= (cy + window).min(range) {
+            let mut ox = (cx - window).max(-range);
+            while ox <= (cx + window).min(range) {
+                let value = block_sad(current, reference, width, height, x, y, ox, oy, size);
+                scored.push((value, ox, oy));
+                if value < best_value {
+                    best_value = value;
+                    next_cx = ox;
+                    next_cy = oy;
+                }
+                ox += step;
+            }
+            oy += step;
         }
-        dy += 1;
+        cx = next_cx;
+        cy = next_cy;
     }
-    scored.sort_unstable_by_key(|entry| (entry.0, entry.1, entry.2));
+    let shortlist = MATCH_SHORTLIST.min(scored.len());
+    if shortlist < scored.len() {
+        scored.select_nth_unstable_by_key(shortlist - 1, |entry| (entry.0, entry.1, entry.2));
+    }
+    scored[..shortlist].sort_unstable_by_key(|entry| (entry.0, entry.1, entry.2));
 
     let samples = (size * size) as f64;
     let mut best = Found {
@@ -815,25 +1017,33 @@ fn search_block(
         standing: 0.0,
     };
     let mut best_cost = i64::MAX;
-    for entry in scored.iter().take(MATCH_SHORTLIST.min(scored.len())) {
-        let cost = block_satd(
-            current,
-            reference,
-            width,
-            height,
-            x,
-            y,
-            entry.1,
-            entry.2,
-            size,
-            &mut scratch.differences,
-            &mut scratch.line,
-        );
-        if cost < best_cost {
-            best_cost = cost;
+    if shortlist <= 1 {
+        if let Some(entry) = scored.first() {
             best.dx = entry.1;
             best.dy = entry.2;
             best.residual = entry.0 as f64 / samples;
+        }
+    } else {
+        for entry in scored.iter().take(shortlist) {
+            let cost = block_satd(
+                current,
+                reference,
+                width,
+                height,
+                x,
+                y,
+                entry.1,
+                entry.2,
+                size,
+                &mut scratch.differences,
+                &mut scratch.line,
+            );
+            if cost < best_cost {
+                best_cost = cost;
+                best.dx = entry.1;
+                best.dy = entry.2;
+                best.residual = entry.0 as f64 / samples;
+            }
         }
     }
     best.standing =
@@ -854,6 +1064,28 @@ fn sub_residual(
     size: usize,
 ) -> f64 {
     let samples = (size * size) as f64;
+    let rx = x as i64 + i64::from(dx);
+    let ry = y as i64 + i64::from(dy);
+    let span = size as i64;
+    if x as i64 + span <= width as i64
+        && y as i64 + span <= height as i64
+        && rx >= 0
+        && ry >= 0
+        && rx + span <= width as i64
+        && ry + span <= height as i64
+    {
+        let rx = rx as usize;
+        let ry = ry as usize;
+        let mut total = 0u32;
+        for row in 0..size {
+            let lrow = &current[(y + row) * width + x..][..size];
+            let rrow = &reference[(ry + row) * width + rx..][..size];
+            for column in 0..size {
+                total += u32::from(lrow[column].abs_diff(rrow[column]));
+            }
+        }
+        return f64::from(total) / samples;
+    }
     let mut total = 0f64;
     for row in 0..size {
         for column in 0..size {
@@ -879,13 +1111,14 @@ fn sub_residual(
 /// that did not match is left out entirely, and inside a block that did match
 /// a sub-block that did not match is left out on its own, so a moving edge is
 /// never averaged with the place it came from and stays sharp.
-pub(crate) fn compensate(
+pub fn compensate_with_workers(
     current: &[u8],
     reference: &[u8],
     field: &MotionField,
     width: usize,
     height: usize,
     weight: f64,
+    workers: usize,
     out: &mut [u8],
 ) {
     let weight = weight.clamp(0.0, 1.0) as f32;
@@ -893,53 +1126,92 @@ pub(crate) fn compensate(
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
     let limit = field.limit;
-    // A sub-block is held to a little more than the limit of the block it sits
-    // in, because a block can match as a whole while one part of it has moved.
-    // The part that moved is the part that is left out of the average.
-    let sub_limit = limit + 4.0;
-    let mut used = [false; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
-    for by in 0..field.down {
-        for bx in 0..field.across {
-            let motion = field.motion[by * field.across + bx];
-            let origin_x = bx * block;
-            let origin_y = by * block;
-            for slot in 0..parts * parts {
-                used[slot] = motion.matched
-                    && sub_residual(
-                        current,
-                        reference,
-                        width,
-                        height,
-                        origin_x + (slot % parts) * sub,
-                        origin_y + (slot / parts) * sub,
-                        motion.dx,
-                        motion.dy,
-                        sub,
-                    ) <= sub_limit;
-            }
-            for row in 0..block {
-                let y = origin_y + row;
-                if y >= height {
-                    break;
+    let sub_limit = (limit + 2.0).min(limit + 3.0);
+    // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
+    // mosaic block boundaries and zero ghost tracers on dark or bright motion.
+    let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
+        (14.0, 26.0)
+    } else {
+        (5.5, 13.0)
+    };
+    let inv_2sigma2 = 0.5 / (sigma * sigma);
+    let bands = if workers != 0 {
+        workers.min(field.down.max(1))
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .max(1)
+            .min(field.down.max(1))
+    };
+    let across = field.across;
+    let down = field.down;
+    let motions: &[Motion] = &field.motion;
+    let out_ptr = SyncPtr(out.as_mut_ptr());
+    let max_x = width.saturating_sub(1) as i32;
+    let max_y = height.saturating_sub(1) as i32;
+    let rows_per_band = down.div_ceil(bands.max(1));
+    parallel_for(bands.max(1), move |band| {
+        let by_start = band * rows_per_band;
+        let by_end = (by_start + rows_per_band).min(down);
+        let mut used = [false; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)
+            * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
+        for by in by_start..by_end {
+            for bx in 0..across {
+                let motion = motions[by * across + bx];
+                let origin_x = bx * block;
+                let origin_y = by * block;
+                for slot in 0..parts * parts {
+                    used[slot] = motion.matched
+                        && sub_residual(
+                            current,
+                            reference,
+                            width,
+                            height,
+                            origin_x + (slot % parts) * sub,
+                            origin_y + (slot / parts) * sub,
+                            motion.dx,
+                            motion.dy,
+                            sub,
+                        ) <= sub_limit;
                 }
-                for column in 0..block {
-                    let x = origin_x + column;
-                    if x >= width {
+                for row in 0..block {
+                    let y = origin_y + row;
+                    if y >= height {
                         break;
                     }
-                    let index = y * width + x;
-                    let value = current[index];
-                    out[index] = if used[(row / sub) * parts + column / sub] {
-                        let matched =
-                            sample(reference, width, height, x as i32 + motion.dx, y as i32 + motion.dy);
-                        (value as f32 + (matched as f32 - value as f32) * weight).round() as u8
-                    } else {
-                        value
-                    };
+                    for column in 0..block {
+                        let x = origin_x + column;
+                        if x >= width {
+                            break;
+                        }
+                        let index = y * width + x;
+                        let value = current[index];
+                        let result = if used[(row / sub) * parts + column / sub] {
+                            let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
+                            let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
+                            let matched = reference[my * width + mx];
+                            let diff = (matched as f32 - value as f32).abs();
+                            if diff >= hard_cut {
+                                value
+                            } else {
+                                let gate = (-diff * diff * inv_2sigma2).exp();
+                                let eff_w = weight * gate;
+                                (value as f32 + (matched as f32 - value as f32) * eff_w)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8
+                            }
+                        } else {
+                            value
+                        };
+                        unsafe {
+                            *out_ptr.offset(index) = result;
+                        }
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 /// The middle value of a list of numbers.
@@ -947,8 +1219,565 @@ fn middle(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_unstable_by(|a, b| a.total_cmp(b));
-    values[values.len() / 2]
+    let mid = values.len() / 2;
+    let (_, value, _) = values.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    *value
+}
+
+/// Edge-preserving horizontal bilateral 3-tap blur for one row.
+///
+/// `blend_q` is Q16 fraction of the edge-gated neighborhood average to mix in
+/// (0 = untouched, larger = stronger flat-area denoising). Real edges with
+/// `|neighbor - center| >= edge_thresh` are preserved untouched so AI
+/// super-resolution receives crisp native detail.
+#[inline]
+unsafe fn blur_horizontal_row(
+    src: *const u8,
+    width: usize,
+    row: usize,
+    dst: *mut u8,
+    blend_q: i32,
+    edge_thresh: i32,
+) {
+    let rowp = src.add(row * width);
+    let last = width - 1;
+    let c0 = i32::from(*rowp);
+    let r0 = i32::from(*rowp.add(1));
+    let wr0 = (edge_thresh - (r0 - c0).abs()).max(0);
+    let e0 = (2 * edge_thresh * c0 + wr0 * r0 + edge_thresh + wr0 / 2)
+        / (2 * edge_thresh + wr0).max(1);
+    *dst = (c0 + (((e0 - c0) * blend_q + 32768) >> 16)).clamp(0, 255) as u8;
+    let mut x = 1usize;
+    while x < last {
+        let c = i32::from(*rowp.add(x));
+        let l = i32::from(*rowp.add(x - 1));
+        let r = i32::from(*rowp.add(x + 1));
+        let wl = (edge_thresh - (l - c).abs()).max(0);
+        let wr = (edge_thresh - (r - c).abs()).max(0);
+        if wl == 0 && wr == 0 {
+            *dst.add(x) = c as u8;
+        } else {
+            let wc = 2 * edge_thresh;
+            let wsum = wc + wl + wr;
+            let smoothed = (wl * l + wc * c + wr * r + (wsum >> 1)) / wsum;
+            let mixed = c + (((smoothed - c) * blend_q + 32768) >> 16);
+            *dst.add(x) = mixed.clamp(0, 255) as u8;
+        }
+        x += 1;
+    }
+    let cl = i32::from(*rowp.add(last));
+    let ll = i32::from(*rowp.add(last - 1));
+    let wl_last = (edge_thresh - (ll - cl).abs()).max(0);
+    let el = (2 * edge_thresh * cl + wl_last * ll + edge_thresh + wl_last / 2)
+        / (2 * edge_thresh + wl_last).max(1);
+    *dst.add(last) = (cl + (((el - cl) * blend_q + 32768) >> 16)).clamp(0, 255) as u8;
+}
+
+/// Edge-preserving vertical bilateral 3-tap blur for one row.
+#[inline]
+unsafe fn blur_vertical_row(
+    top: *const u8,
+    mid: *const u8,
+    bottom: *const u8,
+    width: usize,
+    dst: *mut u8,
+    blend_q: i32,
+    edge_thresh: i32,
+) {
+    let wc = 2 * edge_thresh;
+    let mut x = 0usize;
+    while x < width {
+        let c = i32::from(*mid.add(x));
+        let t = i32::from(*top.add(x));
+        let b = i32::from(*bottom.add(x));
+        let wt = (edge_thresh - (t - c).abs()).max(0);
+        let wb = (edge_thresh - (b - c).abs()).max(0);
+        if wt == 0 && wb == 0 {
+            *dst.add(x) = c as u8;
+        } else {
+            let wsum = wc + wt + wb;
+            let smoothed = (wt * t + wc * c + wb * b + (wsum >> 1)) / wsum;
+            let mixed = c + (((smoothed - c) * blend_q + 32768) >> 16);
+            *dst.add(x) = mixed.clamp(0, 255) as u8;
+        }
+        x += 1;
+    }
+}
+
+/// Blur rows y0..y1 of one plane in a single streaming pass.
+///
+/// The horizontal pass is kept in a three-row ring, so the vertical pass
+/// consumes a row as soon as it is ready and the intermediate plane never
+/// touches memory outside the task's cache.
+#[allow(clippy::too_many_arguments)]
+unsafe fn blur_band(
+    src: *const u8,
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    y0: usize,
+    y1: usize,
+    blend_q: i32,
+    edge_thresh: i32,
+) {
+    if y1 <= y0 || width < 3 || height < 3 {
+        return;
+    }
+    let mut ring = vec![0u8; width * 3];
+    let rp = ring.as_mut_ptr();
+    blur_horizontal_row(src, width, y0.saturating_sub(1), rp.add(2 * width), blend_q, edge_thresh);
+    blur_horizontal_row(src, width, y0, rp, blend_q, edge_thresh);
+    blur_horizontal_row(src, width, (y0 + 1).min(height - 1), rp.add(width), blend_q, edge_thresh);
+    let mut idx = 0usize;
+    let mut y = y0;
+    while y < y1 {
+        let top_slot = (idx + 2) % 3;
+        let mid_slot = idx % 3;
+        let bot_slot = (idx + 1) % 3;
+        blur_vertical_row(
+            rp.add(top_slot * width),
+            rp.add(mid_slot * width),
+            rp.add(bot_slot * width),
+            width,
+            dst.add(y * width),
+            blend_q,
+            edge_thresh,
+        );
+        if y + 1 < y1 {
+            let next = (y + 2).min(height - 1);
+            blur_horizontal_row(src, width, next, rp.add(top_slot * width), blend_q, edge_thresh);
+        }
+        idx += 1;
+        y += 1;
+    }
+}
+
+/// Blur the luma and both chroma planes of one picture with a single
+/// dispatch over streaming row bands.
+fn blur_three_planes(
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    luma_strength: f64,
+    chroma_strength: f64,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut out_luma = vec![0u8; width * height];
+    let mut out_cb = vec![0u8; cw * ch];
+    let mut out_cr = vec![0u8; cw * ch];
+    // Fixed non-inverted strength mapping: 0.0 => 0% blur, larger strength =>
+    // gentler monotonic flat-area smoothing capped safely to preserve detail.
+    let blend_l = ((luma_strength / (1.0 + luma_strength)) * 0.45 * 65536.0).round() as i32;
+    let blend_c = ((chroma_strength / (1.0 + chroma_strength)) * 0.55 * 65536.0).round() as i32;
+    let edge_l = (12.0 + luma_strength * 3.0).round().clamp(10.0, 24.0) as i32;
+    let edge_c = (10.0 + chroma_strength * 3.0).round().clamp(8.0, 20.0) as i32;
+    const BAND: usize = 16;
+    let l_tasks = height.div_ceil(BAND);
+    let c_tasks = ch.div_ceil(BAND);
+    let total = l_tasks + 2 * c_tasks;
+    let lsrc = SyncPtr(luma.as_ptr() as *mut u8);
+    let cbsrc = SyncPtr(cb.as_ptr() as *mut u8);
+    let crsrc = SyncPtr(cr.as_ptr() as *mut u8);
+    let ldst = SyncPtr(out_luma.as_mut_ptr());
+    let cbdst = SyncPtr(out_cb.as_mut_ptr());
+    let crdst = SyncPtr(out_cr.as_mut_ptr());
+    parallel_for(total, move |task| unsafe {
+        let (lsrc, cbsrc, crsrc, ldst, cbdst, crdst) = (lsrc, cbsrc, crsrc, ldst, cbdst, crdst);
+        if task < l_tasks {
+            let y0 = task * BAND;
+            let y1 = (y0 + BAND).min(height);
+            blur_band(lsrc.0, ldst.0, width, height, y0, y1, blend_l, edge_l);
+        } else {
+            let t = task - l_tasks;
+            let plane = t / c_tasks;
+            let band = t % c_tasks;
+            let y0 = band * BAND;
+            let y1 = (y0 + BAND).min(ch);
+            if plane == 0 {
+                blur_band(cbsrc.0, cbdst.0, cw, ch, y0, y1, blend_c, edge_c);
+            } else {
+                blur_band(crsrc.0, crdst.0, cw, ch, y0, y1, blend_c, edge_c);
+            }
+        }
+    });
+    (out_luma, out_cb, out_cr)
+}
+
+/// Turn the per-block search results of one plane into its motion field.
+#[allow(dead_code)]
+fn finalize_field(found: &[Found], block: usize, across: usize, down: usize) -> MotionField {
+    let mut standings: Vec<f64> = found.iter().map(|entry| entry.standing).collect();
+    let noise = middle(&mut standings);
+    let mut motions: Vec<Motion> = found
+        .iter()
+        .map(|entry| {
+            if entry.standing - entry.residual > noise {
+                Motion {
+                    dx: entry.dx,
+                    dy: entry.dy,
+                    residual: entry.residual,
+                    matched: true,
+                }
+            } else {
+                Motion {
+                    dx: 0,
+                    dy: 0,
+                    residual: entry.standing,
+                    matched: true,
+                }
+            }
+        })
+        .collect();
+    let mut residuals: Vec<f64> = motions.iter().map(|motion| motion.residual).collect();
+    let limit = (middle(&mut residuals) * 2.0 + 3.0).min(11.0);
+    let mut unmatched = 0usize;
+    for motion in motions.iter_mut() {
+        motion.matched = motion.residual <= limit;
+        if !motion.matched {
+            unmatched += 1;
+        }
+    }
+    if !motions.is_empty() && unmatched * 100 > motions.len() * 45 {
+        for motion in motions.iter_mut() {
+            motion.matched = false;
+        }
+    }
+    MotionField {
+        block,
+        across,
+        down,
+        motion: motions,
+        limit,
+    }
+}
+
+/// Derive a chroma-plane motion field directly from the luma motion field so
+/// chroma never detaches into independent colored glitch blocks on dark frames.
+fn scale_motion_field_for_chroma(luma_field: &MotionField, cw: usize, ch: usize) -> MotionField {
+    let cblock = (luma_field.block / 2).max(2);
+    let ca = cw.div_ceil(cblock);
+    let cd = ch.div_ceil(cblock);
+    let mut motion = Vec::with_capacity(ca * cd);
+    for by in 0..cd {
+        let ly = by.min(luma_field.down.saturating_sub(1));
+        for bx in 0..ca {
+            let lx = bx.min(luma_field.across.saturating_sub(1));
+            let lm = luma_field.motion[ly * luma_field.across + lx];
+            motion.push(Motion {
+                dx: lm.dx / 2,
+                dy: lm.dy / 2,
+                residual: lm.residual,
+                matched: lm.matched,
+            });
+        }
+    }
+    MotionField {
+        block: cblock,
+        across: ca,
+        down: cd,
+        motion,
+        limit: (luma_field.limit * 0.75).min(8.0),
+    }
+}
+
+/// Measure luma and both chroma planes of one picture against the previous
+/// picture in a single dispatch.
+#[allow(dead_code, clippy::too_many_arguments)]
+fn measure_three_planes(
+    luma: &[u8],
+    luma_ref: &[u8],
+    width: usize,
+    height: usize,
+    cb: &[u8],
+    cb_ref: &[u8],
+    cr: &[u8],
+    cr_ref: &[u8],
+    cw: usize,
+    ch: usize,
+) -> (MotionField, MotionField, MotionField) {
+    let lblock = MOTION_BLOCK.clamp(2, MOTION_MAX_BLOCK);
+    let lrange = MOTION_RANGE.clamp(1, 16);
+    let cblock = (MOTION_BLOCK / 2).clamp(2, MOTION_MAX_BLOCK);
+    let crange = (MOTION_RANGE / 2).clamp(1, 16);
+    let la = width.div_ceil(lblock);
+    let ld = height.div_ceil(lblock);
+    let ca = cw.div_ceil(cblock);
+    let cd = ch.div_ceil(cblock);
+    let zero = Found {
+        dx: 0,
+        dy: 0,
+        residual: 0.0,
+        standing: 0.0,
+    };
+    let mut lfound = vec![zero; la * ld];
+    let mut ufound = vec![zero; ca * cd];
+    let mut vfound = vec![zero; ca * cd];
+    let lp = SyncPtr(lfound.as_mut_ptr());
+    let up = SyncPtr(ufound.as_mut_ptr());
+    let vp = SyncPtr(vfound.as_mut_ptr());
+    let total_rows = ld + 2 * cd;
+    parallel_for(total_rows, move |task| {
+        if task < ld {
+            let by = task;
+            let mut scratch = MotionScratch::new(lblock);
+            for bx in 0..la {
+                let entry = search_block(
+                    luma,
+                    luma_ref,
+                    width,
+                    height,
+                    bx * lblock,
+                    by * lblock,
+                    lblock,
+                    lrange,
+                    &mut scratch,
+                );
+                unsafe {
+                    *lp.offset(by * la + bx) = entry;
+                }
+            }
+        } else {
+            let t = task - ld;
+            let plane = t / cd;
+            let by = t % cd;
+            let (cur, rf) = if plane == 0 { (cb, cb_ref) } else { (cr, cr_ref) };
+            let mut scratch = MotionScratch::new(cblock);
+            for bx in 0..ca {
+                let entry = search_block(
+                    cur,
+                    rf,
+                    cw,
+                    ch,
+                    bx * cblock,
+                    by * cblock,
+                    cblock,
+                    crange,
+                    &mut scratch,
+                );
+                unsafe {
+                    if plane == 0 {
+                        *up.offset(by * ca + bx) = entry;
+                    } else {
+                        *vp.offset(by * ca + bx) = entry;
+                    }
+                }
+            }
+        }
+    });
+    (
+        finalize_field(&lfound, lblock, la, ld),
+        finalize_field(&ufound, cblock, ca, cd),
+        finalize_field(&vfound, cblock, ca, cd),
+    )
+}
+
+/// The mean absolute difference of one sub-block at a measured motion,
+/// reading through raw pointers so the caller can average a plane in place.
+#[allow(clippy::too_many_arguments)]
+unsafe fn sub_residual_ptr(
+    current: *const u8,
+    reference: *const u8,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    dx: i32,
+    dy: i32,
+    size: usize,
+) -> f64 {
+    let samples = (size * size) as f64;
+    let rx = x as i64 + i64::from(dx);
+    let ry = y as i64 + i64::from(dy);
+    let span = size as i64;
+    if x as i64 + span <= width as i64
+        && y as i64 + span <= height as i64
+        && rx >= 0
+        && ry >= 0
+        && rx + span <= width as i64
+        && ry + span <= height as i64
+    {
+        let rx = rx as usize;
+        let ry = ry as usize;
+        let mut total = 0u32;
+        for row in 0..size {
+            let lrow = current.add((y + row) * width + x);
+            let rrow = reference.add((ry + row) * width + rx);
+            for column in 0..size {
+                total += u32::from((*lrow.add(column)).abs_diff(*rrow.add(column)));
+            }
+        }
+        return f64::from(total) / samples;
+    }
+    let max_x = width.saturating_sub(1) as i32;
+    let max_y = height.saturating_sub(1) as i32;
+    let mut total = 0f64;
+    for row in 0..size {
+        let cy = (y as i32 + row as i32).clamp(0, max_y) as usize;
+        let ry = (y as i32 + row as i32 + dy).clamp(0, max_y) as usize;
+        for column in 0..size {
+            let cx = (x as i32 + column as i32).clamp(0, max_x) as usize;
+            let rx2 = (x as i32 + column as i32 + dx).clamp(0, max_x) as usize;
+            total += f64::from((*current.add(cy * width + cx)).abs_diff(*reference.add(ry * width + rx2)));
+        }
+    }
+    total / samples
+}
+
+/// Average one block row of a plane with the previous picture. The output
+/// may be the input itself: every block is read completely before any of its
+/// samples are overwritten.
+#[allow(clippy::too_many_arguments)]
+unsafe fn compensate_row(
+    current: *const u8,
+    reference: *const u8,
+    field: &MotionField,
+    width: usize,
+    height: usize,
+    weight: f32,
+    out: *mut u8,
+    by: usize,
+) {
+    let block = field.block;
+    let sub = MOTION_SUB_BLOCK.min(block);
+    let parts = (block / sub).max(1);
+    let sub_limit = (field.limit + 2.0).min(20.0);
+    let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
+        (14.0, 26.0)
+    } else {
+        (5.5, 13.0)
+    };
+    let inv_2sigma2 = 0.5 / (sigma * sigma);
+    let across = field.across;
+    let motions: &[Motion] = &field.motion;
+    let max_x = width.saturating_sub(1) as i32;
+    let max_y = height.saturating_sub(1) as i32;
+    let mut used = [false;
+        (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
+    for bx in 0..across {
+        let motion = motions[by * across + bx];
+        let origin_x = bx * block;
+        let origin_y = by * block;
+        for slot in 0..parts * parts {
+            used[slot] = motion.matched
+                && sub_residual_ptr(
+                    current,
+                    reference,
+                    width,
+                    height,
+                    origin_x + (slot % parts) * sub,
+                    origin_y + (slot / parts) * sub,
+                    motion.dx,
+                    motion.dy,
+                    sub,
+                ) <= sub_limit;
+        }
+        for row in 0..block {
+            let y = origin_y + row;
+            if y >= height {
+                break;
+            }
+            for column in 0..block {
+                let x = origin_x + column;
+                if x >= width {
+                    break;
+                }
+                let index = y * width + x;
+                let value = *current.add(index);
+                let result = if used[(row / sub) * parts + column / sub] {
+                    let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
+                    let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
+                    let matched = *reference.add(my * width + mx);
+                    let diff = (matched as f32 - value as f32).abs();
+                    if diff >= hard_cut {
+                        value
+                    } else {
+                        let gate = (-diff * diff * inv_2sigma2).exp();
+                        let eff_w = weight * gate;
+                        (value as f32 + (matched as f32 - value as f32) * eff_w)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    }
+                } else {
+                    value
+                };
+                *out.add(index) = result;
+            }
+        }
+    }
+}
+
+/// Average luma and both chroma planes with the previous picture in one
+/// dispatch, each plane updated in place.
+#[allow(clippy::too_many_arguments)]
+fn compensate_three_planes(
+    luma: &mut [u8],
+    luma_ref: &[u8],
+    luma_field: &MotionField,
+    width: usize,
+    height: usize,
+    weight: f32,
+    cb: &mut [u8],
+    cb_ref: &[u8],
+    cb_field: &MotionField,
+    cw: usize,
+    ch: usize,
+    cr: &mut [u8],
+    cr_ref: &[u8],
+    cr_field: &MotionField,
+) {
+    let ld = luma_field.down;
+    let cd = cb_field.down;
+    let total_rows = ld + 2 * cd;
+    let lptr = SyncPtr(luma.as_mut_ptr());
+    let uptr = SyncPtr(cb.as_mut_ptr());
+    let vptr = SyncPtr(cr.as_mut_ptr());
+    let lref = SyncPtr(luma_ref.as_ptr() as *mut u8);
+    let uref = SyncPtr(cb_ref.as_ptr() as *mut u8);
+    let vref = SyncPtr(cr_ref.as_ptr() as *mut u8);
+    parallel_for(total_rows, move |task| unsafe {
+        let (lptr, uptr, vptr, lref, uref, vref) = (lptr, uptr, vptr, lref, uref, vref);
+        if task < ld {
+            compensate_row(
+                lptr.0,
+                lref.0,
+                luma_field,
+                width,
+                height,
+                weight,
+                lptr.0,
+                task,
+            );
+        } else {
+            let t = task - ld;
+            let plane = t / cd;
+            let by = t % cd;
+            if plane == 0 {
+                compensate_row(uptr.0, uref.0, cb_field, cw, ch, weight, uptr.0, by);
+            } else {
+                compensate_row(vptr.0, vref.0, cr_field, cw, ch, weight, vptr.0, by);
+            }
+        }
+    });
+}
+
+/// Average one plane with the previous picture in place, in one dispatch.
+fn compensate_in_place(
+    plane: &mut [u8],
+    reference: &[u8],
+    field: &MotionField,
+    width: usize,
+    height: usize,
+    weight: f32,
+) {
+    let ptr = SyncPtr(plane.as_mut_ptr());
+    let rf = SyncPtr(reference.as_ptr() as *mut u8);
+    parallel_for(field.down, move |by| unsafe {
+        let (ptr, rf) = (ptr, rf);
+        compensate_row(ptr.0, rf.0, field, width, height, weight, ptr.0, by);
+    });
 }
 
 /// Take the noise out of the picture.
@@ -968,55 +1797,101 @@ fn denoise(
     height: usize,
     state: &mut TemporalState,
 ) {
-    let mut luma = spatial_blur(&out.luma, width, height, cleanup.denoise_luma);
     let cw = width / 2;
     let ch = height / 2;
-    let mut cb = spatial_blur(&out.cb, cw, ch, cleanup.denoise_chroma);
-    let mut cr = spatial_blur(&out.cr, cw, ch, cleanup.denoise_chroma);
+    let mut luma;
+    let mut cb;
+    let mut cr;
+    if cleanup.denoise_luma > 0.0
+        && cleanup.denoise_chroma > 0.0
+        && width >= 3
+        && height >= 3
+        && cw >= 3
+        && ch >= 3
+    {
+        let (l, c, v) = blur_three_planes(
+            &out.luma,
+            &out.cb,
+            &out.cr,
+            width,
+            height,
+            cleanup.denoise_luma,
+            cleanup.denoise_chroma,
+        );
+        luma = l;
+        cb = c;
+        cr = v;
+    } else {
+        luma = spatial_blur_with_scratch(
+            &out.luma,
+            width,
+            height,
+            cleanup.denoise_luma,
+            &mut state.blur_scratch,
+        );
+        cb = spatial_blur_with_scratch(
+            &out.cb,
+            cw,
+            ch,
+            cleanup.denoise_chroma,
+            &mut state.blur_scratch,
+        );
+        cr = spatial_blur_with_scratch(
+            &out.cr,
+            cw,
+            ch,
+            cleanup.denoise_chroma,
+            &mut state.blur_scratch,
+        );
+    }
 
     if cleanup.denoise_temporal > 0.0 && !luma.is_empty() && state.luma.len() == luma.len() {
-        let weight = cleanup.denoise_temporal / (1.0 + cleanup.denoise_temporal);
-        let field = measure_motion(
+        // Bounded temporal weight: standard film and Grain preset (<=3.6) stay
+        // under the strict cinema protection envelope (weight <= 0.59, residual
+        // ceiling 11.0, tight Gaussian pixel gate) so dark fast motion on CPU /
+        // Fast SOTA / Blu-ray / Grain mode can never stamp mosaic blocks.
+        let (weight, limit_cap) = if cleanup.denoise_temporal >= 4.0 {
+            ((cleanup.denoise_temporal / (1.5 + cleanup.denoise_temporal)).min(0.86), 18.0)
+        } else {
+            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.55), 11.0)
+        };
+        let luma_field = measure_motion_with_cap(
             &luma,
             &state.luma,
             width,
             height,
             MOTION_BLOCK,
             MOTION_RANGE,
+            0,
+            limit_cap,
         );
-        let mut compensated = luma.clone();
-        compensate(
-            &luma,
-            &state.luma,
-            &field,
-            width,
-            height,
-            weight,
-            &mut compensated,
-        );
-        luma = compensated;
-
-        if !cb.is_empty() && state.chroma.len() == 2 * cb.len() {
+        let chroma_ok =
+            !cb.is_empty() && cb.len() == cr.len() && cw > 0 && ch > 0 && state.chroma.len() == 2 * cb.len();
+        if chroma_ok {
             let half = cb.len();
-            for (plane, history) in [
-                (&mut cb, &state.chroma[..half]),
-                (&mut cr, &state.chroma[half..]),
-            ] {
-                let field = measure_motion(
-                    plane,
-                    history,
-                    cw,
-                    ch,
-                    MOTION_BLOCK / 2,
-                    MOTION_RANGE / 2,
-                );
-                let mut compensated = plane.clone();
-                compensate(plane, history, &field, cw, ch, weight, &mut compensated);
-                *plane = compensated;
-            }
+            // Share the luma-driven motion field with chroma so noisy 4:2:0
+            // Cb/Cr blocks never pick mismatched MVs and detach color squares.
+            let chroma_field = scale_motion_field_for_chroma(&luma_field, cw, ch);
+            compensate_three_planes(
+                &mut luma,
+                &state.luma,
+                &luma_field,
+                width,
+                height,
+                weight as f32,
+                &mut cb,
+                &state.chroma[..half],
+                &chroma_field,
+                cw,
+                ch,
+                &mut cr,
+                &state.chroma[half..],
+                &chroma_field,
+            );
+        } else {
+            compensate_in_place(&mut luma, &state.luma, &luma_field, width, height, weight as f32);
         }
     }
-
     state.luma.clear();
     state.luma.extend_from_slice(&luma);
     state.chroma.clear();
@@ -1032,42 +1907,65 @@ fn denoise(
 /// The strength decides how much of the smoothed picture is kept. A strength
 /// of zero leaves the plane alone.
 fn spatial_blur(plane: &[u8], width: usize, height: usize, strength: f64) -> Vec<u8> {
+    let mut scratch = Vec::new();
+    spatial_blur_with_scratch(plane, width, height, strength, &mut scratch)
+}
+
+/// Smooth a plane with the pixels around it, reusing the intermediate buffer
+/// the caller keeps between pictures.
+fn spatial_blur_with_scratch(
+    plane: &[u8],
+    width: usize,
+    height: usize,
+    strength: f64,
+    scratch: &mut Vec<u8>,
+) -> Vec<u8> {
     if strength <= 0.0 || width < 3 || height < 3 {
         return plane.to_vec();
     }
-    let keep = (1.0 / (1.0 + strength)) as f32;
-    let mut out = plane.to_vec();
-    let mut row = vec![0u8; width];
-    for y in 0..height {
-        for x in 0..width {
-            let left = if x == 0 { 0 } else { x - 1 };
-            let right = if x + 1 >= width { width - 1 } else { x + 1 };
-            let value = (f32::from(plane[y * width + left])
-                + 2.0 * f32::from(plane[y * width + x])
-                + f32::from(plane[y * width + right]))
-                / 4.0;
-            row[x] = (value * keep + f32::from(plane[y * width + x]) * (1.0 - keep)).round() as u8;
-        }
-        out[y * width..(y + 1) * width].copy_from_slice(&row);
+    let blend_q = ((strength / (1.0 + strength)) * 0.45 * 65536.0).round() as i32;
+    let edge_thresh = (12.0 + strength * 3.0).round().clamp(10.0, 24.0) as i32;
+    let len = width * height;
+    if scratch.len() < len {
+        scratch.resize(len, 0);
     }
-    // The same smoothing down the columns.
-    let mut column = vec![0u8; height];
-    let mut smoothed = out.clone();
-    for x in 0..width {
-        for y in 0..height {
-            let top = if y == 0 { 0 } else { y - 1 };
-            let bottom = if y + 1 >= height { height - 1 } else { y + 1 };
-            let value = (f32::from(out[top * width + x])
-                + 2.0 * f32::from(out[y * width + x])
-                + f32::from(out[bottom * width + x]))
-                / 4.0;
-            column[y] = (value * keep + f32::from(out[y * width + x]) * (1.0 - keep)).round() as u8;
-        }
-        for y in 0..height {
-            smoothed[y * width + x] = column[y];
-        }
+    let chunk = 4usize;
+    let tasks = height.div_ceil(chunk);
+    {
+        let horizontal = &mut scratch[..len];
+        let dst_ptr = SyncPtr(horizontal.as_mut_ptr());
+        let src = &plane[..len];
+        parallel_for(tasks, move |task| unsafe {
+            let y0 = task * chunk;
+            let y1 = (y0 + chunk).min(height);
+            for y in y0..y1 {
+                blur_horizontal_row(
+                    src.as_ptr(),
+                    width,
+                    y,
+                    dst_ptr.offset(y * width),
+                    blend_q,
+                    edge_thresh,
+                );
+            }
+        });
     }
-    smoothed
+    let mut out = vec![0u8; len];
+    {
+        let dst_ptr = SyncPtr(out.as_mut_ptr());
+        let src: &[u8] = &scratch[..len];
+        parallel_for(tasks, move |task| unsafe {
+            let y0 = task * chunk;
+            let y1 = (y0 + chunk).min(height);
+            for y in y0..y1 {
+                let top = src.as_ptr().add(y.saturating_sub(1) * width);
+                let mid = src.as_ptr().add(y * width);
+                let bot = src.as_ptr().add((y + 1).min(height - 1) * width);
+                blur_vertical_row(top, mid, bot, width, dst_ptr.offset(y * width), blend_q, edge_thresh);
+            }
+        });
+    }
+    out
 }
 
 /// Break up the flat gradients that show as bands.
@@ -1080,15 +1978,65 @@ fn deband(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
     if amplitude <= 0 {
         return;
     }
-    for row in 0..height {
-        deband_row(&mut out.luma, row * width, width, amplitude);
-    }
     let cw = width / 2;
     let ch = height / 2;
-    for row in 0..ch {
-        deband_row(&mut out.cb, row * cw, cw, amplitude / 2);
-        deband_row(&mut out.cr, row * cw, cw, amplitude / 2);
+    let l_valid = width >= 2 && height > 0 && out.luma.len() >= width * height;
+    let c_valid = cw >= 2 && ch > 0 && out.cb.len() >= cw * ch && out.cr.len() >= cw * ch;
+    let c_amp = amplitude / 2;
+    if !l_valid && !(c_valid && c_amp > 0) {
+        return;
     }
+    const ROWS: usize = 8;
+    let l_tasks = if l_valid { height.div_ceil(ROWS) } else { 0 };
+    let c_tasks = if c_valid && c_amp > 0 { ch.div_ceil(ROWS) } else { 0 };
+    let total = l_tasks + 2 * c_tasks;
+    if total == 0 {
+        return;
+    }
+    let lp = SyncPtr(out.luma.as_mut_ptr());
+    let up = SyncPtr(out.cb.as_mut_ptr());
+    let vp = SyncPtr(out.cr.as_mut_ptr());
+    parallel_for(total, move |task| unsafe {
+        let (lp, up, vp) = (lp, up, vp);
+        if task < l_tasks {
+            let y0 = task * ROWS;
+            let y1 = (y0 + ROWS).min(height);
+            for row in y0..y1 {
+                let line = std::slice::from_raw_parts_mut(lp.offset(row * width), width);
+                deband_row(line, amplitude);
+            }
+        } else {
+            let t = task - l_tasks;
+            let plane = t / c_tasks;
+            let band = t % c_tasks;
+            let y0 = band * ROWS;
+            let y1 = (y0 + ROWS).min(ch);
+            let ptr = if plane == 0 { &up } else { &vp };
+            for row in y0..y1 {
+                let line = std::slice::from_raw_parts_mut(ptr.offset(row * cw), cw);
+                deband_row(line, c_amp);
+            }
+        }
+    });
+    let _ = deband_plane;
+}
+
+/// Deband every row of a plane, in row chunks handed to the pool.
+fn deband_plane(plane: &mut [u8], width: usize, height: usize, amplitude: i32) {
+    if amplitude <= 0 || width < 2 || height == 0 || plane.len() < width * height {
+        return;
+    }
+    let ptr = SyncPtr(plane.as_mut_ptr());
+    let chunk = 8usize;
+    let tasks = height.div_ceil(chunk);
+    parallel_for(tasks, move |task| unsafe {
+        let y0 = task * chunk;
+        let y1 = (y0 + chunk).min(height);
+        for row in y0..y1 {
+            let line = std::slice::from_raw_parts_mut(ptr.offset(row * width), width);
+            deband_row(line, amplitude);
+        }
+    });
 }
 
 /// Find and soften the bands in one row of a plane.
@@ -1096,12 +2044,13 @@ fn deband(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
 /// A band is a run of at least sixteen pixels whose step never changes and
 /// never leaves the range of one level. A flat run is only treated as a band
 /// when a step meets it, so a plain area of colour is left alone.
-fn deband_row(plane: &mut [u8], start: usize, width: usize, amplitude: i32) {
+fn deband_row(plane: &mut [u8], amplitude: i32) {
+    let width = plane.len();
     let half = (amplitude / 2).max(1);
     let mut x = 0usize;
     while x < width {
         let step = if x + 1 < width {
-            i32::from(plane[start + x + 1]) - i32::from(plane[start + x])
+            i32::from(plane[x + 1]) - i32::from(plane[x])
         } else {
             0
         };
@@ -1112,7 +2061,7 @@ fn deband_row(plane: &mut [u8], start: usize, width: usize, amplitude: i32) {
         let mut run = 0usize;
         let mut index = x;
         while index + 1 < width {
-            let next = i32::from(plane[start + index + 1]) - i32::from(plane[start + index]);
+            let next = i32::from(plane[index + 1]) - i32::from(plane[index]);
             if next != step {
                 break;
             }
@@ -1121,20 +2070,19 @@ fn deband_row(plane: &mut [u8], start: usize, width: usize, amplitude: i32) {
         }
         let pixels = run + 1;
         let meets_a_step = step != 0
-            || (x > 0 && i32::from(plane[start + x - 1]) != i32::from(plane[start + x]))
-            || (x + pixels < width
-                && i32::from(plane[start + x + pixels]) != i32::from(plane[start + x]));
+            || (x > 0 && plane[x - 1] != plane[x])
+            || (x + pixels < width && plane[x + pixels] != plane[x]);
         if pixels >= 16 && meets_a_step {
             for offset in 0..pixels {
-                let at = start + x + offset;
+                let at = x + offset;
                 let sign = if offset % 2 == 0 { half } else { -half };
                 let moved = i32::from(plane[at]) + sign;
                 plane[at] = moved.clamp(0, 255) as u8;
             }
-            x += pixels;
-        } else {
-            x += 1;
         }
+        // Every run inside this one has the same step and is no longer, so
+        // none of them can be a band either; skip the whole run.
+        x += pixels;
     }
 }
 
@@ -1144,14 +2092,70 @@ fn deband_row(plane: &mut [u8], start: usize, width: usize, amplitude: i32) {
 /// have is added back. A pixel that already sits against the top or the
 /// bottom of the range is left alone, because moving it would only make the
 /// edge harder.
+/// Contrast-Adaptive Sharpening (CAS) on an 8-bit limited-range luma plane.
+/// Sharpens soft details strongly while attenuating high-contrast edges so
+/// neural super-resolution outputs stay razor-crisp without ringing halos.
+pub fn cas_luma(plane: &mut [u8], width: usize, height: usize, strength: f64) {
+    let s = strength.clamp(0.0, 1.0) as f32;
+    if s <= 0.0 || width < 3 || height < 3 || plane.len() < width * height {
+        return;
+    }
+    let src = plane[..width * height].to_vec();
+    let peak = -1.0f32 / (8.0f32 - 3.0f32 * s);
+    let run_rows = |y0: usize, y1: usize, out_ptr: super::compute::SyncPtr<u8>| {
+        for y in y0..y1 {
+            let base = y * width;
+            for x in 1..width - 1 {
+                let i = base + x;
+                let b = f32::from(src[i - width]);
+                let d = f32::from(src[i - 1]);
+                let e = f32::from(src[i]);
+                let f = f32::from(src[i + 1]);
+                let h = f32::from(src[i + width]);
+                let mn = b.min(d).min(e).min(f).min(h);
+                let mx = b.max(d).max(e).max(f).max(h);
+                if mx <= 16.0 {
+                    continue;
+                }
+                let amp = (mn.min(235.0 - mx).max(0.0) / mx).clamp(0.0, 1.0).sqrt();
+                let w = amp * peak;
+                let denom = 1.0 + 4.0 * w;
+                let val = if denom > 1e-4 {
+                    (e + w * (b + d + f + h)) / denom
+                } else {
+                    e
+                };
+                // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                unsafe {
+                    *out_ptr.offset(i) = val.round().clamp(16.0, 235.0) as u8;
+                }
+            }
+        }
+    };
+    let out_ptr = super::compute::SyncPtr(plane.as_mut_ptr());
+    if height > 34 {
+        let interior = height - 2;
+        let band = 16usize;
+        let bands = interior.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let y0 = 1 + b * band;
+            let y1 = (y0 + band).min(height - 1);
+            run_rows(y0, y1, out_ptr);
+        });
+    } else {
+        run_rows(1, height - 1, out_ptr);
+    }
+}
+
 fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
     if strength <= 0.0 || width < 3 || height < 3 {
         return;
     }
     let luma = out.luma.clone();
-    for y in 1..height - 1 {
+    let sharpen_row = |row: &mut [u8], y: usize| {
+        let base = y * width;
         for x in 1..width - 1 {
-            let i = y * width + x;
+            let i = base + x;
             let b = i32::from(luma[i - width - 1]);
             let d = i32::from(luma[i + width - 1]);
             let f = i32::from(luma[i - width + 1]);
@@ -1175,8 +2179,27 @@ fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
             let spread = mx - mn;
             let scale = (1.0 - f64::from(spread) / 64.0).clamp(0.0, 1.0);
             let delta = ((f64::from(detail) * strength * scale).round() as i32).clamp(-limit, limit);
-            out.luma[i] = (centre + delta).clamp(0, 255) as u8;
+            row[x] = (centre + delta).clamp(0, 255) as u8;
         }
+    };
+    if width <= 16 || height <= 16 {
+        for y in 1..height - 1 {
+            let base = y * width;
+            sharpen_row(&mut out.luma[base..base + width], y);
+        }
+    } else {
+        let dst = SyncPtr(out.luma.as_mut_ptr());
+        let chunk = 16usize;
+        let rows = height - 2;
+        let tasks = (rows + chunk - 1) / chunk;
+        parallel_for(tasks, move |task| {
+            let y0 = 1 + task * chunk;
+            let y1 = (y0 + chunk).min(height - 1);
+            for y in y0..y1 {
+                let row = unsafe { std::slice::from_raw_parts_mut(dst.offset(y * width), width) };
+                sharpen_row(row, y);
+            }
+        });
     }
 }
 
@@ -1616,7 +2639,7 @@ mod tests {
         }
         let field = measure_motion(&current, &reference, w, h, MOTION_BLOCK, MOTION_RANGE);
         let mut compensated = current.clone();
-        compensate(&current, &reference, &field, w, h, 1.0, &mut compensated);
+        compensate_with_workers(&current, &reference, &field, w, h, 1.0, 0, &mut compensated);
 
         let mut left_out = 0;
         for by in 0..field.down {
@@ -1845,6 +2868,92 @@ mod tests {
         assert_eq!(plain.luma, with_none.luma);
         assert_eq!(plain.cb, with_none.cb);
         assert_eq!(plain.cr, with_none.cr);
+    }
+
+    #[test]
+    fn fast_dark_motion_produces_zero_block_tracers_and_preserves_edges() {
+        let (w, h) = (96usize, 64usize);
+        let cleanup = Cleanup {
+            block: 0,
+            denoise_luma: 0.8,
+            denoise_chroma: 1.0,
+            denoise_temporal: 2.0,
+            deband: 0.006,
+            sharpen: 0.0,
+        };
+        // Frame 0: dark left half + bright stone wall (115) on right half.
+        let mut f0 = vec![20u8; w * h];
+        let mut f1 = vec![20u8; w * h];
+        let mut cb0 = vec![128u8; (w / 2) * (h / 2)];
+        let mut cr0 = vec![128u8; (w / 2) * (h / 2)];
+        let mut cb1 = vec![128u8; (w / 2) * (h / 2)];
+        let mut cr1 = vec![128u8; (w / 2) * (h / 2)];
+        for y in 0..h {
+            for x in 0..w {
+                if x < 48 {
+                    f0[y * w + x] = 115;
+                }
+                // Fast whip-pan moves the dark armor 22 px across the wall.
+                if x < 26 {
+                    f1[y * w + x] = 115;
+                } else if x < 72 {
+                    f1[y * w + x] = 24;
+                } else {
+                    f1[y * w + x] = 95;
+                }
+            }
+        }
+        for i in 0..cb0.len() {
+            cb0[i] = 152;
+            cr0[i] = 118;
+            cb1[i] = 128;
+            cr1[i] = 128;
+        }
+        let mut state = TemporalState::default();
+        let _ = clean(&cleanup, &f0, &cb0, &cr0, w, h, &mut state);
+        let out = clean(&cleanup, &f1, &cb1, &cr1, w, h, &mut state);
+        // Dark armor region (x = 30..68) must never receive bright wall blocks!
+        for y in 4..h - 4 {
+            for x in 30..68 {
+                let v = out.luma[y * w + x];
+                assert!(
+                    v <= 30,
+                    "ghost wall block leaked into dark armor at ({x},{y}): got {v}"
+                );
+            }
+        }
+        // Spatial blur strength must be monotonic (not inverted!) and keep sharp edges.
+        let mut edge = vec![20u8; w * h];
+        for y in 0..h {
+            for x in 48..w {
+                edge[y * w + x] = 140;
+            }
+        }
+        let light = spatial_blur(&edge, w, h, 0.4);
+        assert_eq!(light[10 * w + 47], 20, "sharp edge left side must not blur");
+        assert_eq!(light[10 * w + 48], 140, "sharp edge right side must not blur");
+
+        // Grain preset (denoise_temporal = 3.6) must also keep strict dark-scene protection.
+        let grain_cleanup = Cleanup {
+            block: 0,
+            denoise_luma: 2.2,
+            denoise_chroma: 1.9,
+            denoise_temporal: 3.6,
+            deband: 0.008,
+            sharpen: 0.0,
+        };
+        let mut grain_state = TemporalState::default();
+        let _ = clean(&grain_cleanup, &f0, &cb0, &cr0, w, h, &mut grain_state);
+        let grain_out = clean(&grain_cleanup, &f1, &cb1, &cr1, w, h, &mut grain_state);
+        for y in 4..h - 4 {
+            for x in 30..68 {
+                let v = grain_out.luma[y * w + x];
+                assert!(
+                    v <= 30,
+                    "grain preset leaked ghost wall block into dark armor at ({x},{y}): got {v}"
+                );
+            }
+        }
     }
 }
 

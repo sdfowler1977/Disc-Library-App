@@ -193,6 +193,7 @@ impl Job {
                 language: *b"eng",
                 path: &english,
             }],
+            subtitles: Vec::new(),
             chapters,
             tags,
             output: &output,
