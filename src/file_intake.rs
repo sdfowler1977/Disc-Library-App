@@ -51,6 +51,10 @@ pub enum Container {
     Flv,
     /// Ogg container.
     Ogg,
+    /// RIFF WAVE audio container.
+    Wave,
+    /// Free Lossless Audio Codec container.
+    Flac,
     /// A raw elementary video or audio stream.
     Elementary,
     /// Not a container this survey recognizes.
@@ -69,6 +73,8 @@ impl Container {
             Self::Asf => "asf",
             Self::Flv => "flv",
             Self::Ogg => "ogg",
+            Self::Wave => "wave",
+            Self::Flac => "flac",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
         }
@@ -316,6 +322,12 @@ pub fn detect_container(head: &[u8]) -> Container {
     if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI " {
         return Container::Avi;
     }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Container::Wave;
+    }
+    if head.len() >= 4 && &head[..4] == b"fLaC" {
+        return Container::Flac;
+    }
     if head.len() >= 4 && head[..4] == [0x00, 0x00, 0x01, 0xBA] {
         return Container::ProgramStream;
     }
@@ -374,6 +386,8 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Asf => probe_asf(&head),
         Container::Flv => probe_flv(&head),
         Container::Ogg => probe_ogg(&head),
+        Container::Wave => probe_wave(&head),
+        Container::Flac => probe_flac(&head),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -547,10 +561,12 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
             if let Some(tkhd) = find_box_path(&track.children, &["tkhd"]) {
                 if let Ok(data) = payload(&mut file, tkhd) {
                     let version = data.first().copied().unwrap_or(0);
-                    // The picture size sits after the layer, group, volume
-                    // and matrix fields, which start at a different offset
-                    // in each version of the box.
-                    let tail = if version == 1 { 36 } else { 24 };
+                    // ISO/IEC 14496-12 TrackHeaderBox (tkhd):
+                    // v0: 4 (ver/flags) + 20 (times/id/res/dur) + 8 (reserved[2]) = 32;
+                    // v1: 4 (ver/flags) + 32 (times/id/res/dur) + 8 (reserved[2]) = 44;
+                    // followed by layer(2), alt_group(2), volume(2), res(2), matrix(36) = 44,
+                    // then 16.16 fixed-point width(4) and height(4).
+                    let tail = if version == 1 { 44 } else { 32 };
                     if data.len() >= tail + 52 {
                         video.width = be32(&data, tail + 44).unwrap_or(0) >> 16;
                         video.height = be32(&data, tail + 48).unwrap_or(0) >> 16;
@@ -1518,6 +1534,96 @@ fn transport_video(head: &[u8], pid: u16) -> Option<VideoTrack> {
         track.interlaced = Some(fields > frames);
     }
     Some(track)
+}
+
+fn probe_wave(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Wave,
+        ..MediaInfo::default()
+    };
+    if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return info;
+    }
+    let read_le16 = |b: &[u8], off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    };
+    let read_le32 = |b: &[u8], off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes([
+            *b.get(off)?,
+            *b.get(off + 1)?,
+            *b.get(off + 2)?,
+            *b.get(off + 3)?,
+        ]))
+    };
+    let mut at = 12usize;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut byte_rate = 0u32;
+    let mut data_len = 0u32;
+    while at + 8 <= head.len() {
+        let id = &head[at..at + 4];
+        let len = read_le32(head, at + 4).unwrap_or(0) as usize;
+        let payload = at + 8;
+        if id == b"fmt " && payload + 16 <= head.len() {
+            channels = read_le16(head, payload + 2).map(u32::from).filter(|&c| c > 0);
+            sample_rate = read_le32(head, payload + 4).filter(|&r| r > 0);
+            byte_rate = read_le32(head, payload + 8).unwrap_or(0);
+        } else if id == b"data" {
+            data_len = len as u32;
+        }
+        let step = len.saturating_add(len & 1);
+        at = payload.saturating_add(step);
+        if step == 0 && len == 0 {
+            break;
+        }
+    }
+    if sample_rate.is_some() || channels.is_some() {
+        info.audio = Some(AudioTrack {
+            codec: AudioCodec::Pcm,
+            sample_rate,
+            channels,
+        });
+    }
+    if byte_rate > 0 && data_len > 0 {
+        info.duration_ms = Some((u64::from(data_len) * 1000) / u64::from(byte_rate));
+    }
+    info
+}
+
+fn probe_flac(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Flac,
+        ..MediaInfo::default()
+    };
+    // fLaC (4) + metadata block header (4) + STREAMINFO (34) = 42 bytes minimum.
+    if head.len() < 42 || &head[..4] != b"fLaC" {
+        return info;
+    }
+    let block_type = head[4] & 0x7f;
+    let block_len = ((head[5] as usize) << 16) | ((head[6] as usize) << 8) | (head[7] as usize);
+    if block_type == 0 && block_len >= 34 {
+        let si = &head[8..42];
+        // Bytes 10..18 of STREAMINFO: 20-bit sample_rate, 3-bit (channels-1),
+        // 5-bit (bps-1), 36-bit total_samples.
+        let sr = (u32::from(si[10]) << 12)
+            | (u32::from(si[11]) << 4)
+            | (u32::from(si[12]) >> 4);
+        let ch = ((si[12] >> 1) & 0x07) + 1;
+        let total_samples = ((u64::from(si[13] & 0x0f)) << 32)
+            | (u64::from(si[14]) << 24)
+            | (u64::from(si[15]) << 16)
+            | (u64::from(si[16]) << 8)
+            | u64::from(si[17]);
+        info.audio = Some(AudioTrack {
+            codec: AudioCodec::Flac,
+            sample_rate: (sr > 0).then_some(sr),
+            channels: Some(u32::from(ch)),
+        });
+        if sr > 0 && total_samples > 0 {
+            info.duration_ms = Some(total_samples.saturating_mul(1000) / u64::from(sr));
+        }
+    }
+    info
 }
 
 fn probe_elementary(path: &Path, head: &[u8], size: u64) -> MediaInfo {
@@ -2582,7 +2688,16 @@ mod tests {
         tkhd_body.extend_from_slice(&2000u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&[0u8; 36]);
+        // layer(2), alternate_group(2), volume(2), reserved(2)
+        tkhd_body.extend_from_slice(&[0u8; 8]);
+        // Standard ISO/IEC 14496-12 identity matrix (0x40000000 in final word).
+        for word in [
+            0x0001_0000u32, 0, 0,
+            0, 0x0001_0000, 0,
+            0, 0, 0x4000_0000,
+        ] {
+            tkhd_body.extend_from_slice(&word.to_be_bytes());
+        }
         tkhd_body.extend_from_slice(&(640u32 << 16).to_be_bytes());
         tkhd_body.extend_from_slice(&(480u32 << 16).to_be_bytes());
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
-    include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    include_str!("../design/widgets/widget.disc-library.operations.json");
 fn operation_widget() -> &'static OperationValue {
     static DECLARATION: OnceLock<OperationValue> = OnceLock::new();
     DECLARATION.get_or_init(|| {
@@ -3892,33 +3892,108 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
         (_, Some(true)) => "Peer ready",
         _ => "Peer unavailable",
     };
+    let compute_summary = |resp: &OperationValue| -> Option<String> {
+        let comp = resp.get("compute").filter(|v| v.is_object())?;
+        let cores = comp["cpu_cores"].as_u64().unwrap_or(1);
+        let workers = comp["worker_threads"]
+            .as_u64()
+            .or_else(|| comp["workers_used"].as_u64())
+            .unwrap_or(cores);
+        let accel = comp["accelerator_selected"].as_str().unwrap_or("cpu");
+        let policy = comp["memory_policy"].as_str().unwrap_or("standard");
+        Some(format!(
+            "Compute: {workers}/{cores} CPU workers  ·  accelerator {accel}  ·  policy {policy}"
+        ))
+    };
     match response["action"].as_str() {
         Some("status") => {
-            if let Some(count) = response["filed"].as_u64() {
-                lines.push(format!("Filed decisions: {count}  ·  {peer}"));
+            let count = response["filed"].as_u64().unwrap_or(0);
+            let pending = response["pending_proposals"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let artifacts = response["executed_artifacts"]
+                .as_array()
+                .map_or(0, Vec::len);
+            lines.push(format!(
+                "Filed: {count}  ·  Pending proposals: {pending}  ·  Verified outputs: {artifacts}  ·  {peer}"
+            ));
+            if let Some(comp_line) = compute_summary(response) {
+                push_wrapped(&mut lines, comp_line);
             }
             if let Some(root) = response["library_root"].as_str() {
                 push_wrapped(&mut lines, format!("Library: {root}"));
             }
+            for item in response["pending_proposals"].as_array().into_iter().flatten() {
+                if let (Some(pid), Some(subject)) = (
+                    item["proposal_id"].as_str(),
+                    item["subject"].as_str(),
+                ) {
+                    push_wrapped(&mut lines, format!("Pending: {subject} ({pid})"));
+                }
+            }
             for item in response["plans_in_force"].as_array().into_iter().flatten() {
                 if let (Some(subject), Some(target), Some(tier)) = (
-                    item["subject"].as_str(), item["plan"]["target"].as_str(), item["plan"]["tier"].as_str(),
+                    item["subject"].as_str(),
+                    item["plan"]["target"].as_str(),
+                    item["plan"]["tier"].as_str(),
                 ) {
-                    push_wrapped(&mut lines, format!("{subject}  ·  {tier} {target}"));
+                    let fmt = item["plan"]["output_format"].as_str().unwrap_or("mp4");
+                    push_wrapped(&mut lines, format!("{subject}  ·  {tier} {target} ({fmt})"));
                 }
             }
         }
-        Some("plan" | "undo") => {
+        Some("propose" | "accept" | "execute" | "plan" | "undo") => {
             if let Some(receipt) = response["receipt"].as_str() {
                 push_wrapped(&mut lines, receipt);
             }
-            if let Some(source) = response["source"].as_str() {
+            if let Some(status) = response["status"].as_str() {
+                let source = response["source"].as_str().unwrap_or("deterministic");
+                push_wrapped(
+                    &mut lines,
+                    format!("Status: {status}  ·  Decision: {source}  ·  {peer}"),
+                );
+            } else if let Some(source) = response["source"].as_str() {
                 lines.push(format!("Decision: {source}  ·  {peer}"));
             }
+            if let Some(pid) = response["proposal_id"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Proposal: {pid}"));
+            }
+            if let Some(changes) = response["changes"].as_array().filter(|c| !c.is_empty()) {
+                let summary = changes
+                    .iter()
+                    .filter_map(|c| Some(format!("{} -> {}", c["field"].as_str()?, c["proposed"])))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !summary.is_empty() {
+                    push_wrapped(&mut lines, format!("Changes: {summary}"));
+                }
+            }
+            if let Some(comp_line) = compute_summary(response) {
+                push_wrapped(&mut lines, comp_line);
+            }
+            if let Some(exec) = response.get("execution").filter(|v| v.is_object()) {
+                if let Some(out) = exec["output_path"].as_str() {
+                    let bytes = exec["bytes"].as_u64().unwrap_or(0);
+                    let verified = if exec["verified"] == true { "verified" } else { "unverified" };
+                    push_wrapped(&mut lines, format!("Output ({verified}, {bytes} bytes): {out}"));
+                }
+                if let Some(sha) = exec["sha256"].as_str() {
+                    push_wrapped(&mut lines, format!("SHA-256: {sha}"));
+                }
+                if let Some(summary) = exec["summary"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Pipeline: {summary}"));
+                }
+            }
             for (key, label) in [
-                ("destination", "Folder"), ("decision_document", "Decision"),
-                ("removed", "Removed"), ("fallback", "Fallback"),
-                ("journal_error", "Warning"), ("document_error", "Warning"), ("folder_error", "Warning"),
+                ("destination", "Folder"),
+                ("decision_document", "Decision"),
+                ("proposal_document", "Proposal file"),
+                ("removed", "Removed"),
+                ("fallback", "Fallback"),
+                ("learned_basis", "Learned history"),
+                ("journal_error", "Warning"),
+                ("document_error", "Warning"),
+                ("folder_error", "Warning"),
             ] {
                 if let Some(text) = response[key].as_str() {
                     push_wrapped(&mut lines, format!("{label}: {text}"));
@@ -4610,10 +4685,24 @@ impl OperationPanel {
             });
         }
         if self.kind == "autopilot" {
-            // Only a plan measures a file. An undo and a status read the
-            // journal the engine already holds.
             fields.retain(|field| {
-                self.action == "plan" && matches!(*field, "source:path" | "peer_access:bool")
+                let key = field.split(':').next().unwrap_or_default();
+                match self.action {
+                    "propose" => matches!(key, "source" | "peer_access" | "output_format"),
+                    "plan" => matches!(key, "source" | "peer_access" | "output_format" | "execute"),
+                    "accept" => matches!(
+                        key,
+                        "proposal_id"
+                            | "tier"
+                            | "target"
+                            | "output_format"
+                            | "encoder"
+                            | "chaptering"
+                            | "execute"
+                    ),
+                    "execute" => matches!(key, "subject" | "source" | "output_format" | "output"),
+                    _ => false,
+                }
             });
         }
         fields
@@ -5785,6 +5874,9 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "propose" if self.operation.kind == "autopilot" => "propose",
+                "accept" if self.operation.kind == "autopilot" => "accept",
+                "execute" if self.operation.kind == "autopilot" => "execute",
                 "undo" if self.operation.kind == "autopilot" => "undo",
                 "summary" => "summary",
                 "deliver" => "deliver",
@@ -6367,7 +6459,10 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
-            ("autopilot", "status") => "Review active workflow plans, the library folder and peer availability.",
+            ("autopilot", "status") => "Review active plans, pending proposals, verified outputs, and compute topology.",
+            ("autopilot", "propose") => "Measure a source and stage a reviewable proposal without writing to the library.",
+            ("autopilot", "accept") => "Accept or edit a pending proposal to authorize deterministic execution.",
+            ("autopilot", "execute") => "Convert and verify media through the multicore and hardware-accelerated pipeline.",
             ("autopilot", "undo") => "Restore the previous plan. Autopilot removes only an empty folder it created.",
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
@@ -6432,6 +6527,9 @@ impl App {
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
                 ("autopilot", "status") => "Status",
+                ("autopilot", "propose") => "Propose",
+                ("autopilot", "accept") => "Accept",
+                ("autopilot", "execute") => "Execute",
                 ("autopilot", "plan") => "Plan",
                 ("autopilot", "undo") => "Undo",
                 ("output_projector", "targets") => "Targets",
@@ -6772,6 +6870,9 @@ impl App {
                 "Running…"
             } else if self.operation.kind == "autopilot" {
                 match self.operation.action {
+                    "propose" => "Stage proposal",
+                    "accept" => "Accept plan",
+                    "execute" => "Convert media",
                     "plan" => "Save plan",
                     "undo" => "Undo last plan",
                     _ => "Show status",
@@ -8047,7 +8148,15 @@ mod operation_tests {
         assert!(app.hits.iter().any(|hit| hit.action == "op:kind:autopilot"));
         app.action("op:kind:autopilot").unwrap();
         app.draw(&mut canvas);
-        for action in ["op:action:status", "op:action:plan", "op:action:undo", "op:execute"] {
+        for action in [
+            "op:action:status",
+            "op:action:propose",
+            "op:action:accept",
+            "op:action:execute",
+            "op:action:plan",
+            "op:action:undo",
+            "op:execute",
+        ] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         assert!(app.operation.visible_fields().is_empty());

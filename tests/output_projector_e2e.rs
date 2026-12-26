@@ -2994,7 +2994,7 @@ fn unrelated_cli_subcommands_never_mutate_output_projector_state() {
 fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
     use sha2::{Digest, Sha256};
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.json");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(

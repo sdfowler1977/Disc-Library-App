@@ -180,9 +180,22 @@ pub fn active_memory_policy() -> MemoryPolicy {
     }
 }
 
-/// Discover the host compute topology under the active R16 resource mode.
+/// Discover the host compute topology under the active R16 resource mode,
+/// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
+    let shared = crate::memory_budget::shared_policy();
+    let policy = active_memory_policy();
+    let ceiling_override = if policy == MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(shared.system_ceiling())
+    };
+    ComputeTopology::discover_with_memory(
+        shared.capacity.system_total,
+        ceiling_override,
+        policy,
+        accelerators_enabled,
+    )
 }
 
 type R<T> = Result<T, String>;
@@ -3443,10 +3456,18 @@ mod active_topology_tests {
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        let expected_perf = perf_topo
+            .memory
+            .total_system_bytes
+            .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+            .max(perf_topo.memory.total_system_bytes / 2);
+        assert_eq!(perf_topo.memory.resident_ceiling_bytes, expected_perf);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            crate::memory_budget::shared_policy().system_ceiling()
         );
+        assert!(perf_topo.memory.resident_ceiling_bytes > std_topo.memory.resident_ceiling_bytes);
+        assert!(perf_topo.memory.resident_ceiling_bytes < perf_topo.memory.total_system_bytes);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
@@ -3587,7 +3608,7 @@ mod queue {
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{capture_monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]

@@ -13,7 +13,7 @@ pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;
-pub mod dazzle_monitor_picker;
+pub mod capture_monitor_picker;
 pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;
 pub mod dazzle_studio_shell;
@@ -39,6 +39,7 @@ pub mod disc_filesystem;
 pub mod hevc_av1;
 pub mod overrides;
 pub mod pgs_subtitles;
+pub mod ui_font;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;

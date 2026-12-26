@@ -1,5 +1,5 @@
-//! X11/XWayland window surfaces for the shared Dazzle renderer.
-//! Load desktop libraries on first use so --serve and --import work without a display.
+//! Pure-Rust X11/XWayland window surfaces, text rendering, and modal dialogs.
+//! Zero runtime dependency on libX11, GTK, Cairo, or Pango.
 #![allow(non_snake_case)]
 use disc_os_ffi::platform_linux as ffi;
 use disc_os_ffi::platform_linux::P;
@@ -50,7 +50,6 @@ struct State {
     current: H,
     pending: VecDeque<Msg>,
     text: Option<Msg>,
-    gtk: bool,
 }
 thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -392,11 +391,6 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
             *m = msg;
             return 1;
         }
-        if s.gtk {
-            while ffi::safe_gtk_events_pending() != 0 {
-                ffi::safe_gtk_main_iteration_do(0);
-            }
-        }
         if s.d.is_null() {
             return 0;
         }
@@ -529,78 +523,336 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
         0
     })
 }
-fn desktop() -> bool {
-    state(|s| {
-        if !s.gtk {
-            s.gtk = ffi::safe_gtk_init_check(null_mut(), null_mut()) != 0
+fn fill_rect(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(bw);
+    let y1 = (y + h).min(bh);
+    for py in y0..y1 {
+        let row = (py as usize) * (bw as usize);
+        for px in x0..x1 {
+            buf[row + (px as usize)] = color;
         }
-        s.gtk
-    })
+    }
 }
+
+fn stroke_rect(buf: &mut [u32], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    fill_rect(buf, bw, bh, x, y, w, 1, color);
+    fill_rect(buf, bw, bh, x, y + h - 1, w, 1, color);
+    fill_rect(buf, bw, bh, x, y, 1, h, color);
+    fill_rect(buf, bw, bh, x + w - 1, y, 1, h, color);
+}
+
+fn modal_display() -> Option<P> {
+    let d = state(|s| s.d);
+    if !d.is_null() {
+        return Some(d);
+    }
+    let opened = ffi::safe_XOpenDisplay(null_mut());
+    if opened.is_null() {
+        None
+    } else {
+        state(|s| s.d = opened);
+        Some(opened)
+    }
+}
+
 pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
-    {
-        if !desktop() {
-            return None;
+    let d = modal_display()?;
+    let sc = ffi::safe_XDefaultScreen(d);
+    let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
+    let (w, h) = (640i32, 440i32);
+    let win = ffi::safe_XCreateSimpleWindow(
+        d,
+        ffi::safe_XDefaultRootWindow(d),
+        ((sw - w) / 2).max(0),
+        ((sh - h) / 2).max(0),
+        w as u32,
+        h as u32,
+        0,
+        0,
+        0x0010_1826,
+    );
+    let mut del = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
+    ffi::safe_XSetWMProtocols(d, win, &mut del, 1);
+    let title_cs = cs(title);
+    ffi::safe_XStoreName(d, win, title_cs.as_ptr());
+    ffi::safe_XSelectInput(d, win, 1 | 4 | 32768);
+    ffi::safe_XMapWindow(d, win);
+    ffi::safe_XFlush(d);
+
+    let mut dir = std::env::current_dir()
+        .ok()
+        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut selected: usize = 0;
+    let mut page: usize = 0;
+    let mut canvas = Canvas::new_scaled(w, h, 1.0);
+    let mut result: Option<PathBuf> = None;
+
+    let list_entries = |cur: &PathBuf| -> Vec<(String, PathBuf, bool)> {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Some(parent) = cur.parent() {
+            dirs.push(("[..] Parent folder".to_owned(), parent.to_path_buf(), true));
         }
-        let d = ffi::safe_gtk_file_chooser_native_new(
-            cs(title).as_ptr(),
-            null_mut(),
-            if folder { 2 } else { 0 },
-            c"Choose".as_ptr(),
-            c"Cancel".as_ptr(),
-        );
-        let p = if ffi::safe_gtk_native_dialog_run(d) == -3 {
-            ffi::take_glib_string(ffi::safe_gtk_file_chooser_get_filename(d)).map(PathBuf::from)
-        } else {
-            None
-        };
-        ffi::safe_gtk_native_dialog_destroy(d);
-        ffi::safe_g_object_unref(d);
-        p
+        if let Ok(rd) = std::fs::read_dir(cur) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    dirs.push((format!("[Dir] {name}"), path, true));
+                } else if !folder {
+                    files.push((name, path, false));
+                }
+            }
+        }
+        dirs[usize::from(cur.parent().is_some())..].sort_by(|a, b| a.0.cmp(&b.0));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        dirs.extend(files);
+        dirs
+    };
+
+    let mut entries = list_entries(&dir);
+    let visible_rows = 10usize;
+    let mut dirty = true;
+
+    loop {
+        if dirty {
+            dirty = false;
+            fill_rect(&mut canvas.buf, w, h, 0, 0, w, h, 0x0010_1826);
+            fill_rect(&mut canvas.buf, w, h, 12, 12, w - 24, 34, 0x0018_2334);
+            canvas.text(20, 14, w - 40, 30, title, 14, true, 0x00F2_F6FB, 0);
+            let dir_str = dir.display().to_string();
+            canvas.text(16, 52, w - 32, 24, &dir_str, 11, false, 0x009B_AFC8, 0);
+
+            fill_rect(&mut canvas.buf, w, h, 12, 82, w - 24, 290, 0x000B_121E);
+            stroke_rect(&mut canvas.buf, w, h, 12, 82, w - 24, 290, 0x002A_3B54);
+
+            let start = page * visible_rows;
+            for (idx, (label, _, is_dir)) in entries.iter().skip(start).take(visible_rows).enumerate() {
+                let abs = start + idx;
+                let ry = 86 + idx as i32 * 28;
+                if abs == selected {
+                    fill_rect(&mut canvas.buf, w, h, 16, ry, w - 32, 26, 0x0024_446E);
+                }
+                let col = if *is_dir { 0x008F_C6FF } else { 0x00E4_ECF5 };
+                canvas.text(24, ry, w - 48, 26, label, 12, abs == selected, col, 0);
+            }
+
+            // Bottom buttons: Prev, Next, Cancel, Choose
+            fill_rect(&mut canvas.buf, w, h, 16, h - 52, 84, 34, 0x001B_293D);
+            canvas.text(16, h - 52, 84, 34, "Prev", 12, false, 0x00E4_ECF5, 1);
+            fill_rect(&mut canvas.buf, w, h, 108, h - 52, 84, 34, 0x001B_293D);
+            canvas.text(108, h - 52, 84, 34, "Next", 12, false, 0x00E4_ECF5, 1);
+            fill_rect(&mut canvas.buf, w, h, w - 216, h - 52, 96, 34, 0x0025_3144);
+            canvas.text(w - 216, h - 52, 96, 34, "Cancel", 12, false, 0x00E4_ECF5, 1);
+            fill_rect(&mut canvas.buf, w, h, w - 112, h - 52, 96, 34, 0x002B_6CB0);
+            canvas.text(w - 112, h - 52, 96, 34, "Choose", 12, true, 0x00FF_FFFF, 1);
+            canvas.show(win);
+        }
+
+        let mut e = [0i64; 24];
+        if ffi::safe_XNextEvent(d, e.as_mut_ptr()) != 0 {
+            break;
+        }
+        match e[0] as i32 {
+            12 => dirty = true,
+            33 if e[7] as H == del => break,
+            2 => {
+                let mut sym = 0;
+                let mut buf = [0u8; 16];
+                ffi::safe_XLookupString(e.as_mut_ptr(), buf.as_mut_ptr(), 16, &mut sym, null_mut());
+                match sym {
+                    0xff1b => break, // Escape
+                    0xff52 => {
+                        selected = selected.saturating_sub(1);
+                        page = selected / visible_rows;
+                        dirty = true;
+                    }
+                    0xff54 => {
+                        if selected + 1 < entries.len() {
+                            selected += 1;
+                            page = selected / visible_rows;
+                            dirty = true;
+                        }
+                    }
+                    0xff0d | 0xff8d => {
+                        if let Some((_, p, is_dir)) = entries.get(selected).cloned() {
+                            if is_dir && !folder {
+                                dir = p;
+                                entries = list_entries(&dir);
+                                selected = 0;
+                                page = 0;
+                                dirty = true;
+                            } else {
+                                result = Some(p);
+                                break;
+                            }
+                        } else if folder {
+                            result = Some(dir.clone());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            4 => {
+                let mx = (e[8] & 0xffff) as i16 as i32;
+                let my = ((e[8] >> 32) & 0xffff) as i16 as i32;
+                if my >= 86 && my < 86 + (visible_rows as i32) * 28 {
+                    let row = ((my - 86) / 28) as usize;
+                    let idx = page * visible_rows + row;
+                    if let Some((_, p, is_dir)) = entries.get(idx).cloned() {
+                        if selected == idx && is_dir {
+                            dir = p;
+                            entries = list_entries(&dir);
+                            selected = 0;
+                            page = 0;
+                        } else {
+                            selected = idx;
+                        }
+                        dirty = true;
+                    }
+                } else if my >= h - 52 && my <= h - 18 {
+                    if (16..=100).contains(&mx) {
+                        page = page.saturating_sub(1);
+                        selected = page * visible_rows;
+                        dirty = true;
+                    } else if (108..=192).contains(&mx) {
+                        if (page + 1) * visible_rows < entries.len() {
+                            page += 1;
+                            selected = page * visible_rows;
+                            dirty = true;
+                        }
+                    } else if (w - 216..=w - 120).contains(&mx) {
+                        break;
+                    } else if (w - 112..=w - 16).contains(&mx) {
+                        result = if folder {
+                            entries
+                                .get(selected)
+                                .filter(|(_, _, is_dir)| *is_dir)
+                                .map(|(_, p, _)| p.clone())
+                                .or_else(|| Some(dir.clone()))
+                        } else {
+                            entries
+                                .get(selected)
+                                .filter(|(_, _, is_dir)| !*is_dir)
+                                .map(|(_, p, _)| p.clone())
+                        };
+                        if result.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    ffi::safe_XDestroyWindow(d, win);
+    ffi::safe_XFlush(d);
+    result
 }
+
 pub fn confirm(_: H, msg: &str) -> bool {
-    {
-        if !desktop() {
-            return false;
+    let Some(d) = modal_display() else {
+        return false;
+    };
+    let sc = ffi::safe_XDefaultScreen(d);
+    let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
+    let (w, h) = (480i32, 176i32);
+    let win = ffi::safe_XCreateSimpleWindow(
+        d,
+        ffi::safe_XDefaultRootWindow(d),
+        ((sw - w) / 2).max(0),
+        ((sh - h) / 2).max(0),
+        w as u32,
+        h as u32,
+        0,
+        0,
+        0x0010_1826,
+    );
+    let mut del = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
+    ffi::safe_XSetWMProtocols(d, win, &mut del, 1);
+    ffi::safe_XStoreName(d, win, c"Confirm".as_ptr());
+    ffi::safe_XSelectInput(d, win, 1 | 4 | 32768);
+    ffi::safe_XMapWindow(d, win);
+    ffi::safe_XFlush(d);
+
+    let mut canvas = Canvas::new_scaled(w, h, 1.0);
+    let mut accepted = false;
+    let mut dirty = true;
+    loop {
+        if dirty {
+            dirty = false;
+            fill_rect(&mut canvas.buf, w, h, 0, 0, w, h, 0x0010_1826);
+            stroke_rect(&mut canvas.buf, w, h, 0, 0, w, h, 0x002A_3B54);
+            canvas.text(20, 22, w - 40, 28, "Confirm", 15, true, 0x00F2_F6FB, 0);
+            canvas.text(20, 56, w - 40, 44, msg, 13, false, 0x00C8_D6E8, 0);
+            fill_rect(&mut canvas.buf, w, h, w - 216, h - 54, 96, 36, 0x0025_3144);
+            canvas.text(w - 216, h - 54, 96, 36, "No", 13, false, 0x00E4_ECF5, 1);
+            fill_rect(&mut canvas.buf, w, h, w - 112, h - 54, 96, 36, 0x002B_6CB0);
+            canvas.text(w - 112, h - 54, 96, 36, "Yes", 13, true, 0x00FF_FFFF, 1);
+            canvas.show(win);
         }
-        let d = ffi::gtk_message_dialog_new_text(&cs(msg));
-        let ok = ffi::safe_gtk_dialog_run(d) == -8;
-        ffi::safe_gtk_widget_destroy(d);
-        ok
+        let mut e = [0i64; 24];
+        if ffi::safe_XNextEvent(d, e.as_mut_ptr()) != 0 {
+            break;
+        }
+        match e[0] as i32 {
+            12 => dirty = true,
+            33 if e[7] as H == del => break,
+            2 => {
+                let mut sym = 0;
+                let mut buf = [0u8; 16];
+                ffi::safe_XLookupString(e.as_mut_ptr(), buf.as_mut_ptr(), 16, &mut sym, null_mut());
+                match sym {
+                    0xff0d | 0xff8d | 0x0079 | 0x0059 => {
+                        accepted = true;
+                        break;
+                    }
+                    0xff1b | 0x006e | 0x004e => break,
+                    _ => {}
+                }
+            }
+            4 => {
+                let mx = (e[8] & 0xffff) as i16 as i32;
+                let my = ((e[8] >> 32) & 0xffff) as i16 as i32;
+                if my >= h - 54 && my <= h - 18 {
+                    if (w - 112..=w - 16).contains(&mx) {
+                        accepted = true;
+                        break;
+                    }
+                    if (w - 216..=w - 120).contains(&mx) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ffi::safe_XDestroyWindow(d, win);
+    ffi::safe_XFlush(d);
+    accepted
+}
+
+pub fn clip(win: H, text: Option<&str>) -> String {
+    let (d, w) = state(|s| (s.d, if win > 1 { win } else { s.window }));
+    if let Some(t) = text {
+        ffi::clipboard_set_text(d, w, t);
+        t.into()
+    } else {
+        ffi::clipboard_get_text(d, w)
     }
 }
-pub fn clip(_: H, text: Option<&str>) -> String {
-    {
-        if !desktop() {
-            return String::new();
-        }
-        let c = ffi::safe_gtk_clipboard_get(ffi::safe_gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr()));
-        if let Some(t) = text {
-            ffi::safe_gtk_clipboard_set_text(c, cs(t).as_ptr(), -1);
-            ffi::safe_gtk_clipboard_store(c);
-            t.into()
-        } else {
-            ffi::take_glib_string(ffi::safe_gtk_clipboard_wait_for_text(c)).unwrap_or_default()
-        }
-    }
-}
+
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub scale: f32,
     buf: Vec<u32>,
-    surface: P,
-    cr: P,
 }
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        {
-            ffi::safe_cairo_destroy(self.cr);
-            ffi::safe_cairo_surface_destroy(self.surface)
-        }
-    }
-}
+
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
         let scale = (w as f32 / crate::layout_scaling::DESIGN_WIDTH)
@@ -622,30 +874,21 @@ impl Canvas {
         } else {
             1.0
         };
-        let mut buf = vec![0u32; (w * h) as usize];
-        let surface =
-            ffi::safe_cairo_image_surface_create_for_data(buf.as_mut_ptr().cast(), 1, w, h, w * 4);
         Self {
             w,
             h,
             scale,
-            buf,
-            surface,
-            cr: ffi::safe_cairo_create(surface),
+            buf: vec![0u32; (w * h) as usize],
         }
     }
     pub fn px(&self, n: i32) -> i32 {
         (n as f32 * self.scale).round() as i32
     }
     pub fn data(&mut self) -> &mut [u32] {
-        self.flush();
         &mut self.buf
     }
-    pub fn flush(&self) {
-        ffi::safe_cairo_surface_flush(self.surface)
-    }
+    pub fn flush(&self) {}
     pub fn show(&self, w: H) {
-        self.flush();
         state(|s| {
             if s.d.is_null() {
                 return;
@@ -677,7 +920,7 @@ impl Canvas {
                     self.w as _,
                     self.h as _,
                 );
-                // XImage.data is borrowed from Vec and must not be freed by Xlib.
+                // XImage.data is borrowed from Vec and must not be freed.
                 ffi::ximage_detach_data(image);
                 ffi::safe_XDestroyImage(image);
                 ffi::safe_XFlush(d);
@@ -685,7 +928,6 @@ impl Canvas {
         })
     }
     pub fn save(&mut self, p: &str) {
-        self.flush();
         let mut b = b"BM".to_vec();
         let len = (self.w * self.h * 4) as u32;
         for n in [
@@ -712,7 +954,6 @@ impl Canvas {
     }
     /// Write the canvas as a PNG carrying the build id, screen name and capture time.
     pub fn save_snapshot(&mut self, p: &str, screen: &str) {
-        self.flush();
         let (w, h) = (self.w as usize, self.h as usize);
         let pixels = self.data().to_vec();
         crate::snapshot_png::write(p, w, h, &pixels, screen).unwrap()
@@ -729,35 +970,25 @@ impl Canvas {
         color: u32,
         align: u32,
     ) {
-        {
-            ffi::safe_cairo_surface_mark_dirty(self.surface);
-            let layout = ffi::safe_pango_cairo_create_layout(self.cr);
-            let font = ffi::safe_pango_font_description_from_string(if bold {
-                c"Inter, Noto Sans, Liberation Sans, Sans Bold".as_ptr()
-            } else {
-                c"Inter, Noto Sans, Liberation Sans, Sans".as_ptr()
-            });
-            ffi::safe_pango_font_description_set_absolute_size(font, self.px(size).max(9) as f64 * 960.);
-            ffi::safe_pango_layout_set_font_description(layout, font);
-            ffi::safe_pango_font_description_free(font);
-            ffi::safe_pango_layout_set_width(layout, self.px(w) * 1024);
-            ffi::safe_pango_layout_set_ellipsize(layout, 3);
-            ffi::safe_pango_layout_set_single_paragraph_mode(layout, 1);
-            ffi::safe_pango_layout_set_alignment(layout, align as i32);
-            ffi::safe_pango_layout_set_text(layout, cs(s).as_ptr(), -1);
-            let mut th = 0;
-            ffi::safe_pango_layout_get_pixel_size(layout, null_mut(), &mut th);
-            ffi::safe_cairo_move_to(
-                self.cr,
-                self.px(x) as f64,
-                (self.px(y) + (self.px(h) - th) / 2) as f64,
-            );
-            let f = |n: u32| ((color >> n) & 255) as f64 / 255.;
-            ffi::safe_cairo_set_source_rgb(self.cr, f(16), f(8), f(0));
-            ffi::safe_pango_cairo_show_layout(self.cr, layout);
-            ffi::safe_g_object_unref(layout);
-            self.flush()
-        }
+        let px_x = self.px(x);
+        let px_y = self.px(y);
+        let px_w = self.px(w);
+        let px_h = self.px(h);
+        let px_size = self.px(size).max(9);
+        disc_library::ui_font::draw_text(
+            &mut self.buf,
+            self.w,
+            self.h,
+            px_x,
+            px_y,
+            px_w,
+            px_h,
+            s,
+            px_size,
+            bold,
+            color,
+            align,
+        );
     }
 }
 

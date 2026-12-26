@@ -4861,7 +4861,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --studio CONNECTION_FILE autopilot JSON       Automatic workflow operation\n\
-         --autopilot [status | plan JSON | undo | FILE | --disc NAME | --capture NAME | --undo]\n\
+         --autopilot [status | propose JSON | accept JSON | execute JSON | plan JSON | undo | FILE | --disc NAME | --capture NAME | --undo]\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\

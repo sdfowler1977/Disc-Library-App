@@ -1,39 +1,45 @@
-//! The drop-and-forget autopilot: probe, classify, plan, receipt, undo.
+//! Measured media autopilot: probe, measure compute, propose, review/accept,
+//! execute hardware-accelerated conversion, verify/repair, receipt, and undo.
 //!
-//! The autopilot turns a source the user put in front of the product into a
-//! finished recipe without a single knob. It probes the source with the
-//! product's own container survey, decides the recipe with a pure-Rust
-//! decision tree, files the work, and writes one line of plain text that
-//! says what it decided.
-//!
-//! Two properties hold at every step:
-//!
-//! * The decision tree stands on its own. With the AI door closed the
-//!   autopilot still probes, decides, files and receipts. A peer only
-//!   refuses choices the tree already made.
-//! * Every decision can be taken back. The engine keeps the plan it put in
-//!   force, the folder it made and the receipt it wrote, and one call puts
-//!   all three back.
-//!
-//! The peer side is provider-agnostic. The autopilot asks the product's
-//! provider registry which peers can answer, routes the request by what
-//! each peer offers and what the request carries, and keeps the measure of
-//! every answer: a peer that has been slow or missing ranks behind the ones
-//! that answer. The request reaches the best-ranked peer first and the rest
-//! behind it, as a compact typed summary of the source with no local path in
-//! it, and only the choices that pass the schema bounds are kept. A peer
-//! that is absent, unreachable, slow or wrong changes nothing except the
-//! plan the autopilot already had, and with the door closed the plan stands
-//! as the decision tree measured it.
+//! Workflow contract:
+//! * **Measured compute & default accelerators (R4/R16/R20):** every plan and
+//!   execution discovers the live host compute topology (CPU cores, bounded
+//!   multicore workers, R16 memory policy & ceiling, unified memory), probes
+//!   eligible accelerators (GPU/NPU/DSP and native hardware video encoders),
+//!   and enables measured accelerators by default with truthful deterministic
+//!   multicore CPU fallback.
+//! * **Deterministic authority & R13 approval boundary:** the pure-Rust
+//!   decision engine works at full capability without AI. When an AI peer is
+//!   configured and enabled, its suggestions are validated against both schema
+//!   bounds and measured media/hardware semantics, then staged as a reviewable
+//!   proposal (`propose` or `plan` returning `pending_acceptance`). An AI-refined
+//!   plan is never persisted into the library or executed until the user
+//!   explicitly accepts (optionally editing) it via `accept`.
+//! * **Real media processing, verification & R18 repair loop:** `execute` runs
+//!   the in-process pure-Rust conversion/mastering pipeline (`file_convert`),
+//!   independently verifies the produced artifact (bytes, SHA-256, container &
+//!   stream re-probe, never-downgrade floor), runs a deterministic semantic
+//!   repair pass on detected output defects, and learns from repeated user
+//!   overrides via `recipe_history` (numeric fingerprints only, zero digital
+//!   trail).
+//! * **Reversible filing (R14):** every decision records its journal entry and
+//!   folder ownership; `undo` restores the prior plan and removes only an empty
+//!   folder created by Autopilot, preserving any produced or user-added files.
 
 use crate::disc::R;
-use crate::{ai_providers, file_intake, queue};
+use crate::quality::Quality;
+use crate::{ai_providers, file_convert, file_intake, hw_encoder_tuning, queue, recipe_history};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// How a source reached the product.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -54,6 +60,15 @@ impl Origin {
             Self::Disc => "disc",
             Self::Capture => "capture",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "file" => Self::File,
+            "disc" => Self::Disc,
+            "capture" => Self::Capture,
+            _ => return None,
+        })
     }
 }
 
@@ -115,6 +130,32 @@ impl Observation {
             .filter(|h| *h > 0)
     }
 
+    /// The picture width the source states.
+    pub fn width(&self) -> Option<u32> {
+        self.media
+            .as_ref()?
+            .video
+            .map(|v| v.width)
+            .filter(|w| *w > 0)
+    }
+
+    /// Whether the measured source carries a video stream.
+    pub fn has_video(&self) -> bool {
+        self.media.as_ref().is_some_and(|m| m.video.is_some())
+    }
+
+    /// Whether the measured source carries an audio stream.
+    pub fn has_audio(&self) -> bool {
+        self.media.as_ref().is_some_and(|m| m.audio.is_some())
+    }
+
+    /// Whether the measured source is audio-only (audio present, no video).
+    pub fn is_audio_only(&self) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| m.video.is_none() && m.audio.is_some())
+    }
+
     /// The running time the source states.
     pub fn duration_ms(&self) -> Option<u64> {
         self.media.as_ref().and_then(|m| m.duration_ms)
@@ -125,6 +166,26 @@ impl Observation {
         self.survey
             .as_ref()
             .is_some_and(|s| s.issues.contains(&issue))
+    }
+
+    /// Compute a numeric source fingerprint (zero identity / zero path) for
+    /// R18 local recipe-history lookup.
+    pub fn fingerprint(&self) -> u64 {
+        let video = self.media.as_ref().and_then(|m| m.video);
+        let audio = self.media.as_ref().and_then(|m| m.audio);
+        let summary = json!({
+            "origin": self.origin.name(),
+            "container": self.media.as_ref().map(|m| m.container.name()),
+            "video_codec": video.map(|v| v.codec.name()),
+            "width": video.map(|v| v.width),
+            "height": video.map(|v| v.height),
+            "interlaced": video.and_then(|v| v.interlaced),
+            "audio_codec": audio.map(|a| a.codec.name()),
+            "sample_rate": audio.and_then(|a| a.sample_rate),
+            "channels": audio.and_then(|a| a.channels),
+            "era": self.survey.as_ref().and_then(|s| s.era).map(|e| e.name()),
+        });
+        recipe_history::source_fingerprint(summary.to_string().as_bytes())
     }
 }
 
@@ -253,6 +314,17 @@ impl Target {
         })
     }
 
+    /// Nearest standard target for a height in pixels.
+    pub fn from_height(height: u32) -> Self {
+        match height {
+            0 => Self::Keep,
+            1..=576 => Self::Frame480,
+            577..=899 => Self::Frame720,
+            900..=1440 => Self::Frame1080,
+            _ => Self::Frame2160,
+        }
+    }
+
     /// The line count the delivery size asks for. Zero keeps the source size.
     pub fn height(self) -> u32 {
         match self {
@@ -298,9 +370,9 @@ impl Chaptering {
 /// Which encoder the plan asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EncoderProfile {
-    /// The software encoder, which is always present.
+    /// The multicore software encoder, which is always present.
     Software,
-    /// A hardware encoder, when the machine has one.
+    /// A measured host hardware video encoder, when the machine has one.
     Hardware,
 }
 
@@ -321,6 +393,259 @@ impl EncoderProfile {
     }
 }
 
+/// Output container/format produced when executing an Autopilot plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OutputFormat {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+    Flac,
+    Wav,
+    M4a,
+    Ac3,
+}
+
+impl OutputFormat {
+    pub const ALL: [OutputFormat; 7] = [
+        OutputFormat::Mp4,
+        OutputFormat::Mkv,
+        OutputFormat::Mov,
+        OutputFormat::Flac,
+        OutputFormat::Wav,
+        OutputFormat::M4a,
+        OutputFormat::Ac3,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
+            Self::Ac3 => "ac3",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" => Self::Mp4,
+            "mkv" => Self::Mkv,
+            "mov" => Self::Mov,
+            "flac" => Self::Flac,
+            "wav" | "wave" => Self::Wav,
+            "m4a" => Self::M4a,
+            "ac3" => Self::Ac3,
+            _ => return None,
+        })
+    }
+
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Self::Flac | Self::Wav | Self::M4a | Self::Ac3)
+    }
+}
+
+/// Live measured compute topology and hardware accelerator assessment (R4/R16/R20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeAssessment {
+    pub cpu_cores: usize,
+    pub worker_threads: usize,
+    pub memory_policy: String,
+    pub system_total_bytes: u64,
+    pub resident_ceiling_bytes: u64,
+    pub unified_memory: bool,
+    pub accelerator_requested: String,
+    pub accelerator_selected: String,
+    pub accelerator_reason: String,
+    pub eligible_accelerators: Vec<String>,
+    pub hardware_encoder_available: bool,
+    pub encoder_platform: String,
+    pub fallback_to_cpu: bool,
+    pub fallback_reason: Option<String>,
+}
+
+fn probe_host_hardware_video_encoder() -> bool {
+    static HW_VIDEO_ENCODER: OnceLock<bool> = OnceLock::new();
+    *HW_VIDEO_ENCODER.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            disc_os_ffi::media_mf::hardware_encoder_available(
+                disc_os_ffi::media_mf::VideoCodec::H264,
+                disc_os_ffi::media_mf::PixelFormat::Nv12,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            hw_encoder_tuning::EncoderPlatform::host().product_uses_hardware_encoder()
+        }
+    })
+}
+
+impl ComputeAssessment {
+    /// Discover the live host compute topology, R16 resource policy, eligible
+    /// accelerators, and hardware video encoder capability.
+    pub fn measure() -> Self {
+        let accel_opts = crate::accelerator::options();
+        let cpu_forced = accel_opts.accelerator.eq_ignore_ascii_case("cpu");
+        let topology = crate::media_pipeline::active_topology(!cpu_forced);
+        let accel_report = if cpu_forced {
+            crate::accelerator::status()
+        } else {
+            crate::accelerator::probe()
+        };
+        let selected = accel_report["selected"]
+            .as_str()
+            .unwrap_or("cpu")
+            .to_owned();
+        let reason = accel_report["reason"]
+            .as_str()
+            .unwrap_or("Multicore CPU baseline")
+            .to_owned();
+        let eligible: Vec<String> = accel_report["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["available"] == true && d["backend"].as_str() != Some("cpu"))
+            .filter_map(|d| d["id"].as_str().map(str::to_owned))
+            .collect();
+        let platform = hw_encoder_tuning::EncoderPlatform::host();
+        let hw_enc_available = !cpu_forced && probe_host_hardware_video_encoder();
+        let fallback_to_cpu = !hw_enc_available && selected == "cpu";
+        let fallback_reason = if cpu_forced {
+            Some("Hardware accelerators disabled by policy; using multicore CPU".to_owned())
+        } else if fallback_to_cpu {
+            Some(reason.clone())
+        } else if !hw_enc_available {
+            Some(format!(
+                "{} hardware video encoder unavailable; using multicore CPU encoder",
+                platform.label()
+            ))
+        } else {
+            None
+        };
+        let memory_policy = match topology.memory.policy {
+            crate::media_pipeline::types::MemoryPolicy::Standard => "standard",
+            crate::media_pipeline::types::MemoryPolicy::Performance => "performance",
+            crate::media_pipeline::types::MemoryPolicy::Yolo => "yolo",
+        }
+        .to_owned();
+        Self {
+            cpu_cores: topology.cpu_cores,
+            worker_threads: topology.default_workers,
+            memory_policy,
+            system_total_bytes: topology.memory.total_system_bytes,
+            resident_ceiling_bytes: topology.memory.resident_ceiling_bytes,
+            unified_memory: topology.memory.unified_memory,
+            accelerator_requested: accel_opts.accelerator,
+            accelerator_selected: selected,
+            accelerator_reason: reason,
+            eligible_accelerators: eligible,
+            hardware_encoder_available: hw_enc_available,
+            encoder_platform: platform.label().to_owned(),
+            fallback_to_cpu,
+            fallback_reason,
+        }
+    }
+
+    /// Construct a deterministic CPU-only compute profile (for explicit CPU
+    /// fallback tests and verification).
+    pub fn cpu_only(cpu_cores: usize) -> Self {
+        let cores = cpu_cores.max(1);
+        Self {
+            cpu_cores: cores,
+            worker_threads: cores,
+            memory_policy: "standard".to_owned(),
+            system_total_bytes: 32 * 1024 * 1024 * 1024,
+            resident_ceiling_bytes: 16 * 1024 * 1024 * 1024,
+            unified_memory: cfg!(target_arch = "aarch64"),
+            accelerator_requested: "cpu".to_owned(),
+            accelerator_selected: "cpu".to_owned(),
+            accelerator_reason: "CPU multicore baseline".to_owned(),
+            eligible_accelerators: Vec::new(),
+            hardware_encoder_available: false,
+            encoder_platform: hw_encoder_tuning::EncoderPlatform::host().label().to_owned(),
+            fallback_to_cpu: true,
+            fallback_reason: Some("No hardware video encoder available; using multicore CPU".to_owned()),
+        }
+    }
+
+    /// Construct a deterministic hardware-accelerated compute profile (for tests).
+    pub fn with_hardware(cpu_cores: usize, accelerator: &str, platform: &str) -> Self {
+        let cores = cpu_cores.max(1);
+        Self {
+            cpu_cores: cores,
+            worker_threads: cores,
+            memory_policy: "standard".to_owned(),
+            system_total_bytes: 64 * 1024 * 1024 * 1024,
+            resident_ceiling_bytes: 32 * 1024 * 1024 * 1024,
+            unified_memory: cfg!(target_arch = "aarch64"),
+            accelerator_requested: "auto".to_owned(),
+            accelerator_selected: accelerator.to_owned(),
+            accelerator_reason: format!("{accelerator} available within measured budget"),
+            eligible_accelerators: vec![format!("{accelerator}:0")],
+            hardware_encoder_available: true,
+            encoder_platform: platform.to_owned(),
+            fallback_to_cpu: false,
+            fallback_reason: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "cpu_cores": self.cpu_cores,
+            "worker_threads": self.worker_threads,
+            "memory_policy": self.memory_policy,
+            "system_total_bytes": self.system_total_bytes,
+            "resident_ceiling_bytes": self.resident_ceiling_bytes,
+            "unified_memory": self.unified_memory,
+            "accelerator_requested": self.accelerator_requested,
+            "accelerator_selected": self.accelerator_selected,
+            "accelerator_reason": self.accelerator_reason,
+            "eligible_accelerators": self.eligible_accelerators,
+            "hardware_encoder_available": self.hardware_encoder_available,
+            "encoder_platform": self.encoder_platform,
+            "fallback_to_cpu": self.fallback_to_cpu,
+            "fallback_reason": self.fallback_reason,
+        })
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(Self {
+            cpu_cores: v["cpu_cores"].as_u64()? as usize,
+            worker_threads: v["worker_threads"].as_u64()? as usize,
+            memory_policy: v["memory_policy"].as_str()?.to_owned(),
+            system_total_bytes: v["system_total_bytes"].as_u64()?,
+            resident_ceiling_bytes: v["resident_ceiling_bytes"].as_u64()?,
+            unified_memory: v["unified_memory"].as_bool().unwrap_or(false),
+            accelerator_requested: v["accelerator_requested"]
+                .as_str()
+                .unwrap_or("auto")
+                .to_owned(),
+            accelerator_selected: v["accelerator_selected"]
+                .as_str()
+                .unwrap_or("cpu")
+                .to_owned(),
+            accelerator_reason: v["accelerator_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            eligible_accelerators: v["eligible_accelerators"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            hardware_encoder_available: v["hardware_encoder_available"].as_bool().unwrap_or(false),
+            encoder_platform: v["encoder_platform"].as_str().unwrap_or_default().to_owned(),
+            fallback_to_cpu: v["fallback_to_cpu"].as_bool().unwrap_or(true),
+            fallback_reason: v["fallback_reason"].as_str().map(str::to_owned),
+        })
+    }
+}
+
 /// The complete recipe for one source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -336,6 +661,8 @@ pub struct Plan {
     pub chapter_interval_minutes: u16,
     /// Which encoder the plan asks for.
     pub encoder: EncoderProfile,
+    /// Output container/audio format for execution.
+    pub output_format: OutputFormat,
     /// The name the finished work carries.
     pub label: String,
 }
@@ -346,11 +673,32 @@ impl Plan {
         format!("{}/{}", self.source_class.folder(), self.label)
     }
 
-    /// Put the plan's picture size and encoder choice into a job
-    /// configuration.
+    /// Default output file name inside the destination folder.
+    pub fn output_filename(&self) -> String {
+        format!("{}.{}", self.label, self.output_format.name())
+    }
+
+    /// Put the plan's picture size and encoder choice into a job configuration.
     pub fn configure(&self, cfg: &mut queue::Config) {
         cfg.height = self.target.height();
         cfg.hw = self.encoder == EncoderProfile::Hardware;
+    }
+
+    /// Numeric recipe vector for R18 `RecipeHistory` override learning.
+    pub fn to_history_recipe(&self) -> recipe_history::Recipe {
+        let height = self.target.height();
+        let (bitrate_kbps, denoise, sharpen, deband, stabilize) = match self.tier {
+            Tier::Faithful => (8_000, 0.2, 0.1, 0.1, 0.0),
+            Tier::Archival => (14_000, 0.7, 0.5, 0.4, 0.3),
+        };
+        recipe_history::Recipe {
+            height,
+            bitrate_kbps,
+            denoise,
+            sharpen,
+            deband,
+            stabilize,
+        }
     }
 
     /// The plan as the typed document the product passes around.
@@ -362,6 +710,7 @@ impl Plan {
             "chaptering": self.chaptering.name(),
             "chapter_interval_minutes": self.chapter_interval_minutes,
             "encoder": self.encoder.name(),
+            "output_format": self.output_format.name(),
             "label": self.label,
             "destination": self.destination(),
         })
@@ -376,6 +725,10 @@ impl Plan {
         let chaptering = Chaptering::parse(value["chaptering"].as_str()?)?;
         let encoder = EncoderProfile::parse(value["encoder"].as_str()?)?;
         let minutes = value["chapter_interval_minutes"].as_u64()?;
+        let output_format = match value.get("output_format").and_then(Value::as_str) {
+            Some(fmt) => OutputFormat::parse(fmt)?,
+            None => OutputFormat::Mp4,
+        };
         let label = clean_label(value["label"].as_str()?);
         Some(Self {
             source_class,
@@ -384,9 +737,198 @@ impl Plan {
             chaptering,
             chapter_interval_minutes: minutes.clamp(1, 60) as u16,
             encoder,
+            output_format,
             label,
         })
     }
+}
+
+/// Structured field difference between two plans for user review (R13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanDiff {
+    pub field: String,
+    pub baseline: Value,
+    pub proposed: Value,
+}
+
+impl PlanDiff {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "field": self.field,
+            "baseline": self.baseline,
+            "proposed": self.proposed,
+        })
+    }
+}
+
+/// Compute the parameter diff between a deterministic baseline and a candidate plan.
+pub fn diff_plans(baseline: &Plan, candidate: &Plan) -> Vec<PlanDiff> {
+    let mut diffs = Vec::new();
+    let mut push = |field: &str, a: Value, b: Value| {
+        if a != b {
+            diffs.push(PlanDiff {
+                field: field.to_owned(),
+                baseline: a,
+                proposed: b,
+            });
+        }
+    };
+    push(
+        "source_class",
+        json!(baseline.source_class.name()),
+        json!(candidate.source_class.name()),
+    );
+    push("tier", json!(baseline.tier.name()), json!(candidate.tier.name()));
+    push(
+        "target",
+        json!(baseline.target.name()),
+        json!(candidate.target.name()),
+    );
+    push(
+        "chaptering",
+        json!(baseline.chaptering.name()),
+        json!(candidate.chaptering.name()),
+    );
+    push(
+        "chapter_interval_minutes",
+        json!(baseline.chapter_interval_minutes),
+        json!(candidate.chapter_interval_minutes),
+    );
+    push(
+        "encoder",
+        json!(baseline.encoder.name()),
+        json!(candidate.encoder.name()),
+    );
+    push(
+        "output_format",
+        json!(baseline.output_format.name()),
+        json!(candidate.output_format.name()),
+    );
+    push("label", json!(baseline.label), json!(candidate.label));
+    diffs
+}
+
+/// Authoritative semantic compatibility check against the measured source
+/// observation and live host compute capabilities (R13/R3/R7/R20).
+///
+/// Rejects syntactically valid plans that violate physical source capabilities,
+/// the never-downgrade resolution floor, audio-only constraints, duration
+/// bounds, measured era contradictions, or unavailable hardware encoders.
+pub fn validate_plan_semantics(
+    obs: &Observation,
+    plan: &Plan,
+    compute: &ComputeAssessment,
+) -> Result<(), String> {
+    if plan.label.trim().is_empty() || plan.label.contains('/') || plan.label.contains("..") {
+        return Err("The plan label is not a valid library folder name".to_owned());
+    }
+    if !(1..=60).contains(&plan.chapter_interval_minutes) {
+        return Err("Chapter interval must be between 1 and 60 minutes".to_owned());
+    }
+
+    // 1. Audio-only source invariants.
+    if obs.is_audio_only() {
+        if plan.target != Target::Keep {
+            return Err(format!(
+                "Incompatible video target '{}' for an audio-only source; target must be 'keep'",
+                plan.target.name()
+            ));
+        }
+        if plan.chaptering == Chaptering::Scene {
+            return Err(
+                "Incompatible scene-change chaptering for an audio-only source without video frames"
+                    .to_owned(),
+            );
+        }
+        if plan.encoder == EncoderProfile::Hardware {
+            return Err(
+                "Incompatible hardware video encoder for an audio-only source".to_owned(),
+            );
+        }
+        if !plan.output_format.is_audio_only() {
+            return Err(format!(
+                "Incompatible video container '{}' for an audio-only source; choose flac, wav, m4a, or ac3",
+                plan.output_format.name()
+            ));
+        }
+    }
+
+    // 2. Video source invariants & never-downgrade floor.
+    if obs.has_video() {
+        if let Some(src_h) = obs.height() {
+            let target_h = plan.target.height();
+            if target_h > 0 && target_h < src_h {
+                return Err(format!(
+                    "Incompatible target '{}' would downscale the measured {src_h}-line source below its never-downgrade floor",
+                    plan.target.name()
+                ));
+            }
+        }
+        if plan.output_format.is_audio_only() && !obs.has_audio() {
+            return Err(format!(
+                "Incompatible audio-only output '{}' for a video source with no measured audio track",
+                plan.output_format.name()
+            ));
+        }
+    }
+
+    // 3. Hardware video encoder availability check.
+    if plan.encoder == EncoderProfile::Hardware && !compute.hardware_encoder_available {
+        return Err(
+            "Incompatible hardware encoder selection: no eligible hardware video encoder was measured on this host"
+                .to_owned(),
+        );
+    }
+
+    // 4. Duration and chaptering compatibility.
+    if plan.chaptering == Chaptering::Fixed {
+        match obs.duration_ms() {
+            None => {
+                return Err(
+                    "Incompatible fixed-interval chaptering for a source with unknown duration"
+                        .to_owned(),
+                );
+            }
+            Some(dur_ms) => {
+                let interval_ms = u64::from(plan.chapter_interval_minutes).saturating_mul(60_000);
+                if dur_ms < 60_000 || interval_ms >= dur_ms {
+                    return Err(format!(
+                        "Incompatible fixed chapter interval ({} min) exceeds measured source duration ({} ms)",
+                        plan.chapter_interval_minutes, dur_ms
+                    ));
+                }
+            }
+        }
+    }
+    if plan.chaptering == Chaptering::Scene && obs.duration_ms().is_some_and(|d| d < 2_000) {
+        return Err(
+            "Incompatible scene-change chaptering for a clip shorter than 2 seconds".to_owned(),
+        );
+    }
+
+    // 5. Measured era/signal contradiction checks.
+    if (obs.finds(file_intake::SignalIssue::TapeFormat)
+        || obs.finds(file_intake::SignalIssue::TapeFields))
+        && plan.source_class == SourceClass::Modern
+    {
+        return Err(
+            "Incompatible source class 'modern' contradicts measured analog tape signal characteristics"
+                .to_owned(),
+        );
+    }
+    let measured_modern_hd = obs.survey.as_ref().and_then(|s| s.era)
+        == Some(file_intake::SourceEra::Modern)
+        && obs.height().is_some_and(|h| h >= 1080)
+        && !obs.finds(file_intake::SignalIssue::Interlaced)
+        && !obs.finds(file_intake::SignalIssue::TapeFormat);
+    if measured_modern_hd && plan.source_class == SourceClass::Tape {
+        return Err(
+            "Incompatible source class 'tape' contradicts measured progressive HD/UHD digital master"
+                .to_owned(),
+        );
+    }
+
+    Ok(())
 }
 
 /// One line of plain text that says what the autopilot decided.
@@ -419,14 +961,14 @@ impl Receipt {
 pub enum DecisionSource {
     /// The decision tree.
     Deterministic,
-    /// The peer, after the tree.
+    /// The peer, after the tree (requires explicit user acceptance under R13).
     Refined,
 }
 
 /// A proposal with the record of where it came from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedProposal<P> {
-    /// The plan in force.
+    /// The proposed plan.
     pub proposal: P,
     /// Whether a peer refined the plan.
     pub source: DecisionSource,
@@ -481,15 +1023,7 @@ impl<'a> AiRouter<'a> {
         choose(self.registry).is_ok()
     }
 
-    /// The peers that can answer one request, best first. A peer is a
-    /// candidate when it offers one of the capabilities the request asks
-    /// for and its wire shape carries what the request carries. The first
-    /// capability with candidates is the pool the request is routed on.
-    /// Peers the product has measured as missing answers in a row rank
-    /// behind the peers that answer, and among the peers that answer the
-    /// faster one ranks first. The order is deterministic: the same
-    /// registry, the same request and the same standings give the same
-    /// peers in the same order.
+    /// The peers that can answer one request, best first.
     pub fn route(&self, task: &ai_providers::Task) -> Vec<ai_providers::Provider> {
         if !self.registry.enabled {
             return Vec::new();
@@ -514,10 +1048,7 @@ impl<'a> AiRouter<'a> {
         chosen
     }
 
-    /// Ask one peer and keep the measure of the answer. The product records
-    /// how long the peer took and whether it answered, so a request that
-    /// comes after this one routes around a peer that has been slow or
-    /// missing.
+    /// Ask one peer and keep the measure of the answer.
     pub fn ask(
         &self,
         task: &ai_providers::Task,
@@ -538,13 +1069,11 @@ impl<'a> AiRouter<'a> {
     }
 }
 
-/// The capabilities the autopilot asks a peer for, in order of preference.
 const NEEDS: [ai_providers::Capability; 2] = [
     ai_providers::Capability::Plan,
     ai_providers::Capability::Text,
 ];
 
-/// The peers that can answer, the chosen one first.
 fn choose(
     registry: &ai_providers::Registry,
 ) -> Result<ai_providers::Plan, (ai_providers::Reason, String)> {
@@ -561,13 +1090,6 @@ fn choose(
     Err(last)
 }
 
-/// The capabilities one request asks for, in order of preference. The first
-/// capability a peer offers is the pool the request is routed on. A request
-/// that carries a tool name asks for the tool capability first and a request
-/// that carries a picture asks for the vision capability first, so a peer
-/// that offers what the request carries is asked before a peer that only
-/// answers with text. The plan and text asks come behind them, the same
-/// preference the registry has always followed.
 fn needs(task: &ai_providers::Task) -> Vec<ai_providers::Capability> {
     let mut asks = Vec::new();
     if task.tool.is_some() {
@@ -581,12 +1103,6 @@ fn needs(task: &ai_providers::Task) -> Vec<ai_providers::Capability> {
     asks
 }
 
-/// Whether the peer's wire shape carries what the request carries. A tool
-/// peer is asked only for a request that names a tool, a session peer only
-/// for a request that carries a session, and a graph peer only for a request
-/// that carries a graph. The peer's own request builder would refuse the
-/// request without them; the router refuses it first, so the request reaches
-/// a peer that can carry it.
 fn fits(peer: &ai_providers::Provider, task: &ai_providers::Task) -> bool {
     match peer.kind {
         ai_providers::ProviderKind::Mcp => task.tool.is_some(),
@@ -596,10 +1112,6 @@ fn fits(peer: &ai_providers::Provider, task: &ai_providers::Task) -> bool {
     }
 }
 
-/// The standing of one peer: how many answers it has missed in a row, how
-/// long its answers take and until when it is set aside. A peer that misses
-/// twice in a row is set aside for a while so the next request reaches a
-/// peer that answers; one answer puts it back.
 #[derive(Clone, Debug, Default)]
 struct PeerStanding {
     streak: u32,
@@ -608,16 +1120,12 @@ struct PeerStanding {
 }
 
 impl PeerStanding {
-    /// Record an answer and the time it took. A peer that answers is no
-    /// longer missing and no longer set aside.
     fn note_answer(&mut self, latency: Duration) {
         self.streak = 0;
         self.resting_until = None;
         self.latency_ns = blend(self.latency_ns, latency.as_nanos() as u64);
     }
 
-    /// Record a miss. A peer that misses enough times in a row is set aside
-    /// until the rest has passed.
     fn note_miss(&mut self, rest: Duration) {
         self.streak += 1;
         if self.streak >= MISSES_BEFORE_REST {
@@ -625,42 +1133,29 @@ impl PeerStanding {
         }
     }
 
-    /// Whether the peer is set aside right now.
     fn resting(&self, now: Instant) -> bool {
         self.resting_until.is_some_and(|until| now < until)
     }
 }
 
-/// The standing of every peer the product has asked. The book is kept for
-/// the whole run, so a request that comes after an earlier one starts from
-/// what the peers have already shown.
 #[derive(Default)]
 struct StandingBook {
     entries: BTreeMap<String, PeerStanding>,
 }
 
-/// The standing book of the whole run.
 static LEDGER: Mutex<StandingBook> = Mutex::new(StandingBook {
     entries: BTreeMap::new(),
 });
 
-/// How many misses in a row set a peer aside.
 const MISSES_BEFORE_REST: u32 = 2;
-
-/// How long a set-aside peer stays set aside.
 const REST: Duration = Duration::from_secs(30);
 
-/// The standing book, locked. A poisoned book is still a book: the entries
-/// stand and the run goes on.
 fn ledger() -> MutexGuard<'static, StandingBook> {
     LEDGER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The key the standing of one peer is kept under: the peer's own name, the
-/// way it is reached and the model it names. Two peers that differ in any of
-/// those keep separate standings.
 fn peer_key(peer: &ai_providers::Provider) -> String {
     let endpoint = match &peer.endpoint {
         ai_providers::Endpoint::Http { url, path } => format!("http {url} {path}"),
@@ -676,8 +1171,6 @@ fn peer_key(peer: &ai_providers::Provider) -> String {
     )
 }
 
-/// A running average of the answer times: the first measure stands as it is
-/// and every measure after it moves the average by a quarter.
 fn blend(current_ns: u64, sample_ns: u64) -> u64 {
     if current_ns == 0 {
         sample_ns
@@ -686,9 +1179,6 @@ fn blend(current_ns: u64, sample_ns: u64) -> u64 {
     }
 }
 
-/// Where one peer ranks: set-aside peers rank last, and among the peers
-/// that are not set aside the unmeasured rank ahead of the measured and the
-/// faster answer ranks ahead of the slower one.
 fn standing(peer: &ai_providers::Provider, book: &StandingBook, now: Instant) -> (bool, u64) {
     match book.entries.get(&peer_key(peer)) {
         Some(entry) => (entry.resting(now), entry.latency_ns),
@@ -699,29 +1189,102 @@ fn standing(peer: &ai_providers::Provider, book: &StandingBook, now: Instant) ->
 /// The advisor the autopilot runs on.
 pub struct AutopilotAdvisor;
 
-impl Advisor<Observation, Plan> for AutopilotAdvisor {
-    fn propose_deterministic(obs: &Observation) -> Plan {
+impl AutopilotAdvisor {
+    /// Deterministic baseline computed against a specific measured compute
+    /// profile (selects eligible hardware video encoding by default for video
+    /// sources, with multicore CPU fallback and audio-only format awareness).
+    pub fn propose_for_compute(obs: &Observation, compute: &ComputeAssessment) -> Plan {
+        if obs.is_audio_only() {
+            let source_class = if obs.finds(file_intake::SignalIssue::MonoAudio) {
+                SourceClass::HomeRecording
+            } else {
+                SourceClass::Modern
+            };
+            let tier = if obs.finds(file_intake::SignalIssue::MonoAudio) {
+                Tier::Archival
+            } else {
+                Tier::Faithful
+            };
+            return Plan {
+                source_class,
+                tier,
+                target: Target::Keep,
+                chaptering: Chaptering::None,
+                chapter_interval_minutes: 10,
+                encoder: EncoderProfile::Software,
+                output_format: OutputFormat::Flac,
+                label: obs.label.clone(),
+            };
+        }
         let source_class = source_class(obs);
         let tier = tier(obs);
         let target = target(obs, tier);
         let (chaptering, chapter_interval_minutes) = chaptering(obs);
+        let encoder = if compute.hardware_encoder_available {
+            EncoderProfile::Hardware
+        } else {
+            EncoderProfile::Software
+        };
         Plan {
             source_class,
             tier,
             target,
             chaptering,
             chapter_interval_minutes,
-            encoder: EncoderProfile::Software,
+            encoder,
+            output_format: OutputFormat::Mp4,
             label: obs.label.clone(),
         }
     }
 
-    fn refine_with_ai(
+    /// Apply learned class consensus from R18 `RecipeHistory` when at least
+    /// two consistent user overrides shifted the class default, validating the
+    /// result against `validate_plan_semantics`.
+    pub fn apply_learned_history(
+        obs: &Observation,
+        mut baseline: Plan,
+        compute: &ComputeAssessment,
+        history: &recipe_history::RecipeHistory,
+    ) -> (Plan, Option<String>) {
+        let fp = obs.fingerprint();
+        let warm = history.warm_start(fp);
+        if warm.basis != recipe_history::WarmBasis::ClassConsensus {
+            return (baseline, None);
+        }
+        let mut candidate = baseline.clone();
+        if !obs.is_audio_only() {
+            candidate.target = Target::from_height(warm.recipe.height);
+        }
+        candidate.tier = if warm.recipe.denoise >= 0.55 || warm.recipe.bitrate_kbps >= 11_000 {
+            Tier::Archival
+        } else {
+            Tier::Faithful
+        };
+        if validate_plan_semantics(obs, &candidate, compute).is_ok() && candidate != baseline {
+            baseline = candidate;
+            (
+                baseline,
+                Some(format!(
+                    "class consensus ({} supporting records)",
+                    warm.supporting_records
+                )),
+            )
+        } else {
+            (baseline, None)
+        }
+    }
+
+    /// Refine a deterministic baseline through a configured AI peer, validating
+    /// both JSON schema bounds AND measured source/hardware semantics.
+    pub fn refine_for_compute(
         obs: &Observation,
         baseline: Plan,
+        compute: &ComputeAssessment,
         ai: &AiRouter<'_>,
+        history: Option<&recipe_history::RecipeHistory>,
     ) -> VerifiedProposal<Plan> {
-        let task = ai_providers::Task::new(GOAL).with_context(&context(obs, &baseline));
+        let task = ai_providers::Task::new(GOAL)
+            .with_context(&context(obs, &baseline, compute, history));
         let peers = ai.route(&task);
         if peers.is_empty() {
             return keep(baseline, closed_note(ai.registry()));
@@ -729,7 +1292,7 @@ impl Advisor<Observation, Plan> for AutopilotAdvisor {
         let mut reason = "The peer gave no answer".to_owned();
         for peer in &peers {
             match ai.ask(&task, peer) {
-                Ok(reply) => match refine(&baseline, &reply.text) {
+                Ok(reply) => match refine(obs, &baseline, compute, &reply.text) {
                     Ok(plan) => {
                         return VerifiedProposal {
                             proposal: plan,
@@ -746,7 +1309,22 @@ impl Advisor<Observation, Plan> for AutopilotAdvisor {
     }
 }
 
-/// The plan in force when a peer could not improve it.
+impl Advisor<Observation, Plan> for AutopilotAdvisor {
+    fn propose_deterministic(obs: &Observation) -> Plan {
+        let compute = ComputeAssessment::measure();
+        Self::propose_for_compute(obs, &compute)
+    }
+
+    fn refine_with_ai(
+        obs: &Observation,
+        baseline: Plan,
+        ai: &AiRouter<'_>,
+    ) -> VerifiedProposal<Plan> {
+        let compute = ComputeAssessment::measure();
+        Self::refine_for_compute(obs, baseline, &compute, ai, None)
+    }
+}
+
 fn keep(baseline: Plan, reason: String) -> VerifiedProposal<Plan> {
     VerifiedProposal {
         proposal: baseline,
@@ -755,9 +1333,6 @@ fn keep(baseline: Plan, reason: String) -> VerifiedProposal<Plan> {
     }
 }
 
-/// Why the door stayed closed when no peer could answer the request. The
-/// registry says why in its own words when it can; when peers are there but
-/// none of them fits the request, the router says so.
 fn closed_note(registry: &ai_providers::Registry) -> String {
     let mut note: Option<String> = None;
     for need in [
@@ -774,37 +1349,46 @@ fn closed_note(registry: &ai_providers::Registry) -> String {
     note.unwrap_or_else(|| "No configured peer answers this request".to_owned())
 }
 
-/// What the autopilot asks a peer for.
 const GOAL: &str = "Choose the best recipe for this source.";
 
-/// The request the autopilot sends a peer.
-fn context(obs: &Observation, plan: &Plan) -> String {
+fn context(
+    obs: &Observation,
+    plan: &Plan,
+    compute: &ComputeAssessment,
+    history: Option<&recipe_history::RecipeHistory>,
+) -> String {
     let classes = names(SourceClass::ALL.iter().map(|c| c.name()));
     let targets = names(Target::ALL.iter().map(|t| t.name()));
+    let formats = names(OutputFormat::ALL.iter().map(|f| f.name()));
+    let grounding = history
+        .map(|h| format!(" {}", h.grounded_context(obs.fingerprint())))
+        .unwrap_or_default();
     format!(
         "Answer with one JSON object and nothing else. \
          The keys are source_class, tier, target, chaptering, \
-         chapter_interval_minutes, encoder and label. \
+         chapter_interval_minutes, encoder, output_format and label. \
          source_class is one of {classes}. \
          tier is one of faithful or archival. \
          target is one of {targets}. \
          chaptering is one of none, scene or fixed. \
          encoder is one of software or hardware. \
+         output_format is one of {formats}. \
          chapter_interval_minutes is a whole number from 1 to 60. \
          label is a short name for the finished work. \
+         Respect measured media capabilities and never downscale below source height. \
          Leave out any key you have no answer for. \
-         The source measures as {}.",
-        telemetry(obs, plan)
+         The source measures as {}.{grounding}",
+        telemetry(obs, plan, compute)
     )
 }
 
-/// The names of a set of choices, in one piece of text.
 fn names<'a>(choices: impl Iterator<Item = &'a str>) -> String {
     choices.collect::<Vec<_>>().join(", ")
 }
 
-/// The compact typed summary of a source. It carries no local path.
-fn telemetry(obs: &Observation, plan: &Plan) -> Value {
+/// The compact typed summary of a source and host compute capabilities.
+/// It carries no local path.
+fn telemetry(obs: &Observation, plan: &Plan, compute: &ComputeAssessment) -> Value {
     let video = obs.media.as_ref().and_then(|m| m.video);
     let audio = obs.media.as_ref().and_then(|m| m.audio);
     let survey = obs.survey.as_ref();
@@ -827,21 +1411,36 @@ fn telemetry(obs: &Observation, plan: &Plan) -> Value {
         })),
         "sound": audio.map(|a| json!({
             "codec": a.codec.name(),
+            "sample_rate": a.sample_rate,
             "channels": a.channels,
         })),
         "duration_ms": obs.duration_ms(),
+        "compute": {
+            "cpu_cores": compute.cpu_cores,
+            "worker_threads": compute.worker_threads,
+            "accelerator_selected": compute.accelerator_selected,
+            "hardware_encoder_available": compute.hardware_encoder_available,
+            "memory_policy": compute.memory_policy,
+        },
         "baseline": {
             "source_class": plan.source_class.name(),
             "tier": plan.tier.name(),
             "target": plan.target.name(),
             "chaptering": plan.chaptering.name(),
             "encoder": plan.encoder.name(),
+            "output_format": plan.output_format.name(),
         }
     })
 }
 
-/// Keep only the choices that pass the schema bounds.
-fn refine(baseline: &Plan, answer: &str) -> Result<Plan, String> {
+/// Parse a peer's JSON refinement, enforce schema bounds, AND enforce measured
+/// source and hardware semantic compatibility (`validate_plan_semantics`).
+fn refine(
+    obs: &Observation,
+    baseline: &Plan,
+    compute: &ComputeAssessment,
+    answer: &str,
+) -> Result<Plan, String> {
     let body = object(answer).ok_or("The answer carried no JSON object")?;
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
@@ -868,6 +1467,10 @@ fn refine(baseline: &Plan, answer: &str) -> Result<Plan, String> {
                 plan.encoder = EncoderProfile::parse(&text(item)?)
                     .ok_or("The answer named an unknown encoder")?
             }
+            "output_format" => {
+                plan.output_format = OutputFormat::parse(&text(item)?)
+                    .ok_or("The answer named an unknown output format")?
+            }
             "chapter_interval_minutes" => {
                 let number = item
                     .as_u64()
@@ -878,10 +1481,10 @@ fn refine(baseline: &Plan, answer: &str) -> Result<Plan, String> {
             _ => {}
         }
     }
+    validate_plan_semantics(obs, &plan, compute)?;
     Ok(plan)
 }
 
-/// The first JSON object in a piece of text.
 fn object(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let mut depth = 0usize;
@@ -913,7 +1516,6 @@ fn object(text: &str) -> Option<&str> {
     None
 }
 
-/// A field that has to carry text.
 fn text(value: &Value) -> Result<String, String> {
     value
         .as_str()
@@ -921,7 +1523,6 @@ fn text(value: &Value) -> Result<String, String> {
         .ok_or_else(|| "The answer put a non-text value in a choice".to_owned())
 }
 
-/// The class the survey places the source in.
 fn source_class(obs: &Observation) -> SourceClass {
     match obs.survey.as_ref().and_then(|s| s.era) {
         Some(file_intake::SourceEra::AnalogTape) => SourceClass::Tape,
@@ -935,8 +1536,6 @@ fn source_class(obs: &Observation) -> SourceClass {
     }
 }
 
-/// The tier the survey asks for. A source that needs the archive repair
-/// chain gets it; everything else stays faithful to what it looks like.
 fn tier(obs: &Observation) -> Tier {
     let damaged = obs.finds(file_intake::SignalIssue::TapeFormat)
         || obs.finds(file_intake::SignalIssue::CompressedGeneration);
@@ -947,9 +1546,6 @@ fn tier(obs: &Observation) -> Tier {
     }
 }
 
-/// The picture size the plan asks for. The delivery size is the size a
-/// source below it is lifted to, and the archival size is the size the
-/// archive repair chain lifts it to.
 fn target(obs: &Observation, tier: Tier) -> Target {
     match obs.height() {
         None => Target::Frame1080,
@@ -962,9 +1558,6 @@ fn target(obs: &Observation, tier: Tier) -> Target {
     }
 }
 
-/// The marks the finished file carries. A short recording carries none, a
-/// medium one is marked at an interval that gives about three marks, and a
-/// long one is marked where the picture changes.
 fn chaptering(obs: &Observation) -> (Chaptering, u16) {
     let duration = obs.duration_ms().unwrap_or(0);
     if duration < 5 * 60 * 1000 {
@@ -980,36 +1573,43 @@ fn chaptering(obs: &Observation) -> (Chaptering, u16) {
 /// One decision and the receipt that says it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
-    /// What the decision was about.
     pub subject: String,
-    /// The plan the decision put in force.
     pub plan: Plan,
-    /// The one line that says the decision.
     pub receipt: Receipt,
-    /// Whether a peer refined the plan.
     pub source: DecisionSource,
-    /// The plan the decision replaced.
     pub previous: Option<Plan>,
-    /// The folder the work is filed in.
     pub destination: PathBuf,
-    /// The folder the decision made, when it made one.
     pub created: Option<PathBuf>,
-    /// Why the baseline was kept, when a peer could not improve it.
     pub fallback: Option<String>,
-    /// Why the receipt did not reach the journal, when it did not.
     pub journal_error: Option<String>,
+}
+
+/// A reviewable proposal staged before explicit user acceptance (R13).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedProposal {
+    pub proposal_id: String,
+    pub subject: String,
+    pub source_file: Option<String>,
+    pub origin: Origin,
+    pub baseline: Plan,
+    pub proposed: Plan,
+    pub source: DecisionSource,
+    pub peer_access: bool,
+    pub peer_ready: bool,
+    pub fallback: Option<String>,
+    pub compute: ComputeAssessment,
+    pub changes: Vec<PlanDiff>,
+    pub learned_basis: Option<String>,
+    pub receipt: Receipt,
+    pub observation: Observation,
 }
 
 /// What an undo put back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Undo {
-    /// The subject the undo was about.
     pub subject: String,
-    /// The plan put back in force, when there was one.
     pub restored: Option<Plan>,
-    /// The one line that says what was undone.
     pub receipt: Receipt,
-    /// The folder the undo took away, when it took one.
     pub removed: Option<PathBuf>,
     previous_document: Option<Value>,
     folder_error: Option<String>,
@@ -1026,7 +1626,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// An engine that files work under a library root.
     pub fn new(library_root: PathBuf) -> Self {
         Self {
             library_root,
@@ -1037,7 +1636,6 @@ impl Engine {
         }
     }
 
-    /// An engine that also keeps a receipt journal.
     pub fn with_journal(mut self, path: PathBuf) -> Self {
         self.journal = Some(path);
         self
@@ -1050,18 +1648,14 @@ impl Engine {
         Ok(())
     }
 
-    /// The root finished work is filed under.
     pub fn library_root(&self) -> &Path {
         &self.library_root
     }
 
-    /// The decisions made, oldest first.
     pub fn decisions(&self) -> &[Decision] {
         &self.decisions
     }
 
-    /// The plan in force for a subject, whether it was decided in this run
-    /// or in an earlier one.
     pub fn plan_for(&self, subject: &str) -> R<Option<Plan>> {
         if let Some(plan) = self.current.get(subject) {
             return Ok(Some(plan.clone()));
@@ -1074,25 +1668,65 @@ impl Engine {
             .map(|f| f.plan))
     }
 
-    /// Decide with the decision tree alone.
+    /// Decide and file with the deterministic engine alone (Native mode).
     pub fn decide(&mut self, obs: &Observation) -> R<Decision> {
         let plan = AutopilotAdvisor::propose_deterministic(obs);
         self.file(obs, plan, DecisionSource::Deterministic, None)
     }
 
-    /// Decide with the decision tree and the user's peer.
-    pub fn decide_with_ai(&mut self, obs: &Observation, ai: &AiRouter<'_>) -> R<Decision> {
-        let baseline = AutopilotAdvisor::propose_deterministic(obs);
-        let verified = AutopilotAdvisor::refine_with_ai(obs, baseline, ai);
-        self.file(obs, verified.proposal, verified.source, verified.fallback)
+    /// Stage an AI-refined proposal without creating folders or persisting to
+    /// the active journal (enforces the R13 user acceptance boundary).
+    pub fn propose_with_ai(
+        &self,
+        obs: &Observation,
+        source_file: Option<&str>,
+        compute: &ComputeAssessment,
+        ai: &AiRouter<'_>,
+        history: Option<&recipe_history::RecipeHistory>,
+    ) -> StagedProposal {
+        let base_raw = AutopilotAdvisor::propose_for_compute(obs, compute);
+        let (baseline, learned_basis) = match history {
+            Some(h) => AutopilotAdvisor::apply_learned_history(obs, base_raw, compute, h),
+            None => (base_raw, None),
+        };
+        let verified = AutopilotAdvisor::refine_for_compute(obs, baseline.clone(), compute, ai, history);
+        let changes = diff_plans(&baseline, &verified.proposal);
+        let line = receipt(obs, &verified.proposal);
+        StagedProposal {
+            proposal_id: new_proposal_id(&obs.label),
+            subject: obs.label.clone(),
+            source_file: source_file.map(str::to_owned),
+            origin: obs.origin,
+            baseline,
+            proposed: verified.proposal,
+            source: verified.source,
+            peer_access: true,
+            peer_ready: ai.is_ready(),
+            fallback: verified.fallback,
+            compute: compute.clone(),
+            changes,
+            learned_basis,
+            receipt: line,
+            observation: obs.clone(),
+        }
     }
 
-    /// Take the last decision back: the plan in force goes back to what it
-    /// was, the folder the decision made goes away, and the receipt leaves
-    /// the journal.
-    ///
-    /// The journal holds the decisions, so a decision made in an earlier run
-    /// can be taken back in this one.
+    /// Apply a user-accepted (and optionally user-edited) proposal through the
+    /// deterministic engine, validating semantics first.
+    pub fn accept_proposal(
+        &mut self,
+        obs: &Observation,
+        plan: Plan,
+        source: DecisionSource,
+        fallback: Option<String>,
+        compute: &ComputeAssessment,
+    ) -> R<Decision> {
+        validate_plan_semantics(obs, &plan, compute)?;
+        self.file(obs, plan, source, fallback)
+    }
+
+    /// Take the last decision back: restores the previous plan, removes an
+    /// empty folder created by Autopilot, and removes the receipt from the journal.
     pub fn undo(&mut self) -> R<Undo> {
         self.lock_history()?;
         let mut previous_document = None;
@@ -1162,7 +1796,6 @@ impl Engine {
         })
     }
 
-    /// Put a plan in force, file the work and write the receipt.
     fn file(
         &mut self,
         obs: &Observation,
@@ -1170,7 +1803,7 @@ impl Engine {
         source: DecisionSource,
         fallback: Option<String>,
     ) -> R<Decision> {
-        let subject = obs.label.clone();
+        let subject = plan.label.clone();
         let receipt = receipt(obs, &plan);
         self.lock_history()?;
         let previous = self.plan_for(&subject)?;
@@ -1227,7 +1860,6 @@ impl Engine {
         Ok(decision)
     }
 
-    /// The decisions the journal holds, oldest first.
     fn filed(&self) -> R<Vec<Filed>> {
         let path = match &self.journal {
             Some(path) => path,
@@ -1246,7 +1878,6 @@ impl Engine {
     }
 }
 
-/// A decision as the journal keeps it.
 #[derive(Clone, Debug, PartialEq)]
 struct Filed {
     subject: String,
@@ -1293,7 +1924,6 @@ impl Filed {
     }
 }
 
-/// The one line that says what was decided.
 fn receipt(obs: &Observation, plan: &Plan) -> Receipt {
     let mut line = describe(obs, plan);
     line.push_str(" -> ");
@@ -1312,11 +1942,16 @@ fn receipt(obs: &Observation, plan: &Plan) -> Receipt {
     Receipt::new(&line)
 }
 
-/// What the source is, in the words the survey uses.
 fn describe(obs: &Observation, plan: &Plan) -> String {
     let mut parts = vec![plan.source_class.name().to_owned()];
     if let Some(height) = obs.height() {
         parts.push(format!("{height} lines"));
+    } else if obs.is_audio_only() {
+        if let Some(sr) = obs.media.as_ref().and_then(|m| m.audio).and_then(|a| a.sample_rate) {
+            parts.push(format!("{sr} Hz audio"));
+        } else {
+            parts.push("audio".to_owned());
+        }
     }
     if obs.finds(file_intake::SignalIssue::MonoAudio) {
         parts.push("mono sound".to_owned());
@@ -1333,12 +1968,10 @@ fn describe(obs: &Observation, plan: &Plan) -> String {
     parts.join(", ")
 }
 
-/// The one line that says what was undone.
 fn undo_receipt(subject: &str) -> Receipt {
     Receipt::new(&format!("undid the filing of {subject}"))
 }
 
-/// The name of a file the user dropped in.
 fn label_from_path(path: &Path) -> String {
     let stem = path
         .file_stem()
@@ -1347,8 +1980,6 @@ fn label_from_path(path: &Path) -> String {
     clean_label(&stem)
 }
 
-/// A name the product can file work under and show on one line. A name that
-/// could climb out of its folder is not a name.
 fn clean_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1382,7 +2013,21 @@ fn clean_label(raw: &str) -> String {
     }
 }
 
-/// Add a decision to the journal.
+fn new_proposal_id(subject: &str) -> String {
+    let slug: String = subject
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "source" } else { slug };
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("proposal-{slug}-{millis}-{seq}")
+}
+
 fn write_filed(path: &Path, filed: &Filed) -> R<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -1398,7 +2043,6 @@ fn write_filed(path: &Path, filed: &Filed) -> R<()> {
     writeln!(file, "{}", filed.to_value()).map_err(|e| e.to_string())
 }
 
-/// Take the last decision off the journal.
 fn drop_filed(path: &Path, subject: &str) -> R<()> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let text = text.trim_end();
@@ -1412,17 +2056,11 @@ fn drop_filed(path: &Path, subject: &str) -> R<()> {
 }
 
 /// The command line entry for the autopilot.
-///
-/// `--autopilot <file>` plans a dropped file, `--autopilot --disc <name>`
-/// plans a disc that has not been measured yet, `--autopilot --capture
-/// <name>` plans a capture session, and `--autopilot --undo` takes the last
-/// decision back.
 pub fn cli(a: &[String]) -> Option<Value> {
     if a.get(1)?.as_str() != "--autopilot" {
         return None;
     }
     let first = a.get(2)?;
-    // A real file named "plan", "status" or "undo" remains a valid drop.
     if first.trim_start().starts_with('{')
         || (ACTIONS.contains(&first.as_str()) && (a.len() != 3 || !Path::new(first).is_file()))
     {
@@ -1448,6 +2086,8 @@ pub fn cli(a: &[String]) -> Option<Value> {
                 Observation::unmeasured(name, origin),
                 None,
                 settings["peer_access"] == true,
+                None,
+                false,
             )
         })(),
         _ if a.len() == 3 => crate::engine_cli::operation(
@@ -1459,12 +2099,12 @@ pub fn cli(a: &[String]) -> Option<Value> {
     Some(result.unwrap_or_else(|error| json!({"error":error})))
 }
 
-/// What the command line says about a decision.
 fn report(
     engine: &Engine,
     decision: &Decision,
     peer_ready: bool,
     fallback: Option<String>,
+    compute: &ComputeAssessment,
 ) -> Value {
     let mut cfg = queue::Config::load();
     decision.plan.configure(&mut cfg);
@@ -1474,6 +2114,9 @@ fn report(
             DecisionSource::Deterministic => "deterministic",
             DecisionSource::Refined => "refined",
         },
+        "status": "filed",
+        "applied": true,
+        "acceptance_required": false,
         "peer_ready": peer_ready,
         "fallback": fallback,
         "journal_error": decision.journal_error,
@@ -1482,21 +2125,23 @@ fn report(
         "decisions": engine.decisions().len(),
         "plan_in_force": decision.plan.to_value(),
         "plan": decision.plan.to_value(),
+        "compute": compute.to_value(),
         "delivery": {
             "height": cfg.height,
             "hardware_encoder": cfg.hw,
+            "output_format": decision.plan.output_format.name(),
+            "worker_threads": compute.worker_threads,
+            "accelerator_selected": compute.accelerator_selected,
         },
     })
 }
 
-/// The user's own peers, when there are any.
 fn peer(home: &Path) -> R<(ai_providers::Registry, ai_providers::HttpTransport)> {
     let path = ai_providers::config_path(home);
     let registry = ai_providers::Registry::read(&path)?;
     Ok((registry, ai_providers::HttpTransport))
 }
 
-/// The root finished work is filed under.
 fn library_root() -> PathBuf {
     let dest = queue::Config::load().dest;
     if dest.trim().is_empty() {
@@ -1515,11 +2160,8 @@ fn library_root() -> PathBuf {
     }
 }
 
-/// The name of the receipt journal the autopilot keeps between runs.
 const JOURNAL: &str = "autopilot-receipts.log";
 
-/// The engine the autopilot runs on: the root finished work is filed under,
-/// and the receipt journal that outlives the run.
 fn engine() -> Engine {
     Engine::new(library_root()).with_journal(queue::home().join(JOURNAL))
 }
@@ -1529,7 +2171,7 @@ fn engine() -> Engine {
 // ---------------------------------------------------------------------------
 
 /// The actions the operation answers.
-const ACTIONS: [&str; 3] = ["status", "plan", "undo"];
+pub const ACTIONS: [&str; 6] = ["status", "propose", "accept", "execute", "plan", "undo"];
 
 /// Only the peer preference is persistent. A saved action or path could
 /// silently turn a status query into a write.
@@ -1538,8 +2180,43 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
         match key.as_str() {
             "peer_access" if value.is_boolean() => {}
             "peer_access" => return Err("Autopilot peer_access must be a boolean".into()),
-            "action" | "source" if !defaults && value.is_string() => {}
-            "action" | "source" if !defaults => {
+            "execute" if !defaults && value.is_boolean() => {}
+            "execute" if !defaults => return Err("Autopilot execute must be a boolean".into()),
+            "chapter_interval_minutes" if !defaults => {
+                let n = value
+                    .as_u64()
+                    .ok_or("Autopilot chapter_interval_minutes must be a whole number")?;
+                if !(1..=60).contains(&n) {
+                    return Err("Autopilot chapter_interval_minutes must be between 1 and 60".into());
+                }
+            }
+            "action"
+            | "source"
+            | "proposal_id"
+            | "subject"
+            | "output"
+            | "output_format"
+            | "source_class"
+            | "tier"
+            | "target"
+            | "chaptering"
+            | "encoder"
+            | "label"
+                if !defaults && value.is_string() => {}
+            "action"
+            | "source"
+            | "proposal_id"
+            | "subject"
+            | "output"
+            | "output_format"
+            | "source_class"
+            | "tier"
+            | "target"
+            | "chaptering"
+            | "encoder"
+            | "label"
+                if !defaults =>
+            {
                 return Err(format!("Autopilot {key} must be text"))
             }
             _ => return Err(format!("Unknown autopilot field {key:?}")),
@@ -1556,8 +2233,45 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
                 names(ACTIONS.iter().copied())
             ));
         }
-        if action != "plan" && fields.contains_key("source") {
+        if matches!(action, "status" | "undo") && fields.contains_key("source") {
             return Err(format!("Autopilot {action} does not take a source file"));
+        }
+        if matches!(action, "status" | "undo") {
+            for key in fields.keys() {
+                if !matches!(key.as_str(), "action" | "peer_access") {
+                    return Err(format!("Autopilot {action} does not take {key}"));
+                }
+            }
+        }
+        if let Some(fmt) = fields.get("output_format").and_then(Value::as_str) {
+            if !fmt.is_empty() && fmt != "auto" && OutputFormat::parse(fmt).is_none() {
+                return Err(format!("Unknown autopilot output_format {fmt:?}"));
+            }
+        }
+        if let Some(v) = fields.get("source_class").and_then(Value::as_str) {
+            if !v.is_empty() && SourceClass::parse(v).is_none() {
+                return Err(format!("Unknown autopilot source_class {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("tier").and_then(Value::as_str) {
+            if !v.is_empty() && Tier::parse(v).is_none() {
+                return Err(format!("Unknown autopilot tier {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("target").and_then(Value::as_str) {
+            if !v.is_empty() && Target::parse(v).is_none() {
+                return Err(format!("Unknown autopilot target {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("chaptering").and_then(Value::as_str) {
+            if !v.is_empty() && Chaptering::parse(v).is_none() {
+                return Err(format!("Unknown autopilot chaptering {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("encoder").and_then(Value::as_str) {
+            if !v.is_empty() && EncoderProfile::parse(v).is_none() {
+                return Err(format!("Unknown autopilot encoder {v:?}"));
+            }
         }
     }
     Ok(())
@@ -1568,8 +2282,28 @@ pub fn operation(input: &Value) -> R<Value> {
     let consult = input["peer_access"]
         .as_bool()
         .ok_or("Invalid peer access setting")?;
+    let requested_format = input["output_format"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && *s != "auto")
+        .map(|s| OutputFormat::parse(s).ok_or_else(|| format!("Unknown output_format {s:?}")))
+        .transpose()?;
+    let run_now = input["execute"].as_bool().unwrap_or(false);
     match input["action"].as_str().unwrap_or("status") {
         "status" => status(consult),
+        "propose" => {
+            let source = input["source"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("The autopilot proposal names no source file")?;
+            propose_source(
+                Observation::probe_file(Path::new(source))?,
+                Some(source),
+                consult,
+                requested_format,
+            )
+        }
+        "accept" => accept_staged(input, requested_format, run_now),
+        "execute" => execute_operation(input, requested_format),
         "plan" => {
             let source = input["source"]
                 .as_str()
@@ -1579,6 +2313,8 @@ pub fn operation(input: &Value) -> R<Value> {
                 Observation::probe_file(Path::new(source))?,
                 Some(source),
                 consult,
+                requested_format,
+                run_now,
             )
         }
         "undo" => undo(),
@@ -1586,31 +2322,206 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
-fn file_plan(obs: Observation, source: Option<&str>, consult: bool) -> R<Value> {
-    let mut engine = engine();
+fn load_history() -> recipe_history::RecipeHistory {
+    let path = history_path();
+    if path.is_file() {
+        recipe_history::RecipeHistory::load(&path).unwrap_or_default()
+    } else {
+        recipe_history::RecipeHistory::new()
+    }
+}
+
+fn save_history(history: &recipe_history::RecipeHistory) {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = history.save(&path);
+}
+
+fn propose_source(
+    obs: Observation,
+    source: Option<&str>,
+    consult: bool,
+    requested_format: Option<OutputFormat>,
+) -> R<Value> {
+    let compute = ComputeAssessment::measure();
+    let history = load_history();
+    let base_raw = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+    let (mut baseline, learned_basis) =
+        AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
+    if let Some(fmt) = requested_format {
+        baseline.output_format = fmt;
+        validate_plan_semantics(&obs, &baseline, &compute)?;
+    }
+
     let mut peer_ready = false;
-    let mut note = None;
-    let decision = if consult {
+    let mut verified = VerifiedProposal {
+        proposal: baseline.clone(),
+        source: DecisionSource::Deterministic,
+        fallback: None,
+    };
+    if consult {
         match peer(&queue::home()) {
             Ok((registry, transport)) => {
                 let ai = AiRouter::new(&registry, &transport);
                 peer_ready = ai.is_ready();
-                engine.decide_with_ai(&obs, &ai)?
+                verified = AutopilotAdvisor::refine_for_compute(
+                    &obs,
+                    baseline.clone(),
+                    &compute,
+                    &ai,
+                    Some(&history),
+                );
             }
             Err(why) => {
-                note = Some(why);
-                engine.decide(&obs)?
+                verified.fallback = Some(why);
             }
         }
-    } else {
-        engine.decide(&obs)?
+    }
+    stage_proposal_document(
+        "propose",
+        &obs,
+        source,
+        consult,
+        peer_ready,
+        &baseline,
+        &verified,
+        &compute,
+        learned_basis,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_proposal_document(
+    action: &str,
+    obs: &Observation,
+    source: Option<&str>,
+    consult: bool,
+    peer_ready: bool,
+    baseline: &Plan,
+    verified: &VerifiedProposal<Plan>,
+    compute: &ComputeAssessment,
+    learned_basis: Option<String>,
+) -> R<Value> {
+    let proposal_id = new_proposal_id(&obs.label);
+    let changes = diff_plans(baseline, &verified.proposal);
+    let line = receipt(obs, &verified.proposal);
+    let mut cfg = queue::Config::load();
+    verified.proposal.configure(&mut cfg);
+    let kept = proposal_path(&proposal_id);
+    let mut document = json!({
+        "action": action,
+        "status": "pending_acceptance",
+        "applied": false,
+        "acceptance_required": true,
+        "proposal_id": proposal_id,
+        "subject": obs.label,
+        "file": source,
+        "origin": obs.origin.name(),
+        "source": match verified.source {
+            DecisionSource::Deterministic => "deterministic",
+            DecisionSource::Refined => "refined",
+        },
+        "peer_access": consult,
+        "peer_ready": peer_ready,
+        "fallback": verified.fallback,
+        "learned_basis": learned_basis,
+        "receipt": line.line(),
+        "baseline": baseline.to_value(),
+        "proposed": verified.proposal.to_value(),
+        "plan": verified.proposal.to_value(),
+        "changes": changes.iter().map(PlanDiff::to_value).collect::<Vec<_>>(),
+        "compute": compute.to_value(),
+        "media_summary": telemetry(obs, &verified.proposal, compute),
+        "delivery": {
+            "height": cfg.height,
+            "hardware_encoder": cfg.hw,
+            "output_format": verified.proposal.output_format.name(),
+            "worker_threads": compute.worker_threads,
+            "accelerator_selected": compute.accelerator_selected,
+        },
+    });
+    write_json(&kept, &document)
+        .map_err(|e| format!("Cannot save the pending proposal document: {e}"))?;
+    document["proposal_document"] = json!(kept);
+    Ok(document)
+}
+
+fn file_plan(
+    obs: Observation,
+    source: Option<&str>,
+    consult: bool,
+    requested_format: Option<OutputFormat>,
+    run_now: bool,
+) -> R<Value> {
+    let compute = ComputeAssessment::measure();
+    let history = load_history();
+    let base_raw = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+    let (mut baseline, learned_basis) =
+        AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
+    if let Some(fmt) = requested_format {
+        baseline.output_format = fmt;
+        validate_plan_semantics(&obs, &baseline, &compute)?;
+    }
+
+    let mut peer_ready = false;
+    let mut verified = VerifiedProposal {
+        proposal: baseline.clone(),
+        source: DecisionSource::Deterministic,
+        fallback: None,
     };
-    let fault = note.or_else(|| decision.fallback.clone());
-    let mut document = report(&engine, &decision, peer_ready, fault);
+    if consult {
+        match peer(&queue::home()) {
+            Ok((registry, transport)) => {
+                let ai = AiRouter::new(&registry, &transport);
+                peer_ready = ai.is_ready();
+                verified = AutopilotAdvisor::refine_for_compute(
+                    &obs,
+                    baseline.clone(),
+                    &compute,
+                    &ai,
+                    Some(&history),
+                );
+            }
+            Err(why) => {
+                verified.fallback = Some(why);
+            }
+        }
+    }
+
+    // R13 enforcement: an AI-refined proposal MUST NOT be auto-applied or
+    // persisted to the library without explicit user acceptance.
+    if verified.source == DecisionSource::Refined {
+        return stage_proposal_document(
+            "plan",
+            &obs,
+            source,
+            consult,
+            peer_ready,
+            &baseline,
+            &verified,
+            &compute,
+            learned_basis,
+        );
+    }
+
+    let mut engine = engine();
+    let decision = engine.accept_proposal(
+        &obs,
+        verified.proposal,
+        DecisionSource::Deterministic,
+        verified.fallback,
+        &compute,
+    )?;
+    let mut document = report(&engine, &decision, peer_ready, decision.fallback.clone(), &compute);
     document["action"] = json!("plan");
     document["file"] = json!(source);
     document["subject"] = json!(decision.subject);
     document["peer_access"] = json!(consult);
+    if let Some(basis) = learned_basis {
+        document["learned_basis"] = json!(basis);
+    }
     let kept = decision_path(&decision.subject);
     if let Err(error) = write_json(&kept, &document) {
         engine.undo().map_err(|rollback| {
@@ -1619,11 +2530,603 @@ fn file_plan(obs: Observation, source: Option<&str>, consult: bool) -> R<Value> 
         return Err(format!("Cannot save the decision document: {error}"));
     }
     document["decision_document"] = json!(kept);
+
+    if run_now {
+        let src_path = source.ok_or("Autopilot execute requires a readable source file")?;
+        let exec = run_execution_pipeline(
+            Path::new(src_path),
+            &obs,
+            &decision.plan,
+            &decision.destination,
+            None,
+            &compute,
+        )?;
+        document["execution"] = exec;
+        let _ = write_json(&kept, &document);
+    }
     Ok(document)
 }
 
-/// Lock only the local filing and document update. Peer requests and source
-/// measurement finish before taking ownership. The OS releases it on exit.
+fn find_staged_proposal(
+    proposal_id: Option<&str>,
+    subject: Option<&str>,
+) -> R<(PathBuf, Value)> {
+    if let Some(id) = proposal_id.filter(|s| !s.trim().is_empty()) {
+        if id.contains('/') || id.contains('\\') || id.contains("..") {
+            return Err("Invalid proposal_id".into());
+        }
+        let path = proposal_path(id);
+        let raw = fs::read_to_string(&path)
+            .map_err(|_| format!("Pending autopilot proposal {id:?} was not found"))?;
+        let doc: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Pending autopilot proposal {id:?} is unreadable: {e}"))?;
+        return Ok((path, doc));
+    }
+    let mut candidates = list_pending_proposal_files();
+    if let Some(subj) = subject.filter(|s| !s.trim().is_empty()) {
+        candidates.retain(|(_, doc)| doc["subject"].as_str() == Some(subj));
+    }
+    candidates
+        .pop()
+        .ok_or_else(|| "There is no pending autopilot proposal to accept".into())
+}
+
+fn accept_staged(
+    input: &Value,
+    requested_format: Option<OutputFormat>,
+    run_now: bool,
+) -> R<Value> {
+    let (staged_path, staged) = find_staged_proposal(
+        input["proposal_id"].as_str(),
+        input["subject"].as_str(),
+    )?;
+    let baseline = Plan::from_value(&staged["baseline"])
+        .ok_or("The pending proposal carries an invalid baseline plan")?;
+    let mut plan = Plan::from_value(&staged["proposed"])
+        .or_else(|| Plan::from_value(&staged["plan"]))
+        .ok_or("The pending proposal carries an invalid proposed plan")?;
+
+    let mut user_edits = Vec::new();
+    if let Some(v) = input["source_class"].as_str().filter(|s| !s.is_empty()) {
+        plan.source_class = SourceClass::parse(v).ok_or("Unknown source_class")?;
+        user_edits.push("source_class");
+    }
+    if let Some(v) = input["tier"].as_str().filter(|s| !s.is_empty()) {
+        plan.tier = Tier::parse(v).ok_or("Unknown tier")?;
+        user_edits.push("tier");
+    }
+    if let Some(v) = input["target"].as_str().filter(|s| !s.is_empty()) {
+        plan.target = Target::parse(v).ok_or("Unknown target")?;
+        user_edits.push("target");
+    }
+    if let Some(v) = input["chaptering"].as_str().filter(|s| !s.is_empty()) {
+        plan.chaptering = Chaptering::parse(v).ok_or("Unknown chaptering")?;
+        user_edits.push("chaptering");
+    }
+    if let Some(n) = input["chapter_interval_minutes"].as_u64() {
+        plan.chapter_interval_minutes = n.clamp(1, 60) as u16;
+        user_edits.push("chapter_interval_minutes");
+    }
+    if let Some(v) = input["encoder"].as_str().filter(|s| !s.is_empty()) {
+        plan.encoder = EncoderProfile::parse(v).ok_or("Unknown encoder")?;
+        user_edits.push("encoder");
+    }
+    if let Some(fmt) = requested_format {
+        plan.output_format = fmt;
+        user_edits.push("output_format");
+    }
+    if let Some(v) = input["label"].as_str().filter(|s| !s.trim().is_empty()) {
+        plan.label = clean_label(v);
+        user_edits.push("label");
+    }
+
+    let source_file = staged["file"].as_str().map(str::to_owned);
+    let origin = staged["origin"]
+        .as_str()
+        .and_then(Origin::parse)
+        .unwrap_or(Origin::File);
+    let obs = match source_file.as_deref() {
+        Some(p) if Path::new(p).is_file() => Observation::probe_file(Path::new(p))?,
+        _ => Observation::unmeasured(
+            staged["subject"].as_str().unwrap_or(&plan.label),
+            origin,
+        ),
+    };
+    let compute = ComputeAssessment::measure();
+    validate_plan_semantics(&obs, &plan, &compute)?;
+
+    let decision_source = if staged["source"].as_str() == Some("refined") {
+        DecisionSource::Refined
+    } else {
+        DecisionSource::Deterministic
+    };
+    let peer_access = staged["peer_access"].as_bool().unwrap_or(true);
+    let peer_ready = staged["peer_ready"].as_bool().unwrap_or(false);
+    let fallback = staged["fallback"].as_str().map(str::to_owned);
+    let proposal_id = staged["proposal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut engine = engine();
+    let decision = engine.accept_proposal(&obs, plan.clone(), decision_source, fallback, &compute)?;
+
+    // Record user confirmation / overrides in R18 recursive recipe history.
+    let mut history = load_history();
+    let outcome = history
+        .record_job(
+            obs.fingerprint(),
+            baseline.to_history_recipe(),
+            plan.to_history_recipe(),
+            0.0,
+        )
+        .ok();
+    save_history(&history);
+
+    let mut document = report(&engine, &decision, peer_ready, decision.fallback.clone(), &compute);
+    document["action"] = json!("accept");
+    document["status"] = json!("accepted");
+    document["accepted_by_user"] = json!(true);
+    document["proposal_id"] = json!(proposal_id);
+    document["file"] = json!(source_file);
+    document["subject"] = json!(decision.subject);
+    document["peer_access"] = json!(peer_access);
+    document["user_edits"] = json!(user_edits);
+    document["changes"] = json!(diff_plans(&baseline, &decision.plan)
+        .iter()
+        .map(PlanDiff::to_value)
+        .collect::<Vec<_>>());
+    if let Some(o) = outcome {
+        document["recipe_history"] = json!({
+            "class_anchor": o.class_anchor,
+            "overridden": o.overridden,
+            "consistent_observations": o.consistent_observations,
+            "default_shifted": o.default_shifted,
+        });
+    }
+
+    let kept = decision_path(&decision.subject);
+    if let Err(error) = write_json(&kept, &document) {
+        let _ = engine.undo();
+        return Err(format!("Cannot save the accepted decision document: {error}"));
+    }
+    let _ = fs::remove_file(&staged_path);
+    document["decision_document"] = json!(kept);
+
+    if run_now {
+        let src_path = source_file
+            .as_deref()
+            .ok_or("Autopilot execute requires a readable source file")?;
+        let exec = run_execution_pipeline(
+            Path::new(src_path),
+            &obs,
+            &decision.plan,
+            &decision.destination,
+            None,
+            &compute,
+        )?;
+        document["execution"] = exec;
+        let _ = write_json(&kept, &document);
+    }
+    Ok(document)
+}
+
+fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R<Value> {
+    let explicit_source = input["source"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let explicit_subject = input["subject"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(clean_label);
+    let explicit_output = input["output"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let inferred_subject = explicit_subject
+        .clone()
+        .or_else(|| explicit_source.as_deref().map(|s| label_from_path(Path::new(s))));
+
+    // R13 safeguard: refuse to auto-execute if an unaccepted AI proposal is pending.
+    if let Some(ref subj) = inferred_subject {
+        for (_, doc) in list_pending_proposal_files() {
+            if doc["subject"].as_str() == Some(subj.as_str())
+                && doc["source"].as_str() == Some("refined")
+            {
+                let pid = doc["proposal_id"].as_str().unwrap_or("pending");
+                return Err(format!(
+                    "Pending AI proposal {pid} for {subj:?} requires explicit user acceptance before execution (run action 'accept' first)"
+                ));
+            }
+        }
+    }
+
+    let compute = ComputeAssessment::measure();
+    let (subject, source_path, obs, mut plan, destination, existing_doc) =
+        if let Some(ref subj) = inferred_subject {
+            let doc_path = decision_path(subj);
+            if doc_path.is_file() {
+                let raw = fs::read_to_string(&doc_path)
+                    .map_err(|e| format!("Cannot read filed decision for {subj:?}: {e}"))?;
+                let doc: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid filed decision for {subj:?}: {e}"))?;
+                let filed_plan = Plan::from_value(&doc["plan"])
+                    .ok_or_else(|| format!("Filed decision for {subj:?} has no valid plan"))?;
+                let src = explicit_source
+                    .clone()
+                    .or_else(|| doc["file"].as_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        format!("Filed decision for {subj:?} has no source file; supply 'source'")
+                    })?;
+                let obs = Observation::probe_file(Path::new(&src))?;
+                let dest = doc["destination"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| library_root().join(filed_plan.destination()));
+                (subj.clone(), PathBuf::from(src), obs, filed_plan, dest, Some(doc))
+            } else {
+                let src = explicit_source
+                    .clone()
+                    .ok_or("Autopilot execute requires either a filed subject or a source file")?;
+                let obs = Observation::probe_file(Path::new(&src))?;
+                let mut eng = engine();
+                let mut det_plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+                if let Some(fmt) = requested_format {
+                    det_plan.output_format = fmt;
+                }
+                let decision = eng.accept_proposal(
+                    &obs,
+                    det_plan,
+                    DecisionSource::Deterministic,
+                    None,
+                    &compute,
+                )?;
+                let mut doc = report(&eng, &decision, false, None, &compute);
+                doc["action"] = json!("execute");
+                doc["file"] = json!(src);
+                doc["subject"] = json!(decision.subject);
+                let _ = write_json(&decision_path(&decision.subject), &doc);
+                (
+                    decision.subject,
+                    PathBuf::from(src),
+                    obs,
+                    decision.plan,
+                    decision.destination,
+                    Some(doc),
+                )
+            }
+        } else {
+            return Err("Autopilot execute requires a 'subject' or 'source' file".into());
+        };
+
+    if let Some(fmt) = requested_format {
+        plan.output_format = fmt;
+    } else if let Some(ref out) = explicit_output {
+        if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
+            if let Some(fmt) = OutputFormat::parse(ext) {
+                plan.output_format = fmt;
+            }
+        }
+    }
+    validate_plan_semantics(&obs, &plan, &compute)?;
+
+    let execution = run_execution_pipeline(
+        &source_path,
+        &obs,
+        &plan,
+        &destination,
+        explicit_output.as_deref(),
+        &compute,
+    )?;
+
+    // Record measured verified execution in R18 RecipeHistory.
+    let mut history = load_history();
+    let baseline = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+    let _ = history.record_job(
+        obs.fingerprint(),
+        baseline.to_history_recipe(),
+        plan.to_history_recipe(),
+        1.0,
+    );
+    save_history(&history);
+
+    let kept = decision_path(&subject);
+    let mut document = existing_doc.unwrap_or_else(|| json!({}));
+    document["action"] = json!("execute");
+    document["status"] = json!("executed");
+    document["subject"] = json!(subject);
+    document["file"] = json!(source_path.display().to_string());
+    document["destination"] = json!(destination.display().to_string());
+    document["plan"] = plan.to_value();
+    document["compute"] = compute.to_value();
+    document["execution"] = execution.clone();
+    document["receipt"] = json!(format!(
+        "executed {} -> {} ({} bytes, verified)",
+        subject,
+        execution["output_path"].as_str().unwrap_or_default(),
+        execution["bytes"].as_u64().unwrap_or(0)
+    ));
+    write_json(&kept, &document)
+        .map_err(|e| format!("Cannot update decision document after execution: {e}"))?;
+    document["decision_document"] = json!(kept);
+    Ok(document)
+}
+
+/// Verified artifact inspection record produced by reading back the written output.
+#[derive(Clone, Debug)]
+struct VerifiedArtifact {
+    bytes: u64,
+    sha256: String,
+    container: String,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    audio_sample_rate: Option<u32>,
+    audio_channels: Option<u32>,
+}
+
+fn sha256_file(path: &Path) -> R<(u64, String)> {
+    let mut file = fs::File::open(path).map_err(|e| format!("Open output for verification: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Read output for verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok((total, hex))
+}
+
+/// Independently read back and verify a finished output artifact against the
+/// source observation and accepted plan (R5/R7/R18).
+fn verify_output_artifact(
+    output: &Path,
+    obs: &Observation,
+    plan: &Plan,
+) -> R<VerifiedArtifact> {
+    if !output.is_file() {
+        return Err(format!("Expected output file was not created: {}", output.display()));
+    }
+    let (bytes, sha256) = sha256_file(output)?;
+    if bytes == 0 {
+        return Err(format!("Output file is empty: {}", output.display()));
+    }
+    let probed = file_intake::probe(output)?;
+    if probed.container == file_intake::Container::Unknown {
+        return Err(format!(
+            "Output file {} did not parse as a valid media container",
+            output.display()
+        ));
+    }
+    if plan.output_format.is_audio_only() {
+        let audio = probed
+            .audio
+            .ok_or("Verified audio output contains no readable audio stream")?;
+        if audio.sample_rate.unwrap_or(0) == 0 || audio.channels.unwrap_or(0) == 0 {
+            return Err("Verified audio output reported invalid sample rate or channels".into());
+        }
+        return Ok(VerifiedArtifact {
+            bytes,
+            sha256,
+            container: probed.container.name().to_owned(),
+            video_width: None,
+            video_height: None,
+            video_codec: None,
+            audio_codec: Some(audio.codec.name().to_owned()),
+            audio_sample_rate: audio.sample_rate,
+            audio_channels: audio.channels,
+        });
+    }
+    let video = probed
+        .video
+        .ok_or("Verified video output contains no readable video track")?;
+    if video.width < 16 || video.height < 16 {
+        return Err(format!(
+            "Verified video output has invalid dimensions {}x{}",
+            video.width, video.height
+        ));
+    }
+    if let Some(src_h) = obs.height() {
+        if video.height < (src_h & !1).max(16) {
+            return Err(format!(
+                "Verified video output height {} fell below source floor {}",
+                video.height, src_h
+            ));
+        }
+    }
+    Ok(VerifiedArtifact {
+        bytes,
+        sha256,
+        container: probed.container.name().to_owned(),
+        video_width: Some(video.width),
+        video_height: Some(video.height),
+        video_codec: Some(video.codec.name().to_owned()),
+        audio_codec: probed.audio.map(|a| a.codec.name().to_owned()),
+        audio_sample_rate: probed.audio.and_then(|a| a.sample_rate),
+        audio_channels: probed.audio.and_then(|a| a.channels),
+    })
+}
+
+fn build_convert_request(
+    source: &Path,
+    output: &Path,
+    obs: &Observation,
+    plan: &Plan,
+    safe_repair: bool,
+) -> file_convert::ConvertRequest {
+    let mut req = file_convert::ConvertRequest::new(source.to_path_buf(), output.to_path_buf());
+    req.height = if safe_repair { 0 } else { plan.target.height() };
+    req.allow_downscale = false;
+    req.lossless = false;
+    req.detail = !safe_repair && plan.tier == Tier::Archival && !plan.output_format.is_audio_only();
+    req.quality = match plan.tier {
+        Tier::Faithful => Quality::default(),
+        Tier::Archival => {
+            let mut q = Quality::default();
+            q.rate_id = 1; // High bitrate step
+            if !safe_repair {
+                q.texture_id = 1; // Balanced cleanup
+            }
+            q
+        }
+    };
+    req.bit_depth = if plan.tier == Tier::Archival { 24 } else { 16 };
+    req.audio_restore = if safe_repair {
+        file_convert::AudioRestorePreset::Off
+    } else if plan.tier == Tier::Archival {
+        match plan.source_class {
+            SourceClass::Tape => file_convert::AudioRestorePreset::VinylTape,
+            SourceClass::Broadcast => file_convert::AudioRestorePreset::Broadcast,
+            _ => file_convert::AudioRestorePreset::Off,
+        }
+    } else {
+        file_convert::AudioRestorePreset::Off
+    };
+    req.loudness_lufs = if !safe_repair && plan.tier == Tier::Archival && plan.output_format.is_audio_only() {
+        Some(-16.0)
+    } else {
+        None
+    };
+    req.tags = file_convert::AudioTags {
+        title: plan.label.clone(),
+        ..Default::default()
+    };
+    // Explicit fast pure-Rust upscale mode when safe_repair triggers so the
+    // repair pass stays deterministic even if optional neural weights are absent.
+    if safe_repair {
+        req.upscale_mode = Some("fast".to_owned());
+    }
+    let _ = obs;
+    req
+}
+
+/// Execute the deterministic conversion/mastering pipeline with live multicore
+/// topology, hardware encoder tuning negotiation, independent output
+/// verification, and a deterministic R18 semantic repair pass on defects.
+fn run_execution_pipeline(
+    source: &Path,
+    obs: &Observation,
+    plan: &Plan,
+    destination: &Path,
+    explicit_output: Option<&Path>,
+    compute: &ComputeAssessment,
+) -> R<Value> {
+    fs::create_dir_all(destination)
+        .map_err(|e| format!("Cannot create destination folder {}: {e}", destination.display()))?;
+    let output_path = explicit_output
+        .map(PathBuf::from)
+        .unwrap_or_else(|| destination.join(plan.output_filename()));
+    if output_path == source {
+        return Err("Output path must not overwrite the source file".into());
+    }
+
+    let started = Instant::now();
+    let topology = crate::media_pipeline::active_topology(plan.encoder == EncoderProfile::Hardware);
+    let platform = hw_encoder_tuning::EncoderPlatform::host();
+    let pic_w = obs.width().unwrap_or(1920).max(16);
+    let pic_h = if plan.target.height() > 0 {
+        plan.target.height()
+    } else {
+        obs.height().unwrap_or(1080).max(16)
+    };
+    let enc_plan = hw_encoder_tuning::plan(hw_encoder_tuning::PlanRequest {
+        platform,
+        format: hw_encoder_tuning::PictureFormat::new(pic_w, pic_h, 30),
+        step: if plan.tier == Tier::Archival {
+            hw_encoder_tuning::RateStep::High
+        } else {
+            hw_encoder_tuning::RateStep::Standard
+        },
+        hardware_preferred: plan.encoder == EncoderProfile::Hardware,
+        software_bitrate_kbps: Quality::default().kbps(pic_h, false),
+        capabilities: &hw_encoder_tuning::HardwareCapabilities::for_platform(platform),
+    });
+
+    let mut repair_passes = 0u32;
+    let mut repairs_applied: Vec<String> = Vec::new();
+    let primary_req = build_convert_request(source, &output_path, obs, plan, false);
+    let primary_summary = file_convert::convert_file(&primary_req, |_| Ok(()));
+
+    let (summary, verified) = match primary_summary.and_then(|desc| {
+        verify_output_artifact(&output_path, obs, plan).map(|v| (desc, v))
+    }) {
+        Ok(pair) => pair,
+        Err(first_err) => {
+            // R18 deterministic semantic repair loop: diagnose the failure,
+            // fall back to clean multicore CPU transcode at source-preserving
+            // geometry, re-execute, and re-verify before accepting.
+            let _ = fs::remove_file(&output_path);
+            repair_passes += 1;
+            repairs_applied.push(format!("Primary pass failed ({first_err}); ran deterministic multicore repair pass"));
+            let repair_req = build_convert_request(source, &output_path, obs, plan, true);
+            let repair_summary = file_convert::convert_file(&repair_req, |_| Ok(()))
+                .map_err(|e| format!("Primary execution failed ({first_err}); repair pass also failed ({e})"))?;
+            let repaired_plan = Plan {
+                target: Target::Keep,
+                encoder: EncoderProfile::Software,
+                ..plan.clone()
+            };
+            let verified = verify_output_artifact(&output_path, obs, &repaired_plan).map_err(|e| {
+                let _ = fs::remove_file(&output_path);
+                format!("Output verification failed after repair pass: {e}")
+            })?;
+            (repair_summary, verified)
+        }
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(json!({
+        "output_path": output_path.display().to_string(),
+        "output_format": plan.output_format.name(),
+        "bytes": verified.bytes,
+        "sha256": verified.sha256,
+        "summary": summary,
+        "verified": true,
+        "verified_container": verified.container,
+        "verified_video": verified.video_codec.map(|codec| json!({
+            "codec": codec,
+            "width": verified.video_width,
+            "height": verified.video_height,
+        })),
+        "verified_audio": verified.audio_codec.map(|codec| json!({
+            "codec": codec,
+            "sample_rate": verified.audio_sample_rate,
+            "channels": verified.audio_channels,
+        })),
+        "repair_passes": repair_passes,
+        "repairs_applied": repairs_applied,
+        "elapsed_ms": elapsed_ms,
+        "compute": {
+            "cpu_cores": topology.cpu_cores,
+            "workers_used": topology.default_workers,
+            "memory_policy": compute.memory_policy,
+            "resident_ceiling_bytes": topology.memory.resident_ceiling_bytes,
+            "unified_memory": topology.memory.unified_memory,
+            "accelerator_selected": compute.accelerator_selected,
+            "hardware_encoder_requested": plan.encoder == EncoderProfile::Hardware,
+            "hardware_encoder_available": compute.hardware_encoder_available,
+            "encoder_platform": compute.encoder_platform,
+            "target_bitrate_kbps": enc_plan.reservation_bitrate_kbps(),
+            "fallback_to_cpu": compute.fallback_to_cpu || repair_passes > 0,
+            "fallback_reason": compute.fallback_reason,
+        },
+    }))
+}
+
 fn writer(path: &Path) -> R<fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1670,6 +3173,25 @@ fn undo() -> R<Value> {
     }))
 }
 
+fn list_pending_proposal_files() -> Vec<(PathBuf, Value)> {
+    let dir = proposals_dir();
+    let mut entries: Vec<(PathBuf, Value)> = match fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .filter_map(|p| {
+                let text = fs::read_to_string(&p).ok()?;
+                let val: Value = serde_json::from_str(&text).ok()?;
+                Some((p, val))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 fn status(consult: bool) -> R<Value> {
     let engine = engine();
     let home = queue::home();
@@ -1679,11 +3201,41 @@ fn status(consult: bool) -> R<Value> {
     let filed = engine.filed()?;
     let mut seen = BTreeSet::new();
     let mut plans = Vec::new();
+    let mut executed = Vec::new();
     for entry in filed.iter().rev() {
         if seen.insert(&entry.subject) {
             plans.push(json!({"subject": entry.subject, "plan": entry.plan.to_value()}));
+            let doc_path = decision_path(&entry.subject);
+            if let Ok(raw) = fs::read_to_string(&doc_path) {
+                if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(exec) = doc.get("execution").filter(|v| v.is_object()) {
+                        executed.push(json!({
+                            "subject": entry.subject,
+                            "output_path": exec["output_path"],
+                            "bytes": exec["bytes"],
+                            "sha256": exec["sha256"],
+                            "verified": exec["verified"],
+                        }));
+                    }
+                }
+            }
         }
     }
+    let pending: Vec<Value> = list_pending_proposal_files()
+        .into_iter()
+        .map(|(path, doc)| {
+            json!({
+                "proposal_id": doc["proposal_id"],
+                "subject": doc["subject"],
+                "source": doc["source"],
+                "plan": doc["plan"],
+                "changes": doc["changes"],
+                "proposal_document": path.display().to_string(),
+            })
+        })
+        .collect();
+    let compute = ComputeAssessment::measure();
+    let history_report = load_history().inspect();
     Ok(json!({
         "action": "status",
         "library_root": engine.library_root(),
@@ -1693,20 +3245,34 @@ fn status(consult: bool) -> R<Value> {
         "peer_ready": peer_ready,
         "filed": filed.len(),
         "plans_in_force": plans,
+        "pending_proposals": pending,
+        "executed_artifacts": executed,
+        "learned_records": history_report.record_count,
+        "learned_classes": history_report.class_count,
+        "compute": compute.to_value(),
     }))
 }
 
-/// The folder the autopilot keeps its own decision documents in.
 fn store() -> PathBuf {
     queue::home().join("autopilot")
 }
 
-/// The decision document one subject carries, under the store.
+fn proposals_dir() -> PathBuf {
+    store().join("proposals")
+}
+
+fn history_path() -> PathBuf {
+    store().join("recipe-history.json")
+}
+
+fn proposal_path(id: &str) -> PathBuf {
+    proposals_dir().join(format!("{id}.json"))
+}
+
 fn decision_path(subject: &str) -> PathBuf {
     store().join(format!("{subject}.json"))
 }
 
-/// Write one document as pretty JSON, creating the folder it lives in.
 fn write_json(path: &Path, value: &Value) -> R<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1727,6 +3293,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("autopilot-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1757,6 +3324,24 @@ mod tests {
             duration_ms,
             size_bytes,
         }
+    }
+
+    fn audio_only_obs(label: &str) -> Observation {
+        Observation::measured(
+            label,
+            Origin::File,
+            file_intake::MediaInfo {
+                container: file_intake::Container::Wave,
+                video: None,
+                audio: Some(file_intake::AudioTrack {
+                    codec: file_intake::AudioCodec::Pcm,
+                    sample_rate: Some(48_000),
+                    channels: Some(2),
+                }),
+                duration_ms: Some(120_000),
+                size_bytes: 23_040_044,
+            },
+        )
     }
 
     fn tape() -> Observation {
@@ -1791,7 +3376,6 @@ mod tests {
         )
     }
 
-    /// A peer that answers with a fixed body and records what it was asked.
     struct Peer {
         body: String,
         seen: Arc<Mutex<Vec<String>>>,
@@ -1845,15 +3429,70 @@ mod tests {
         json!({"choices": [{"message": {"content": text}}]}).to_string()
     }
 
+    fn write_test_wav(path: &Path, sample_rate: u32, samples_per_channel: usize) {
+        let channels = 2u16;
+        let bits = 16u16;
+        let data_bytes = (samples_per_channel * usize::from(channels) * 2) as u32;
+        let byte_rate = sample_rate * u32::from(channels) * 2;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples_per_channel {
+            let t = i as f32 / sample_rate as f32;
+            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, out).unwrap();
+    }
+
     #[test]
     fn a_tape_recording_gets_the_archive_recipe() {
+        let compute = ComputeAssessment::measure();
         let plan = AutopilotAdvisor::propose_deterministic(&tape());
         assert_eq!(plan.source_class, SourceClass::Tape);
         assert_eq!(plan.tier, Tier::Archival);
         assert_eq!(plan.target, Target::Frame2160);
         assert_eq!(plan.chaptering, Chaptering::Scene);
-        assert_eq!(plan.encoder, EncoderProfile::Software);
+        assert_eq!(
+            plan.encoder,
+            if compute.hardware_encoder_available {
+                EncoderProfile::Hardware
+            } else {
+                EncoderProfile::Software
+            }
+        );
+        assert_eq!(plan.output_format, OutputFormat::Mp4);
         assert_eq!(plan.destination(), "Tape Recordings/Christmas Morning");
+    }
+
+    #[test]
+    fn measured_compute_selects_hardware_when_eligible_and_cpu_when_unavailable() {
+        let hw = ComputeAssessment::with_hardware(12, "npu", "Windows hardware encoder");
+        assert_eq!(ComputeAssessment::from_value(&hw.to_value()), Some(hw.clone()));
+        let hw_plan = AutopilotAdvisor::propose_for_compute(&tape(), &hw);
+        assert_eq!(hw_plan.encoder, EncoderProfile::Hardware);
+
+        let cpu = ComputeAssessment::cpu_only(8);
+        let cpu_plan = AutopilotAdvisor::propose_for_compute(&tape(), &cpu);
+        assert_eq!(cpu_plan.encoder, EncoderProfile::Software);
+        assert!(cpu.fallback_to_cpu);
+
+        let audio_plan = AutopilotAdvisor::propose_for_compute(&audio_only_obs("Concert"), &hw);
+        assert_eq!(audio_plan.encoder, EncoderProfile::Software);
+        assert_eq!(audio_plan.target, Target::Keep);
+        assert_eq!(audio_plan.output_format, OutputFormat::Flac);
     }
 
     #[test]
@@ -1922,7 +3561,7 @@ mod tests {
         let plan = AutopilotAdvisor::propose_deterministic(&tape());
         plan.configure(&mut cfg);
         assert_eq!(cfg.height, 2160);
-        assert!(!cfg.hw);
+        assert_eq!(cfg.hw, plan.encoder == EncoderProfile::Hardware);
     }
 
     #[test]
@@ -1948,7 +3587,6 @@ mod tests {
         assert_eq!(line.line(), "first line second line third");
     }
 
-    /// A file that carries the boxes the container survey looks for.
     fn container_bytes() -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&[0, 0, 0, 24]);
@@ -2064,6 +3702,176 @@ mod tests {
             verified.proposal,
             AutopilotAdvisor::propose_deterministic(&obs)
         );
+    }
+
+    #[test]
+    fn semantic_authority_rejects_incompatible_peer_suggestions() {
+        let reg = registry();
+        let cpu = ComputeAssessment::cpu_only(8);
+
+        // 1. Refuses downscaling a 1080p digital master to 480p.
+        let (peer, _) = Peer::new(&chat("{\"target\":\"480p\"}"));
+        let ai = AiRouter::new(&reg, &peer);
+        let m = master();
+        let base = AutopilotAdvisor::propose_for_compute(&m, &cpu);
+        let out = AutopilotAdvisor::refine_for_compute(&m, base.clone(), &cpu, &ai, None);
+        assert_eq!(out.source, DecisionSource::Deterministic);
+        assert_eq!(out.proposal, base);
+        assert!(out.fallback.as_deref().unwrap_or("").contains("downscale"));
+
+        // 2. Refuses classifying a progressive 1080p digital master as analog tape.
+        let (peer, _) = Peer::new(&chat("{\"source_class\":\"tape\"}"));
+        let ai = AiRouter::new(&reg, &peer);
+        let out = AutopilotAdvisor::refine_for_compute(&m, base.clone(), &cpu, &ai, None);
+        assert_eq!(out.source, DecisionSource::Deterministic);
+        assert!(out.fallback.as_deref().unwrap_or("").contains("tape"));
+
+        // 3. Refuses classifying a measured DV analog tape as modern digital.
+        let (peer, _) = Peer::new(&chat("{\"source_class\":\"modern\"}"));
+        let ai = AiRouter::new(&reg, &peer);
+        let t = tape();
+        let t_base = AutopilotAdvisor::propose_for_compute(&t, &cpu);
+        let out = AutopilotAdvisor::refine_for_compute(&t, t_base.clone(), &cpu, &ai, None);
+        assert_eq!(out.source, DecisionSource::Deterministic);
+        assert!(out.fallback.as_deref().unwrap_or("").contains("analog tape"));
+
+        // 4. Refuses hardware video encoder when measured compute has none.
+        let (peer, _) = Peer::new(&chat("{\"encoder\":\"hardware\"}"));
+        let ai = AiRouter::new(&reg, &peer);
+        let out = AutopilotAdvisor::refine_for_compute(&t, t_base.clone(), &cpu, &ai, None);
+        assert_eq!(out.source, DecisionSource::Deterministic);
+        assert!(out.fallback.as_deref().unwrap_or("").contains("hardware encoder"));
+
+        // 5. Refuses video target and scene chaptering on an audio-only source.
+        let ao = audio_only_obs("Studio Mix");
+        let ao_base = AutopilotAdvisor::propose_for_compute(&ao, &cpu);
+        for bad in [
+            "{\"target\":\"1080p\"}",
+            "{\"chaptering\":\"scene\"}",
+            "{\"output_format\":\"mp4\"}",
+            "{\"chaptering\":\"fixed\",\"chapter_interval_minutes\":10}",
+        ] {
+            let (peer, _) = Peer::new(&chat(bad));
+            let ai = AiRouter::new(&reg, &peer);
+            let out = AutopilotAdvisor::refine_for_compute(&ao, ao_base.clone(), &cpu, &ai, None);
+            assert_eq!(out.source, DecisionSource::Deterministic, "must reject {bad}");
+            assert_eq!(out.proposal, ao_base);
+            assert!(out.fallback.is_some());
+        }
+    }
+
+    #[test]
+    fn ai_proposal_is_staged_without_filing_until_explicit_user_acceptance() {
+        let dir = scratch("r13-stage");
+        let journal = dir.join("receipts.log");
+        let root = dir.join("library");
+        let mut engine = Engine::new(root.clone()).with_journal(journal.clone());
+        let compute = ComputeAssessment::cpu_only(8);
+        let (peer, _) = Peer::new(&chat(
+            "{\"tier\":\"faithful\",\"target\":\"1080p\",\"output_format\":\"mov\"}",
+        ));
+        let reg = registry();
+        let ai = AiRouter::new(&reg, &peer);
+        let obs = tape();
+
+        let staged = engine.propose_with_ai(&obs, None, &compute, &ai, None);
+        assert_eq!(staged.source, DecisionSource::Refined);
+        assert!(!staged.changes.is_empty());
+        // Nothing created on disk or filed before user acceptance.
+        assert!(!root.exists());
+        assert!(!journal.exists());
+        assert!(engine.decisions().is_empty());
+
+        // Explicit acceptance commits the plan through the deterministic engine.
+        let decision = engine
+            .accept_proposal(&obs, staged.proposed.clone(), staged.source, None, &compute)
+            .unwrap();
+        assert!(decision.destination.is_dir());
+        assert_eq!(decision.plan.output_format, OutputFormat::Mov);
+        assert_eq!(engine.decisions().len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recursive_recipe_history_shifts_baseline_after_consistent_overrides() {
+        let compute = ComputeAssessment::cpu_only(8);
+        let obs = tape();
+        let baseline = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+        assert_eq!(baseline.tier, Tier::Archival);
+        assert_eq!(baseline.target, Target::Frame2160);
+
+        let user_pref = Plan {
+            tier: Tier::Faithful,
+            target: Target::Frame1080,
+            ..baseline.clone()
+        };
+        let mut history = recipe_history::RecipeHistory::new();
+        // Single outlier does not move the class default.
+        let first = history
+            .record_job(
+                obs.fingerprint(),
+                baseline.to_history_recipe(),
+                user_pref.to_history_recipe(),
+                1.0,
+            )
+            .unwrap();
+        assert!(!first.default_shifted);
+        let (after_one, basis_one) =
+            AutopilotAdvisor::apply_learned_history(&obs, baseline.clone(), &compute, &history);
+        assert_eq!(after_one, baseline);
+        assert!(basis_one.is_none());
+
+        // Second consistent override shifts the class default deterministically.
+        let second = history
+            .record_job(
+                obs.fingerprint(),
+                baseline.to_history_recipe(),
+                user_pref.to_history_recipe(),
+                1.0,
+            )
+            .unwrap();
+        assert!(second.default_shifted);
+        let (after_two, basis_two) =
+            AutopilotAdvisor::apply_learned_history(&obs, baseline.clone(), &compute, &history);
+        assert_eq!(after_two.tier, Tier::Faithful);
+        assert_eq!(after_two.target, Target::Frame1080);
+        assert!(basis_two.is_some());
+    }
+
+    #[test]
+    fn audio_source_executes_verified_flac_conversion_and_records_sha256() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-audio-exec");
+        let wav = data.path.join("Concert Master.wav");
+        write_test_wav(&wav, 48_000, 48_000);
+
+        let proposed = operation(&json!({
+            "action": "propose",
+            "source": wav.display().to_string(),
+            "peer_access": false,
+        }))
+        .unwrap();
+        assert_eq!(proposed["status"], "pending_acceptance");
+        assert_eq!(proposed["applied"], false);
+        assert_eq!(proposed["plan"]["output_format"], "flac");
+        assert_eq!(proposed["plan"]["target"], "keep");
+
+        let accepted = operation(&json!({
+            "action": "accept",
+            "proposal_id": proposed["proposal_id"],
+            "execute": true,
+            "peer_access": false,
+        }))
+        .unwrap();
+        assert_eq!(accepted["accepted_by_user"], true);
+        let exec = &accepted["execution"];
+        assert_eq!(exec["verified"], true);
+        assert_eq!(exec["verified_container"], "flac");
+        assert_eq!(exec["verified_audio"]["codec"], "flac");
+        assert_eq!(exec["verified_audio"]["sample_rate"], 48_000);
+        assert!(exec["bytes"].as_u64().unwrap() > 100);
+        assert_eq!(exec["sha256"].as_str().unwrap().len(), 64);
+        assert!(Path::new(exec["output_path"].as_str().unwrap()).is_file());
     }
 
     #[test]
@@ -2221,9 +4029,6 @@ mod tests {
         assert!(ai.is_ready());
     }
 
-    // The multi-peer router.
-
-    /// A peer with the given name, shape and capabilities.
     fn peer_named(id: &str, kind: ProviderKind, capabilities: &[Capability]) -> Provider {
         Provider {
             id: id.to_owned(),
@@ -2242,7 +4047,6 @@ mod tests {
         }
     }
 
-    /// A registry over the given peers.
     fn registry_of(providers: Vec<Provider>) -> Registry {
         Registry {
             enabled: true,
@@ -2250,7 +4054,6 @@ mod tests {
         }
     }
 
-    /// A peer that is down.
     struct Down;
 
     impl Transport for Down {
@@ -2312,8 +4115,6 @@ mod tests {
 
     #[test]
     fn the_faster_answer_ranks_first() {
-        // The registry prefers the slow peer; the measurement puts the
-        // quick one first.
         let slow = Provider {
             priority: 0,
             ..peer_named(
@@ -2379,7 +4180,6 @@ mod tests {
         }
         let plain = ai_providers::Task::new("answer this");
         assert_eq!(ids(&ai.route(&plain)), vec!["well", "sick"]);
-        // The door stays open: a set-aside peer can still answer.
         assert!(ai.is_ready());
 
         {
@@ -2395,8 +4195,6 @@ mod tests {
             entry.resting(Instant::now())
         };
         assert!(!resting);
-        // The recovered peer is back in the running, behind the unmeasured
-        // one until it is measured itself.
         assert_eq!(ids(&ai.route(&plain)), vec!["well", "sick"]);
     }
 
@@ -2456,8 +4254,6 @@ mod tests {
             assert_eq!(entry.streak, 2);
             assert!(entry.resting(Instant::now()));
         }
-        // A new router over the same registry: the standing survives, and a
-        // peer that is the only candidate is never left out.
         let (peer, _seen) = Peer::new(&chat(
             "{\"source_class\":\"tape\",\"tier\":\"faithful\",\"target\":\"1080p\"}",
         ));

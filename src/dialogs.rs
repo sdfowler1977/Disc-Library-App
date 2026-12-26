@@ -612,20 +612,20 @@ impl App {
             _ => Page::Main,
         }
     }
-    /// Build the `dazzle_monitor_picker::MonitorLayout` from the enumerated displays
+    /// Build the `capture_monitor_picker::MonitorLayout` from the enumerated displays
     /// using the live DPI framing setting.
-    fn cap_picker_layout(&self) -> crate::dazzle_monitor_picker::MonitorLayout {
-        let displays: Vec<crate::dazzle_monitor_picker::Display> = self
+    fn cap_picker_layout(&self) -> crate::capture_monitor_picker::MonitorLayout {
+        let displays: Vec<crate::capture_monitor_picker::Display> = self
             .cap_displays
             .iter()
             .map(|display| display.picker(self.cap_dpi_framing))
             .collect();
-        crate::dazzle_monitor_picker::MonitorLayout::measure(&displays)
+        crate::capture_monitor_picker::MonitorLayout::measure(&displays)
     }
-    /// Synchronize `self.cap_picker` (`PickerState`) through `dazzle_monitor_picker`'s
+    /// Synchronize `self.cap_picker` (`PickerState`) through `capture_monitor_picker`'s
     /// `select_focus`, `set_assist`, `set_crop`, and `reset_crop`.
     fn sync_cap_picker_state(&mut self) {
-        use crate::dazzle_monitor_picker as picker;
+        use crate::capture_monitor_picker as picker;
         let layout = self.cap_picker_layout();
         let chosen: Vec<usize> = self
             .cap_picks
@@ -965,14 +965,14 @@ impl App {
         let top = ((ay.min(by) - base.scope.y).clamp(0, sh - 2)) & !1;
         let right = (((ax.max(bx) - base.scope.x).clamp(left + 2, sw)) + 1) & !1;
         let bottom = (((ay.max(by) - base.scope.y).clamp(top + 2, sh)) + 1) & !1;
-        let raw = crate::dazzle_monitor_picker::Crop {
+        let raw = crate::capture_monitor_picker::Crop {
             left,
             top,
             right: right.min(sw).max(left + 2),
             bottom: bottom.min(sh).max(top + 2),
         };
         let layout = self.cap_picker_layout();
-        let placed = match crate::dazzle_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
+        let placed = match crate::capture_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
             Ok(next) => {
                 self.cap_picker = next;
                 next.crop.unwrap_or(raw)
@@ -1053,14 +1053,14 @@ impl App {
                 _ => return,
             }
         }
-        let raw = crate::dazzle_monitor_picker::Crop {
+        let raw = crate::capture_monitor_picker::Crop {
             left: x,
             top: y,
             right: x + w,
             bottom: y + h,
         };
         let layout = self.cap_picker_layout();
-        let placed = match crate::dazzle_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
+        let placed = match crate::capture_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
             Ok(next) => {
                 self.cap_picker = next;
                 next.crop.unwrap_or(raw)
@@ -1175,13 +1175,13 @@ impl App {
     }
     /// Compute the scope-relative proposed region for a frame grabbed at
     /// `resolved.grab` inside `resolved.scope`, clamped through
-    /// `dazzle_monitor_picker::crop_overlay`.
+    /// `capture_monitor_picker::crop_overlay`.
     fn propose_crop_for_frame(
         &self,
         resolved: &crate::capture_select::ResolvedCapture,
         frame: &crate::capture_select::GrabbedFrame,
-    ) -> R<(crate::dazzle_monitor_picker::Crop, crate::dazzle_monitor_picker::DecisionSource)> {
-        use crate::dazzle_monitor_picker as picker;
+    ) -> R<(crate::capture_monitor_picker::Crop, crate::capture_monitor_picker::DecisionSource)> {
+        use crate::capture_monitor_picker as picker;
         let luma = frame.luma();
         let advisor = crate::capture_select::ContentAdvisor::new(&luma, frame.width as usize);
         let detect_state = picker::PickerState {
@@ -1204,7 +1204,7 @@ impl App {
         Ok((clamped, verified.source))
     }
     /// Measures the content region of the chosen source via
-    /// `dazzle_monitor_picker::apply_crop` and stores the scope-relative
+    /// `capture_monitor_picker::apply_crop` and stores the scope-relative
     /// advisory proposal so "Use proposed" aligns accurately on multi-monitor
     /// virtual desktops.
     fn detect_cap_region(&mut self) {
@@ -1244,8 +1244,8 @@ impl App {
             Ok((proposed, source)) => {
                 self.cap_ai_text = crate::capture_select::format_region(&proposed);
                 let src_label = match source {
-                    crate::dazzle_monitor_picker::DecisionSource::Deterministic => "deterministic",
-                    crate::dazzle_monitor_picker::DecisionSource::Refined => "refined",
+                    crate::capture_monitor_picker::DecisionSource::Deterministic => "deterministic",
+                    crate::capture_monitor_picker::DecisionSource::Refined => "refined",
                 };
                 self.status = format!(
                     "Advisory proposal {} · {} · the measured crop stands on its own",
@@ -2148,7 +2148,7 @@ impl App {
                 self.cap_src_page = 0;
                 self.refresh_cap_picker();
             }
-            // The monitor picker bound to `dazzle_monitor_picker`: displays, pagination,
+            // The monitor picker bound to `capture_monitor_picker`: displays, pagination,
             // windows, manual/AI crop, DPI framing and region mode.
             k if k.starts_with("cap_mon:") => {
                 let prev_picks = self.cap_picks.clone();
@@ -2263,7 +2263,7 @@ impl App {
                 }
             }
             "cap_region_clear" => {
-                self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                self.cap_picker = crate::capture_monitor_picker::reset_crop(&self.cap_picker);
                 self.cap_region_text.clear();
                 self.cap_editing.clear();
                 if self.try_apply_cap_selection().is_ok() {
@@ -2273,7 +2273,7 @@ impl App {
             "cap_crop_apply" => {
                 let text = self.cap_region_text.trim().to_owned();
                 if text.is_empty() {
-                    self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                    self.cap_picker = crate::capture_monitor_picker::reset_crop(&self.cap_picker);
                     if let Err(e) = self.try_apply_cap_selection() {
                         self.status = e;
                     } else {
@@ -2297,7 +2297,7 @@ impl App {
                                         self.cap_region_text =
                                             crate::capture_select::format_region(&placed);
                                         let layout = self.cap_picker_layout();
-                                        if let Ok(next) = crate::dazzle_monitor_picker::set_crop(
+                                        if let Ok(next) = crate::capture_monitor_picker::set_crop(
                                             &self.cap_picker,
                                             &layout,
                                             &placed,
@@ -2329,13 +2329,13 @@ impl App {
                     crate::capture_select::parse_region(self.cap_ai_text.trim())
                 {
                     let layout = self.cap_picker_layout();
-                    let raw = crate::dazzle_monitor_picker::Crop {
+                    let raw = crate::capture_monitor_picker::Crop {
                         left: x,
                         top: y,
                         right: x.saturating_add(w as i32),
                         bottom: y.saturating_add(h as i32),
                     };
-                    let placed = match crate::dazzle_monitor_picker::set_crop(
+                    let placed = match crate::capture_monitor_picker::set_crop(
                         &self.cap_picker,
                         &layout,
                         &raw,
@@ -2387,7 +2387,7 @@ impl App {
                 let prev_mode = self.cap_region_mode;
                 let prev_picker = self.cap_picker;
                 let next_assist = !self.cap_picker.assist;
-                if let Ok(next) = crate::dazzle_monitor_picker::set_assist(
+                if let Ok(next) = crate::capture_monitor_picker::set_assist(
                     &self.cap_picker,
                     next_assist,
                     self.cap_picker.max_shrink_percent,
@@ -2433,7 +2433,7 @@ impl App {
                 } else {
                     current.saturating_add(5).min(max_share)
                 };
-                match crate::dazzle_monitor_picker::set_assist(
+                match crate::capture_monitor_picker::set_assist(
                     &self.cap_picker,
                     self.cap_picker.assist,
                     next_share,

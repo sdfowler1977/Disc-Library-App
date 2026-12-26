@@ -20,7 +20,7 @@ pub mod mpeg2;
 use mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 
 /// The declaration the operations panel reads its controls from.
-const OPERATIONS_WIDGET: &str = "design/widgets/widget.disc-library.operations.dzv3";
+const OPERATIONS_WIDGET: &str = "design/widgets/widget.disc-library.operations.json";
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -305,14 +305,20 @@ fn the_autopilot_is_a_catalog_operation_on_every_surface() {
         .iter()
         .map(|action| action.as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["status", "plan", "undo"]);
+    assert_eq!(
+        actions,
+        ["status", "propose", "accept", "execute", "plan", "undo"]
+    );
     let fields: Vec<&str> = control["fields"]
         .as_array()
         .unwrap()
         .iter()
         .map(|field| field.as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["source:path", "peer_access:bool"]);
+    assert!(fields.contains(&"source:path"), "{fields:?}");
+    assert!(fields.contains(&"peer_access:bool"), "{fields:?}");
+    assert!(fields.contains(&"proposal_id:text"), "{fields:?}");
+    assert!(fields.contains(&"execute:bool"), "{fields:?}");
 }
 
 #[test]
@@ -329,19 +335,25 @@ fn a_plan_measures_a_real_file_files_the_work_and_writes_its_receipt() {
     // The measurement is the real container survey of the real file: the
     // receipt carries the geometry the file states and nothing else.
     let plan = &answer["plan"];
+    let compute = &answer["compute"];
+    assert!(compute["cpu_cores"].as_u64().unwrap() >= 1);
+    assert!(compute["worker_threads"].as_u64().unwrap() >= 1);
+    let hw_avail = compute["hardware_encoder_available"].as_bool().unwrap();
+    let expected_encoder = if hw_avail { "hardware" } else { "software" };
     assert_eq!(plan["label"], "Holiday Movie");
     assert_eq!(plan["source_class"], "broadcast");
     assert_eq!(plan["tier"], "faithful");
     assert_eq!(plan["target"], "1080p");
     assert_eq!(plan["chaptering"], "none");
-    assert_eq!(plan["encoder"], "software");
+    assert_eq!(plan["encoder"], expected_encoder);
+    assert_eq!(plan["output_format"], "mp4");
     assert_eq!(plan["destination"], json!("Broadcasts/Holiday Movie"));
     assert_eq!(
         answer["receipt"],
         json!("broadcast, 32 lines -> faithful 1080p, save to Broadcasts/Holiday Movie")
     );
     assert_eq!(answer["delivery"]["height"], 1080);
-    assert_eq!(answer["delivery"]["hardware_encoder"], false);
+    assert_eq!(answer["delivery"]["hardware_encoder"], hw_avail);
 
     // The filing the decision put in force exists on disk.
     let destination = PathBuf::from(answer["destination"].as_str().unwrap());
@@ -538,7 +550,10 @@ fn a_refused_action_and_a_missing_source_are_reported() {
     let clip = scratch.clip("Refused.m2v");
 
     let bad_action = scratch.refused(&["--autopilot", r#"{"action":"decide"}"#]);
-    assert!(bad_action.contains("status, plan, undo"), "{bad_action}");
+    assert!(
+        bad_action.contains("status, propose, accept, execute, plan, undo"),
+        "{bad_action}"
+    );
 
     let no_source = scratch.refused(&["--autopilot", r#"{"action":"plan"}"#]);
     assert!(no_source.contains("names no source file"), "{no_source}");
@@ -564,7 +579,7 @@ fn agent_protocols_share_one_plan_history_and_isolate_refusals() {
     let scratch = Scratch::new("agents");
     let clip = scratch.clip("Field recording.m2v");
     // A stale design copy at the working directory must not close any endpoint.
-    let widget = scratch.path(disc_library::dazzle_monitor_picker::DOCUMENT_PATH);
+    let widget = scratch.path(disc_library::capture_monitor_picker::DOCUMENT_PATH);
     fs::create_dir_all(widget.parent().unwrap()).unwrap();
     fs::write(&widget, r#"{"content_digest":"stale"}"#).unwrap();
     assert_eq!(scratch.cli(&["--autopilot"])["filed"], 0);
@@ -580,7 +595,7 @@ fn agent_protocols_share_one_plan_history_and_isolate_refusals() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["properties"]["action"]["enum"],
-        json!(["status", "plan", "undo"])
+        json!(["status", "propose", "accept", "execute", "plan", "undo"])
     );
     assert_eq!(schema["properties"]["peer_access"]["type"], "boolean");
     assert_eq!(schema["properties"]["source"]["type"], "string");
@@ -845,4 +860,206 @@ fn undo_never_uses_an_untrusted_history_path_as_a_removal_target() {
     assert!(Path::new(decision["destination"].as_str().unwrap()).is_dir());
     assert!(Path::new(decision["decision_document"].as_str().unwrap()).is_file());
     assert_eq!(scratch.cli(&["--autopilot", "status"])["filed"], 1);
+}
+
+/// Start a bounded local HTTP mock AI peer returning `content`.
+fn start_mock_ai_peer(content: &str, responses: usize) -> (String, std::thread::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = json!({"choices": [{"message": {"content": content}}]}).to_string();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut served = 0usize;
+        while served < responses && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    served += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        served
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn configure_local_ai_peer(scratch: &Scratch, url: &str) {
+    let config = json!({
+        "enabled": true,
+        "providers": [{
+            "id": "local-peer",
+            "kind": "chat",
+            "url": url,
+            "path": "/v1/chat/completions",
+            "capabilities": ["plan", "text"],
+            "priority": 0,
+            "enabled": true
+        }]
+    });
+    fs::write(
+        scratch.path("providers.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn ai_refined_plan_requires_user_acceptance_before_filing_and_executes_verified_mp4() {
+    let scratch = Scratch::new("r13-ai-accept-exec");
+    let clip = scratch.clip("Evening Reel.m2v");
+    let (url, peer_thread) = start_mock_ai_peer(
+        r#"{"tier":"archival","target":"1080p","output_format":"mov"}"#,
+        1,
+    );
+    configure_local_ai_peer(&scratch, &url);
+
+    // R13: `plan` with an active AI peer MUST NOT auto-apply or create library folders.
+    let staged = scratch.autopilot(json!({
+        "action": "plan",
+        "source": clip,
+        "peer_access": true
+    }));
+    let _ = peer_thread.join();
+    assert_eq!(staged["status"], "pending_acceptance");
+    assert_eq!(staged["applied"], false);
+    assert_eq!(staged["acceptance_required"], true);
+    assert_eq!(staged["source"], "refined");
+    assert_eq!(staged["plan"]["tier"], "archival");
+    assert_eq!(staged["plan"]["output_format"], "mov");
+    assert!(!staged["changes"].as_array().unwrap().is_empty());
+    assert!(scratch.filed().is_empty(), "AI proposal must not create library folder before acceptance");
+    assert!(!scratch.journal().exists(), "AI proposal must not write journal before acceptance");
+
+    // R13: attempting `execute` while an unaccepted AI proposal is pending must be refused.
+    let blocked = scratch.refused(&[
+        "--autopilot",
+        &json!({"action": "execute", "subject": "Evening Reel"}).to_string(),
+    ]);
+    assert!(blocked.contains("acceptance"), "{blocked}");
+
+    // User reviews, edits target to `keep` and container to `mp4`, accepts, and executes.
+    let pid = staged["proposal_id"].as_str().unwrap();
+    let accepted = scratch.autopilot(json!({
+        "action": "accept",
+        "proposal_id": pid,
+        "target": "keep",
+        "output_format": "mp4",
+        "execute": true
+    }));
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(accepted["accepted_by_user"], true);
+    assert_eq!(accepted["plan"]["target"], "keep");
+    assert_eq!(accepted["plan"]["output_format"], "mp4");
+    let exec = &accepted["execution"];
+    assert_eq!(exec["verified"], true);
+    assert_eq!(exec["verified_container"], "iso-base-media");
+    assert_eq!(exec["verified_video"]["width"], 64);
+    assert_eq!(exec["verified_video"]["height"], 32);
+    assert!(exec["bytes"].as_u64().unwrap() > 100);
+    assert_eq!(exec["sha256"].as_str().unwrap().len(), 64);
+    let out_path = PathBuf::from(exec["output_path"].as_str().unwrap());
+    assert!(out_path.is_file(), "verified output artifact must exist on disk");
+
+    // R14: Undo preserves produced media files and non-empty destination folder.
+    let undone = scratch.autopilot(json!({"action": "undo"}));
+    assert_eq!(undone["undone"], "Evening Reel");
+    assert!(undone["removed"].is_null());
+    assert!(out_path.is_file(), "undo must preserve produced media artifact");
+}
+
+#[test]
+fn ai_peer_semantically_incompatible_suggestion_is_rejected_for_measured_source() {
+    let scratch = Scratch::new("r13-semantic-reject");
+    let clip = scratch.clip("Silent Master.m2v");
+    // `.m2v` has video only (no audio track): proposing audio-only `flac` is physically impossible.
+    let (url, peer_thread) = start_mock_ai_peer(r#"{"output_format":"flac"}"#, 1);
+    configure_local_ai_peer(&scratch, &url);
+
+    let answer = scratch.autopilot(json!({
+        "action": "propose",
+        "source": clip,
+        "peer_access": true
+    }));
+    let _ = peer_thread.join();
+    assert_eq!(answer["source"], "deterministic");
+    assert_eq!(answer["plan"]["output_format"], "mp4");
+    let fb = answer["fallback"].as_str().unwrap_or("");
+    assert!(fb.contains("audio-only"), "expected semantic rejection reason, got {fb:?}");
+}
+
+#[test]
+fn audio_source_propose_accept_execute_produces_verified_flac() {
+    let scratch = Scratch::new("audio-flac-e2e");
+    let wav = scratch.path("Acoustic Session.wav");
+    let sample_rate = 48_000u32;
+    let samples = 24_000usize;
+    let data_bytes = (samples * 4) as u32;
+    let mut raw = Vec::with_capacity(44 + data_bytes as usize);
+    raw.extend_from_slice(b"RIFF");
+    raw.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    raw.extend_from_slice(b"WAVE");
+    raw.extend_from_slice(b"fmt ");
+    raw.extend_from_slice(&16u32.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes());
+    raw.extend_from_slice(&2u16.to_le_bytes());
+    raw.extend_from_slice(&sample_rate.to_le_bytes());
+    raw.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    raw.extend_from_slice(&4u16.to_le_bytes());
+    raw.extend_from_slice(&16u16.to_le_bytes());
+    raw.extend_from_slice(b"data");
+    raw.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..samples {
+        let s = (((i as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU).sin() * 10_000.0) as i16;
+        raw.extend_from_slice(&s.to_le_bytes());
+        raw.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(&wav, raw).unwrap();
+
+    let proposed = scratch.autopilot(json!({
+        "action": "propose",
+        "source": wav,
+        "peer_access": false
+    }));
+    assert_eq!(proposed["status"], "pending_acceptance");
+    assert_eq!(proposed["plan"]["output_format"], "flac");
+    assert_eq!(proposed["plan"]["target"], "keep");
+    assert_eq!(proposed["plan"]["encoder"], "software");
+
+    let accepted = scratch.autopilot(json!({
+        "action": "accept",
+        "proposal_id": proposed["proposal_id"],
+    }));
+    assert_eq!(accepted["accepted_by_user"], true);
+
+    let executed = scratch.autopilot(json!({
+        "action": "execute",
+        "subject": "Acoustic Session",
+    }));
+    assert_eq!(executed["status"], "executed");
+    let exec = &executed["execution"];
+    assert_eq!(exec["verified"], true);
+    assert_eq!(exec["verified_container"], "flac");
+    assert_eq!(exec["verified_audio"]["codec"], "flac");
+    assert_eq!(exec["verified_audio"]["sample_rate"], 48_000);
+    let flac_path = PathBuf::from(exec["output_path"].as_str().unwrap());
+    let head = fs::read(&flac_path).unwrap();
+    assert!(head.starts_with(b"fLaC"), "output must be a genuine FLAC bitstream");
+
+    let status = scratch.autopilot(json!({"action": "status"}));
+    assert_eq!(status["executed_artifacts"].as_array().unwrap().len(), 1);
 }

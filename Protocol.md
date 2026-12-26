@@ -10,21 +10,24 @@ Use resources/list and resources/read for **movie://queue**. To stream changes, 
 
 ## Autopilot
 
-Use **Operations → Autopilot** or `--autopilot status` to inspect active plans. To plan a file, run `--autopilot FILE` or pass the following object to `--autopilot`. The same object works as the arguments for the MCP tool `autopilot` and for `--studio CONNECTION_FILE autopilot`.
+Use **Operations → Autopilot** or `--autopilot status` to inspect active plans, pending proposals, verified output artifacts, and measured compute topology. To stage a reviewable proposal without writing to the library, pass `propose`; to accept (and optionally edit or execute) a pending proposal, pass `accept`; to run deterministic multicore and hardware-accelerated media conversion and verification, pass `execute`.
 
 ```json
+{"action":"propose","source":"recording.m2v","peer_access":true}
+{"action":"accept","proposal_id":"proposal-...","output_format":"mp4","execute":true}
+{"action":"execute","subject":"recording","output_format":"mp4"}
 {"action":"plan","source":"recording.m2v","peer_access":false}
 ```
 
-For ACP `session/prompt` and A2A `message/send`, send this command as the text of a prompt or message part.
+For ACP `session/prompt` and A2A `message/send`, send the command as the text of a prompt or message part.
 
 ```json
 {"operation":"autopilot","arguments":{"action":"plan","source":"recording.m2v","peer_access":false}}
 ```
 
-The source path must be readable on the machine running the operation. Planning measures the file, creates the destination folder and saves a decision document and undo history. It leaves the source unchanged. Use `{"action":"undo"}` to reverse the most recent filing. Undo preserves existing folders and any files added after planning.
+The source path must be readable on the machine running the operation. Every AI-refined proposal is validated against measured media and hardware capabilities and staged as `pending_acceptance` until explicitly accepted via `accept`. Execution writes and independently verifies the finished media artifact (SHA-256, container/stream re-probe, and semantic repair fallback) while leaving the source unchanged. Use `{"action":"undo"}` to reverse the most recent filing; undo preserves existing folders, produced media files, and any files added after planning.
 
-Set the default under **Settings → Disc, Tape & Compute** or with `--settings-set 'autopilot={"peer_access":false}'`. An explicit request takes precedence over `DISC_LIBRARY_AUTOPILOT_PEER_ACCESS` and the saved preference. If peer access is off or no peer can answer, the local advisor chooses the plan.
+Set the default under **Settings → Disc, Tape & Compute** or with `--settings-set 'autopilot={"peer_access":false}'`. An explicit request takes precedence over `DISC_LIBRARY_AUTOPILOT_PEER_ACCESS` and the saved preference. If peer access is off or no peer can answer, the local deterministic advisor chooses the plan using the measured host compute topology.
 
 ## Tool sequence
 

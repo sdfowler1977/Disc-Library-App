@@ -3633,7 +3633,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
         "autopilot",
-        "Automatic workflow decisions (action status, plan or undo; source file, peer access)",
+        "Measured workflow planning, proposal acceptance, and media conversion (action status, propose, accept, execute, plan or undo; source file, peer access)",
         r#"{"peer_access":true}"#,
     ),
     (

@@ -52,10 +52,15 @@ pub struct MemoryBudget {
 }
 
 impl MemoryBudget {
+    /// Default OS, driver, and safety reservation kept back in Performance mode (2 GiB).
+    pub const PERFORMANCE_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
     pub fn compute(total_system_bytes: u64, unified_memory: bool, policy: MemoryPolicy) -> Self {
         let ceiling = match policy {
             MemoryPolicy::Standard => total_system_bytes / 2,
-            MemoryPolicy::Performance => total_system_bytes.saturating_mul(9) / 10,
+            MemoryPolicy::Performance => total_system_bytes
+                .saturating_sub(Self::PERFORMANCE_RESERVE_BYTES)
+                .max(total_system_bytes / 2),
             MemoryPolicy::Yolo => u64::MAX,
         };
         Self {
