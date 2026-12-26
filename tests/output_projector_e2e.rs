@@ -1243,11 +1243,16 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
         "the write left a temporary file behind"
     );
 
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
     // A link is not a file to write over.
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    symlink(&link_target, &link_path).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1272,7 +1277,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1408,16 +1413,19 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
