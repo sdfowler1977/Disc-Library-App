@@ -54,6 +54,8 @@ pub mod media_pipeline {
     pub mod analysis;
     #[path = "audio_sync.rs"]
     pub mod audio_sync;
+    #[path = "av1_cpu.rs"]
+    pub mod av1_cpu;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -77,6 +79,8 @@ pub mod media_pipeline {
     pub mod legacy;
     #[path = "metadata.rs"]
     pub mod metadata;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "mkv.rs"]
     pub mod mkv;
     #[path = "mp2.rs"]
@@ -133,6 +137,7 @@ pub mod media_pipeline {
         dir
     }
 }
+pub mod radio_podcast;
 pub mod render_queue;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]

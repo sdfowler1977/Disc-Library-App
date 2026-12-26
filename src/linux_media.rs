@@ -55,6 +55,7 @@ pub fn encoder_families() -> Vec<CodecSupport> {
         VideoCodec::Hevc => 0,
         VideoCodec::Av1 => 1,
         VideoCodec::H264 => 2,
+        _ => 3,
     });
     support.push(CodecSupport::baseline());
     support

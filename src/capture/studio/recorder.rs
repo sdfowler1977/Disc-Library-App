@@ -35,7 +35,10 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, ColorSource};
+use super::sources::{
+    BrowserFrameSource, ColorSource, FrameSource, GameCaptureSource, ImageFrameSource, SourceKind,
+    TextFrameSource,
+};
 use super::stream::{
     Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
     StreamTracks,
@@ -1944,6 +1947,27 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::Image => {
+                if let Ok(src) = ImageFrameSource::open(Path::new(&id)) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::Text => {
+                if let Ok(src) = TextFrameSource::from_spec_id(&id, w, h) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::Browser => {
+                if let Ok(src) = BrowserFrameSource::from_spec_id(&id, w, h) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::GameCapture => {
+                session.registry_mut().register(
+                    &id,
+                    Box::new(GameCaptureSource::from_spec_id(&id, clock.clone())),
+                );
+            }
             _ => {}
         }
     }
@@ -2008,6 +2032,34 @@ fn register_scene_sources(
                     session.registry_mut().register(
                         &id,
                         Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
+                    );
+                }
+            }
+            SourceKind::Image => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_image(&id, Path::new(&id))?;
+                }
+            }
+            SourceKind::Text => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register_text(&id, TextFrameSource::from_spec_id(&id, width, height)?);
+                }
+            }
+            SourceKind::Browser => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_browser(
+                        &id,
+                        BrowserFrameSource::from_spec_id(&id, width, height)?,
+                    );
+                }
+            }
+            SourceKind::GameCapture => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_game_capture(
+                        &id,
+                        GameCaptureSource::from_spec_id(&id, clock.clone()),
                     );
                 }
             }

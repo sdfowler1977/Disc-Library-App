@@ -56,6 +56,10 @@ fn fourcc(codec: hw_encoder_tuning::VideoCodec) -> u32 {
         hw_encoder_tuning::VideoCodec::H264 => u32::from_le_bytes(*b"H264"),
         hw_encoder_tuning::VideoCodec::Hevc => u32::from_le_bytes(*b"H265"),
         hw_encoder_tuning::VideoCodec::Av1 => u32::from_le_bytes(*b"AV01"),
+        other => {
+            let b = other.sample_entry().as_bytes();
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        }
     }
 }
 
@@ -76,6 +80,7 @@ pub fn platform_codec(codec: hw_encoder_tuning::VideoCodec) -> VideoCodec {
         hw_encoder_tuning::VideoCodec::H264 => VideoCodec::H264,
         hw_encoder_tuning::VideoCodec::Hevc => VideoCodec::Hevc,
         hw_encoder_tuning::VideoCodec::Av1 => VideoCodec::Av1,
+        _ => VideoCodec::H264,
     }
 }
 
@@ -99,9 +104,9 @@ pub fn tuned_format(format: PixelFormat) -> hw_encoder_tuning::PixelFormat {
 fn platform_mode(mode: RateControlMode) -> RateControl {
     match mode {
         RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
-        RateControlMode::VariableBitrate | RateControlMode::ConstantQuality => {
-            RateControl::VariableBitrate
-        }
+        RateControlMode::VariableBitrate
+        | RateControlMode::ConstantQuality
+        | RateControlMode::ConstantRateFactor => RateControl::VariableBitrate,
         RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
     }
 }

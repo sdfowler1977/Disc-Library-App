@@ -20,7 +20,8 @@ use crate::screen_capture::studio::compositor::render_scene;
 use crate::screen_capture::studio::recorder::DisplaySource;
 use crate::screen_capture::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use crate::screen_capture::studio::sources::{
-    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource,
+    BrowserFrameSource, FrameSource, GameCaptureSource, ImageFrameSource, NetworkStreamFrameSource,
+    SourceKind, SrtFrameSource, TextFrameSource,
 };
 use crate::screen_capture::studio::stream::{Endpoint, SrtStreamSource};
 use crate::screen_capture::studio::whep::{
@@ -367,6 +368,7 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
         kind,
         SourceKind::Screen
             | SourceKind::Window
+            | SourceKind::GameCapture
             | SourceKind::Camera
             | SourceKind::Sdi
             | SourceKind::Srt
@@ -587,6 +589,14 @@ impl ProjectorFeed {
                     source: Box::new(DisplaySource::new(rect, clock)),
                     stop: None,
                     capture_rect: Some(rect),
+                })
+            }
+            SourceKind::GameCapture => {
+                let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+                Ok(LiveHandle {
+                    source: Box::new(GameCaptureSource::from_spec_id(&spec.id, clock)),
+                    stop: None,
+                    capture_rect: None,
                 })
             }
             SourceKind::Srt => {
@@ -839,6 +849,18 @@ impl ProjectorFeed {
             SourceKind::Microphone => {
                 // Audio-only source contributes no video pixels to the canvas.
                 Ok(None)
+            }
+            SourceKind::Image => {
+                let mut src = ImageFrameSource::open(Path::new(&spec.id))?;
+                src.read_frame()
+            }
+            SourceKind::Text => {
+                let mut src = TextFrameSource::from_spec_id(&spec.id, canvas_w, canvas_h)?;
+                src.read_frame()
+            }
+            SourceKind::Browser => {
+                let mut src = BrowserFrameSource::from_spec_id(&spec.id, canvas_w, canvas_h)?;
+                src.read_frame()
             }
             SourceKind::MediaFile => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {

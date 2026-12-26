@@ -2576,7 +2576,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2589,6 +2589,13 @@ impl Studio {
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image, Some(path)) if Path::new(path).is_file() => path.to_string(),
+                (SourceKind::Image, Some(_)) => return Err("Image source needs an existing file path".into()),
+                (SourceKind::Text, Some(text)) if !text.trim().is_empty() => text.to_string(),
+                (SourceKind::Browser, Some(target)) if !target.trim().is_empty() => target.trim().to_string(),
+                (SourceKind::GameCapture, Some(target)) if !target.trim().is_empty() => target.trim().to_string(),
+                (SourceKind::NetworkStream, Some(url)) if !url.trim().is_empty() => url.trim().to_string(),
+                (SourceKind::WhepStream, Some(target)) if !target.trim().is_empty() => target.trim().to_string(),
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());

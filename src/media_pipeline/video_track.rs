@@ -14,9 +14,10 @@
 use std::path::Path;
 use std::time::Instant;
 
-use disc_os_ffi::video_decode::{BitDepth, SurfaceFootprint, VideoCodec};
+use disc_os_ffi::video_decode::{BitDepth, PlanarFrame, SurfaceFootprint, VideoCodec};
 
 use super::analysis::{self, VideoTrack};
+use super::av1_cpu::Av1SoftwareDecoder;
 use super::h264::{DecodedYuvFrame, H264FieldOrder};
 use super::hw_decode::{
     self, DecodeExecutionReceipt, DecoderChoice, HardwareAv1, HardwareH264, HardwareHevc,
@@ -139,6 +140,105 @@ fn decode_tick_at(video: &mp4::Mp4Track, sample_index: usize) -> i128 {
         tick += i128::from(dur.max(1));
     }
     tick
+}
+
+/// Decoded full-precision planar picture track (8-bit `Planes::Eight` or
+/// 10-bit `Planes::Ten`) preserving end-to-end bit depth across hardware and
+/// CPU software decoders (R7).
+pub struct PlanarVideoTrack {
+    pub width: usize,
+    pub height: usize,
+    pub bit_depth: BitDepth,
+    pub frames: Vec<PlanarFrame>,
+}
+
+/// Inspect the container configuration record (`hvcC`) to determine whether an
+/// HEVC track carries 8-bit Main or 10-bit Main 10 pictures.
+pub(crate) fn detect_hevc_bit_depth(video: &mp4::Mp4Track) -> BitDepth {
+    if let Ok(cfg) = crate::hevc_av1::parse_hvcc(&video.avcc_record) {
+        if cfg.bit_depth_luma >= 10 {
+            return BitDepth::Ten;
+        }
+        for arr in &cfg.arrays {
+            for nal in &arr.units {
+                if let Ok(hdr) = crate::hevc_av1::parse_nal_header(nal) {
+                    if hdr.unit_type == crate::hevc_av1::SEQUENCE_PARAMETER_SET && nal.len() > 2 {
+                        let rbsp = crate::hevc_av1::remove_emulation_prevention(&nal[2..]);
+                        if let Ok(sps) = crate::hevc_root::hevc::syntax::parse_sps_any_depth(&rbsp) {
+                            if sps.bit_depth_luma_minus8 >= 2 {
+                                return BitDepth::Ten;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BitDepth::Eight
+}
+
+/// Inspect the container configuration record (`av1C`) to determine whether an
+/// AV1 track carries 8-bit or 10-bit pictures.
+pub(crate) fn detect_av1_bit_depth(video: &mp4::Mp4Track) -> BitDepth {
+    if let Ok(cfg) = crate::hevc_av1::parse_av1c(&video.avcc_record) {
+        if cfg.bit_depth >= 10 {
+            return BitDepth::Ten;
+        }
+    }
+    BitDepth::Eight
+}
+
+fn detect_track_bit_depth(video: &mp4::Mp4Track, codec: VideoCodec) -> BitDepth {
+    match codec {
+        VideoCodec::H264 => BitDepth::Eight,
+        VideoCodec::Hevc => detect_hevc_bit_depth(video),
+        VideoCodec::Av1 => detect_av1_bit_depth(video),
+    }
+}
+
+/// Decode the picture track of an MP4 file (H.264, HEVC 8/10-bit, or AV1
+/// 8/10-bit) into full-precision planar frames (`Planes::Eight` or `Planes::Ten`).
+pub fn decode_video_planar(path: &Path) -> R<PlanarVideoTrack> {
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .ok_or("The file has no picture track")?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let mut frames = Vec::with_capacity(video.sizes.len());
+    stream_ordered_video_planar_from(&mut file, video, 0, |_, frame| {
+        frames.push(frame);
+        Ok(true)
+    })?;
+    let (width, height, bit_depth) = frames.first().map_or(
+        (video.width as usize, video.height as usize, BitDepth::Eight),
+        |f| {
+            let bd = match f.planes {
+                disc_os_ffi::video_decode::Planes::Ten { .. } => BitDepth::Ten,
+                disc_os_ffi::video_decode::Planes::Eight { .. } => BitDepth::Eight,
+            };
+            (f.width as usize, f.height as usize, bd)
+        },
+    );
+    Ok(PlanarVideoTrack {
+        width,
+        height,
+        bit_depth,
+        frames,
+    })
+}
+
+/// Stream full-precision 8-bit or 10-bit planar frames from an H.264, HEVC,
+/// or AV1 MP4 track in display order.
+pub fn stream_ordered_video_planar_from(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    mut on_frame: impl FnMut(usize, PlanarFrame) -> R<bool>,
+) -> R<()> {
+    stream_ordered_video_frames_from(file, video, start, |idx, yuv| {
+        on_frame(idx, yuv.to_planar_frame())
+    })
 }
 
 /// Decode the picture track of an MP4 file (H.264, HEVC, or AV1) in display order.
@@ -285,7 +385,8 @@ pub fn stream_ordered_hevc_frames_from(
     if !matches!(video.codec.as_str(), "hvc1" | "hev1") {
         return Err("The file does not hold HEVC video".into());
     }
-    let plan = hw_decode::plan(VideoCodec::Hevc, BitDepth::Eight);
+    let bit_depth = detect_hevc_bit_depth(video);
+    let plan = hw_decode::plan(VideoCodec::Hevc, bit_depth);
     if plan.choice == DecoderChoice::Hardware {
         let started = Instant::now();
         let mut emitted_by_hw = 0usize;
@@ -343,6 +444,32 @@ pub fn stream_ordered_hevc_frames_from(
     sw_res
 }
 
+fn hevc_frame_to_decoded_yuv(
+    frame: crate::hevc_root::hevc::dec::DecodedHevcFrame,
+) -> DecodedYuvFrame {
+    if frame.bit_depth >= 10 {
+        if let (Some(y16), Some(u16), Some(v16)) = (frame.y16, frame.u16, frame.v16) {
+            return DecodedYuvFrame::from_ten_bit(
+                frame.width,
+                frame.height,
+                y16,
+                u16,
+                v16,
+                H264FieldOrder::Progressive,
+            );
+        }
+    }
+    DecodedYuvFrame {
+        width: frame.width,
+        height: frame.height,
+        y: frame.y,
+        u: frame.u,
+        v: frame.v,
+        field_order: H264FieldOrder::Progressive,
+        high_bit_depth: None,
+    }
+}
+
 fn stream_ordered_hevc_frames_from_software(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
@@ -367,14 +494,7 @@ fn stream_ordered_hevc_frames_from_software(
             }
             let out_idx = requested_start + emitted;
             emitted += 1;
-            let converted = DecodedYuvFrame {
-                width: frame.width,
-                height: frame.height,
-                y: frame.y,
-                u: frame.u,
-                v: frame.v,
-                field_order: H264FieldOrder::Progressive,
-            };
+            let converted = hevc_frame_to_decoded_yuv(frame);
             if !on_frame(out_idx, converted)? {
                 stopped = true;
                 break;
@@ -392,14 +512,7 @@ fn stream_ordered_hevc_frames_from_software(
             }
             let out_idx = requested_start + emitted;
             emitted += 1;
-            let converted = DecodedYuvFrame {
-                width: frame.width,
-                height: frame.height,
-                y: frame.y,
-                u: frame.u,
-                v: frame.v,
-                field_order: H264FieldOrder::Progressive,
-            };
+            let converted = hevc_frame_to_decoded_yuv(frame);
             if !on_frame(out_idx, converted)? {
                 break;
             }
@@ -408,55 +521,142 @@ fn stream_ordered_hevc_frames_from_software(
     Ok(())
 }
 
-/// Stream the AV1 (`av01`) pictures of an MP4 track using the hardware AV1
-/// decoder when supported by an adapter.
+/// Stream the AV1 (`av01`) pictures of an MP4 track in display order,
+/// preferring hardware decode when supported by an adapter and falling back
+/// truthfully to the product's own multicore CPU AV1 decoder whenever
+/// hardware is absent, disabled, over budget, or returns a hardware error
+/// (R4 / R7).
+///
+/// Consumer callback errors propagate unchanged without software retry.
 pub fn stream_ordered_av1_frames_from(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    on_frame: impl FnMut(usize, DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    if video.codec != "av01" {
+        return Err("The file does not hold AV1 video".into());
+    }
+    let bit_depth = detect_av1_bit_depth(video);
+    let plan = hw_decode::plan(VideoCodec::Av1, bit_depth);
+    stream_ordered_av1_frames_with_plan(
+        file,
+        video,
+        start,
+        plan.choice == DecoderChoice::Hardware,
+        stream_ordered_hardware_av1_frames_from,
+        on_frame,
+    )
+}
+
+fn stream_ordered_av1_frames_with_plan<F, H>(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    try_hardware: bool,
+    mut run_hardware: H,
+    mut on_frame: F,
+) -> R<()>
+where
+    F: FnMut(usize, DecodedYuvFrame) -> R<bool>,
+    H: FnMut(
+        &mut std::fs::File,
+        &mp4::Mp4Track,
+        usize,
+        &mut dyn FnMut(usize, DecodedYuvFrame) -> R<bool>,
+    ) -> Result<HardwareRunStats, StreamError>,
+{
+    if try_hardware {
+        let started = Instant::now();
+        let mut emitted_by_hw = 0usize;
+        let hw_res = {
+            let mut hw_cb = |idx: usize, frame: DecodedYuvFrame| -> R<bool> {
+                let keep_going = on_frame(idx, frame)?;
+                emitted_by_hw += 1;
+                Ok(keep_going)
+            };
+            run_hardware(file, video, start, &mut hw_cb)
+        };
+        match hw_res {
+            Ok(stats) => {
+                hw_decode::record_execution(stats.into_receipt(VideoCodec::Av1, started));
+                return Ok(());
+            }
+            Err(StreamError::Consumer { error, stats }) => {
+                hw_decode::record_execution(stats.into_receipt(VideoCodec::Av1, started));
+                return Err(error);
+            }
+            Err(StreamError::Hardware(hw_err)) => {
+                let sw_started = Instant::now();
+                let mut sw_seen = 0usize;
+                let mut sw_frames = 0u64;
+                let sw_res =
+                    stream_ordered_av1_frames_from_software(file, video, start, |idx, frame| {
+                        sw_seen += 1;
+                        if sw_seen <= emitted_by_hw {
+                            return Ok(true);
+                        }
+                        sw_frames += 1;
+                        on_frame(idx, frame)
+                    });
+                hw_decode::record_execution(software_receipt(
+                    VideoCodec::Av1,
+                    "hardware",
+                    sw_frames.max(emitted_by_hw as u64),
+                    sw_started,
+                    Some(hw_err),
+                ));
+                return sw_res;
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let mut sw_frames = 0u64;
+    let sw_res = stream_ordered_av1_frames_from_software(file, video, start, |idx, frame| {
+        sw_frames += 1;
+        on_frame(idx, frame)
+    });
+    hw_decode::record_execution(software_receipt(
+        VideoCodec::Av1,
+        "software",
+        sw_frames,
+        started,
+        None,
+    ));
+    sw_res
+}
+
+fn stream_ordered_av1_frames_from_software(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,
     mut on_frame: impl FnMut(usize, DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
-    if video.codec != "av01" {
-        return Err("The file does not hold AV1 video".into());
+    let requested_start = start.min(video.sizes.len());
+    if requested_start >= video.sizes.len() {
+        return Ok(());
     }
-    let plan = hw_decode::plan(VideoCodec::Av1, BitDepth::Eight);
-    if plan.choice != DecoderChoice::Hardware {
-        let started = Instant::now();
-        hw_decode::record_execution(software_receipt(
-            VideoCodec::Av1,
-            "software",
-            0,
-            started,
-            Some(plan.reason.clone()),
-        ));
-        return Err(format!(
-            "AV1 decode requires a compatible AV1 hardware decoder ({})",
-            plan.reason
-        ));
-    }
-    let started = Instant::now();
-    match stream_ordered_hardware_av1_frames_from(file, video, start, |idx, frame| {
-        on_frame(idx, frame)
-    }) {
-        Ok(stats) => {
-            hw_decode::record_execution(stats.into_receipt(VideoCodec::Av1, started));
-            Ok(())
+    let decode_start = reordered_decode_start(video, requested_start);
+    let mut dec = Av1SoftwareDecoder::from_av1c(&video.avcc_record)?;
+    let mut emitted = 0usize;
+    let mut skip_before = requested_start.saturating_sub(decode_start);
+    for index in decode_start..video.sizes.len() {
+        let sample = mp4::read_sample(file, video, index)?;
+        let Some(frame) = dec.decode_obu_sample(&sample)? else {
+            continue;
+        };
+        if skip_before > 0 {
+            skip_before -= 1;
+            continue;
         }
-        Err(StreamError::Consumer { error, stats }) => {
-            hw_decode::record_execution(stats.into_receipt(VideoCodec::Av1, started));
-            Err(error)
-        }
-        Err(StreamError::Hardware(err)) => {
-            hw_decode::record_execution(software_receipt(
-                VideoCodec::Av1,
-                "hardware",
-                0,
-                started,
-                Some(err.clone()),
-            ));
-            Err(err)
+        let out_idx = requested_start + emitted;
+        emitted += 1;
+        if !on_frame(out_idx, frame)? {
+            break;
         }
     }
+    Ok(())
 }
 
 /// Count every decoded picture of an MP4 file (H.264, HEVC, or AV1), preferring
@@ -484,7 +684,8 @@ pub fn count_decoded_frames_with_progress(
         _ => return Err("The file does not hold H.264, HEVC, or AV1 video".into()),
     };
     let total = video.sizes.len();
-    let plan = hw_decode::plan(codec, BitDepth::Eight);
+    let bit_depth = detect_track_bit_depth(video, codec);
+    let plan = hw_decode::plan(codec, bit_depth);
     if plan.choice == DecoderChoice::Hardware {
         let started = Instant::now();
         match count_hardware_frames(path, video, codec, progress, duration_us) {
@@ -555,7 +756,16 @@ fn count_decoded_frames_software(
             })?;
             Ok(count)
         }
-        VideoCodec::Av1 => Err("No software AV1 decoder is available on this host".into()),
+        VideoCodec::Av1 => {
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+            let mut count = 0u64;
+            stream_ordered_av1_frames_from_software(&mut file, video, 0, |_, _| {
+                count += 1;
+                Ok(true)
+            })?;
+            Ok(count)
+        }
     }
 }
 
@@ -835,7 +1045,7 @@ fn stream_ordered_hardware_av1_frames_from(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,
-    on_frame: impl FnMut(usize, DecodedYuvFrame) -> R<bool>,
+    on_frame: &mut dyn FnMut(usize, DecodedYuvFrame) -> R<bool>,
 ) -> Result<HardwareRunStats, StreamError> {
     if video.codec != "av01" {
         return Err(StreamError::Hardware(
@@ -851,17 +1061,107 @@ fn stream_ordered_hardware_av1_frames_from(
         start,
         |sample| decoder.borrow_mut().decode_obu_sample(sample),
         || av1_stats(&decoder.borrow()),
-        on_frame,
+        |idx, frame| on_frame(idx, frame),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_pipeline::av1_cpu::Av1SoftwareEncoder;
+    use crate::media_pipeline::mp4::Mp4Writer;
+    use crate::media_pipeline::types::MediaTags;
 
     #[test]
     fn the_decoder_is_chosen_from_what_the_host_offers() {
         let plan = hw_decode::plan(VideoCodec::H264, BitDepth::Eight);
         assert!(!plan.reason.is_empty());
+    }
+
+    #[test]
+    fn av1_hardware_error_falls_back_to_cpu_while_consumer_error_propagates_without_retry() {
+        let dir = crate::media_pipeline::scratch_dir("av1-fb", "fallback");
+        let path = dir.join("av1_test.mp4");
+        let (w, h) = (64usize, 64usize);
+        let y0 = vec![140u8; w * h];
+        let y1 = vec![200u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+
+        let mut enc = Av1SoftwareEncoder::new(w, h, 8, 0, 1, 1).expect("av1 enc");
+        let (p0, k0) = enc.encode_yuv420p_8bit(&y0, &u, &v, true).expect("p0");
+        let (p1, k1) = enc.encode_yuv420p_8bit(&y1, &u, &v, false).expect("p1");
+        let mut writer = Mp4Writer::create(&path, w as u32, h as u32, 30, &MediaTags::default(), &[])
+            .expect("writer");
+        writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record().to_vec());
+        writer.write_video_sample_at(&p0, k0, 0).expect("w0");
+        writer.write_video_sample_at(&p1, k1, 0).expect("w1");
+        writer.finish().expect("finish");
+
+        let tracks = mp4::read_tracks(&path).expect("tracks");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video");
+
+        // 1. Hardware decode error must fall back cleanly to multicore CPU AV1
+        //    and deliver all frames with recorded fallback reason.
+        let mut f1 = std::fs::File::open(&path).expect("open");
+        let mut got = Vec::new();
+        stream_ordered_av1_frames_with_plan(
+            &mut f1,
+            video,
+            0,
+            true,
+            |_file, _track, _start, _cb| Err(StreamError::Hardware("simulated AV1 GPU rejection".into())),
+            |_idx, frame| {
+                got.push(frame.y[0]);
+                Ok(true)
+            },
+        )
+        .expect("AV1 hardware error must fall back to CPU");
+        assert_eq!(got, vec![140, 200]);
+        let receipt = hw_decode::execution_telemetry().last.expect("receipt");
+        assert_eq!(receipt.codec, "av1");
+        assert_eq!(receipt.planned_decoder, "hardware");
+        assert_eq!(receipt.actual_decoder, "software");
+        assert_eq!(
+            receipt.fallback_reason.as_deref(),
+            Some("simulated AV1 GPU rejection")
+        );
+
+        // 2. Consumer callback error must propagate unchanged without CPU retry.
+        let mut f2 = std::fs::File::open(&path).expect("open2");
+        let mut calls = 0usize;
+        let err = stream_ordered_av1_frames_with_plan(
+            &mut f2,
+            video,
+            0,
+            true,
+            |_file, _track, _start, cb| {
+                let dummy = DecodedYuvFrame {
+                    width: w,
+                    height: h,
+                    y: y0.clone(),
+                    u: u.clone(),
+                    v: v.clone(),
+                    field_order: H264FieldOrder::Progressive,
+                    high_bit_depth: None,
+                };
+                match cb(0, dummy) {
+                    Ok(_) => Ok(HardwareRunStats::default()),
+                    Err(error) => Err(StreamError::Consumer {
+                        error,
+                        stats: HardwareRunStats::default(),
+                    }),
+                }
+            },
+            |_idx, _frame| {
+                calls += 1;
+                Err("consumer stopped".into())
+            },
+        )
+        .expect_err("consumer error must propagate");
+        assert_eq!(err, "consumer stopped");
+        assert_eq!(calls, 1, "consumer error must not trigger CPU software retry");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

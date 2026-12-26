@@ -11,8 +11,8 @@ use super::dsp::{
     mc_luma_pred, write_bi_pred, write_uni_pred, CtuSaoParams, DeblockBlockInfo,
 };
 use super::syntax::{
-    parse_pps, parse_slice_header, parse_sps, HevcPps, HevcSps, SliceHeader, SLICE_B, SLICE_I,
-    SLICE_P,
+    parse_pps, parse_slice_header, parse_sps_any_depth, HevcPps, HevcSps, SliceHeader, SLICE_B,
+    SLICE_I, SLICE_P,
 };
 use super::tables::{
     ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y, DIAG_SCAN_4X4_X,
@@ -27,14 +27,19 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
-/// Decoded 8-bit 4:2:0 HEVC picture after conformance cropping.
+/// Decoded 8-bit or 10-bit 4:2:0 HEVC picture after conformance cropping.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
     pub width: usize,
     pub height: usize,
+    pub bit_depth: u8,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    /// Exact 10-bit (`0..=1023`) planar samples when the HEVC stream is Main 10.
+    pub y16: Option<Vec<u16>>,
+    pub u16: Option<Vec<u16>>,
+    pub v16: Option<Vec<u16>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +294,7 @@ struct DpbPicture {
     poc: i32,
     width: usize,
     height: usize,
+    bit_depth: u8,
     crop_left: usize,
     crop_right: usize,
     crop_top: usize,
@@ -296,6 +302,9 @@ struct DpbPicture {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    y16: Option<Vec<u16>>,
+    u16: Option<Vec<u16>>,
+    v16: Option<Vec<u16>>,
     /// 16x16-grid motion vectors for Temporal MVP.
     mv_16: Vec<MvField>,
     mv_w16: usize,
@@ -319,9 +328,13 @@ impl DpbPicture {
             return DecodedHevcFrame {
                 width: dw,
                 height: dh,
+                bit_depth: self.bit_depth,
                 y: self.y.clone(),
                 u: self.u.clone(),
                 v: self.v.clone(),
+                y16: self.y16.clone(),
+                u16: self.u16.clone(),
+                v16: self.v16.clone(),
             };
         }
         let mut y = Vec::with_capacity(dw * dh);
@@ -340,12 +353,43 @@ impl DpbPicture {
             u.extend_from_slice(&self.u[start..start + dcw]);
             v.extend_from_slice(&self.v[start..start + dcw]);
         }
+        let y16 = self.y16.as_ref().map(|src| {
+            let mut out = Vec::with_capacity(dw * dh);
+            for row in 0..dh {
+                let sy = self.crop_top + row;
+                let start = sy * self.width + self.crop_left;
+                out.extend_from_slice(&src[start..start + dw]);
+            }
+            out
+        });
+        let u16 = self.u16.as_ref().map(|src| {
+            let mut out = Vec::with_capacity(dcw * dch);
+            for row in 0..dch {
+                let sy = ct + row;
+                let start = sy * cw + cl;
+                out.extend_from_slice(&src[start..start + dcw]);
+            }
+            out
+        });
+        let v16 = self.v16.as_ref().map(|src| {
+            let mut out = Vec::with_capacity(dcw * dch);
+            for row in 0..dch {
+                let sy = ct + row;
+                let start = sy * cw + cl;
+                out.extend_from_slice(&src[start..start + dcw]);
+            }
+            out
+        });
         DecodedHevcFrame {
             width: dw,
             height: dh,
+            bit_depth: self.bit_depth,
             y,
             u,
             v,
+            y16,
+            u16,
+            v16,
         }
     }
 }
@@ -359,9 +403,14 @@ struct ActivePicture {
     pps: HevcPps,
     poc: i32,
     pic_output_flag: bool,
+    bit_depth: u8,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    y16: Option<Vec<u16>>,
+    u16: Option<Vec<u16>>,
+    v16: Option<Vec<u16>>,
+    has_10bit_pcm: bool,
     // Per-CTB maps
     ctb_tile_id: Vec<u16>,
     ctb_slice_addr: Vec<u32>,
@@ -433,10 +482,27 @@ impl ActivePicture {
         let bh4 = sps.height / 4;
         let cnt4 = bw4 * bh4;
 
+        let bit_depth = (8 + sps.bit_depth_luma_minus8).clamp(8, 10);
+        let (y16, u16, v16) = if bit_depth > 8 {
+            let mid = 1u16 << (bit_depth - 1);
+            (
+                Some(vec![mid; sps.width * sps.height]),
+                Some(vec![mid; (sps.width / 2) * (sps.height / 2)]),
+                Some(vec![mid; (sps.width / 2) * (sps.height / 2)]),
+            )
+        } else {
+            (None, None, None)
+        };
+
         Self {
+            bit_depth,
             y: vec![128u8; sps.width * sps.height],
             u: vec![128u8; (sps.width / 2) * (sps.height / 2)],
             v: vec![128u8; (sps.width / 2) * (sps.height / 2)],
+            y16,
+            u16,
+            v16,
+            has_10bit_pcm: false,
             ctb_tile_id,
             ctb_slice_addr: vec![u32::MAX; ctb_cnt],
             ctb_ts_to_rs,
@@ -578,10 +644,25 @@ impl ActivePicture {
                 mv_16[y16 * mv_w16 + x16] = self.mv_4x4[by * self.bw4 + bx];
             }
         }
+        let (y16, u16, v16) = if self.bit_depth > 8 {
+            if self.has_10bit_pcm {
+                (self.y16, self.u16, self.v16)
+            } else {
+                let shift = self.bit_depth - 8;
+                (
+                    Some(self.y.iter().map(|&b| u16::from(b) << shift).collect()),
+                    Some(self.u.iter().map(|&b| u16::from(b) << shift).collect()),
+                    Some(self.v.iter().map(|&b| u16::from(b) << shift).collect()),
+                )
+            }
+        } else {
+            (None, None, None)
+        };
         DpbPicture {
             poc: self.poc,
             width: self.sps.width,
             height: self.sps.height,
+            bit_depth: self.bit_depth,
             crop_left: self.sps.crop_left,
             crop_right: self.sps.crop_right,
             crop_top: self.sps.crop_top,
@@ -589,6 +670,9 @@ impl ActivePicture {
             y: self.y,
             u: self.u,
             v: self.v,
+            y16,
+            u16,
+            v16,
             mv_16,
             mv_w16,
             is_ref: true,
@@ -655,7 +739,7 @@ impl HevcMainDecoder {
             }
             SEQUENCE_PARAMETER_SET => {
                 let rbsp = remove_emulation_prevention(&nal[2..]);
-                let sps = parse_sps(&rbsp)?;
+                let sps = parse_sps_any_depth(&rbsp)?;
                 if let Some(fr) = sps.frame_rate {
                     self.frame_rate = Some(fr);
                 }
@@ -1589,33 +1673,103 @@ fn decode_coding_unit(
         {
             let bypass_lf = transquant_bypass || pic.sps.pcm_loop_filter_disabled;
             fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, false, true, bypass_lf);
-            let mut pos = cabac.pcm_aligned_byte_pos();
-            let shift_y = 8u8.saturating_sub(pic.sps.pcm_bit_depth_luma);
-            let shift_c = 8u8.saturating_sub(pic.sps.pcm_bit_depth_chroma);
-            for y in 0..cb_size {
-                for x in 0..cb_size {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_y;
-                    pos += 1;
-                    pic.y[(y0 + y) * pic.sps.width + (x0 + x)] = b;
-                }
-            }
+            let start_byte = cabac.pcm_aligned_byte_pos();
             let cw = pic.sps.width / 2;
             let half = cb_size / 2;
-            for y in 0..half {
-                for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
-                    pic.u[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+            let bd_y = usize::from(pic.sps.pcm_bit_depth_luma).clamp(1, 16);
+            let bd_c = usize::from(pic.sps.pcm_bit_depth_chroma).clamp(1, 16);
+            let target_bd = usize::from(pic.bit_depth).clamp(8, 10);
+            let next_byte_pos = if bd_y == 8 && bd_c == 8 && target_bd == 8 {
+                let mut pos = start_byte;
+                for y in 0..cb_size {
+                    for x in 0..cb_size {
+                        let b = cabac.data.get(pos).copied().unwrap_or(128);
+                        pos += 1;
+                        pic.y[(y0 + y) * pic.sps.width + (x0 + x)] = b;
+                    }
                 }
-            }
-            for y in 0..half {
-                for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
-                    pic.v[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+                for y in 0..half {
+                    for x in 0..half {
+                        let b = cabac.data.get(pos).copied().unwrap_or(128);
+                        pos += 1;
+                        pic.u[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+                    }
                 }
-            }
-            cabac.reinit_arithmetic(pos);
+                for y in 0..half {
+                    for x in 0..half {
+                        let b = cabac.data.get(pos).copied().unwrap_or(128);
+                        pos += 1;
+                        pic.v[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+                    }
+                }
+                pos
+            } else {
+                // ITU-T H.265 Clause 7.3.8.7: PCM samples are packed MSB-first
+                // (`pcm_sample_bit_depth_luma` / `chroma` bits per sample), padded
+                // to the next byte boundary before CABAC re-initialization.
+                let mut bit_pos = start_byte * 8;
+                let read_bits = |bp: &mut usize, count: usize| -> u16 {
+                    let mut val = 0u32;
+                    for _ in 0..count {
+                        let b = cabac.data.get(*bp >> 3).copied().unwrap_or(0);
+                        let bit = (b >> (7 - (*bp & 7))) & 1;
+                        val = (val << 1) | u32::from(bit);
+                        *bp += 1;
+                    }
+                    val as u16
+                };
+                let max_val = ((1u32 << target_bd) - 1) as u16;
+                let scale_sample = |raw: u16, src_bd: usize| -> u16 {
+                    if target_bd >= src_bd {
+                        (raw << (target_bd - src_bd)).min(max_val)
+                    } else {
+                        (raw >> (src_bd - target_bd)).min(max_val)
+                    }
+                };
+                let down8 = |val: u16| -> u8 {
+                    if target_bd <= 8 {
+                        val.min(255) as u8
+                    } else {
+                        let shift = target_bd - 8;
+                        ((u32::from(val) + (1u32 << (shift - 1))) >> shift).min(255) as u8
+                    }
+                };
+                if target_bd > 8 {
+                    pic.has_10bit_pcm = true;
+                }
+                for y in 0..cb_size {
+                    for x in 0..cb_size {
+                        let s = scale_sample(read_bits(&mut bit_pos, bd_y), bd_y);
+                        let idx = (y0 + y) * pic.sps.width + (x0 + x);
+                        if let Some(ref mut y16) = pic.y16 {
+                            y16[idx] = s;
+                        }
+                        pic.y[idx] = down8(s);
+                    }
+                }
+                for y in 0..half {
+                    for x in 0..half {
+                        let s = scale_sample(read_bits(&mut bit_pos, bd_c), bd_c);
+                        let idx = (y0 / 2 + y) * cw + (x0 / 2 + x);
+                        if let Some(ref mut u16p) = pic.u16 {
+                            u16p[idx] = s;
+                        }
+                        pic.u[idx] = down8(s);
+                    }
+                }
+                for y in 0..half {
+                    for x in 0..half {
+                        let s = scale_sample(read_bits(&mut bit_pos, bd_c), bd_c);
+                        let idx = (y0 / 2 + y) * cw + (x0 / 2 + x);
+                        if let Some(ref mut v16p) = pic.v16 {
+                            v16p[idx] = s;
+                        }
+                        pic.v[idx] = down8(s);
+                    }
+                }
+                bit_pos.div_ceil(8)
+            };
+            cabac.reinit_arithmetic(next_byte_pos);
             pic.set_cu_qp_map(x0, y0, cb_size, 0);
             mark_pu_edges(pic, x0, y0, cb_size, cb_size);
             mark_tu_edges(pic, x0, y0, cb_size);

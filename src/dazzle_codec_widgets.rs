@@ -480,6 +480,7 @@ impl EncoderTelemetry {
             RateControlMode::ConstantBitrate => "constant bitrate",
             RateControlMode::VariableBitrate => "variable bitrate",
             RateControlMode::ConstantQuality => "constant quality",
+            RateControlMode::ConstantRateFactor => "constant rate factor",
             RateControlMode::ConstantQuantizer => "constant quantizer",
         }
     }

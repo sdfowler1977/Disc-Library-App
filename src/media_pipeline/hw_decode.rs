@@ -454,6 +454,8 @@ pub(crate) struct BudgetReservation {
     pub(crate) module_name: String,
     pub(crate) host_frame_bytes: u64,
     pub(crate) surface_pool_bytes: u64,
+    pub(crate) adapter_luid: Option<String>,
+    pub(crate) usable_budget_bytes: u64,
 }
 
 impl Drop for BudgetReservation {
@@ -463,6 +465,33 @@ impl Drop for BudgetReservation {
 }
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Compute the maximum new GPU allocation allowed under `mode` given the live
+/// OS video-memory budget, current process GPU residency, and OS-reported
+/// available headroom (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+///
+/// - **Standard**: total process residency (`current_usage + request`) must
+///   stay within 50% of `usable_budget`, and within `usable_available`.
+///   Remaining headroom is `min(usable_available, (usable_budget / 2).saturating_sub(current_usage))`.
+/// - **Performance**: may consume up to `usable_available` while preserving
+///   OS/driver budget safety.
+/// - **YOLO**: software budget caps are lifted (`u64::MAX`).
+pub fn live_os_budget_headroom(
+    mode: memory_budget::ResourceMode,
+    usable_budget: u64,
+    current_usage: u64,
+    usable_available: u64,
+) -> u64 {
+    match mode {
+        memory_budget::ResourceMode::Standard => {
+            let standard_ceiling = usable_budget / 2;
+            let standard_remaining = standard_ceiling.saturating_sub(current_usage);
+            usable_available.min(standard_remaining)
+        }
+        memory_budget::ResourceMode::Performance => usable_available,
+        memory_budget::ResourceMode::Yolo => u64::MAX,
+    }
+}
 
 /// Reserve surface pool memory against the live OS video-memory budget
 /// (`IDXGIAdapter3::QueryVideoMemoryInfo`) and the process R16 residency ledger.
@@ -482,12 +511,15 @@ pub(crate) fn reserve_surface_budget(
         caps.shared_system_memory,
         caps.unified_memory,
     );
+    let current_usage = live_mem.usable_current_usage_bytes();
 
-    // Register current OS usable video-memory budget and current available
-    // headroom (never duplicating static adapter total as available).
-    memory_budget::register_shared_accelerator_capacity(
+    // Register current OS usable video-memory budget, available headroom, and
+    // live DXGI process residency so the shared R16 ledger accounts for
+    // already-resident process GPU memory without double-counting tracked pools.
+    memory_budget::register_shared_accelerator_usage(
         usable_budget,
         usable_available,
+        current_usage,
         caps.unified_memory,
     );
 
@@ -499,16 +531,21 @@ pub(crate) fn reserve_surface_budget(
     // modes (Microsoft QueryVideoMemoryInfo contract); YOLO lifts software caps.
     let active_policy = memory_budget::shared_policy();
     if !active_policy.mode.is_yolo() && live_mem.live_os_budget && usable_budget > 0 {
-        let os_limit = match active_policy.mode {
-            memory_budget::ResourceMode::Standard => usable_available.min(usable_budget / 2),
-            memory_budget::ResourceMode::Performance => usable_available,
-            memory_budget::ResourceMode::Yolo => u64::MAX,
-        };
+        let os_limit = live_os_budget_headroom(
+            active_policy.mode,
+            usable_budget,
+            current_usage,
+            usable_available,
+        );
         if pool_bytes > os_limit {
             let mode = active_policy.mode.label();
+            let ceiling = match active_policy.mode {
+                memory_budget::ResourceMode::Standard => usable_budget / 2,
+                memory_budget::ResourceMode::Performance => usable_budget,
+                memory_budget::ResourceMode::Yolo => u64::MAX,
+            };
             return Err(format!(
-                "hardware video decoder surface pool ({pool_bytes} aligned bytes) exceeds {mode} live OS video-memory budget headroom ({os_limit} bytes available of {usable_budget} bytes OS budget, {} bytes currently resident)",
-                live_mem.current_usage_bytes
+                "hardware video decoder surface pool ({pool_bytes} aligned bytes) exceeds {mode} live OS video-memory budget headroom ({os_limit} bytes remaining under {ceiling} byte ceiling of {usable_budget} byte OS budget, {current_usage} bytes currently resident)"
             ));
         }
     }
@@ -520,6 +557,8 @@ pub(crate) fn reserve_surface_budget(
             module_name,
             host_frame_bytes,
             surface_pool_bytes: pool_bytes,
+            adapter_luid: luid.map(str::to_owned),
+            usable_budget_bytes: usable_budget,
         }),
         Err(failure) => {
             let mode = active_policy.mode.label();
@@ -540,10 +579,29 @@ pub(crate) fn update_surface_budget(
     reservation: &mut BudgetReservation,
     measured_bytes: u64,
 ) -> Result<(), String> {
+    // Re-check live OS residency against the active Standard 50% ceiling.
+    let active_policy = memory_budget::shared_policy();
+    if active_policy.mode == memory_budget::ResourceMode::Standard
+        && reservation.usable_budget_bytes > 0
+    {
+        if let Some(live_mem) =
+            video_decode::query_adapter_memory(reservation.adapter_luid.as_deref())
+        {
+            if live_mem.live_os_budget {
+                let current_usage = live_mem.usable_current_usage_bytes();
+                let ceiling = reservation.usable_budget_bytes / 2;
+                if current_usage > ceiling {
+                    return Err(format!(
+                        "measured hardware video decoder process residency ({current_usage} bytes) exceeds Standard 50% live OS video-memory ceiling ({ceiling} bytes)"
+                    ));
+                }
+            }
+        }
+    }
     if measured_bytes <= reservation.surface_pool_bytes {
         return Ok(());
     }
-    match memory_budget::load_shared(
+    match memory_budget::resize_shared(
         &reservation.module_name,
         reservation.host_frame_bytes,
         measured_bytes,
@@ -1504,18 +1562,46 @@ fn split_sample(sample: &[u8], nal_length_size: usize) -> Vec<&[u8]> {
     nals
 }
 
-/// Turn a decoded picture into the product's 8-bit picture form.
+/// Turn a decoded 8-bit or 10-bit hardware picture into the shared
+/// [`DecodedYuvFrame`] carrier while preserving full 10-bit precision
+/// end-to-end in `high_bit_depth` (R7) alongside a rounded 8-bit projection.
 pub(crate) fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let luma_len = w
+        .checked_mul(h)
+        .ok_or("decoded hardware picture dimensions overflow")?;
+    let chroma_len = (w / 2)
+        .checked_mul(h / 2)
+        .ok_or("decoded hardware chroma dimensions overflow")?;
     match &frame.planes {
-        Planes::Eight { y, u, v } => Ok(DecodedYuvFrame {
-            width: frame.width as usize,
-            height: frame.height as usize,
-            y: y.clone(),
-            u: u.clone(),
-            v: v.clone(),
-            field_order: crate::media_pipeline::h264::H264FieldOrder::Progressive,
-        }),
-        Planes::Ten { .. } => Err("the hardware decoder returned ten bit pictures".into()),
+        Planes::Eight { y, u, v } => {
+            if y.len() < luma_len || u.len() < chroma_len || v.len() < chroma_len {
+                return Err("decoded 8-bit hardware picture planes are truncated".into());
+            }
+            Ok(DecodedYuvFrame {
+                width: w,
+                height: h,
+                y: y[..luma_len].to_vec(),
+                u: u[..chroma_len].to_vec(),
+                v: v[..chroma_len].to_vec(),
+                field_order: crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                high_bit_depth: None,
+            })
+        }
+        Planes::Ten { y, u, v } => {
+            if y.len() < luma_len || u.len() < chroma_len || v.len() < chroma_len {
+                return Err("decoded 10-bit hardware picture planes are truncated".into());
+            }
+            Ok(DecodedYuvFrame::from_ten_bit(
+                w,
+                h,
+                y[..luma_len].to_vec(),
+                u[..chroma_len].to_vec(),
+                v[..chroma_len].to_vec(),
+                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+            ))
+        }
     }
 }
 
@@ -1754,5 +1840,56 @@ mod tests {
             });
         }
         assert!(dec.next_surface(&dec.dpb).is_err());
+    }
+
+    #[test]
+    fn standard_live_os_headroom_subtracts_current_process_usage_from_50_percent_ceiling() {
+        use memory_budget::ResourceMode;
+        // Audit example: 100-unit live budget, 40 already resident, 60 available.
+        let std_headroom = live_os_budget_headroom(ResourceMode::Standard, 100, 40, 60);
+        assert_eq!(std_headroom, 10, "Standard headroom must be (100/2) - 40 = 10");
+        assert!(20 > std_headroom, "20-unit pool must be refused (40+20=60 > 50)");
+        assert!(10 <= std_headroom, "10-unit pool fits exactly (40+10=50 <= 50)");
+
+        // Already over half budget -> zero Standard headroom.
+        assert_eq!(live_os_budget_headroom(ResourceMode::Standard, 100, 55, 45), 0);
+
+        // Tighter OS availability than half-budget remainder -> respects OS availability.
+        assert_eq!(live_os_budget_headroom(ResourceMode::Standard, 100, 10, 25), 25);
+
+        // Performance allows up to usable_available (60).
+        assert_eq!(live_os_budget_headroom(ResourceMode::Performance, 100, 40, 60), 60);
+
+        // YOLO lifts software budget caps completely.
+        assert_eq!(live_os_budget_headroom(ResourceMode::Yolo, 100, 40, 60), u64::MAX);
+    }
+
+    #[test]
+    fn frame_bridge_preserves_ten_bit_hardware_pictures_losslessly() {
+        let planar = PlanarFrame {
+            width: 4,
+            height: 4,
+            planes: Planes::Ten {
+                y: (0..16u16).map(|i| 500 + i).collect(),
+                u: vec![512, 513, 514, 515],
+                v: vec![600, 601, 602, 603],
+            },
+        };
+        let bridged = to_yuv_frame(&planar).expect("10-bit frame must bridge cleanly");
+        assert_eq!(bridged.bit_depth(), 10);
+        assert_eq!((bridged.width, bridged.height), (4, 4));
+        let hbd = bridged
+            .high_bit_depth
+            .as_ref()
+            .expect("10-bit precision planes must be preserved");
+        assert_eq!(hbd.bit_depth, 10);
+        assert_eq!(hbd.y, (0..16u16).map(|i| 500 + i).collect::<Vec<_>>());
+        assert_eq!(hbd.u, vec![512, 513, 514, 515]);
+        assert_eq!(hbd.v, vec![600, 601, 602, 603]);
+        // Rounded 8-bit projection stays valid for 8-bit-only callers.
+        assert_eq!(bridged.y[0], 125); // (500 + 2) >> 2
+        assert_eq!(bridged.u[0], 128);
+        // Round-trip back to PlanarFrame is bit-exact.
+        assert_eq!(bridged.to_planar_frame(), planar);
     }
 }

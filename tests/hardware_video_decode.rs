@@ -14,16 +14,22 @@ use disc_library::hevc_av1::{
     build_av1c_from_sequence_header, build_hvcc, insert_emulation_prevention, HevcConfiguration,
     NalArray, ProfileTierLevel, PICTURE_PARAMETER_SET, SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
+use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::analysis;
+use disc_library::media_pipeline::audio_sync::{self, ResyncOptions};
+use disc_library::media_pipeline::av1_cpu::Av1SoftwareEncoder;
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{
-    compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RealH264Encoder,
+    compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
 use disc_library::media_pipeline::hevc::dec::HvccStreamDecoder;
 use disc_library::media_pipeline::hw_decode::{
     self, DecoderChoice, HardwareAv1, HardwareH264, HardwareHevc,
 };
-use disc_library::media_pipeline::mp4::{self, Mp4Writer};
+use disc_library::media_pipeline::mezzanine::{
+    self, DnxhrEncoder, DnxhrProfile, Ffv1Encoder, ProResEncoder, ProResProfile,
+};
+use disc_library::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use disc_library::media_pipeline::video_track;
 use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
@@ -1559,4 +1565,648 @@ fn r16_memory_budget_uses_live_os_budget_bounds_surfaces_and_releases_on_drop() 
 
     memory_budget::apply_shared_config(previous_budget);
     hw_decode::set_session_accelerator(None);
+}
+
+fn synthetic_ten_bit_yuv_frame(
+    w: usize,
+    h: usize,
+    frame_idx: usize,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let mut y = vec![0u16; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            // Embed distinct adjacent 10-bit values (512, 513, 514, 515) in row 0
+            // that collapse to 128 in 8-bit, proving lossless 10-bit preservation.
+            y[row * w + col] = if row == 0 && col < 16 {
+                512 + (col as u16 & 3) + (frame_idx as u16 * 4)
+            } else {
+                let base = 64 + ((row * 5 + col * 3 + frame_idx * 37) % 880);
+                base as u16
+            };
+        }
+    }
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut u = vec![0u16; cw * ch];
+    let mut v = vec![0u16; cw * ch];
+    for row in 0..ch {
+        for col in 0..cw {
+            u[row * cw + col] = (128 + ((row * 7 + col * 5 + frame_idx * 19) % 760)) as u16;
+            v[row * cw + col] = (140 + ((row * 9 + col * 3 + frame_idx * 23) % 740)) as u16;
+        }
+    }
+    (y, u, v)
+}
+
+fn pack_10bit_msb(samples: &[u16]) -> Vec<u8> {
+    let mut bw = HevcBitWriter::new();
+    for &s in samples {
+        bw.bits(10, u64::from(s & 0x3FF));
+    }
+    assert_eq!(bw.bit_pos % 8, 0, "10-bit PCM block must end on a byte boundary");
+    bw.bytes
+}
+
+fn build_spec_hevc_10bit_idr_mp4(
+    mp4_path: &std::path::Path,
+    width: usize,
+    height: usize,
+    frames: &[(Vec<u16>, Vec<u16>, Vec<u16>)],
+) -> Vec<u8> {
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 16, 0);
+
+    // VPS: Main 10 (profile_idc = 2)
+    let mut vps_w = HevcBitWriter::new();
+    vps_w.bits(4, 0);
+    vps_w.bits(2, 3);
+    vps_w.bits(6, 0);
+    vps_w.bits(3, 0);
+    vps_w.bit(true);
+    vps_w.bits(16, 0xffff);
+    vps_w.zeroes(2 + 1);
+    vps_w.bits(5, 2); // general_profile_idc = Main 10 (2)
+    vps_w.bits(32, 1u64 << 29); // Main 10 compatibility flag
+    vps_w.zeroes(48);
+    vps_w.bits(8, 93); // level 3.1
+    vps_w.bit(true);
+    vps_w.ue(0);
+    vps_w.ue(0);
+    vps_w.ue(0);
+    vps_w.bits(6, 0);
+    vps_w.ue(0);
+    vps_w.bit(false);
+    vps_w.bit(false);
+    let vps = hevc_nal(VIDEO_PARAMETER_SET, &vps_w.finish_rbsp());
+
+    // SPS: Main 10 (bit_depth=10, pcm_sample_bit_depth=10)
+    let mut sps_w = HevcBitWriter::new();
+    sps_w.bits(4, 0);
+    sps_w.bits(3, 0);
+    sps_w.bit(true);
+    sps_w.zeroes(2 + 1);
+    sps_w.bits(5, 2); // Main 10
+    sps_w.bits(32, 1u64 << 29);
+    sps_w.zeroes(48);
+    sps_w.bits(8, 93);
+    sps_w.ue(0); // sps_id
+    sps_w.ue(1); // chroma_format_idc = 4:2:0
+    sps_w.ue(width as u32);
+    sps_w.ue(height as u32);
+    sps_w.bit(false); // conformance_window_flag
+    sps_w.ue(2); // bit_depth_luma_minus8 = 2 (10-bit)
+    sps_w.ue(2); // bit_depth_chroma_minus8 = 2 (10-bit)
+    sps_w.ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4
+    sps_w.bit(true);
+    sps_w.ue(1);
+    sps_w.ue(0);
+    sps_w.ue(0);
+    sps_w.ue(0); // log2_min_luma_coding_block_size_minus3 = 0 (8x8)
+    sps_w.ue(1); // log2_diff = 1 (16x16 CTB)
+    sps_w.ue(0);
+    sps_w.ue(2);
+    sps_w.ue(0);
+    sps_w.ue(0);
+    sps_w.bit(false);
+    sps_w.bit(false);
+    sps_w.bit(false); // sao_enabled = 0
+    sps_w.bit(true); // pcm_enabled = 1
+    sps_w.bits(4, 9); // pcm_sample_bit_depth_luma_minus1 = 9 (10-bit)
+    sps_w.bits(4, 9); // pcm_sample_bit_depth_chroma_minus1 = 9 (10-bit)
+    sps_w.ue(1); // log2_min_pcm = 16x16
+    sps_w.ue(0);
+    sps_w.bit(true); // pcm_loop_filter_disabled
+    sps_w.ue(0);
+    sps_w.bit(false);
+    sps_w.bit(false);
+    sps_w.bit(false);
+    sps_w.bit(false);
+    sps_w.bit(false);
+    let sps = hevc_nal(SEQUENCE_PARAMETER_SET, &sps_w.finish_rbsp());
+
+    // PPS
+    let mut pps_w = HevcBitWriter::new();
+    pps_w.ue(0);
+    pps_w.ue(0);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bits(3, 0);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.ue(0);
+    pps_w.ue(0);
+    pps_w.se(0);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.se(0);
+    pps_w.se(0);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.bit(true);
+    pps_w.bit(true);
+    pps_w.bit(false);
+    pps_w.bit(true);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    pps_w.ue(0);
+    pps_w.bit(false);
+    pps_w.bit(false);
+    let pps = hevc_nal(PICTURE_PARAMETER_SET, &pps_w.finish_rbsp());
+
+    let hvcc = build_hvcc(&HevcConfiguration {
+        profile_tier_level: ProfileTierLevel {
+            profile_idc: 2,
+            compatibility_flags: 1u32 << 29,
+            level_idc: 93,
+            ..ProfileTierLevel::default()
+        },
+        min_spatial_segmentation_idc: 0,
+        parallelism_type: 0,
+        chroma_format: 1,
+        bit_depth_luma: 10,
+        bit_depth_chroma: 10,
+        average_frame_rate: 0,
+        constant_frame_rate: 0,
+        temporal_layers: 1,
+        temporal_id_nested: true,
+        nal_length_size: 4,
+        arrays: vec![
+            NalArray {
+                unit_type: VIDEO_PARAMETER_SET,
+                complete: true,
+                units: vec![vps],
+            },
+            NalArray {
+                unit_type: SEQUENCE_PARAMETER_SET,
+                complete: true,
+                units: vec![sps],
+            },
+            NalArray {
+                unit_type: PICTURE_PARAMETER_SET,
+                complete: true,
+                units: vec![pps],
+            },
+        ],
+    });
+
+    let mut writer = Mp4Writer::create(
+        mp4_path,
+        width as u32,
+        height as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("hevc 10-bit mp4 writer");
+    writer.set_video_codec(*b"hvc1", *b"hvcC", hvcc.clone());
+
+    let ctb_w = width / 16;
+    let ctb_h = height / 16;
+    let total_ctbs = ctb_w * ctb_h;
+    let cw = width / 2;
+
+    for (y_plane, u_plane, v_plane) in frames {
+        let mut sh_w = HevcBitWriter::new();
+        sh_w.bit(true);
+        sh_w.bit(false);
+        sh_w.ue(0);
+        sh_w.ue(2); // I-slice
+        sh_w.se(0);
+        let mut rbsp = sh_w.finish_rbsp();
+
+        let mut split_state = 0u8;
+        let mut split_mps = 0u8;
+        let mut cabac = HevcCabacEnc::new();
+        for ctb_idx in 0..total_ctbs {
+            let cx = ctb_idx % ctb_w;
+            let cy = ctb_idx / ctb_w;
+            cabac.encode_bin(0, &mut split_state, &mut split_mps);
+            cabac.encode_terminate(1);
+            let mut y_blk = Vec::with_capacity(256);
+            for dy in 0..16 {
+                let row = (cy * 16 + dy) * width + cx * 16;
+                y_blk.extend_from_slice(&y_plane[row..row + 16]);
+            }
+            let mut u_blk = Vec::with_capacity(64);
+            let mut v_blk = Vec::with_capacity(64);
+            for dy in 0..8 {
+                let row = (cy * 8 + dy) * cw + cx * 8;
+                u_blk.extend_from_slice(&u_plane[row..row + 8]);
+                v_blk.extend_from_slice(&v_plane[row..row + 8]);
+            }
+            cabac.push_raw_bytes(&pack_10bit_msb(&y_blk));
+            cabac.push_raw_bytes(&pack_10bit_msb(&u_blk));
+            cabac.push_raw_bytes(&pack_10bit_msb(&v_blk));
+            cabac.reset_arith();
+            let is_last = ctb_idx + 1 == total_ctbs;
+            cabac.encode_terminate(u8::from(is_last));
+        }
+        rbsp.extend_from_slice(&cabac.out);
+        let slice_nal = hevc_nal(19, &rbsp);
+        let mut sample = Vec::with_capacity(4 + slice_nal.len());
+        sample.extend_from_slice(&(slice_nal.len() as u32).to_be_bytes());
+        sample.extend_from_slice(&slice_nal);
+        writer
+            .write_video_sample_at(&sample, true, 0)
+            .expect("write 10-bit hevc sample");
+    }
+    writer.finish().expect("finish 10-bit hevc mp4");
+    hvcc
+}
+
+#[test]
+fn live_hardware_hevc_10bit_main10_preserves_ten_bit_samples_through_public_bridge_and_matches_cpu() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    let has_hevc10_hw = require_hardware_support(
+        VideoCodec::Hevc,
+        BitDepth::Ten,
+        "live_hardware_hevc_10bit_main10_preserves_ten_bit_samples_through_public_bridge_and_matches_cpu",
+    );
+
+    let (w, h) = (128usize, 128usize);
+    let frames = vec![
+        synthetic_ten_bit_yuv_frame(w, h, 0),
+        synthetic_ten_bit_yuv_frame(w, h, 1),
+    ];
+    let dir = temp_test_dir("hevc-10bit-parity");
+    let mp4_path = dir.join("hevc_main10.mp4");
+    let _hvcc = build_spec_hevc_10bit_idr_mp4(&mp4_path, w, h, &frames);
+
+    // 1. Public `video_track::decode_video` bridge MUST accept 10-bit HW decode without error
+    //    and carry exact 10-bit samples in `frame.high_bit_depth`!
+    let hw_track = video_track::decode_video(&mp4_path).expect("10-bit HEVC MP4 decode");
+    let receipt = hw_decode::execution_telemetry()
+        .last
+        .expect("10-bit HEVC decode receipt");
+    assert_eq!(receipt.codec, "hevc");
+    if has_hevc10_hw {
+        assert_eq!(receipt.planned_decoder, "hardware");
+        assert_eq!(receipt.actual_decoder, "hardware");
+        assert_eq!(receipt.frames_decoded, frames.len() as u64);
+        assert!(receipt.fallback_reason.is_none());
+    } else {
+        assert_eq!(receipt.actual_decoder, "software");
+    }
+
+    assert_eq!(hw_track.frames.len(), frames.len());
+    for (idx, (dec_f, (orig_y, orig_u, orig_v))) in
+        hw_track.frames.iter().zip(frames.iter()).enumerate()
+    {
+        assert_eq!(dec_f.bit_depth(), 10, "frame {idx} must report 10-bit depth");
+        let hbd = dec_f
+            .high_bit_depth
+            .as_ref()
+            .expect("10-bit frame must retain high_bit_depth planes");
+        assert_eq!(&hbd.y, orig_y, "10-bit HEVC bridge frame {idx} Y mismatch");
+        assert_eq!(&hbd.u, orig_u, "10-bit HEVC bridge frame {idx} U mismatch");
+        assert_eq!(&hbd.v, orig_v, "10-bit HEVC bridge frame {idx} V mismatch");
+        // Verify distinct adjacent 10-bit values did not collapse through 8-bit truncation.
+        assert_eq!(&hbd.y[0..4], &orig_y[0..4]);
+    }
+
+    // 2. Public `video_track::decode_video_planar` returns native `Planes::Ten`.
+    let planar = video_track::decode_video_planar(&mp4_path).expect("10-bit planar decode");
+    assert_eq!(planar.bit_depth, BitDepth::Ten);
+    assert_eq!(planar.frames.len(), frames.len());
+    for (idx, (pf, (orig_y, orig_u, orig_v))) in
+        planar.frames.iter().zip(frames.iter()).enumerate()
+    {
+        match &pf.planes {
+            Planes::Ten { y, u, v } => {
+                assert_eq!(y, orig_y, "planar 10-bit frame {idx} Y mismatch");
+                assert_eq!(u, orig_u, "planar 10-bit frame {idx} U mismatch");
+                assert_eq!(v, orig_v, "planar 10-bit frame {idx} V mismatch");
+            }
+            other => panic!("expected Planes::Ten, got {other:?}"),
+        }
+    }
+
+    // 3. `--accelerator cpu` routes 10-bit HEVC through pure-Rust 10-bit software decoder with bit-exact parity.
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let cpu_track = video_track::decode_video(&mp4_path).expect("CPU 10-bit HEVC decode");
+    let cpu_receipt = hw_decode::execution_telemetry().last.expect("cpu receipt");
+    assert_eq!(cpu_receipt.actual_decoder, "software");
+    assert_eq!(cpu_track.frames.len(), frames.len());
+    for (idx, (cpu_f, (orig_y, orig_u, orig_v))) in
+        cpu_track.frames.iter().zip(frames.iter()).enumerate()
+    {
+        let hbd = cpu_f
+            .high_bit_depth
+            .as_ref()
+            .expect("CPU 10-bit HEVC must retain 10-bit planes");
+        assert_eq!(&hbd.y, orig_y, "CPU 10-bit frame {idx} Y mismatch");
+        assert_eq!(&hbd.u, orig_u, "CPU 10-bit frame {idx} U mismatch");
+        assert_eq!(&hbd.v, orig_v, "CPU 10-bit frame {idx} V mismatch");
+    }
+
+    let counted = video_track::count_decoded_frames(&mp4_path).expect("count 10-bit HEVC frames");
+    assert_eq!(counted, frames.len() as u64);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    hw_decode::set_session_accelerator(None);
+}
+
+#[test]
+fn av1_multicore_cpu_baseline_decodes_8bit_and_10bit_mp4_tracks_and_counts_frames() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    let dir = temp_test_dir("av1-cpu-baseline");
+    let (w, h) = (128usize, 64usize);
+
+    // 1. 8-bit multi-tile lossless AV1 MP4 (2 frames: keyframe + inter frame).
+    let frames8 = vec![synthetic_yuv_frame(w, h, 0), synthetic_yuv_frame(w, h, 3)];
+    let mut enc8 = Av1SoftwareEncoder::new(w, h, 8, 0, 2, 1).expect("AV1 8-bit encoder");
+    let av1c8 = enc8.av1c_record().to_vec();
+    let mp4_8 = dir.join("av1_8bit.mp4");
+    let mut w8 = Mp4Writer::create(&mp4_8, w as u32, h as u32, 30, &MediaTags::default(), &[])
+        .expect("mp4 writer 8");
+    w8.set_video_codec(*b"av01", *b"av1C", av1c8);
+    for (idx, (y, u, v)) in frames8.iter().enumerate() {
+        let (sample, is_key) = enc8
+            .encode_yuv420p_8bit(y, u, v, idx == 0)
+            .expect("encode 8-bit AV1");
+        w8.write_video_sample_at(&sample, is_key, 0)
+            .expect("write AV1 8-bit sample");
+    }
+    w8.finish().expect("finish AV1 8-bit mp4");
+
+    // Force CPU baseline AND auto policy (which cleanly uses CPU when HW AV1 is absent).
+    for policy in ["auto", "cpu"] {
+        hw_decode::set_session_accelerator(Some(policy));
+        let track8 = video_track::decode_video(&mp4_8).expect("decode AV1 8-bit MP4");
+        assert_eq!(track8.frames.len(), frames8.len());
+        for (i, (dec, (oy, ou, ov))) in track8.frames.iter().zip(frames8.iter()).enumerate() {
+            assert_eq!((dec.width, dec.height), (w, h));
+            assert_eq!(&dec.y, oy, "AV1 8-bit ({policy}) frame {i} Y mismatch");
+            assert_eq!(&dec.u, ou, "AV1 8-bit ({policy}) frame {i} U mismatch");
+            assert_eq!(&dec.v, ov, "AV1 8-bit ({policy}) frame {i} V mismatch");
+        }
+        let counted8 = video_track::count_decoded_frames(&mp4_8).expect("count AV1 8-bit frames");
+        assert_eq!(counted8, frames8.len() as u64);
+    }
+
+    // 2. 10-bit multi-tile lossless AV1 MP4 (2 frames) with distinct adjacent 10-bit values.
+    let frames10 = vec![
+        synthetic_ten_bit_yuv_frame(w, h, 0),
+        synthetic_ten_bit_yuv_frame(w, h, 1),
+    ];
+    let mut enc10 = Av1SoftwareEncoder::new(w, h, 10, 0, 2, 1).expect("AV1 10-bit encoder");
+    let av1c10 = enc10.av1c_record().to_vec();
+    let mp4_10 = dir.join("av1_10bit.mp4");
+    let mut w10 = Mp4Writer::create(&mp4_10, w as u32, h as u32, 30, &MediaTags::default(), &[])
+        .expect("mp4 writer 10");
+    w10.set_video_codec(*b"av01", *b"av1C", av1c10);
+    for (idx, (y, u, v)) in frames10.iter().enumerate() {
+        let (sample, is_key) = enc10
+            .encode_yuv420p_u16(y, u, v, idx == 0)
+            .expect("encode 10-bit AV1");
+        w10.write_video_sample_at(&sample, is_key, 0)
+            .expect("write AV1 10-bit sample");
+    }
+    w10.finish().expect("finish AV1 10-bit mp4");
+
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let track10 = video_track::decode_video(&mp4_10).expect("decode AV1 10-bit MP4");
+    assert_eq!(track10.frames.len(), frames10.len());
+    for (i, (dec, (oy, ou, ov))) in track10.frames.iter().zip(frames10.iter()).enumerate() {
+        assert_eq!(dec.bit_depth(), 10);
+        let hbd = dec
+            .high_bit_depth
+            .as_ref()
+            .expect("AV1 10-bit frame must retain 10-bit planes");
+        assert_eq!(&hbd.y, oy, "AV1 10-bit frame {i} Y mismatch");
+        assert_eq!(&hbd.u, ou, "AV1 10-bit frame {i} U mismatch");
+        assert_eq!(&hbd.v, ov, "AV1 10-bit frame {i} V mismatch");
+    }
+    let planar10 = video_track::decode_video_planar(&mp4_10).expect("planar AV1 10-bit");
+    assert_eq!(planar10.bit_depth, BitDepth::Ten);
+    assert_eq!(planar10.frames.len(), frames10.len());
+    let receipt = hw_decode::execution_telemetry().last.expect("av1 receipt");
+    assert_eq!(receipt.codec, "av1");
+    assert_eq!(receipt.actual_decoder, "software");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    hw_decode::set_session_accelerator(None);
+}
+
+#[test]
+fn standard_mode_live_memory_ceiling_enforces_50_percent_cap_with_observed_process_usage() {
+    let budget = 2 * 1024 * 1024 * 1024u64; // 2 GiB OS GPU budget -> Standard cap = 1 GiB
+    let already_used = 900 * 1024 * 1024u64; // 900 MiB already resident in process
+    let avail = budget - already_used; // 1,148 MiB OS headroom
+    let headroom = hw_decode::live_os_budget_headroom(
+        ResourceMode::Standard,
+        budget,
+        already_used,
+        avail,
+    );
+    assert_eq!(
+        headroom,
+        (budget / 2) - already_used,
+        "Standard mode must subtract live current process usage from 50% budget ceiling"
+    );
+    // Once live usage already equals or exceeds 50% of budget, Standard headroom MUST be 0.
+    assert_eq!(
+        hw_decode::live_os_budget_headroom(
+            ResourceMode::Standard,
+            budget,
+            budget / 2 + 16 * 1024 * 1024,
+            budget / 2 - 16 * 1024 * 1024,
+        ),
+        0
+    );
+    // Performance mode uses full live OS available headroom; YOLO lifts software caps.
+    assert_eq!(
+        hw_decode::live_os_budget_headroom(ResourceMode::Performance, budget, already_used, avail),
+        avail
+    );
+    assert_eq!(
+        hw_decode::live_os_budget_headroom(ResourceMode::Yolo, budget, already_used, avail),
+        u64::MAX
+    );
+}
+
+#[test]
+fn nle_ingest_mezzanine_codecs_rate_control_and_audio_resync_e2e() {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let (w, h) = (128usize, 64usize);
+    let (y8, u8p, v8p) = synthetic_yuv_frame(w, h, 0);
+    let (y10, u10, v10) = synthetic_ten_bit_yuv_frame(w, h, 0);
+
+    // 1. ProRes 422 HQ & ProRes 4444 (SMPTE RDD 36, 10-bit intraframe mezzanine).
+    for profile in [ProResProfile::Hq422, ProResProfile::ProRes4444] {
+        let mut prores = ProResEncoder::new(w, h, profile).expect("ProRes encoder");
+        let pkt = prores
+            .encode_yuv420p_10bit(&y10, &u10, &v10)
+            .expect("encode ProRes");
+        assert_eq!(&pkt[4..8], b"icpf");
+        let dec = mezzanine::decode_prores_frame(&pkt).expect("decode ProRes");
+        assert_eq!((dec.width, dec.height), (w as u32, h as u32));
+        match dec.planes {
+            Planes::Ten { y, .. } => {
+                let mut sad = 0u64;
+                for (&a, &b) in y.iter().zip(y10.iter()) {
+                    sad += u64::from(a.abs_diff(b));
+                }
+                let mae = sad as f64 / y10.len() as f64;
+                assert!(mae < 8.0, "{profile:?} MAE too high: {mae:.2}");
+            }
+            other => panic!("expected 10-bit ProRes output, got {other:?}"),
+        }
+    }
+
+    // 2. DNxHR SQ (8-bit) & HQX (SMPTE ST 2019, 10-bit intraframe mezzanine).
+    let mut dnx_sq_enc = DnxhrEncoder::new(w, h, DnxhrProfile::Sq).expect("DNxHR SQ encoder");
+    let dnx_sq = dnx_sq_enc
+        .encode_yuv420p_8bit(&y8, &u8p, &v8p)
+        .expect("encode DNxHR SQ");
+    let dec_sq = mezzanine::decode_dnxhr_frame(&dnx_sq).expect("decode DNxHR SQ");
+    assert_eq!((dec_sq.width, dec_sq.height), (w as u32, h as u32));
+    assert!(matches!(dec_sq.planes, Planes::Eight { .. }));
+
+    let mut dnx_hqx_enc = DnxhrEncoder::new(w, h, DnxhrProfile::Hqx).expect("DNxHR HQX encoder");
+    let dnx_hqx = dnx_hqx_enc
+        .encode_yuv420p_u16(&y10, &u10, &v10)
+        .expect("encode DNxHR HQX");
+    let dec_hqx = mezzanine::decode_dnxhr_frame(&dnx_hqx).expect("decode DNxHR HQX");
+    assert_eq!((dec_hqx.width, dec_hqx.height), (w as u32, h as u32));
+    assert!(matches!(dec_hqx.planes, Planes::Ten { .. }));
+
+    // 3. FFV1 lossless intraframe (8-bit and 10-bit bit-exact!).
+    let mut ffv1_8_enc = Ffv1Encoder::new(w, h, 8).expect("FFV1 8-bit encoder");
+    let ffv1_8 = ffv1_8_enc
+        .encode_yuv420p_8bit(&y8, &u8p, &v8p)
+        .expect("encode FFV1 8-bit");
+    let dec_ffv1_8 = mezzanine::decode_ffv1_frame(&ffv1_8).expect("decode FFV1 8-bit");
+    match dec_ffv1_8.planes {
+        Planes::Eight { y, u, v } => {
+            assert_eq!(y, y8);
+            assert_eq!(u, u8p);
+            assert_eq!(v, v8p);
+        }
+        other => panic!("expected 8-bit FFV1 output, got {other:?}"),
+    }
+
+    let mut ffv1_10_enc = Ffv1Encoder::new(w, h, 10).expect("FFV1 10-bit encoder");
+    let ffv1_10 = ffv1_10_enc
+        .encode_yuv420p_u16(&y10, &u10, &v10)
+        .expect("encode FFV1 10-bit");
+    let dec_ffv1_10 = mezzanine::decode_ffv1_frame(&ffv1_10).expect("decode FFV1 10-bit");
+    match dec_ffv1_10.planes {
+        Planes::Ten { y, u, v } => {
+            assert_eq!(y, y10);
+            assert_eq!(u, u10);
+            assert_eq!(v, v10);
+        }
+        other => panic!("expected 10-bit FFV1 output, got {other:?}"),
+    }
+
+    // 4. Real H.264 CRF + 2-pass VBR with target & max bitrate.
+    let mut frames_vec = Vec::new();
+    for i in 0..6usize {
+        frames_vec.push(synthetic_yuv_frame(w, h, i));
+    }
+    let mut cfg_vbr = H264EncoderConfig::new(w, h, 30, 800);
+    cfg_vbr.rate_control = RateControlMode::Vbr;
+    cfg_vbr.max_bitrate_kbps = Some(1600);
+    cfg_vbr.vbr_two_pass = true;
+    let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = frames_vec
+        .iter()
+        .enumerate()
+        .map(|(i, (y, u, v))| (y.as_slice(), u.as_slice(), v.as_slice(), i as u64 * 33_333))
+        .collect();
+    let (vbr_avcc, vbr_pkts, report) =
+        RealH264Encoder::encode_two_pass_vbr(cfg_vbr, &topology, &frame_refs);
+    assert_eq!(vbr_pkts.len(), frames_vec.len());
+    assert_eq!(report.frame_count, frames_vec.len());
+    assert_eq!(report.planned_qps.len(), frames_vec.len());
+    assert_eq!(report.target_bitrate_kbps, 800);
+    assert_eq!(report.max_bitrate_kbps, Some(1600));
+    let mut dec_h264 = BaselineH264Decoder::from_avcc(&vbr_avcc).expect("avcc");
+    for pkt in &vbr_pkts {
+        let f = dec_h264
+            .decode_avcc_sample(&pkt.avcc_sample)
+            .expect("decode 2-pass VBR frame");
+        assert_eq!((f.width, f.height), (w, h));
+    }
+
+    let mut cfg_crf = H264EncoderConfig::new(w, h, 30, 1200);
+    cfg_crf.rate_control = RateControlMode::Crf { crf: 20 };
+    let mut enc_crf = RealH264Encoder::with_config(cfg_crf);
+    let (crf_pkt, _) = enc_crf.encode_yuv420p(&topology, &y8, &u8p, &v8p, 0, true);
+    let mut dec_crf = BaselineH264Decoder::from_avcc(&enc_crf.avcc_record()).expect("crf avcc");
+    let crf_frame = dec_crf
+        .decode_avcc_sample(&crf_pkt.avcc_sample)
+        .expect("decode CRF frame");
+    assert!(compute_psnr_db(&crf_frame.y, &y8) >= 28.0);
+
+    // 5. Lossless MP4 audio resync (real AAC track shift + sync analysis).
+    let dir = temp_test_dir("nle-audio-resync");
+    let src_mp4 = dir.join("source.mp4");
+    let dst_mp4 = dir.join("resynced.mp4");
+    let aac_enc = AacEncoder::new(48_000, 2, 192);
+    let mut mw = Mp4Writer::create(
+        &src_mp4,
+        w as u32,
+        h as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create mp4");
+    let audio_idx = mw.add_audio(AudioTrackSpec::aac(
+        "Program Stereo",
+        *b"eng",
+        48_000,
+        2,
+        aac_enc.audio_specific_config(),
+    ));
+    mw.set_video_config(vbr_avcc);
+    for pkt in &vbr_pkts {
+        mw.write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+            .expect("write sample");
+    }
+    // 10 AAC frames (~213 ms stereo 48 kHz sine tone) matching the 6-frame 30 fps clip.
+    let pcm_samples: Vec<i16> = (0..(10 * 1024 * 2))
+        .map(|i| {
+            let t = (i / 2) as f64 / 48_000.0;
+            (f64::sin(2.0 * std::f64::consts::PI * 440.0 * t) * 8000.0) as i16
+        })
+        .collect();
+    for af in aac_enc.encode_pcm(&pcm_samples, 0) {
+        mw.write_audio_sample(audio_idx, &af.data)
+            .expect("write audio sample");
+    }
+    mw.finish().expect("finish mp4");
+
+    let analysis_before = audio_sync::analyze_mp4_sync(&src_mp4).expect("analyze mp4 sync");
+    assert_eq!(analysis_before.video_frames, frames_vec.len());
+    assert_eq!(analysis_before.audio_tracks.len(), 1);
+    let resync_report = audio_sync::resync_mp4_audio(
+        &src_mp4,
+        &dst_mp4,
+        &ResyncOptions {
+            offset_ms: 42,
+            video_speed_ratio: 1.0,
+            audio_track: None,
+        },
+        |_| Ok(()),
+    )
+    .expect("resync mp4");
+    assert_eq!(resync_report.video_frames, frames_vec.len());
+    assert_eq!(resync_report.tracks_resynced, 1);
+    assert_eq!(resync_report.elst_lead_ms, 42);
+    assert!(dst_mp4.is_file());
+    let analysis_after = audio_sync::analyze_mp4_sync(&dst_mp4).expect("analyze resynced mp4");
+    assert_eq!(analysis_after.audio_tracks[0].start_delay_ms, 42);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

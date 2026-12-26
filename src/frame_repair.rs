@@ -452,6 +452,7 @@ pub(crate) fn synthesize_gap_frames(
                 u: out_u,
                 v: out_v,
                 field_order: H264FieldOrder::Unknown,
+                high_bit_depth: None,
             });
         }
         return (frames, GapBridgeKind::MotionInterpolated, mean_bidir_mad);
@@ -542,6 +543,7 @@ pub(crate) fn synthesize_gap_frames(
             u: out_u,
             v: out_v,
             field_order: H264FieldOrder::Unknown,
+            high_bit_depth: None,
         });
     }
     (frames, GapBridgeKind::SceneCutDissolve, mean_bidir_mad)
@@ -742,6 +744,7 @@ mod tests {
             u,
             v,
             field_order: H264FieldOrder::Unknown,
+            high_bit_depth: None,
         }
     }
 
@@ -799,6 +802,7 @@ mod tests {
             u: vec![90u8; (w / 2) * (h / 2)],
             v: vec![160u8; (w / 2) * (h / 2)],
             field_order: H264FieldOrder::Unknown,
+            high_bit_depth: None,
         };
         let right = DecodedYuvFrame {
             width: w,
@@ -807,6 +811,7 @@ mod tests {
             u: vec![160u8; (w / 2) * (h / 2)],
             v: vec![95u8; (w / 2) * (h / 2)],
             field_order: H264FieldOrder::Unknown,
+            high_bit_depth: None,
         };
         let (synth, kind, _mad) = synthesize_gap_frames(&left, None, &right, None, 5);
         assert_eq!(synth.len(), 5);

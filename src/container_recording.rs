@@ -41,6 +41,10 @@ use crate::media_pipeline::{
     vorbis::VorbisStreamEncoder,
     vp8::Vp8Encoder,
 };
+use disc_library::media_pipeline::{
+    av1_cpu::Av1SoftwareEncoder,
+    mezzanine::{DnxhrEncoder, DnxhrProfile, Ffv1Encoder, ProResEncoder, ProResProfile},
+};
 
 type R<T> = Result<T, String>;
 
@@ -165,6 +169,17 @@ impl RecordingAudioCodec {
 pub enum RecordingVideoCodec {
     H264,
     Hevc,
+    Av1,
+    ProRes422Proxy,
+    ProRes422Lt,
+    ProRes422,
+    ProRes422Hq,
+    ProRes4444,
+    DnxhrLb,
+    DnxhrSq,
+    DnxhrHq,
+    DnxhrHqx,
+    Ffv1,
 }
 
 impl RecordingVideoCodec {
@@ -172,11 +187,20 @@ impl RecordingVideoCodec {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "h264" | "avc" | "avc1" => Ok(Self::H264),
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
-            "av1" => Err(
-                "Software AV1 capture encoding is unavailable on this machine; select H.264 or HEVC"
-                    .into(),
-            ),
-            other => Err(format!("Unsupported video encoder {other:?} (expected auto, h264, hevc, or av1)")),
+            "av1" | "av01" => Ok(Self::Av1),
+            "prores_422_proxy" | "prores_proxy" | "apco" => Ok(Self::ProRes422Proxy),
+            "prores_422_lt" | "prores_lt" | "apcs" => Ok(Self::ProRes422Lt),
+            "prores" | "prores_422" | "apcn" => Ok(Self::ProRes422),
+            "prores_422_hq" | "prores_hq" | "apch" => Ok(Self::ProRes422Hq),
+            "prores_4444" | "ap4h" => Ok(Self::ProRes4444),
+            "dnxhr_lb" | "dnx_lb" => Ok(Self::DnxhrLb),
+            "dnxhr_sq" | "dnx_sq" => Ok(Self::DnxhrSq),
+            "dnxhr" | "dnxhr_hq" | "dnx_hq" | "avdh" => Ok(Self::DnxhrHq),
+            "dnxhr_hqx" | "dnx_hqx" => Ok(Self::DnxhrHqx),
+            "ffv1" => Ok(Self::Ffv1),
+            other => Err(format!(
+                "Unsupported video encoder {other:?} (expected auto, h264, hevc, av1, prores_422_proxy/lt/422/hq/4444, dnxhr_lb/sq/hq/hqx, or ffv1)"
+            )),
         }
     }
 }
@@ -1192,6 +1216,10 @@ fn flac_crc16(data: &[u8]) -> u16 {
 enum VideoCoder {
     H264(RealH264Encoder),
     Hevc(HevcIntraEncoder),
+    Av1(Av1SoftwareEncoder),
+    ProRes(ProResEncoder),
+    Dnxhr(DnxhrEncoder),
+    Ffv1(Ffv1Encoder),
     Vp8(Vp8Encoder),
 }
 
@@ -1430,12 +1458,19 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
                             RateControlMode::Cqp { qp: 4 }
+                        }
+                        "vbr_2pass" => {
+                            hcfg.vbr_two_pass = true;
+                            RateControlMode::Vbr
                         }
                         _ => RateControlMode::Vbr,
                     };
@@ -1456,7 +1491,8 @@ impl ContainerMediaSink {
                             }
                         }
                     }
-                    if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
+                    if matches!(options.multipass.as_str(), "two_pass" | "quarter_res" | "full_res") {
+                        hcfg.vbr_two_pass = true;
                         hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
                         hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     }
@@ -1473,6 +1509,46 @@ impl ContainerMediaSink {
                 }
                 RecordingVideoCodec::Hevc => {
                     VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
+                }
+                RecordingVideoCodec::Av1 => {
+                    let bd = if options.profile.eq_ignore_ascii_case("main10") { 10 } else { 8 };
+                    let q = if options.rate_control.eq_ignore_ascii_case("lossless") {
+                        0
+                    } else {
+                        options.qp_crf.saturating_mul(2).min(128)
+                    };
+                    VideoCoder::Av1(Av1SoftwareEncoder::new(options.width, options.height, bd, q, 2, 1)?)
+                }
+                RecordingVideoCodec::ProRes422Proxy => {
+                    VideoCoder::ProRes(ProResEncoder::new(options.width, options.height, ProResProfile::Proxy)?)
+                }
+                RecordingVideoCodec::ProRes422Lt => {
+                    VideoCoder::ProRes(ProResEncoder::new(options.width, options.height, ProResProfile::Lt)?)
+                }
+                RecordingVideoCodec::ProRes422 => {
+                    VideoCoder::ProRes(ProResEncoder::new(options.width, options.height, ProResProfile::Standard422)?)
+                }
+                RecordingVideoCodec::ProRes422Hq => {
+                    VideoCoder::ProRes(ProResEncoder::new(options.width, options.height, ProResProfile::Hq422)?)
+                }
+                RecordingVideoCodec::ProRes4444 => {
+                    VideoCoder::ProRes(ProResEncoder::new(options.width, options.height, ProResProfile::ProRes4444)?)
+                }
+                RecordingVideoCodec::DnxhrLb => {
+                    VideoCoder::Dnxhr(DnxhrEncoder::new(options.width, options.height, DnxhrProfile::Lb)?)
+                }
+                RecordingVideoCodec::DnxhrSq => {
+                    VideoCoder::Dnxhr(DnxhrEncoder::new(options.width, options.height, DnxhrProfile::Sq)?)
+                }
+                RecordingVideoCodec::DnxhrHq => {
+                    VideoCoder::Dnxhr(DnxhrEncoder::new(options.width, options.height, DnxhrProfile::Hq)?)
+                }
+                RecordingVideoCodec::DnxhrHqx => {
+                    VideoCoder::Dnxhr(DnxhrEncoder::new(options.width, options.height, DnxhrProfile::Hqx)?)
+                }
+                RecordingVideoCodec::Ffv1 => {
+                    let bd = if options.profile.eq_ignore_ascii_case("main10") { 10 } else { 8 };
+                    VideoCoder::Ffv1(Ffv1Encoder::new(options.width, options.height, bd)?)
                 }
             }
         };
@@ -1934,6 +2010,10 @@ impl ContainerMediaSink {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
+            VideoCoder::Av1(enc) => (*b"av01", enc.av1c_record().to_vec()),
+            VideoCoder::ProRes(enc) => (enc.profile.fourcc(), Vec::new()),
+            VideoCoder::Dnxhr(enc) => (*b"AVdh", enc.qt_config_boxes()),
+            VideoCoder::Ffv1(_) => (*b"FFV1", Vec::new()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
         };
 
@@ -2199,6 +2279,14 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => {
+                let (pkt, kf) = enc.encode_yuv420p_8bit(y, u, v, force_idr)?;
+                self.last_hevc_sample = Some(pkt.clone());
+                (pkt, kf)
+            }
+            VideoCoder::ProRes(enc) => (enc.encode_yuv420p_8bit(y, u, v)?, true),
+            VideoCoder::Dnxhr(enc) => (enc.encode_yuv420p_8bit(y, u, v)?, true),
+            VideoCoder::Ffv1(enc) => (enc.encode_yuv420p_8bit(y, u, v)?, true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(y, u, v), true),
         };
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
@@ -2284,11 +2372,32 @@ impl ContainerMediaSink {
                     .ok_or("No reference picture available to hold")?;
                 (sample.avcc_sample, sample.keyframe)
             }
-            VideoCoder::Hevc(_) => {
+            VideoCoder::Hevc(_) | VideoCoder::Av1(_) => {
                 let sample = self
                     .last_hevc_sample
                     .clone()
-                    .ok_or("No encoded HEVC picture available to hold")?;
+                    .ok_or("No encoded picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::ProRes(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded ProRes picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Dnxhr(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded DNxHR picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Ffv1(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded FFV1 picture available to hold")?;
                 (sample, true)
             }
             VideoCoder::Vp8(enc) => {
@@ -2376,6 +2485,14 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => {
+                let (pkt, kf) = enc.encode_yuv420p_8bit(&y, &u, &v, force_idr)?;
+                self.last_hevc_sample = Some(pkt.clone());
+                (pkt, kf)
+            }
+            VideoCoder::ProRes(enc) => (enc.encode_yuv420p_8bit(&y, &u, &v)?, true),
+            VideoCoder::Dnxhr(enc) => (enc.encode_yuv420p_8bit(&y, &u, &v)?, true),
+            VideoCoder::Ffv1(enc) => (enc.encode_yuv420p_8bit(&y, &u, &v)?, true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         self.vfr_durations.push(duration_90k);
@@ -3499,7 +3616,6 @@ impl QuickTimeWriter {
         file.write_all(b"mdat").map_err(|e| e.to_string())?;
         file.write_all(&16u64.to_be_bytes()).map_err(|e| e.to_string())?;
 
-        let cfg_box_tag = if v_fourcc == *b"hvc1" { b"hvcC" } else { b"avcC" };
         let mut v_entry = Vec::with_capacity(110 + v_config.len());
         v_entry.extend_from_slice(&[0u8; 6]);
         v_entry.extend_from_slice(&1u16.to_be_bytes());
@@ -3513,7 +3629,19 @@ impl QuickTimeWriter {
         v_entry.extend_from_slice(&[0u8; 32]);
         v_entry.extend_from_slice(&0x0018u16.to_be_bytes());
         v_entry.extend_from_slice(&(-1i16).to_be_bytes());
-        v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        if v_fourcc == *b"AVdh" {
+            // DNxHR (VC-3) carries pre-framed ACLR/APRG/ARES QuickTime atoms directly.
+            v_entry.extend_from_slice(v_config);
+        } else if !v_config.is_empty() {
+            let cfg_box_tag = if v_fourcc == *b"hvc1" {
+                b"hvcC"
+            } else if v_fourcc == *b"av01" {
+                b"av1C"
+            } else {
+                b"avcC"
+            };
+            v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        }
         if options.write_colr_nclx {
             v_entry.extend_from_slice(&build_colr_nclx_box(
                 options.color_primaries,
@@ -4243,6 +4371,12 @@ impl MatroskaWriter {
             b"V_VP8"
         } else if v_fourcc == *b"hvc1" {
             b"V_MPEGH/ISO/HEVC"
+        } else if v_fourcc == *b"av01" {
+            b"V_AV1"
+        } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h") {
+            b"V_PRORES"
+        } else if v_fourcc == *b"AVdh" || v_fourcc == *b"FFV1" {
+            b"V_MS/VFW/FOURCC"
         } else {
             b"V_MPEG4/ISO/AVC"
         };
@@ -4647,7 +4781,7 @@ impl MpegTsWriter {
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
-            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
+            _ => return Err("MPEG-TS carries H.264 or HEVC video; use MOV, MP4, or MKV for AV1 or mezzanine codecs".into()),
         };
         let (audio_stream_type, adts_profile_sr_ch) = match audio_coder
             .and_then(|ac| ts_audio_descriptor(ac, audio_rate, audio_channels))
@@ -4795,7 +4929,7 @@ impl MpegTsWriter {
                     }
                 }
             }
-            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
+            _ => return Err("MPEG-TS carries H.264 or HEVC video".into()),
         }
         let mut pos = 0usize;
         while pos + 4 <= length_prefixed_sample.len() {

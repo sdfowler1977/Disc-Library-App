@@ -552,6 +552,21 @@ impl VideoMemoryBudget {
         }
         self.usable_budget_bytes(fallback_dedicated, fallback_shared, unified)
     }
+
+    /// Current process video-memory residency reported by the OS for the
+    /// active segment (0 when the host did not report a live OS budget).
+    pub fn usable_current_usage_bytes(&self) -> u64 {
+        if !self.live_os_budget {
+            return 0;
+        }
+        if self.os_budget_bytes > 0 {
+            self.current_usage_bytes
+        } else if self.non_local_budget_bytes > 0 {
+            self.non_local_current_usage_bytes
+        } else {
+            0
+        }
+    }
 }
 
 /// Nominal, driver-aligned, and OS-measured residency footprint of an open

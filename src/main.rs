@@ -185,6 +185,26 @@ fn main() {
         }
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--radio-record") {
+        match disc_library::radio_podcast::cli_radio(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-record") {
+        match disc_library::radio_podcast::cli_podcast(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--hw-verify") {
         let quick = a.iter().any(|s| s == "--quick");
         match hw_matrix::run_hw_verify(quick) {

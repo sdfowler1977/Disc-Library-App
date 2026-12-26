@@ -20,16 +20,16 @@ use super::{
     to_yuv_frame, update_surface_budget, BudgetReservation, DecoderChoice, Writer,
 };
 
-const OBU_SEQUENCE_HEADER: u8 = 1;
-const OBU_FRAME_HEADER: u8 = 3;
-const OBU_TILE_GROUP: u8 = 4;
-const OBU_FRAME: u8 = 6;
-const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
+pub(crate) const OBU_FRAME_HEADER: u8 = 3;
+pub(crate) const OBU_TILE_GROUP: u8 = 4;
+pub(crate) const OBU_FRAME: u8 = 6;
+pub(crate) const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
 
-const FRAME_TYPE_KEY: u8 = 0;
-const FRAME_TYPE_INTER: u8 = 1;
-const FRAME_TYPE_INTRA_ONLY: u8 = 2;
-const FRAME_TYPE_SWITCH: u8 = 3;
+pub(crate) const FRAME_TYPE_KEY: u8 = 0;
+pub(crate) const FRAME_TYPE_INTER: u8 = 1;
+pub(crate) const FRAME_TYPE_INTRA_ONLY: u8 = 2;
+pub(crate) const FRAME_TYPE_SWITCH: u8 = 3;
 
 const PRIMARY_REF_NONE: u8 = 7;
 const SUPERRES_NUM: u8 = 8;
@@ -182,7 +182,7 @@ impl<'a> BitCursor<'a> {
     }
 }
 
-fn tile_log2(blk_size: usize, target: usize) -> usize {
+pub(crate) fn tile_log2(blk_size: usize, target: usize) -> usize {
     let mut k = 0usize;
     while (blk_size << k) < target {
         k += 1;
@@ -516,17 +516,38 @@ impl Default for Av1FilmGrain {
 }
 
 #[derive(Clone, Debug)]
-struct Av1RefSlot {
-    surface: u8,
-    width: u32,
-    height: u32,
-    order_hint: u8,
-    loop_filter_ref_deltas: [i8; 8],
-    loop_filter_mode_deltas: [i8; 2],
-    feature_enabled: [[bool; SEG_LVL_MAX]; 8],
-    feature_data: [[i16; SEG_LVL_MAX]; 8],
+pub(crate) struct Av1RefSlot {
+    pub surface: u8,
+    pub width: u32,
+    pub height: u32,
+    pub order_hint: u8,
+    pub loop_filter_ref_deltas: [i8; 8],
+    pub loop_filter_mode_deltas: [i8; 2],
+    pub feature_enabled: [[bool; SEG_LVL_MAX]; 8],
+    pub feature_data: [[i16; SEG_LVL_MAX]; 8],
     film_grain: Av1FilmGrain,
-    cached_frame: Option<PlanarFrame>,
+    pub cached_frame: Option<PlanarFrame>,
+}
+
+impl Av1RefSlot {
+    pub(crate) fn from_frame_header(
+        surface: u8,
+        fh: &Av1FrameHeader,
+        cached_frame: Option<PlanarFrame>,
+    ) -> Self {
+        Self {
+            surface,
+            width: fh.frame_width,
+            height: fh.frame_height,
+            order_hint: fh.order_hint,
+            loop_filter_ref_deltas: fh.loop_filter_ref_deltas,
+            loop_filter_mode_deltas: fh.loop_filter_mode_deltas,
+            feature_enabled: fh.seg_feature_enabled,
+            feature_data: fh.seg_feature_data,
+            film_grain: fh.film_grain.clone(),
+            cached_frame,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -690,7 +711,7 @@ impl Default for Av1FrameHeader {
     }
 }
 
-fn parse_av1_uncompressed_header(
+pub(crate) fn parse_av1_uncompressed_header(
     payload: &[u8],
     seq: &Av1SeqHeader,
     refs: &[Option<Av1RefSlot>; 8],
@@ -1433,7 +1454,7 @@ pub(crate) struct Av1TileEntry {
     pub column: u16,
 }
 
-fn parse_tile_group_payload(
+pub(crate) fn parse_tile_group_payload(
     payload: &[u8],
     fh: &Av1FrameHeader,
     bitstream: &mut Vec<u8>,
