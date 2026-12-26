@@ -13,17 +13,20 @@ use std::path::Path;
 use super::profile::Colour;
 use super::source::{
     AUDIO_AAC, AUDIO_AC3, AUDIO_ALAC, AUDIO_DTS, AUDIO_EAC3, AUDIO_FLAC, AUDIO_MP2, AUDIO_MP3,
-    AUDIO_OPUS, AUDIO_PCM, AUDIO_TRUEHD, AUDIO_VORBIS, Info, VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2,
-    VIDEO_VC1,
+    AUDIO_OPUS, AUDIO_PCM, AUDIO_TRUEHD, AUDIO_VORBIS, Info, VIDEO_AV1, VIDEO_H264, VIDEO_HEVC,
+    VIDEO_MPEG2, VIDEO_VP8, VIDEO_VP9, VIDEO_VC1,
 };
 
 type R<T> = Result<T, String>;
 
-/// The Matroska file name of the video codec of a track.
+/// The Matroska/WebM file names of the video codecs of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
 const MKV_VIDEO_HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
 const MKV_VIDEO_VC1: &[u8] = b"V_MS/VFW/FOURCC";
+const MKV_VIDEO_VP8: &[u8] = b"V_VP8";
+const MKV_VIDEO_VP9: &[u8] = b"V_VP9";
+const MKV_VIDEO_AV1: &[u8] = b"V_AV1";
 
 /// A file that is read a piece at a time.
 struct Reader {
@@ -455,6 +458,147 @@ fn first_video_track_number(tracks: &[u8]) -> Option<u64> {
     None
 }
 
+/// Read chapter markers from a Matroska / WebM `Chapters` (`0x1043A770`) element.
+pub fn read_matroska_chapters(path: &Path) -> R<Vec<super::types::MarkerSpan>> {
+    let mut reader = Reader::open(path)?;
+    let mut position = 0u64;
+    while position < reader.length {
+        let Some((id, after_id)) = read_ebml_id(&mut reader, position)? else {
+            break;
+        };
+        let Some((size, data_start)) = read_ebml_size(&mut reader, after_id)? else {
+            break;
+        };
+        if id != 0x1853_8067 {
+            position = match size {
+                Some(size) => match data_start.checked_add(size) {
+                    Some(next) if next <= reader.length => next,
+                    _ => break,
+                },
+                None => break,
+            };
+            continue;
+        }
+        let segment_end = match size {
+            Some(size) => data_start.saturating_add(size).min(reader.length),
+            None => reader.length,
+        };
+        let mut child = data_start;
+        while child < segment_end {
+            let Some((child_id, after_child)) = read_ebml_id(&mut reader, child)? else {
+                break;
+            };
+            let Some((child_size, child_data)) = read_ebml_size(&mut reader, after_child)? else {
+                break;
+            };
+            if child_id == 0x1043_A770 {
+                let count = child_size.unwrap_or(0) as usize;
+                if child_data.saturating_add(count as u64) <= reader.length && count <= 4 * 1024 * 1024 {
+                    let payload = reader.read_at(child_data, count)?;
+                    return Ok(parse_matroska_chapters_element(&payload));
+                }
+            }
+            child = match child_size {
+                Some(size) => match child_data.checked_add(size) {
+                    Some(next) if next <= segment_end => next,
+                    _ => break,
+                },
+                None => break,
+            };
+        }
+        break;
+    }
+    Ok(Vec::new())
+}
+
+fn parse_matroska_chapters_element(data: &[u8]) -> Vec<super::types::MarkerSpan> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = ebml_id(data, pos) {
+        let Some((Some(size), body_start)) = ebml_size(data, after_id) else {
+            break;
+        };
+        let Some(body_end) = body_start.checked_add(size as usize).filter(|&e| e <= data.len()) else {
+            break;
+        };
+        if id == 0x45B9 {
+            // EditionEntry
+            let edition = &data[body_start..body_end];
+            let mut epos = 0usize;
+            while let Some((eid, eafter)) = ebml_id(edition, epos) {
+                let Some((Some(esize), ebody_start)) = ebml_size(edition, eafter) else {
+                    break;
+                };
+                let Some(ebody_end) = ebody_start.checked_add(esize as usize).filter(|&e| e <= edition.len()) else {
+                    break;
+                };
+                if eid == 0xB6 {
+                    // ChapterAtom
+                    let atom = &edition[ebody_start..ebody_end];
+                    let mut start_ns = 0u64;
+                    let mut end_ns = 0u64;
+                    let mut label = String::new();
+                    let mut apos = 0usize;
+                    while let Some((aid, aafter)) = ebml_id(atom, apos) {
+                        let Some((Some(asize), abody_start)) = ebml_size(atom, aafter) else {
+                            break;
+                        };
+                        let Some(abody_end) = abody_start.checked_add(asize as usize).filter(|&e| e <= atom.len()) else {
+                            break;
+                        };
+                        let slice = &atom[abody_start..abody_end];
+                        match aid {
+                            0x91 => start_ns = ebml_uint(slice),
+                            0x92 => end_ns = ebml_uint(slice),
+                            0x80 => {
+                                // ChapterDisplay
+                                let mut dpos = 0usize;
+                                while let Some((did, dafter)) = ebml_id(slice, dpos) {
+                                    let Some((Some(dsize), dbody_start)) = ebml_size(slice, dafter) else {
+                                        break;
+                                    };
+                                    let Some(dbody_end) = dbody_start.checked_add(dsize as usize).filter(|&e| e <= slice.len()) else {
+                                        break;
+                                    };
+                                    if did == 0x85 && label.is_empty() {
+                                        label = String::from_utf8_lossy(&slice[dbody_start..dbody_end])
+                                            .trim()
+                                            .to_owned();
+                                    }
+                                    dpos = dbody_end;
+                                }
+                            }
+                            _ => {}
+                        }
+                        apos = abody_end;
+                    }
+                    let start_ms = start_ns / 1_000_000;
+                    let end_ms = if end_ns > start_ns { end_ns / 1_000_000 } else { start_ms };
+                    let idx = out.len() + 1;
+                    out.push(super::types::MarkerSpan {
+                        start_ms,
+                        end_ms,
+                        kind: super::types::MarkerKind::Chapter,
+                        label: if label.is_empty() {
+                            format!("Chapter {idx}")
+                        } else {
+                            label
+                        },
+                    });
+                }
+                epos = ebody_end;
+            }
+        }
+        pos = body_end;
+    }
+    for i in 0..out.len().saturating_sub(1) {
+        if out[i].end_ms <= out[i].start_ms {
+            out[i].end_ms = out[i + 1].start_ms.max(out[i].start_ms);
+        }
+    }
+    out
+}
+
 /// Read the colour description of a Matroska file.
 ///
 /// The colour element sits in the picture track of the file, so it is found
@@ -777,6 +921,12 @@ fn read_matroska_track(
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_HEVC) {
                 VIDEO_HEVC
+            } else if codec.starts_with(MKV_VIDEO_VP8) {
+                VIDEO_VP8
+            } else if codec.starts_with(MKV_VIDEO_VP9) {
+                VIDEO_VP9
+            } else if codec.starts_with(MKV_VIDEO_AV1) {
+                VIDEO_AV1
             } else if codec.starts_with(MKV_VIDEO_MPEG2) {
                 VIDEO_MPEG2
             } else if codec.starts_with(MKV_VIDEO_VC1) {

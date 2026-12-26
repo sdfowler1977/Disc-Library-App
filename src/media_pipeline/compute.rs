@@ -82,16 +82,39 @@ pub struct ComputeTopology {
 
 impl ComputeTopology {
     pub fn discover(policy: MemoryPolicy, accelerators_enabled: bool) -> Self {
+        let total_mem = detect_total_memory_bytes();
+        Self::discover_with_memory(total_mem, None, policy, accelerators_enabled)
+    }
+
+    /// Discover compute topology with explicit measured host system memory and
+    /// optional configured resident ceiling override (honoring R16 Standard,
+    /// Performance, and YOLO budgets).
+    pub fn discover_with_memory(
+        total_mem_bytes: u64,
+        ceiling_override: Option<u64>,
+        policy: MemoryPolicy,
+        accelerators_enabled: bool,
+    ) -> Self {
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .max(1);
-        let total_mem = detect_total_memory_bytes();
+        let total_mem = if total_mem_bytes > 0 {
+            total_mem_bytes
+        } else {
+            detect_total_memory_bytes()
+        };
         let unified = cfg!(target_arch = "aarch64");
+        let mut memory = MemoryBudget::compute(total_mem, unified, policy);
+        if policy != MemoryPolicy::Yolo {
+            if let Some(ceiling) = ceiling_override {
+                memory.resident_ceiling_bytes = ceiling;
+            }
+        }
         Self {
             cpu_cores,
             default_workers: cpu_cores,
-            memory: MemoryBudget::compute(total_mem, unified, policy),
+            memory,
             accelerators_enabled,
         }
     }

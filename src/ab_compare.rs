@@ -2910,6 +2910,10 @@ pub fn operation(input: &Value) -> R<Value> {
             let (guard, file) = reserve_temp_sibling(&output)?;
             // Release reservation handle before the muxer opens the staged file (required on Windows).
             drop(file);
+            // The muxer claims its output path exclusively, so release the
+            // reservation and let it create the staged file itself.
+            std::fs::remove_file(guard.path())
+                .map_err(|e| format!("{}: {e}", guard.path().display()))?;
             let options = ContainerEncodeOptions::basic_default(
                 *container,
                 enc_w,

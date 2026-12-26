@@ -128,6 +128,10 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vorbis.rs"]
+    pub mod vorbis;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
     #[cfg(test)]
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;
@@ -3592,6 +3596,8 @@ mod stream;
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
 
+#[path = "../src/output_audit.rs"]
+mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
