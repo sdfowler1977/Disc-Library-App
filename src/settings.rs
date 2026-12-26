@@ -234,8 +234,8 @@ pub fn apply_studio(
             "crf" => "crf",
             "cqp" => "cqp",
             "cbr" => "cbr",
-            "abr" | "vbr" | "vbr_1pass" => "vbr",
-            "vbr_2pass" | "vbr2" | "vbr-2pass" => "vbr_2pass",
+            "abr" | "vbr" | "vbr_1pass" | "vbr1pass" | "1pass" => "vbr",
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => "vbr_2pass",
             "lossless" => "lossless",
             other => other,
         };
@@ -894,7 +894,7 @@ mod tests {
         assert_eq!(
             video_settings(&engine_vbr2, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
                 .rate_control,
-            EncodeRateControl::VariableBitrateTwoPass
+            EncodeRateControl::VariableBitrate2Pass
         );
     }
 }

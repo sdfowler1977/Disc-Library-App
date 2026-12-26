@@ -6323,12 +6323,12 @@ fn convert_transcode_operation(
                 }
                 "vbr_2pass" => {
                     effective_passes = 2;
-                    RateControlMode::VbrTwoPass
+                    RateControlMode::Vbr2Pass
                 }
                 "vbr" | "vbr_1pass" => {
                     if effective_passes >= 2 {
                         effective_rc_label = "vbr_2pass".to_owned();
-                        RateControlMode::VbrTwoPass
+                        RateControlMode::Vbr2Pass
                     } else {
                         effective_passes = 1;
                         RateControlMode::Vbr
@@ -6377,7 +6377,7 @@ fn convert_transcode_operation(
                 pts_us_list.push(pts_us);
                 acc_ticks = acc_ticks.saturating_add(u64::from(dur));
             }
-            let avcc = if rc_mode == RateControlMode::VbrTwoPass {
+            let avcc = if rc_mode == RateControlMode::Vbr2Pass {
                 let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = plan
                     .indices
                     .iter()

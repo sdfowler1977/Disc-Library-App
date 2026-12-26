@@ -906,18 +906,32 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
     validate()
 }
 
-/// Validate one declaration document against the product contract.
+/// Load the embedded capture monitor picker declaration for live runtime UI
+/// construction without gating on a non-safety `content_digest` hash or
+/// working-directory files.
+pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
+    validate_source_runtime(DECLARATION)
+}
+
+/// Validate one declaration document structurally for live runtime surface
+/// construction without gating on a non-safety `content_digest` hash.
+pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
+    validate_source_inner(source, false)
+}
+
+/// Validate one declaration document against the product contract, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
-    bind_source(source, true)
+    validate_source_inner(source, true)
 }
 
 /// Runtime uses the embedded control tree. The file digest belongs to the
 /// declaration audit and cannot prevent unrelated pages from opening.
 pub fn embedded_controls() -> Result<Declaration, BindingError> {
-    bind_source(DECLARATION, false)
+    validate_source_inner(DECLARATION, false)
 }
 
-fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
+fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -2688,7 +2702,7 @@ mod tests {
         document.as_object_mut().unwrap().remove("content_digest");
         let text = canonical(&document);
         assert!(validate_source(&text).is_err());
-        let controls = bind_source(&text, false).unwrap();
+        let controls = validate_source_inner(&text, false).unwrap();
         assert_eq!(controls.actions, embedded_controls().unwrap().actions);
     }
 

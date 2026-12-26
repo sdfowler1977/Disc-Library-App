@@ -6017,6 +6017,69 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "radio_hub" {
+                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status", "catalog_list", "catalog_search", "station_add",
+                            "station_remove", "station_favorite", "record_stream",
+                            "record_parallel", "wishlist_list", "wishlist_add",
+                            "wishlist_remove", "schedule_list", "schedule_add",
+                            "schedule_remove", "schedule_run"
+                        ]
+                    },
+                    "data_dir": {"type": "string"},
+                    "id": {"type": "string"},
+                    "station_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "stream_url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "query": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
+                    "split_songs": {"type": "boolean"},
+                    "skip_ads": {"type": "boolean"}
+                });
+            } else if name == "podcast_hub" {
+                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status", "list", "subscribe", "unsubscribe", "refresh",
+                            "episodes", "search", "download", "scheduled_sync"
+                        ]
+                    },
+                    "data_dir": {"type": "string"},
+                    "id": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "query": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
+                    "auto_download": {"type": "boolean"},
+                    "keep_latest": {"type": "integer", "minimum": 1}
+                });
+            } else if name == "audiobook_hub" {
+                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "analyze_chapters", "split", "package_m4b"]
+                    },
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string"},
+                    "book_title": {"type": "string"},
+                    "author": {"type": "string"},
+                    "narrator": {"type": "string"},
+                    "silence_threshold_db": {"type": "number"},
+                    "min_silence_seconds": {"type": "number"}
+                });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

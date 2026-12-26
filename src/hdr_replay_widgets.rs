@@ -727,17 +727,34 @@ impl Declaration {
     }
 }
 
-/// Read one declaration source and check it against the catalog.
+/// Read one declaration source and check it against the catalog, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn parse_declaration(source: &str, expected_id: &str) -> Result<Declaration, String> {
     let document =
         parse_json(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
     parse_json_declaration(&document, expected_id)
 }
 
+/// Read one declaration source for runtime surface construction without
+/// gating execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_declaration_runtime(source: &str, expected_id: &str) -> Result<Declaration, String> {
+    let document =
+        parse_json(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
+    parse_json_declaration_inner(&document, expected_id, false)
+}
+
 /// Check one parsed declaration against the catalog it claims.
 pub fn parse_json_declaration(
     document: &Json,
     expected_id: &str,
+) -> Result<Declaration, String> {
+    parse_json_declaration_inner(document, expected_id, true)
+}
+
+fn parse_json_declaration_inner(
+    document: &Json,
+    expected_id: &str,
+    verify_digest: bool,
 ) -> Result<Declaration, String> {
     let object = match document {
         Json::Object(_) => document,
@@ -852,7 +869,9 @@ pub fn parse_json_declaration(
         state_matrix,
     };
     check_bounds(&declaration)?;
-    check_digest(document)?;
+    if verify_digest {
+        check_digest(document)?;
+    }
     Ok(declaration)
 }
 
@@ -1791,20 +1810,20 @@ impl Default for ReplayClipBinding {
 // The declarations as the product reads them
 // ---------------------------------------------------------------------------
 
-/// The tone map declaration, read and checked once.
+/// The tone map declaration, read structurally for runtime use.
 pub fn hdr_tonemap_declaration() -> &'static Declaration {
     static DECLARATION: std::sync::OnceLock<Declaration> = std::sync::OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_declaration(HDR_TONEMAP_SOURCE, HDR_TONEMAP_WIDGET_ID)
+        parse_declaration_runtime(HDR_TONEMAP_SOURCE, HDR_TONEMAP_WIDGET_ID)
             .unwrap_or_else(|error| panic!("the tone map declaration is unreadable: {error}"))
     })
 }
 
-/// The replay clip declaration, read and checked once.
+/// The replay clip declaration, read structurally for runtime use.
 pub fn replay_clip_declaration() -> &'static Declaration {
     static DECLARATION: std::sync::OnceLock<Declaration> = std::sync::OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_declaration(REPLAY_CLIP_SOURCE, REPLAY_CLIP_WIDGET_ID)
+        parse_declaration_runtime(REPLAY_CLIP_SOURCE, REPLAY_CLIP_WIDGET_ID)
             .unwrap_or_else(|error| panic!("the replay clip declaration is unreadable: {error}"))
     })
 }

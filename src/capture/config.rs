@@ -735,7 +735,7 @@ fn validate_encode_choices(
     }
     if EncodeRateControl::parse(rate_control).is_none() {
         return Err(format!(
-            "The {mode} rate control must be cbr, vbr, cqp or lossless (also accepts crf, vbr_2pass), not {rate_control:?}"
+            "The {mode} rate control must be cbr, vbr, vbr_1pass, vbr_2pass, crf, cqp or lossless, not {rate_control:?}"
         ));
     }
     if timing != "cfr" && timing != "vfr" {

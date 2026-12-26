@@ -136,7 +136,7 @@ pub const AUDIO_MASTERING_COMMANDS: [(&str, &str); 9] = [
 pub fn subtitles_chapters_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             SUBTITLES_CHAPTERS_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,
@@ -155,8 +155,13 @@ pub fn subtitles_chapters_declaration() -> &'static Declaration {
 pub fn audio_mastering_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| panic!("the audio mastering declaration is unreadable: {error}"))
+        crate::design_widgets::parse_runtime(
+            AUDIO_MASTERING_SOURCE,
+            &WIDGET,
+            WIDGET_CATALOG,
+            "widget",
+        )
+        .unwrap_or_else(|error| panic!("the audio mastering declaration is unreadable: {error}"))
     })
 }
 

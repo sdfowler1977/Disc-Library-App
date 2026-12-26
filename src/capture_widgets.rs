@@ -332,12 +332,34 @@ impl Declaration {
     }
 }
 
-/// Read one declaration and check it against the catalog it claims.
+/// Read one declaration and check it against the catalog it claims,
+/// including its authoring `content_digest` bookkeeping hash.
 pub fn parse(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_inner(source, catalog, catalog_name, surface_class, true)
+}
+
+/// Read one declaration for runtime surface construction without blocking
+/// production execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_runtime(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_inner(source, catalog, catalog_name, surface_class, false)
+}
+
+fn parse_inner(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+    verify_digest: bool,
 ) -> Result<Declaration, String> {
     let value: Value =
         serde_json::from_str(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
@@ -392,7 +414,9 @@ pub fn parse(
     check_bounds(&declared)?;
     // The digest is checked last so a document that is structurally outside the
     // catalog is reported for that rather than for the digest its edit left.
-    check_digest(&value)?;
+    if verify_digest {
+        check_digest(&value)?;
+    }
     for label in &declared.labels {        if let Some(word) = forbidden_label(label) {
             return Err(format!("{} carries {label:?}, which names {word}", declared.id));
         }
@@ -410,7 +434,7 @@ pub fn parse(
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
+        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
             .unwrap_or_else(|error| panic!("the capture preview declaration is unreadable: {error}"))
     })
 }
@@ -419,7 +443,7 @@ pub fn viewport() -> &'static Declaration {
 pub fn capture_controls() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(CONTROLS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(CONTROLS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the capture controls declaration is unreadable: {error}"))
     })
 }

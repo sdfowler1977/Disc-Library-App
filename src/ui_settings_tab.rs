@@ -11,7 +11,7 @@ impl App {
             return;
         }
         let requested = crate::accelerator::options().accelerator;
-        let status = crate::viewport::accelerator_status();
+        let status = crate::studio_viewport::accelerator_status();
         let pending_compute = status
             .get("reason")
             .and_then(|v| v.as_str())
@@ -408,7 +408,7 @@ impl App {
                 .and_then(|device| device["name"].as_str()).unwrap_or("");
             c.txt(x + 48, lb + 277, sw - 96, &format!("{}  {}  ({}/{})", requested, device_name, device_index + 1, choices.len()), 12, true, WHITE);
             self.btn(c, x + sw - 40, lb + 272, 40, 26, "accel:next", "›", 0);
-            let status = crate::viewport::accelerator_status();
+            let status = crate::studio_viewport::accelerator_status();
             let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
             let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
             let busy_reason = active > 0 && reason.contains("probe pending");

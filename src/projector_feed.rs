@@ -582,7 +582,7 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window => {
+            SourceKind::Window | SourceKind::GameCapture => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
@@ -860,11 +860,14 @@ impl ProjectorFeed {
                 canvas_h,
                 0,
             ))),
-            SourceKind::Microphone => {
+            SourceKind::Microphone
+            | SourceKind::AudioInput
+            | SourceKind::AudioOutput
+            | SourceKind::ApplicationAudio => {
                 // Audio-only source contributes no video pixels to the canvas.
                 Ok(None)
             }
-            SourceKind::Image => {
+            SourceKind::Image | SourceKind::ImageSlideshow => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }
@@ -882,6 +885,10 @@ impl ProjectorFeed {
                     canvas_h,
                 );
                 src.read_frame()
+            }
+            SourceKind::NestedScene | SourceKind::Group => {
+                // Nested scenes and groups are composed by the scene graph; standalone fallback yields transparent frame.
+                Ok(None)
             }
             SourceKind::MediaFile => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {

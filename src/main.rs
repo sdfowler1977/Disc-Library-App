@@ -114,13 +114,13 @@ mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
 #[allow(dead_code)] mod preview_viewport;
-mod viewport;
+mod studio_viewport;
 mod queue;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, hdr_replay_widgets, capture_monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
+use disc_library::{streaming_outputs, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]

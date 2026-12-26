@@ -710,7 +710,7 @@ impl App {
 
             let layout = self.cap_picker_layout();
             let overlay = self.cap_picker.crop.and_then(|crop| {
-                crate::capture_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
+                crate::monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
                     .ok()
             });
             let (gx, gy, gw, gh) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
@@ -749,7 +749,7 @@ impl App {
     }
 
     /// The physical crop the picker's selection, region, and DPI framing
-    /// resolve to through `capture_monitor_picker`, as the line under the controls.
+    /// resolve to through `monitor_picker`, as the line under the controls.
     fn cap_crop_line(&self) -> String {
         let selection = self.cap_selection();
         let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
@@ -770,7 +770,7 @@ impl App {
         };
         let layout = self.cap_picker_layout();
         let overlay = self.cap_picker.crop.and_then(|crop| {
-            crate::capture_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
+            crate::monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
         });
         let owner = match &selection {
             crate::capture_select::SourceSelection::Monitor(index) => {

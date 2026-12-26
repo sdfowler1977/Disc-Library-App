@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::viewport::ViewportBridge,
+    viewport: crate::studio_viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -105,10 +105,10 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Capture picker controls from the embedded declaration.
-    cap_picker_decl: crate::capture_monitor_picker::Declaration,
+    /// Capture picker controls bound from the embedded runtime declaration.
+    cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
-    cap_picker: crate::capture_monitor_picker::PickerState,
+    cap_picker: crate::monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
@@ -255,8 +255,8 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::capture_monitor_picker::embedded_controls()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
+            .map_err(|e| format!("the capture monitor picker declaration is unreadable: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
@@ -286,7 +286,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::viewport::ViewportBridge::new(),
+            viewport: crate::studio_viewport::ViewportBridge::new(),
             crop: None,
             paused: false,
             ms: 0,
@@ -323,7 +323,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
-            cap_picker: crate::capture_monitor_picker::PickerState::default(),
+            cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
             cap_display_page: 0,
@@ -962,7 +962,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::viewport::luma_plane(&p);
+                    let luma = crate::studio_viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -991,11 +991,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::studio_viewport::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::viewport::DisplayTarget {
+            .map(|monitor| crate::studio_viewport::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -3371,10 +3371,10 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bind the embedded capture picker controls.
+        // Bound declaration from monitor_picker::load_runtime_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
-            crate::capture_monitor_picker::WIDGET_ID,
+            crate::monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -3471,7 +3471,7 @@ mod ui_tests {
         assert!(a.cap_picks[2]);
         assert_eq!(
             a.cap_picker.focus,
-            crate::capture_monitor_picker::Focus::Single(2)
+            crate::monitor_picker::Focus::Single(2)
         );
         // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
         assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
@@ -3482,7 +3482,7 @@ mod ui_tests {
         assert!(a.cap_dpi_framing);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
-        // drive PickerState::{assist, max_shrink_percent} via capture_monitor_picker::set_assist
+        // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
         // and persist to studio.json.
         assert!(!a.cap_picker.assist);
         assert_eq!(a.cap_picker.max_shrink_percent, 50);
@@ -3514,7 +3514,7 @@ mod ui_tests {
         assert!(home().join("studio.json").is_file());
         assert!(!home().join("capture-settings.json").exists());
 
-        // Apply crop & Reset crop wire directly through capture_monitor_picker::{set_crop, reset_crop}.
+        // Apply crop & Reset crop wire directly through monitor_picker::{set_crop, reset_crop}.
         a.cap_region_text = "11,21,401,301".into();
         a.action("cap_crop_apply").unwrap();
         let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
@@ -3561,12 +3561,12 @@ mod ui_tests {
             a.action("cap_assist_toggle").unwrap();
             assert!(!a.cap_picker.assist);
             let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(det_src, crate::capture_monitor_picker::DecisionSource::Deterministic);
+            assert_eq!(det_src, crate::monitor_picker::DecisionSource::Deterministic);
             // With assist-toggle back on, the adviser refines within max_shrink_percent.
             a.action("cap_assist_toggle").unwrap();
             assert!(a.cap_picker.assist);
             let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(ref_src, crate::capture_monitor_picker::DecisionSource::Refined);
+            assert_eq!(ref_src, crate::monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);

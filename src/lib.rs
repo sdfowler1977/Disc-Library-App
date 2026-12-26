@@ -13,7 +13,7 @@ pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
-pub mod capture_monitor_picker;
+pub mod monitor_picker;
 pub mod scaling_widgets;
 pub mod studio_mixer_widgets;
 pub mod studio_shell;
@@ -34,6 +34,7 @@ pub mod vhs_restore;
 pub mod vhs_tbc;
 pub mod live_chapter_markers;
 pub mod media_organizer;
+pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
@@ -70,6 +71,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "ffv1.rs"]
+    pub mod ffv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
@@ -99,6 +102,8 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
+    #[path = "prores.rs"]
+    pub mod prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]

@@ -4940,6 +4940,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "radio_podcast"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5642,6 +5645,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "library_catalog"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -6296,6 +6302,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "radio_hub" => crate::media_hub::radio_operation(&x),
+        "podcast_hub" => crate::media_hub::podcast_operation(&x),
+        "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
