@@ -18,7 +18,7 @@ use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
 use crate::media_pipeline::types::MemoryPolicy;
 
 fn active_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_policy().mode {
+    let policy = match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,

@@ -1674,7 +1674,7 @@ impl App {
             crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
         );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
-        crate::accelerator::configure(
+        crate::accelerator::configure_from_settings(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
             accelerator.accelerator_halo,

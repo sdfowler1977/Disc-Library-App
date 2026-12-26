@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:12cd63c1371e975a150f8a9cba0c5a8e472195141af7fbd5df4caf78db7552b0",
+  "content_digest": "sha256:8bd6c451235eb9426e7a40e9b06122a5bff7105ed620b7d53e611f7f75976b1b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -53,6 +53,10 @@
     "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
     "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint","polls:uint","confirmations:uint","duration_ms:uint","auto_eject:bool","paused:bool"]},
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
+    "photo_slideshow": {
+      "label":"Photo slideshow",
+      "fields":["folder:path","images:list:path.path|duration_ms.uint","output:path","soundtrack:path","fit:choice:fill|fit","controls:choice:auto|professional","duration_ms:uint","transition:choice:crossfade|cut|wipe|slide|dip","transition_ms:uint","motion:choice:gentle|still|manual","zoom_start:uint","zoom_end:uint","pan_x:int","pan_y:int","width:uint","height:uint","fps:uint","denominator:uint","codec:choice:auto|h264|prores","container:choice:auto|mp4|mov","fade_in_ms:uint","fade_out_ms:uint"]
+    },
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
