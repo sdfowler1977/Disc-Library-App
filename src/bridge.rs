@@ -1,3 +1,4 @@
+pub(crate) mod transition;
 use crate::queue::{home, Job};
 use std::{
     fs,
@@ -151,6 +152,7 @@ use crate::screen_capture::{
     engine::{self as capture_engine, EngineMode},
     studio::{
         scene::{Layer, Scene, SceneSet, SourceSpec},
+        blend_transition_frames,
         sources::SourceKind,
     },
 };
@@ -273,7 +275,8 @@ fn sync_auto_switcher(
         None
     };
     if let Ok(mut ctrl) = control.lock() {
-        ctrl.auto_switcher = switcher;
+        ctrl.automatic_job = Default::default();
+        ctrl.auto_switcher = switcher.map(|rules| (rules, transition::automatic as _));
     }
 }
 
@@ -358,6 +361,13 @@ fn replay_mode_for(mode: &str) -> CaptureMode {
 }
 
 impl StudioState {
+    fn transition_settings(&self) -> R<crate::settings_registry::SettingsRegistry> {
+        let mut settings = self.limits.clone();
+        settings.set_session("video.transition_kind", crate::settings_registry::SettingValue::Text(self.transition.clone()))
+            .map_err(|e| e.to_string())?;
+        Ok(settings)
+    }
+
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::policy_for(mode),
@@ -417,7 +427,7 @@ impl StudioState {
         let mut profile = load_profile();
         let mut transition = limits
             .get_text("video.transition_kind")
-            .unwrap_or_else(|_| "cut".to_owned());
+            .unwrap_or_else(|_| "fade".to_owned());
         let mut selected_playbook = None;
         let mut pad_grid = (3usize, 5usize);
         let mut replay_config = config;
@@ -460,7 +470,9 @@ impl StudioState {
                 settings.studio.audio_tracks = two.clone();
                 settings.basic.audio_tracks = two;
             }
-            transition = studio_widget.transition().label().to_owned();
+            if limits.get_with_origin("video.transition_kind").is_ok_and(|(_, o)| o == crate::settings_registry::Origin::BuiltInDefault) {
+                transition = studio_widget.transition().label().to_owned();
+            }
             // Keep `limits.mode()` (`capture.mode` in `studio.json`) authoritative
             // over any older cached widget snapshot.
             mode = limits.mode().key().to_owned();
@@ -493,6 +505,7 @@ impl StudioState {
         };
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
+        control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = transition.clone();
         Ok(Self {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
             settings,
@@ -578,6 +591,7 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
                 "width": scene.width,
                 "height": scene.height,
                 "active": index == scenes.active,
+                "transition_override": scene.transition_override,
                 "layers": scene.layers.iter().map(|layer| json!({
                     "name": layer.name,
                     "source": layer.source.id,
@@ -812,7 +826,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
             check_allowed_keys(&["transition"])?;
             let tr = require_non_empty("transition")?;
             if !has_template_placeholder(tr)
-                && !matches!(tr, "cut" | "fade" | "swipe" | "luma_wipe")
+                && crate::capture_studio_widgets::SceneTransition::parse(tr).is_none()
             {
                 return Err(format!(
                     "line {}: unknown transition '{tr}'",
@@ -1529,7 +1543,10 @@ impl Studio {
             }
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
-        sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        // Status polling must not reset a rule's hold timer or re-arm a fired rule.
+        if should_reload || st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true) != auto_rules {
+            sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        }
         // A recording that is already running picks up the marker settings the
         // operator just changed, so a persisted choice takes effect without
         // stopping the recording.
@@ -1539,6 +1556,10 @@ impl Studio {
                     &limits,
                 ));
             }
+        }
+        if limits.get_with_origin("video.transition_kind").ok() != st.limits.get_with_origin("video.transition_kind").ok() {
+            st.transition = limits.get_text("video.transition_kind").map_err(|e| e.to_string())?;
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = st.transition.clone();
         }
         st.limits = limits;
         st.sync_replay_budget();
@@ -1962,7 +1983,7 @@ impl Studio {
             "macros": 0,
             "rules": 0,
         }));
-        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status) = {
+        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status, transition_error) = {
             let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
             (
                 ctrl.latest_metrics.clone(),
@@ -1970,6 +1991,7 @@ impl Studio {
                 ctrl.window_process.clone(),
                 ctrl.virtual_camera_frames,
                 ctrl.virtual_camera_status.clone(),
+                ctrl.transition_error.clone(),
             )
         };
         let vcam_enabled = st
@@ -2007,6 +2029,8 @@ impl Studio {
                 "count": st.scenes.scenes.len(),
                 "scenes": scenes_json(&st.scenes),
                 "transition": st.transition,
+                "duration_ms": st.limits.get_int("video.transition_duration_ms").map_err(|e| e.to_string())?,
+                "transition_error": transition_error,
             },
             "audio_tracks": audio_json(&st, offset),
             "source_tracks": crate::screen_capture::studio::recorder::audio_sources(&st.scenes)
@@ -2140,8 +2164,7 @@ impl Studio {
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = None;
-                ctrl.pending_transition = None;
+                ctrl.transition_error = None;
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -2424,6 +2447,7 @@ impl Studio {
                     "stopped": true,
                     "name": running.name,
                     "frames": summary.frames,
+                    "backend": summary.backend,
                     "output": summary.output.display().to_string(),
                 }),
                 event,
@@ -2449,85 +2473,101 @@ impl Studio {
     }
 
     fn scene_switch(&self, target: &str) -> R<V> {
-        self.scene_switch_with_transition(target, None, None)
+        self.take_scene(target, &json!({})).map(|(value, _)| value)
     }
 
-    fn scene_switch_with_transition(
-        &self,
-        target: &str,
-        transition_override: Option<&str>,
-        duration_override: Option<u64>,
-    ) -> R<V> {
+    fn scene_index(scenes: &SceneSet, target: &str) -> R<usize> {
+        match target.parse::<usize>() {
+            Ok(i) if i < scenes.scenes.len() => Ok(i),
+            Ok(_) => Err(format!("The scene set holds {} scenes", scenes.scenes.len())),
+            Err(_) => find_scene(scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist")),
+        }
+    }
+
+    fn take_scene(&self, target: &str, options: &V) -> R<(V, transition::Prepared)> {
+        // Decode before publishing. An invalid point or unreadable clip leaves
+        // the active scene, running outputs and global selection unchanged.
+        let (index, scene, settings) = {
+            let st = self.lock();
+            let index = Self::scene_index(&st.scenes, target)?;
+            (index, st.scenes.scenes[index].clone(), st.transition_settings()?)
+        };
+        let effect = transition::prepare(&settings, &scene, options)?;
+        let tr_kind = transition::label(&effect);
+        let tr_dur = effect.duration_of();
+        let name = scene.name.clone();
         let (result, event) = {
             let mut st = self.lock();
-            let index = match target.parse::<usize>() {
-                Ok(i) if i < st.scenes.scenes.len() => i,
-                Ok(_) => {
-                    return Err(format!("The scene set holds {} scenes", st.scenes.scenes.len()))
-                }
-                Err(_) => find_scene(&st.scenes, target)
-                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-            };
-            let tr_kind = match transition_override {
-                Some(tr) => {
-                    let lower = tr.to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "cut" | "fade" | "swipe" | "luma_wipe") {
-                        return Err(format!(
-                            "The transition '{tr}' is not one of cut, fade, swipe or luma_wipe"
-                        ));
-                    }
-                    st.transition = lower.clone();
-                    lower
-                }
-                None => {
-                    use crate::settings_registry::Origin;
-                    if let Ok((val, origin)) = st.limits.get_with_origin("video.transition_kind") {
-                        if matches!(
-                            origin,
-                            Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
-                        ) {
-                            val.as_text().unwrap_or(&st.transition).to_owned()
-                        } else {
-                            st.transition.clone()
-                        }
-                    } else {
-                        st.transition.clone()
-                    }
-                }
-            };
-            let tr_dur = duration_override.unwrap_or_else(|| {
-                st.limits
-                    .get_int("video.transition_duration_ms")
-                    .unwrap_or(300)
-                    .max(0) as u64
-            });
-            st.scenes.active = index;
-            let name = st.scenes.scenes[index].name.clone();
+            if st.scenes.scenes.get(index) != Some(&scene) {
+                return Err("The destination scene changed while its media was loading".into());
+            }
+            let mut next = st.scenes.clone();
+            next.active = index;
+            next.save()?;
+            st.scenes = next;
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = Some(name.clone());
-                ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
+                ctrl.publish_scenes(&st.scenes, Some(effect.clone()));
+                ctrl.transition_error = None;
             }
-            st.scenes.save()?;
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_switched",
                 &format!("index={index} name={name} transition={tr_kind} duration_ms={tr_dur}"),
             );
-            (
-                json!({
-                    "active": index,
-                    "name": name,
-                    "count": st.scenes.scenes.len(),
-                    "transition": tr_kind,
-                    "duration_ms": tr_dur,
-                }),
-                event,
-            )
+            (json!({
+                "active": index, "name": name, "count": st.scenes.scenes.len(),
+                "transition": tr_kind, "duration_ms": tr_dur,
+            }), event)
         };
         self.evaluate_event_playbooks(&event);
-        Ok(result)
+        Ok((result, effect))
+    }
+
+    fn transition_override(&self, target: &str, options: Option<V>) -> R<V> {
+        let mut st = self.lock();
+        let index = Self::scene_index(&st.scenes, target)?;
+        if let Some(values) = &options {
+            if values.as_object().is_some_and(|obj| obj.is_empty()) {
+                return Err("Supply transition parameters or clear the override".into());
+            }
+            transition::apply(&mut st.limits.clone(), values)?;
+        }
+        let mut next = st.scenes.clone();
+        next.scenes[index].transition_override = options;
+        next.save()?;
+        st.scenes = next;
+        let scene = &st.scenes.scenes[index];
+        Ok(json!({"scene":scene.name, "transition_override":scene.transition_override}))
+    }
+
+    fn transition_frame(&self, request: &V) -> R<V> {
+        use base64::Engine;
+        let elapsed = request["elapsed_ms"].as_u64().ok_or("Provide elapsed_ms")?;
+        let (scenes, settings) = {
+            let st = self.lock();
+            (st.scenes.clone(), st.transition_settings()?)
+        };
+        let source = match request.get("from") {
+            Some(value) => Self::scene_index(&scenes, value.as_str().ok_or("Expected a source scene")?)?,
+            None => scenes.active,
+        };
+        let target = Self::scene_index(&scenes, field(request, "scene")?)?;
+        let effect = transition::prepare(&settings, &scenes.scenes[target], &transition::parameters(request)?)?;
+        let from = format!("scene:{}", scenes.scenes[source].name);
+        let to = format!("scene:{}", scenes.scenes[target].name);
+        let mut feed = crate::projector_feed::ProjectorFeed::from_scenes(scenes, None);
+        let mut frame = blend_transition_frames(&feed.frame_for(&from)?, &feed.frame_for(&to)?, &effect, elapsed)?;
+        for pixel in frame.bgra.chunks_exact_mut(4) { pixel.swap(0,2); }
+        let gains = effect.scene_audio().gains(elapsed, effect.duration_of());
+        Ok(json!({
+            "width":frame.width, "height":frame.height, "elapsed_ms":elapsed,
+            "transition":transition::label(&effect), "duration_ms":effect.duration_of(),
+            "rgba_base64":base64::engine::general_purpose::STANDARD.encode(&frame.bgra),
+            "audio_gains":gains,
+        }))
     }
 
     fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
@@ -2646,7 +2686,7 @@ impl Studio {
             st.scenes.save()?;
             crate::output_projector::notify_live_refresh();
             if index == st.scenes.active {
-                st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+                st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&st.scenes, None);
             }
             let event = self.log(
                 &mut st,
@@ -2724,7 +2764,7 @@ impl Studio {
         let scene_name = st.scenes.scenes[index].name.clone();
         st.scenes.save()?;
         if index == st.scenes.active {
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&st.scenes, None);
         }
         Ok(json!({
             "scene": scene_name,
@@ -3223,7 +3263,6 @@ impl Studio {
             next_seq: u64,
             was_capturing: bool,
             was_streaming: bool,
-            ctrl_scene: Option<String>,
             ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
         }
         struct MacroDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -3250,7 +3289,6 @@ impl Studio {
                 next_seq: st.next_seq,
                 was_capturing: st.capture.is_some(),
                 was_streaming: st.stream.is_some(),
-                ctrl_scene: ctrl.scene.clone(),
                 ctrl_tracks: ctrl.tracks.clone(),
             }
         };
@@ -3317,7 +3355,8 @@ impl Studio {
                     st.events.truncate(snapshot.events_len);
                     st.next_seq = snapshot.next_seq;
                     let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                    ctrl.scene = snapshot.ctrl_scene;
+                    ctrl.publish_scenes(&st.scenes, None);
+                    ctrl.selected_transition = st.transition.clone();
                     ctrl.tracks = snapshot.ctrl_tracks;
                 }
                 Err(error)
@@ -4031,13 +4070,11 @@ impl Studio {
     }
 
     fn select_transition(&self, transition: &str) -> R<V> {
-        if !matches!(transition, "cut" | "fade" | "swipe" | "luma_wipe") {
-            return Err(format!(
-                "The transition '{transition}' is not one of cut, fade, swipe or luma_wipe"
-            ));
-        }
+        let transition = crate::capture_studio_widgets::SceneTransition::parse(transition)
+            .ok_or_else(|| format!("Unknown transition {transition:?}"))?.label();
         let mut st = self.lock();
         st.transition = transition.to_owned();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = transition.to_owned();
         self.log(
             &mut st,
             "transition_selected",
@@ -4362,11 +4399,14 @@ impl Studio {
             "stream_start" => self.stream_start(find("endpoint")),
             "stream_stop" => self.stream_stop(),
             "stream_toggle" => self.stream_toggle(find("endpoint")),
-            "scene_switch" => self.scene_switch_with_transition(
-                required("scene")?,
-                find("transition"),
-                find("duration_ms").and_then(|v| v.parse::<u64>().ok()),
-            ),
+            "scene_switch" => {
+                let mut options = json!({});
+                if let Some(kind) = find("transition") { options["kind"] = json!(kind); }
+                if let Some(ms) = find("duration_ms") {
+                    options["duration_ms"] = json!(ms.parse::<u64>().map_err(|_| "Invalid duration_ms")?);
+                }
+                self.take_scene(required("scene")?, &options).map(|(value, _)| value)
+            }
             "scene_new" => self.scene_new(
                 required("name")?,
                 find("width").and_then(|v| v.parse().ok()),
@@ -4699,20 +4739,22 @@ impl State {
         self.shared.studio.sync_studio_settings()?;
         self.shared.studio.reload_scenes_from_disk()
     }
-    pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
+    pub(crate) fn studio_scene_transition(&self, target: &str) -> R<(V, transition::Prepared)> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.scene_switch(target)
+        self.shared.studio.take_scene(target, &json!({}))
     }
-    pub(crate) fn studio_scene_transition(
-        &self,
-        target: &str,
-        transition: Option<&str>,
-        duration_ms: Option<u64>,
-    ) -> R<V> {
+    pub(crate) fn studio_transition_options(&self, target: &str) -> R<Option<V>> {
         self.shared.studio.refresh_settings()?;
-        self.shared
-            .studio
-            .scene_switch_with_transition(target, transition, duration_ms)
+        let st = self.shared.studio.lock();
+        let index = Studio::scene_index(&st.scenes, target)?;
+        Ok(st.scenes.scenes[index].transition_override.clone())
+    }
+    pub(crate) fn studio_transition_override(&self, target: &str, options: Option<V>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.transition_override(target, options)
+    }
+    pub(crate) fn transition_command(&self, method: &str, request: &V) -> R<V> {
+        self.shared.dispatch(method, request)
     }
     pub(crate) fn studio_scene_new(
         &self,
@@ -5325,6 +5367,7 @@ impl Desktop {
     fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
         let discovered = include_discovered_devices.then(device_ids);
         let fallback_cpu = || vec![json!("cpu")];
+        let transition_fields = "scene transition?:cut|fade|cross_fade|fade_to_color|swipe|slide|luma_wipe|stinger duration_ms?:n direction?:right|left|down|up color? softness_px?:n luma_path? invert?:b stinger_path? matte?:embedded|side_by_side|top_bottom point_ms?:n media_fade_in_ms?:n media_fade_out_ms?:n audio?:none|fade_out_in|crossfade audio_shape?:linear|equal_power|smooth audio_fade_out_ms?:n audio_fade_in_ms?:n";
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
@@ -5349,8 +5392,10 @@ impl Desktop {
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
- tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
- tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
+ tool("scene_switch","Take a scene by name or index using its transition or one-shot parameters.",transition_fields),
+ tool("studio_transition","Run a scene transition on Program.",transition_fields),
+ tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
+ tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
  tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
@@ -7108,11 +7153,18 @@ impl App for Desktop {
                 }
                 Ok(result)
             },
-            "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
-                field(x, "scene")?,
-                x["transition"].as_str().filter(|v| !v.is_empty()),
-                x["duration_ms"].as_u64(),
-            ),
+            "scene_switch" | "studio_transition" => self.studio.take_scene(
+                field(x, "scene")?, &transition::parameters(x)?,
+            ).map(|(value, _)| value),
+            "studio_transition_frame" => self.studio.transition_frame(x),
+            "studio_transition_override" => {
+                let options = transition::parameters(x)?;
+                let clear = x.get("clear").map(|v| v.as_bool().ok_or("clear must be boolean")).transpose()?.unwrap_or(false);
+                if clear && options != json!({}) {
+                    return Err("Cannot clear and set an override together".into());
+                }
+                self.studio.transition_override(field(x, "scene")?, (!clear).then_some(options))
+            }
             "scene_new" => self.studio.scene_new(
                 field(x, "name")?,
                 x["width"].as_u64(),

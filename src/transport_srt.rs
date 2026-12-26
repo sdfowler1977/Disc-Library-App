@@ -1646,6 +1646,14 @@ impl ReceiveBuffer {
             if now_us.saturating_sub(since) < latency_us {
                 break;
             }
+            // Do not jump over a complete frame between two overdue gaps.
+            // The live consumer drains that frame before advancing again.
+            if self.packets.get(&self.base)
+                .and_then(|p| self.messages.get(&p.message_number))
+                .is_some_and(MessageAssembly::is_complete)
+            {
+                break;
+            }
             let Some(missing) = self.first_missing() else {
                 // Nothing is missing, so nothing waits.
                 self.gap_since_us = None;
@@ -3197,6 +3205,16 @@ impl Link {
         self.receiver.expire(now_us, self.config.latency_us())
     }
 
+    /// Release complete live frames behind a gap once its playback deadline
+    /// has passed. Reliable file transfers keep waiting for retransmission.
+    pub fn drain_live(&mut self, now_us: u64) -> Vec<ReassembledMessage> {
+        let mut ready = Vec::new();
+        while self.receiver.has_gap() && !self.expire(now_us).is_empty() {
+            ready.extend(self.receiver.ready_messages());
+        }
+        ready
+    }
+
     /// Whether the peer has said nothing for longer than the idle timeout.
     pub fn peer_is_idle(&self, now_us: u64) -> bool {
         now_us.saturating_sub(self.last_activity_us) >= self.config.peer_idle_timeout_us()
@@ -3717,6 +3735,17 @@ impl SocketLink {
             }
         }
         self.flush()?;
+        Ok(messages)
+    }
+
+    /// The live consumer explicitly opts into the configured late-drop policy.
+    pub fn receive_live(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        let mut messages = self.receive(timeout)?;
+        let released = self.link.drain_live(now_us());
+        if !released.is_empty() {
+            messages.extend(released);
+            self.flush()?;
+        }
         Ok(messages)
     }
 

@@ -1286,6 +1286,9 @@ pub enum SceneTransition {
     Fade,
     /// A swipe between the two scenes.
     Swipe,
+    FadeToColor,
+    Slide,
+    Stinger,
     /// A luma wipe between the two scenes.
     LumaWipe,
 }
@@ -1298,6 +1301,9 @@ impl SceneTransition {
             SceneTransition::Fade => "fade",
             SceneTransition::Swipe => "swipe",
             SceneTransition::LumaWipe => "luma_wipe",
+            SceneTransition::FadeToColor => "fade_to_color",
+            SceneTransition::Slide => "slide",
+            SceneTransition::Stinger => "stinger",
         }
     }
 
@@ -1305,7 +1311,10 @@ impl SceneTransition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cut" => Some(SceneTransition::Cut),
-            "fade" => Some(SceneTransition::Fade),
+            "fade" | "cross_fade" => Some(SceneTransition::Fade),
+            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "slide" => Some(SceneTransition::Slide),
+            "stinger" => Some(SceneTransition::Stinger),
             "swipe" => Some(SceneTransition::Swipe),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
             _ => None,

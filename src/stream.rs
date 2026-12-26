@@ -96,7 +96,7 @@ impl LiveLink {
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Vec<LivePacket>, String> {
         self.socket
-            .receive(timeout)?
+            .receive_live(timeout)?
             .into_iter()
             .map(|message| {
                 if message.payload.len() < 9 {

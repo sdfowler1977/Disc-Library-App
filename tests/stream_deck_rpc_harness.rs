@@ -23,6 +23,9 @@ use std::time::Duration;
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 
+#[path = "support/transition_frames.rs"]
+mod transition_frames;
+
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A fresh data folder inside the target directory, named by a counter so
@@ -347,7 +350,7 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio, picture and monitor-capture tools plus
     // registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 15 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 15 + 33 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -391,6 +394,9 @@ fn stream_deck_rpc_harness() {
         "capture_stop",
         "scene_switch",
         "studio_transition",
+        "studio_transition_override",
+        "studio_transition_frame",
+        "guided_start",
         "scene_new",
         "source_switch",
         "layer_transform",

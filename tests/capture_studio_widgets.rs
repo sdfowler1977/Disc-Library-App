@@ -1850,14 +1850,15 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     let recv_err = receiver_stderr
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    assert!(
-        recv_out.status.success(),
-        "SRT receiver failed: {}",
-        String::from_utf8_lossy(&recv_err)
-    );
     let stream_stop = call2(
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
+    );
+    assert!(
+        recv_out.status.success(),
+        "SRT receiver failed: {}. Stream shutdown: {}",
+        String::from_utf8_lossy(&recv_err),
+        stream_stop["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
     );
     assert_eq!(stream_stop["isError"], false, "stop_stream failed: {stream_stop}");
     assert_eq!(stream_stop["structuredContent"]["live"]["streaming"], false);

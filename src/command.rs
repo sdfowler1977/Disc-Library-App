@@ -127,9 +127,19 @@ pub fn cli(a: &[String]) -> R<String> {
         return Ok(result.to_string());
     }
     match arg(1)?{
+    "--scene-transition" | "--studio-transition" | "--studio-transition-frame" | "--studio-transition-override" => {
+        let method = match arg(1)? {
+            "--studio-transition-frame" => "studio_transition_frame",
+            "--studio-transition-override" => "studio_transition_override",
+            _ => "studio_transition",
+        };
+        let request = serde_json::from_str(arg(2)?).map_err(|e| format!("Transition JSON: {e}"))?;
+        crate::bridge::State::default().transition_command(method, &request).map(|v| v.to_string())
+    },
     "--studio" => {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
+            | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"

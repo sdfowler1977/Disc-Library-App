@@ -217,7 +217,8 @@ struct App {
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
     pro_scene_frame_cache: std::collections::HashMap<(usize, usize), crate::screen_capture::frame::Frame>,
-    pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
+    pro_gui_transition: Option<(usize, usize, crate::screen_capture::studio::PreparedTransition, std::time::Instant)>,
+    transition_scope: Option<(String, serde_json::Value)>,
     pro_confirm_stream: bool,
     pro_confirm_stop_record: bool,
     pro_collections_cache: Vec<String>,
@@ -413,6 +414,7 @@ impl App {
             pro_solo_tracks: HashSet::new(),
             pro_scene_frame_cache: std::collections::HashMap::new(),
             pro_gui_transition: None,
+            transition_scope: None,
             pro_confirm_stream: false,
             pro_confirm_stop_record: false,
             pro_collections_cache: Vec::new(),
@@ -713,6 +715,7 @@ impl App {
         // not carry, so they survive the reload.
         let devices = self.studio_settings.compute_devices();
         self.studio_settings = refreshed;
+        self.sync_transition_selection();
         if !devices.is_empty() {
             self.studio_settings.set_compute_devices(devices);
         }
@@ -3145,6 +3148,58 @@ mod ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn transition_editor_uses_the_cued_scene_and_preserves_automatic_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("scene-transition-controls");
+        let mut app = App::try_new(start(true)).unwrap();
+        assert_eq!(app.studio_settings.get_text("video.transition_kind").unwrap(), "fade");
+        app.action("capmode:professional").unwrap();
+        app.action("pro:layout:broadcast").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "cfg:transitions"));
+        app.mcp.studio_scene_new("Closing", Some(32), Some(16)).unwrap();
+        app.action("pro:scene:0").unwrap();
+        app.action("cfg:transitions").unwrap();
+        app.action("cfg:transition_scene").unwrap();
+        app.action("cfg:set:video.transition_kind:slide").unwrap();
+        app.action("cfg:set:video.transition_duration_ms:840").unwrap();
+        app.action("cfg:cycle:video.transition_direction").unwrap();
+        app.action("cfg:toggle:video.transition_invert").unwrap();
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1200, 750, "scene transition settings");
+        for hit in ["cfg:transition_inherit", "cfg:cycle:video.transition_kind",
+            "cfg:edit:video.transition_duration_ms", "cfg:transition_file:stinger_path",
+            "cfg:transition_file:luma_path"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "missing {hit}");
+        }
+        if let Ok(path) = std::env::var("DISC_TRANSITION_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Scene transitions");
+        }
+        let options = app.mcp.studio_transition_options("0").unwrap().unwrap();
+        assert_eq!(options["kind"], "slide");
+        assert_eq!(options["direction"], "left");
+        assert_eq!(options["duration_ms"], 840);
+        assert_eq!(options["invert"], true);
+        assert!(app.mcp.studio_transition_options("Closing").unwrap().is_none());
+        assert_eq!(app.studio_settings.get_text("video.transition_kind").unwrap(), "fade");
+        app.action("capture_page").unwrap();
+        app.action("pro:transition_exec").unwrap();
+        let (_, _, effect, _) = app.pro_gui_transition.as_ref().unwrap();
+        assert_eq!(effect.kind.name(), "slide");
+        assert_eq!(effect.duration_of(), 840);
+        app.action("cfg:transitions").unwrap();
+        app.action("cfg:transition_scene").unwrap();
+        app.action("cfg:transition_inherit").unwrap();
+        assert!(app.mcp.studio_transition_options("0").unwrap().is_none());
+        app.action("cfg:transition_global").unwrap();
+        app.action("cfg:set:video.transition_kind:stinger").unwrap();
+        assert_eq!(app.capture_studio.transition().label(), "stinger");
+        app.action("cfg:transition_auto").unwrap();
+        assert_eq!(app.capture_studio.transition().label(), "fade");
     }
 
     #[test]

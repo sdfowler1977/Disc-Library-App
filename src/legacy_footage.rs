@@ -81,7 +81,7 @@ fn stream(data: &[u8]) -> Result<Stream, String> {
     Ok(result)
 }
 
-fn frame_rgb(
+fn frame_rgb<const CHANNELS: usize>(
     data: &[u8],
     width: usize,
     height: usize,
@@ -97,14 +97,19 @@ fn frame_rgb(
     }
     let len = width
         .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_mul(CHANNELS))
         .ok_or("AVI frame overflow")?;
-    let mut rgb = vec![0; len];
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(len).map_err(|e| format!("AVI picture allocation: {e}"))?;
+    rgb.resize(len, 0);
     for y in 0..height {
         let source_y = if top_down { y } else { height - 1 - y };
         for x in 0..width {
             let input = source_y * stride + x * pixel_bytes;
-            let output = (y * width + x) * 3;
+            let output = (y * width + x) * CHANNELS;
+            if CHANNELS == 4 {
+                rgb[output + 3] = data[input + 3];
+            }
             rgb[output..output + 3].copy_from_slice(&[
                 data[input + 2],
                 data[input + 1],
@@ -153,8 +158,7 @@ fn pcm_samples(data: &[u8], format: u16, bits: u16) -> Result<Vec<f32>, String> 
         .collect()
 }
 
-fn read_avi(path: &Path) -> Result<Clip, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+fn avi_parts(data: &[u8]) -> Result<(Vec<Stream>, usize, &[u8]), String> {
     if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"AVI ") {
         return Err("Not an AVI file".into());
     }
@@ -186,6 +190,49 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         .iter()
         .position(|s| s.kind == *b"vids")
         .ok_or("AVI has no video stream")?;
+    Ok((streams, video_index, movie.ok_or("AVI has no movie data")?))
+}
+
+/// Preserve the fourth byte of straight-alpha bitmap video for scene overlays.
+/// Ordinary footage imports continue to read RGB and separate audio.
+pub(crate) fn alpha_video(path: &Path) -> Result<crate::scene_transitions::StingerClip, String> {
+    use crate::scene_transitions::{Picture, StingerClip};
+    let data = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let (streams, index, movie) = avi_parts(&data)?;
+    let stream = &streams[index];
+    let format = &stream.format;
+    if format.len() < 40 || u16le(format, 14)? != 32 || u32le(format, 16)? != 0 {
+        return Err("Embedded stingers require uncompressed 32-bit BGRA video".into());
+    }
+    let width = u32le(format, 4)?;
+    let signed_height = u32le(format, 8)? as i32;
+    let height = signed_height.unsigned_abs();
+    if width == 0 || height == 0 || stream.rate == 0 || stream.scale == 0 {
+        return Err("Invalid stinger dimensions or frame rate".into());
+    }
+    let mut frames = Vec::new();
+    let mut decode = |tag: &[u8; 4], payload: &[u8]| {
+        if matches!(&tag[2..], b"db" | b"dc")
+            && std::str::from_utf8(&tag[..2]).ok().and_then(|n| n.parse().ok()) == Some(index)
+        {
+            let rgba = frame_rgb::<4>(payload, width as usize, height as usize, 32, signed_height < 0)?;
+            frames.push(Picture::from_packed(width, height, rgba)?);
+        }
+        Ok(())
+    };
+    chunks(movie, 0, movie.len(), |tag, payload| {
+        if tag == b"LIST" && payload.starts_with(b"rec ") {
+            chunks(payload, 4, payload.len(), &mut decode)
+        } else {
+            decode(tag, payload)
+        }
+    })?;
+    StingerClip::video(frames, (stream.rate, stream.scale))
+}
+
+fn read_avi(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (streams, video_index, movi) = avi_parts(&data)?;
     let video = &streams[video_index];
     let mpeg2 = matches!(&video.handler, b"MPG2" | b"mpg2" | b"MPEG");
     let digital_video = matches!(&video.handler, b"dvsd" | b"DVSD" | b"dv25" | b"DV25");
@@ -233,7 +280,6 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             compressed_video.extend_from_slice(extra);
         }
     }
-    let movi = movie.ok_or("AVI has no movie data")?;
     chunks(movi, 0, movi.len(), |tag, payload| {
         let index = std::str::from_utf8(&tag[..2])
             .ok()
@@ -245,7 +291,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
                 let picture = decoder.decode_avcc_sample(payload)?;
                 if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
                 frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
-            } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
+            } else { frames.push(frame_rgb::<3>(payload, width, height, depth, raw_height < 0)?); }
         }
         if &tag[2..] == b"wb" {
             if let Some(index) = index.filter(|&index| streams.get(index).is_some_and(|s| s.kind == *b"auds")) {

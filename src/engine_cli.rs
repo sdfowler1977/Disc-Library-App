@@ -4870,6 +4870,8 @@ pub fn help() -> String {
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
+         --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
+         Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -7441,12 +7443,21 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
         .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
-    if origin == Origin::BuiltInDefault {
-        crate::capture_studio_widgets::states_from_document(&document)
+    let (mut studio, pad) = if origin == Origin::BuiltInDefault {
+        crate::capture_studio_widgets::states_from_document(&document)?
     } else {
         crate::capture_studio_widgets::validate_persisted_document(&document)
-            .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
+            .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?
+    };
+    let (kind, source) = settings.get_with_origin("video.transition_kind").map_err(|e| e.to_string())?;
+    if studio.mode() == crate::capture_studio_widgets::ProductMode::Professional
+        && (origin == Origin::BuiltInDefault || source != Origin::BuiltInDefault)
+    {
+        let transition = kind.as_text().and_then(crate::capture_studio_widgets::SceneTransition::parse)
+            .ok_or("Invalid scene transition")?;
+        studio.set_transition(transition).map_err(|e| e.to_string())?;
     }
+    Ok((studio, pad))
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
@@ -7740,6 +7751,17 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 rows.iter()
                     .map(|row| {
                         let mut j = view_to_json(row);
+                        if let Some(field) = row.key.strip_prefix("video.transition_") {
+                            j["scene_parameter"] = Value::from(if field == "kind" { "transition" } else { field });
+                            if let Some(crate::settings_registry::Rule::Choice(options)) =
+                                settings.descriptor(row.key).map(|d| d.rule)
+                            {
+                                j["choices"] = serde_json::json!(options);
+                            }
+                            if field == "duration_ms" {
+                                j["automatic"] = Value::from("300 ms, or the source length for a stinger");
+                            }
+                        }
                         if row.key == "streaming_outputs" {
                             if let Some(text) = j.get("value").and_then(Value::as_str) {
                                 j["value"] = Value::String(

@@ -3353,6 +3353,13 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "video.transition_color" {
+        let hex = value.as_text().unwrap_or_default();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Fade color must be RRGGBB or RRGGBBAA".into());
+        }
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
@@ -3658,7 +3665,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "capture_studio_widgets",
         "Capture studio and macro pad widgets (state, commands)",
-        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
+        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"fade"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
         "layout_scaling",
@@ -4725,7 +4732,23 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "video.transition_kind",
             "Default scene transition",
             "fade",
-            &["cut", "fade", "swipe", "luma_wipe"],
+            &["cut", "fade", "fade_to_color", "swipe", "slide", "luma_wipe", "stinger"],
+        ),
+        (
+            "video.transition_direction", "Swipe, slide and gradient direction", "right",
+            &["right", "left", "down", "up"],
+        ),
+        (
+            "video.transition_matte", "Stinger alpha source", "embedded",
+            &["embedded", "side_by_side", "top_bottom"],
+        ),
+        (
+            "video.transition_audio", "Stinger scene audio", "crossfade",
+            &["none", "fade_out_in", "crossfade"],
+        ),
+        (
+            "video.transition_audio_shape", "Audio fade curve", "linear",
+            &["linear", "equal_power", "smooth"],
         ),
         (
             "hotkeys.focus_behavior",
@@ -4927,6 +4950,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
 
     let studio_bools: &[(&str, &str, bool)] = &[
+        ("video.transition_invert", "Reverse luma wipe", false),
         ("studio.studio_mode", "Dual Preview and Program studio mode", false),
         ("studio.confirm_stream_start", "Confirm before starting stream", false),
         ("studio.confirm_record_stop", "Confirm before stopping recording", false),
@@ -5023,7 +5047,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.fps_den", "Frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("video.sdr_white_nits", "SDR reference white level", 300, Unit::Nits, Rule::Positive),
         ("video.hdr_nominal_peak_nits", "HDR nominal peak luminance", 1000, Unit::Nits, Rule::Positive),
-        ("video.transition_duration_ms", "Scene transition duration", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_duration_ms", "Scene transition duration in ms (reset for automatic)", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_softness_px", "Edge softness in pixels (−1 automatic)", -1, Unit::Pixels, Rule::BoundedInt { min: -1, max: i64::from(u32::MAX) }),
+        ("video.transition_point_ms", "Stinger cut point in ms (−1 midpoint)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_media_fade_in_ms", "Overlay fade in (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_media_fade_out_ms", "Overlay fade out (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_audio_fade_out_ms", "Sound fade out in ms (−1 to cut)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_audio_fade_in_ms", "Sound fade in in ms (−1 to end)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
         ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
@@ -5110,6 +5140,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
+        ("video.transition_color", "Fade color (RRGGBB or RRGGBBAA)", "000000"),
+        ("video.transition_luma_path", "Luma image (PNG, BMP, PPM or empty for gradient)", ""),
+        ("video.transition_stinger_path", "Stinger video (alpha AVI or paired color and matte)", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
@@ -5124,7 +5157,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             key,
             label,
             ValueType::Text,
-            Unit::Folder,
+            if key == "video.transition_color" { Unit::None } else { Unit::Folder },
             SettingValue::Text(default_val.to_owned()),
             Rule::Text,
             BOTH_MODES,

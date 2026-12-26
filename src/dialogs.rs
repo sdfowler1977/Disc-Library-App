@@ -3850,9 +3850,10 @@ impl App {
                     crate::capture_studio_widgets::SceneTransition::Swipe => {
                         "cs_transition:luma_wipe"
                     }
-                    crate::capture_studio_widgets::SceneTransition::LumaWipe => {
-                        "cs_transition:cut"
-                    }
+                    crate::capture_studio_widgets::SceneTransition::LumaWipe => "cs_transition:slide",
+                    crate::capture_studio_widgets::SceneTransition::Slide => "cs_transition:fade_to_color",
+                    crate::capture_studio_widgets::SceneTransition::FadeToColor => "cs_transition:stinger",
+                    crate::capture_studio_widgets::SceneTransition::Stinger => "cs_transition:cut",
                 };
                 let _ = self.action(next);
             }

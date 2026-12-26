@@ -352,6 +352,38 @@ fn a_packet_that_arrives_twice_is_taken_in_once() {
 }
 
 #[test]
+fn live_transition_frames_behind_two_lost_messages_survive_in_order() {
+    let matrix = FecMatrix::new(2, 2).unwrap();
+    let settings = TransportConfig::new(120, 10_000, 1_400, 0, matrix, 256).unwrap();
+    let mut sender = Link::new(settings.clone(), None, 0).unwrap();
+    let mut receiver = Link::new(settings.clone(), None, 0).unwrap();
+    for number in 0u8..5 {
+        let encoded = sender.send_message(&[number], 1_000).unwrap();
+        if number != 0 && number != 2 {
+            receiver.on_datagram(&encoded[0], 1_000).unwrap();
+        }
+    }
+    assert!(receiver.drain_live(120_999).is_empty());
+    let pictures = receiver.drain_live(121_000);
+    assert_eq!(pictures.iter().map(|p| p.payload[0]).collect::<Vec<_>>(), [1, 3, 4]);
+    assert_eq!(receiver.receiver().base_sequence(), 5);
+    assert_eq!(receiver.receiver().dropped_packets(), 2);
+    assert!(receiver.drain_live(122_000).is_empty());
+
+    let mut reliable = settings;
+    reliable.late_drop = false;
+    let mut receiver = Link::new(reliable.clone(), None, 0).unwrap();
+    let mut sender = Link::new(reliable, None, 0).unwrap();
+    let first = sender.send_message(&[0], 0).unwrap();
+    let next = sender.send_message(&[1], 0).unwrap();
+    receiver.on_datagram(&next[0], 1).unwrap();
+    assert!(receiver.drain_live(1_000_000).is_empty());
+    receiver.on_datagram(&first[0], 1_000_001).unwrap();
+    assert_eq!(receiver.receiver().base_sequence(), 2);
+    assert_eq!(receiver.receiver().dropped_packets(), 0);
+}
+
+#[test]
 fn a_late_packet_is_dropped_and_the_feed_moves_on() {
     let mut buffer = ReceiveBuffer::new(64).expect("the buffer");
     // The first piece of a message never arrives.
