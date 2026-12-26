@@ -833,9 +833,21 @@ pub struct Vp8Encoder {
     last_frame: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vp8ResidualMode {
+    Full,
+    DcOnly,
+    Zero,
+}
+
 #[inline]
 fn qp_to_vp8_q_index(qp: u8) -> u8 {
     ((u16::from(qp.min(51)) * 127 + 25) / 51).clamp(0, 127) as u8
+}
+
+#[inline]
+fn vp8_q_index_to_qp(q_index: u8) -> u8 {
+    ((u16::from(q_index.min(127)) * 51 + 63) / 127).clamp(0, 51) as u8
 }
 
 impl Vp8Encoder {
@@ -871,7 +883,7 @@ impl Vp8Encoder {
         mode: crate::media_pipeline::h264::RateControlMode,
     ) -> Self {
         let rate_ctrl = crate::media_pipeline::h264::RateController::with_mode(
-            target_bitrate_kbps.max(32),
+            target_bitrate_kbps.max(1),
             max_bitrate_kbps,
             fps.max(1),
             mode,
@@ -887,6 +899,12 @@ impl Vp8Encoder {
             rate_ctrl,
             last_frame: None,
         }
+    }
+
+    /// Configure exact rational frame rate (`fps_num / fps_den`) for strict
+    /// 1-second sliding peak-bitrate windows.
+    pub fn set_frame_rate(&mut self, fps_num: u32, fps_den: u32) {
+        self.rate_ctrl.set_frame_rate(fps_num, fps_den);
     }
 
     /// Supply a per-frame QP override (`0..=51`) for two-pass VBR allocation.
@@ -906,35 +924,110 @@ impl Vp8Encoder {
     /// Encode one YUV420p picture into a standalone VP8 keyframe packet,
     /// honoring the configured rate-control mode and peak bitrate ceiling.
     pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
-        let mut qp = self.rate_ctrl.select_qp(false);
-        let mut frame = self.encode_keyframe_with_q(y, u, v, qp_to_vp8_q_index(qp));
-        if let Some(max_kbps) = self.rate_ctrl.max_bitrate_kbps.filter(|&m| m > 0) {
-            if !matches!(
-                self.rate_ctrl.mode,
-                crate::media_pipeline::h264::RateControlMode::Cqp { .. }
-            ) {
-                let max_frame_bits =
-                    ((u64::from(max_kbps) * 1000) / u64::from(self.rate_ctrl.fps.max(1))).max(512);
-                for _ in 0..3 {
-                    let bits = (frame.len() as u64) * 8;
-                    if bits <= max_frame_bits || qp >= 51 {
-                        break;
-                    }
-                    let ratio = (bits as f64) / (max_frame_bits as f64);
-                    let bump = (6.0 * ratio.log2()).ceil().clamp(2.0, 14.0) as u8;
-                    qp = qp.saturating_add(bump).min(51);
-                    frame = self.encode_keyframe_with_q(y, u, v, qp_to_vp8_q_index(qp));
-                }
-            }
+        match self.encode_keyframe_inner(y, u, v, false) {
+            Ok(pkt) => pkt,
+            Err(_) => unreachable!("non-strict VP8 path returns smallest compliant frame"),
         }
-        self.q_index = qp_to_vp8_q_index(qp);
-        self.last_qp = qp;
-        self.rate_ctrl.update_after_frame((frame.len() as u64) * 8);
-        self.last_frame = Some(frame.clone());
-        frame
     }
 
-    fn encode_keyframe_with_q(&self, y: &[u8], u: &[u8], v: &[u8], q_index: u8) -> Vec<u8> {
+    /// Encode one YUV420p picture into a VP8 keyframe while strictly enforcing
+    /// any configured `max_bitrate_kbps` 1-second sliding-window ceiling before
+    /// returning. Retries via `q_index` bisection up to 127, then DC-only /
+    /// zero-coefficient RFC 6386 tokens, and returns an explicit error if the
+    /// requested ceiling is physically impossible.
+    pub fn encode_keyframe_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.encode_keyframe_inner(y, u, v, true)
+    }
+
+    fn encode_keyframe_inner(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        refuse_impossible_ceiling: bool,
+    ) -> Result<Vec<u8>, String> {
+        let initial_qp = self.rate_ctrl.select_qp(false);
+        let mut q_idx = qp_to_vp8_q_index(initial_qp);
+        let mut frame = self.encode_keyframe_with_q_mode(y, u, v, q_idx, Vp8ResidualMode::Full);
+        if let Some(frame_cap) = self.rate_ctrl.strict_frame_bit_ceiling(true, true) {
+            let hard_rem = self
+                .rate_ctrl
+                .strict_remaining_window_bits()
+                .unwrap_or(frame_cap);
+            let max_kbps = self.rate_ctrl.strict_max_bitrate_kbps().unwrap_or(0);
+            let mut bits = (frame.len() as u64) * 8;
+            if bits > frame_cap {
+                let mut best: Option<(u8, Vec<u8>)> = None;
+                if q_idx < 127 {
+                    let mut lo = q_idx.saturating_add(1).min(127);
+                    let mut hi = 127u8;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let cand =
+                            self.encode_keyframe_with_q_mode(y, u, v, mid, Vp8ResidualMode::Full);
+                        let cbits = (cand.len() as u64) * 8;
+                        if cbits <= frame_cap {
+                            best = Some((mid, cand));
+                            if mid == lo {
+                                break;
+                            }
+                            hi = mid - 1;
+                        } else {
+                            if mid == 127 {
+                                break;
+                            }
+                            lo = mid + 1;
+                        }
+                    }
+                }
+                if let Some((bq, bframe)) = best {
+                    q_idx = bq;
+                    frame = bframe;
+                    bits = (frame.len() as u64) * 8;
+                } else {
+                    q_idx = 127;
+                    let dc =
+                        self.encode_keyframe_with_q_mode(y, u, v, 127, Vp8ResidualMode::DcOnly);
+                    let dc_bits = (dc.len() as u64) * 8;
+                    if dc_bits <= frame_cap {
+                        frame = dc;
+                        bits = dc_bits;
+                    } else {
+                        let zero =
+                            self.encode_keyframe_with_q_mode(y, u, v, 127, Vp8ResidualMode::Zero);
+                        let z_bits = (zero.len() as u64) * 8;
+                        frame = zero;
+                        bits = z_bits;
+                    }
+                }
+            }
+            if refuse_impossible_ceiling && bits > hard_rem {
+                return Err(format!(
+                    "Requested max_bitrate_kbps ({max_kbps} kbps) cannot be satisfied for {}x{} VP8: minimum spec-compliant frame size ({bits} bits) exceeds strict 1-second ceiling ({hard_rem} bits remaining)",
+                    self.width, self.height
+                ));
+            }
+        }
+        self.q_index = q_idx;
+        self.last_qp = vp8_q_index_to_qp(q_idx);
+        self.rate_ctrl.update_after_frame((frame.len() as u64) * 8);
+        self.last_frame = Some(frame.clone());
+        Ok(frame)
+    }
+
+    fn encode_keyframe_with_q_mode(
+        &self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        q_index: u8,
+        res_mode: Vp8ResidualMode,
+    ) -> Vec<u8> {
         let w = self.width;
         let h = self.height;
         let cw = w / 2;
@@ -1185,11 +1278,15 @@ impl Vp8Encoder {
                 let y2_wht = fwht4x4(&y2_in);
                 let mut y2_q = [0i32; 16];
                 let mut y2_dq = [0i32; 16];
-                y2_q[0] = quantize_coeff(y2_wht[0], y2_dc_q);
-                y2_dq[0] = y2_q[0] * y2_dc_q;
-                for i in 1..16 {
-                    y2_q[i] = quantize_coeff(y2_wht[i], y2_ac_q);
-                    y2_dq[i] = y2_q[i] * y2_ac_q;
+                if res_mode != Vp8ResidualMode::Zero {
+                    y2_q[0] = quantize_coeff(y2_wht[0], y2_dc_q);
+                    y2_dq[0] = y2_q[0] * y2_dc_q;
+                    if res_mode == Vp8ResidualMode::Full {
+                        for i in 1..16 {
+                            y2_q[i] = quantize_coeff(y2_wht[i], y2_ac_q);
+                            y2_dq[i] = y2_q[i] * y2_ac_q;
+                        }
+                    }
                 }
                 let y2_ctx = usize::from(above_y2[mb_x] + left_y2);
                 let y2_nz = encode_coeff_block(&mut p1, &y2_q, 1, 0, y2_ctx);
@@ -1204,9 +1301,11 @@ impl Vp8Encoder {
                         let mut y1_q = [0i32; 16];
                         let mut y1_dq = [0i32; 16];
                         y1_dq[0] = y2_rec_dc[idx];
-                        for i in 1..16 {
-                            y1_q[i] = quantize_coeff(y_dct[idx][i], y1_ac_q);
-                            y1_dq[i] = y1_q[i] * y1_ac_q;
+                        if res_mode == Vp8ResidualMode::Full {
+                            for i in 1..16 {
+                                y1_q[i] = quantize_coeff(y_dct[idx][i], y1_ac_q);
+                                y1_dq[i] = y1_q[i] * y1_ac_q;
+                            }
                         }
                         let ctx = usize::from(above_y[mb_x * 4 + bx] + left_y[by]);
                         let nz = encode_coeff_block(&mut p1, &y1_q, 0, 1, ctx);
@@ -1242,11 +1341,15 @@ impl Vp8Encoder {
                             let coeffs = fdct4x4(&diff);
                             let mut cq = [0i32; 16];
                             let mut cdq = [0i32; 16];
-                            cq[0] = quantize_coeff(coeffs[0], uv_dc_q);
-                            cdq[0] = cq[0] * uv_dc_q;
-                            for i in 1..16 {
-                                cq[i] = quantize_coeff(coeffs[i], uv_ac_q);
-                                cdq[i] = cq[i] * uv_ac_q;
+                            if res_mode != Vp8ResidualMode::Zero {
+                                cq[0] = quantize_coeff(coeffs[0], uv_dc_q);
+                                cdq[0] = cq[0] * uv_dc_q;
+                                if res_mode == Vp8ResidualMode::Full {
+                                    for i in 1..16 {
+                                        cq[i] = quantize_coeff(coeffs[i], uv_ac_q);
+                                        cdq[i] = cq[i] * uv_ac_q;
+                                    }
+                                }
                             }
                             let ctx = usize::from(above_c[mb_x * 2 + bx] + left_c[by]);
                             let nz = encode_coeff_block(&mut p1, &cq, 2, 0, ctx);

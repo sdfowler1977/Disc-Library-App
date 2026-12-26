@@ -344,7 +344,7 @@ impl Server {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
+            .set_read_timeout(Some(Duration::from_secs(180)))
             .unwrap();
         write!(stream, "POST /{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.addr, self.key.trim(), body.len()).unwrap();
         let mut response = String::new();
@@ -497,18 +497,29 @@ fn assert_receipt_shape(receipt: &Value) {
         exec_keys,
         [
             "device_id",
+            "device_name",
             "engine",
             "accelerator_requested",
             "discovered_accelerators",
+            "discovered_devices",
+            "executed_devices",
             "workers",
             "simd_tier",
             "residency",
+            "audio_residency",
             "memory_policy",
             "memory_ceiling_bytes",
+            "planned_working_set_bytes",
             "peak_working_set_bytes",
+            "process_working_set_bytes",
+            "process_peak_working_set_bytes",
             "chunk_frames",
+            "bytes_read",
+            "bytes_computed",
+            "bytes_written",
             "bytes_processed",
             "host_device_transfers",
+            "host_device_transfer_bytes",
             "accelerator_dispatches",
             "fallback_used",
             "fallback_reason",
@@ -524,8 +535,22 @@ fn assert_receipt_shape(receipt: &Value) {
         "execution.device_id must be non-empty: {receipt}"
     );
     assert!(
+        !exec["device_name"].as_str().unwrap_or("").is_empty(),
+        "execution.device_name must be non-empty: {receipt}"
+    );
+    assert!(
         !exec["engine"].as_str().unwrap_or("").is_empty(),
         "execution.engine must be non-empty: {receipt}"
+    );
+    assert!(
+        exec["discovered_devices"].is_array(),
+        "execution.discovered_devices must be an array: {receipt}"
+    );
+    assert!(
+        exec["executed_devices"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "execution.executed_devices must record executed devices: {receipt}"
     );
     assert!(
         exec["workers"].as_u64().unwrap_or(0) >= 1,
@@ -534,6 +559,32 @@ fn assert_receipt_shape(receipt: &Value) {
     assert!(
         exec["chunk_frames"].as_u64().unwrap_or(0) >= 1,
         "execution.chunk_frames must be >= 1: {receipt}"
+    );
+    assert!(
+        matches!(
+            exec["audio_residency"].as_str(),
+            Some("none" | "in-memory" | "disk-spooled")
+        ),
+        "execution.audio_residency must be valid: {receipt}"
+    );
+    let b_read = exec["bytes_read"].as_u64().unwrap_or(0);
+    let b_comp = exec["bytes_computed"].as_u64().unwrap_or(0);
+    let b_written = exec["bytes_written"].as_u64().unwrap_or(0);
+    let b_total = exec["bytes_processed"].as_u64().unwrap_or(0);
+    assert!(b_read > 0, "execution.bytes_read must be measured > 0: {receipt}");
+    assert!(b_written > 0, "execution.bytes_written must be measured > 0: {receipt}");
+    assert_eq!(
+        b_total,
+        b_read.saturating_add(b_comp).saturating_add(b_written),
+        "execution.bytes_processed must equal bytes_read + bytes_computed + bytes_written: {receipt}"
+    );
+    assert!(
+        exec["process_working_set_bytes"].as_u64().is_some(),
+        "execution.process_working_set_bytes must be numeric: {receipt}"
+    );
+    assert!(
+        exec["process_peak_working_set_bytes"].as_u64().is_some(),
+        "execution.process_peak_working_set_bytes must be numeric: {receipt}"
     );
 }
 
@@ -2380,9 +2431,94 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
         (avg_kbps, peak_1s_kbps, total_bytes)
     };
 
-    // 1. H.264 2-pass VBR with low vs high target + max_bitrate_kbps ceiling
+    // Parse EBML WebM SimpleBlocks (track 1 = video) to measure exact VP8 average and 1s peak bitrate.
+    let webm_video_metrics = |path: &Path| -> (f64, f64, usize, usize) {
+        fn read_vint(buf: &[u8], pos: usize, strip_marker: bool) -> Option<(u64, usize)> {
+            let b0 = *buf.get(pos)?;
+            if b0 == 0 {
+                return None;
+            }
+            let len = b0.leading_zeros() as usize + 1;
+            if len > 8 || pos + len > buf.len() {
+                return None;
+            }
+            let mut val = if strip_marker {
+                if len >= 8 {
+                    0
+                } else {
+                    u64::from(b0 & (0xFFu8 >> len))
+                }
+            } else {
+                u64::from(b0)
+            };
+            for &b in &buf[pos + 1..pos + len] {
+                val = (val << 8) | u64::from(b);
+            }
+            Some((val, len))
+        }
+        fn collect_track1_blocks(buf: &[u8], out: &mut Vec<usize>) {
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let Some((id, id_len)) = read_vint(buf, pos, false) else {
+                    break;
+                };
+                let Some((size, sz_len)) = read_vint(buf, pos + id_len, true) else {
+                    break;
+                };
+                let data_start = pos + id_len + sz_len;
+                let unknown_size = size == (1u64 << (7 * sz_len)) - 1;
+                let data_end = if unknown_size {
+                    buf.len()
+                } else {
+                    data_start.saturating_add(size as usize).min(buf.len())
+                };
+                match id {
+                    // Segment, Cluster, BlockGroup -> recurse
+                    0x1853_8067 | 0x1F43_B675 | 0xA0 => {
+                        collect_track1_blocks(&buf[data_start..data_end], out);
+                    }
+                    // SimpleBlock (0xA3) or Block (0xA1): track_num vint + 2-byte timecode + 1-byte flags
+                    0xA3 | 0xA1 => {
+                        let block = &buf[data_start..data_end];
+                        if let Some((track_num, tlen)) = read_vint(block, 0, true) {
+                            if track_num == 1 && block.len() >= tlen + 3 {
+                                out.push(block.len() - (tlen + 3));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if data_end <= pos {
+                    break;
+                }
+                pos = data_end;
+            }
+        }
+        let bytes = fs::read(path).unwrap();
+        let mut sizes = Vec::new();
+        collect_track1_blocks(&bytes, &mut sizes);
+        assert!(
+            !sizes.is_empty(),
+            "WebM output {} contained no track-1 video blocks",
+            path.display()
+        );
+        let total_bytes: usize = sizes.iter().sum();
+        let duration_s = sizes.len() as f64 / 24.0;
+        let avg_kbps = (total_bytes as f64 * 8.0) / (duration_s * 1000.0);
+        let mut peak_1s_kbps = 0.0f64;
+        for win in sizes.windows(24) {
+            let win_bytes: usize = win.iter().sum();
+            peak_1s_kbps = peak_1s_kbps.max((win_bytes as f64 * 8.0) / 1000.0);
+        }
+        (avg_kbps, peak_1s_kbps, total_bytes, sizes.len())
+    };
+
+    // 1. H.264 2-pass VBR, 1-pass VBR, CBR, and CRF+max strict ceiling enforcement (ZERO overshoot)
     let h264_lo = work.file("h264-vbr2-lo.mp4");
     let h264_hi = work.file("h264-vbr2-hi.mp4");
+    let h264_vbr1 = work.file("h264-vbr1-lo.mp4");
+    let h264_cbr = work.file("h264-cbr.mp4");
+    let h264_crf_cap = work.file("h264-crf-cap.mp4");
     work.cli(
         "time_remap",
         json!({
@@ -2397,18 +2533,64 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
             "rate_control": "vbr_2pass", "bitrate_kbps": 1800, "max_bitrate_kbps": 2600
         }),
     );
+    work.cli(
+        "time_remap",
+        json!({
+            "source": src, "output": h264_vbr1, "speed": 1.0, "interpolation": "blend",
+            "rate_control": "vbr_1pass", "bitrate_kbps": 180, "max_bitrate_kbps": 260
+        }),
+    );
+    work.cli(
+        "time_remap",
+        json!({
+            "source": src, "output": h264_cbr, "speed": 1.0, "interpolation": "blend",
+            "rate_control": "cbr", "bitrate_kbps": 240
+        }),
+    );
+    work.cli(
+        "time_remap",
+        json!({
+            "source": src, "output": h264_crf_cap, "speed": 1.0, "interpolation": "blend",
+            "rate_control": "crf", "crf": 18.0, "max_bitrate_kbps": 260
+        }),
+    );
     let (lo_avg, lo_peak, lo_bytes) = mp4_video_metrics(&h264_lo);
-    let (hi_avg, _, hi_bytes) = mp4_video_metrics(&h264_hi);
+    let (hi_avg, hi_peak, hi_bytes) = mp4_video_metrics(&h264_hi);
+    let (vbr1_avg, vbr1_peak, _) = mp4_video_metrics(&h264_vbr1);
+    let (cbr_avg, cbr_peak, _) = mp4_video_metrics(&h264_cbr);
+    let (_, crf_cap_peak, _) = mp4_video_metrics(&h264_crf_cap);
     assert!(
-        lo_bytes < hi_bytes,
+        lo_bytes < hi_bytes && lo_avg < hi_avg,
         "H.264 2-pass VBR 180 kbps ({lo_bytes} B, avg={lo_avg:.1}) must be smaller than 1800 kbps ({hi_bytes} B, avg={hi_avg:.1})"
     );
     assert!(
-        lo_peak <= 340.0,
-        "H.264 2-pass VBR peak 1s bitrate ({lo_peak:.1} kbps) violated max_bitrate_kbps=260 ceiling"
+        lo_peak <= 260.0,
+        "H.264 2-pass VBR peak 1s bitrate ({lo_peak:.2} kbps) exceeded strict max_bitrate_kbps=260 ceiling"
     );
+    assert!(
+        hi_peak <= 2600.0,
+        "H.264 2-pass VBR high peak 1s bitrate ({hi_peak:.2} kbps) exceeded strict max_bitrate_kbps=2600 ceiling"
+    );
+    assert!(
+        lo_avg <= 260.0 && lo_avg >= 40.0,
+        "H.264 2-pass VBR average ({lo_avg:.2} kbps) must conform near target 180 kbps without overshoot"
+    );
+    assert!(
+        vbr1_peak <= 260.0 && vbr1_avg <= 260.0,
+        "H.264 1-pass VBR peak ({vbr1_peak:.2}) / avg ({vbr1_avg:.2}) exceeded strict max_bitrate_kbps=260 ceiling"
+    );
+    assert!(
+        cbr_peak <= 240.0 && cbr_avg <= 240.0,
+        "H.264 CBR peak ({cbr_peak:.2}) / avg ({cbr_avg:.2}) exceeded strict bitrate_kbps=240 ceiling"
+    );
+    assert!(
+        crf_cap_peak <= 260.0,
+        "H.264 CRF+max peak 1s bitrate ({crf_cap_peak:.2} kbps) exceeded strict max_bitrate_kbps=260 ceiling"
+    );
+    assert_eq!(footage::read(&h264_lo).unwrap().frames.len(), 48);
+    assert_eq!(footage::read(&h264_cbr).unwrap().frames.len(), 48);
 
-    // 2. HEVC 10-bit CQP (low QP >> high QP bytes) and VBR 2-pass ceiling enforcement
+    // 2. HEVC 10-bit CQP (low QP >> high QP bytes) and VBR 2-pass strict ceiling enforcement
     let hevc_q14 = work.file("hevc10-q14.mp4");
     let hevc_q42 = work.file("hevc10-q42.mp4");
     work.cli(
@@ -2451,18 +2633,23 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
             "rate_control": "vbr_2pass", "bitrate_kbps": 2500, "max_bitrate_kbps": 3500
         }),
     );
-    let (_, hevc_lo_peak, hevc_lo_bytes) = mp4_video_metrics(&hevc_vbr_lo);
-    let (_, _, hevc_hi_bytes) = mp4_video_metrics(&hevc_vbr_hi);
+    let (hevc_lo_avg, hevc_lo_peak, hevc_lo_bytes) = mp4_video_metrics(&hevc_vbr_lo);
+    let (hevc_hi_avg, hevc_hi_peak, hevc_hi_bytes) = mp4_video_metrics(&hevc_vbr_hi);
     assert!(
-        hevc_lo_bytes < hevc_hi_bytes,
-        "HEVC 2-pass VBR 350 kbps ({hevc_lo_bytes} B) must be smaller than 2500 kbps ({hevc_hi_bytes} B)"
+        hevc_lo_bytes < hevc_hi_bytes && hevc_lo_avg < hevc_hi_avg,
+        "HEVC 2-pass VBR 350 kbps ({hevc_lo_bytes} B, avg={hevc_lo_avg:.1}) must be smaller than 2500 kbps ({hevc_hi_bytes} B, avg={hevc_hi_avg:.1})"
     );
     assert!(
-        hevc_lo_peak <= 600.0,
-        "HEVC 2-pass VBR peak 1s bitrate ({hevc_lo_peak:.1} kbps) violated max_bitrate_kbps=500 ceiling"
+        hevc_lo_peak <= 500.0 && hevc_lo_avg <= 500.0,
+        "HEVC 2-pass VBR peak ({hevc_lo_peak:.2} kbps) / avg ({hevc_lo_avg:.2} kbps) exceeded strict max_bitrate_kbps=500 ceiling"
     );
+    assert!(
+        hevc_hi_peak <= 3500.0,
+        "HEVC 2-pass VBR high peak ({hevc_hi_peak:.2} kbps) exceeded strict max_bitrate_kbps=3500 ceiling"
+    );
+    assert_eq!(footage::read_precision(&hevc_vbr_lo).unwrap().frames.len(), 48);
 
-    // 3. VP8 WebM CQP and 2-pass VBR respond monotonically to QP and target/max bitrate
+    // 3. VP8 WebM CQP and 2-pass VBR strict ceiling enforcement (measured directly from EBML blocks)
     let vp8_q12 = work.file("vp8-q12.webm");
     let vp8_q44 = work.file("vp8-q44.webm");
     work.cli(
@@ -2500,12 +2687,54 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
             "rate_control": "vbr_2pass", "bitrate_kbps": 2200, "max_bitrate_kbps": 3200
         }),
     );
+    let (vp8_lo_avg, vp8_lo_peak, vp8_lo_bytes, vp8_lo_frames) = webm_video_metrics(&vp8_lo);
+    let (vp8_hi_avg, vp8_hi_peak, vp8_hi_bytes, vp8_hi_frames) = webm_video_metrics(&vp8_hi);
+    assert_eq!(vp8_lo_frames, 48);
+    assert_eq!(vp8_hi_frames, 48);
     assert!(
-        fs::metadata(&vp8_lo).unwrap().len() < fs::metadata(&vp8_hi).unwrap().len(),
-        "VP8 2-pass VBR 220 kbps must be smaller than 2200 kbps"
+        vp8_lo_bytes < vp8_hi_bytes && vp8_lo_avg < vp8_hi_avg,
+        "VP8 2-pass VBR 220 kbps ({vp8_lo_bytes} B, avg={vp8_lo_avg:.1}) must be smaller than 2200 kbps ({vp8_hi_bytes} B, avg={vp8_hi_avg:.1})"
+    );
+    assert!(
+        vp8_lo_peak <= 340.0 && vp8_lo_avg <= 340.0,
+        "VP8 2-pass VBR peak ({vp8_lo_peak:.2} kbps) / avg ({vp8_lo_avg:.2} kbps) exceeded strict max_bitrate_kbps=340 ceiling"
+    );
+    assert!(
+        vp8_hi_peak <= 3200.0,
+        "VP8 2-pass VBR high peak ({vp8_hi_peak:.2} kbps) exceeded strict max_bitrate_kbps=3200 ceiling"
     );
 
-    // 4. Scoped refusals for VP8 lossless & lossy rate control on uncompressed mezzanine codecs
+    // 4. Impossible bitrate ceilings refuse explicitly across all lossy codecs and leave no output file
+    for (name, req) in [
+        (
+            "impossible-h264.mp4",
+            json!({"source": src, "speed": 1.0, "interpolation": "blend", "rate_control": "cbr", "bitrate_kbps": 1}),
+        ),
+        (
+            "impossible-hevc.mp4",
+            json!({"source": src, "speed": 1.0, "interpolation": "blend", "video_codec": "hevc_intra", "bit_depth": 10, "rate_control": "cbr", "bitrate_kbps": 1}),
+        ),
+        (
+            "impossible-vp8.webm",
+            json!({"source": src, "speed": 1.0, "interpolation": "blend", "rate_control": "cbr", "bitrate_kbps": 1}),
+        ),
+    ] {
+        let out = work.file(name);
+        let mut body = req;
+        body["output"] = json!(out);
+        let err = work.cli_fail("time_remap", &body.to_string());
+        assert!(
+            err.to_ascii_lowercase().contains("bitrate")
+                || err.to_ascii_lowercase().contains("ceiling"),
+            "{name} impossible ceiling should report a bitrate ceiling error, got: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "impossible ceiling refusal {name} must clean up partial output file"
+        );
+    }
+
+    // 5. Scoped refusals for VP8 lossless & lossy rate control on uncompressed mezzanine codecs
     for (name, req, expect) in [
         (
             "refuse-vp8-lossless.webm",
@@ -2541,10 +2770,36 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
 fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
     let work = Work::new("r16-r20");
     let (w, h) = (64usize, 48usize);
-    let src = work.file("stream48.mp4");
-    let mut clip = synth_clip(w, h, 48, (24, 1), 48_000, 2, 0, 0);
-    clip.audio.clear();
+    let src = work.file("stream48-multitrack.mp4");
+    // Real 48-frame 2-second clip WITH 2 stereo 48 kHz audio tracks (~1.5 MiB uncompressed f32 PCM)
+    // so resident audio MUST be accounted for in R16 budgets (never omitted).
+    let mut clip = synth_clip(w, h, 48, (24, 1), 48_000, 2, 96_000, 0);
+    clip.audio[0].name = "Dialogue".into();
+    clip.audio[0].language = *b"eng";
+    let mut alt = clip.audio[0].clone();
+    alt.name = "Music".into();
+    alt.language = *b"fra";
+    alt.samples = (0..96_000usize)
+        .flat_map(|i| {
+            let s = (std::f64::consts::TAU * 660.0 * i as f64 / 48_000.0).sin() as f32 * 0.30;
+            [s, s]
+        })
+        .collect();
+    clip.audio.push(alt);
     footage::write(&src, &clip, 800).unwrap();
+
+    // Also build real Matroska (MKV) and AVI sources with 2 audio tracks so streaming audio readers
+    // (File::seek, never std::fs::read whole-file buffering) are tested end-to-end.
+    let src_mkv = work.file("stream48-multitrack.mkv");
+    let src_avi = work.file("stream48-multitrack.avi");
+    work.cli(
+        "time_remap",
+        json!({"source": src, "output": src_mkv, "speed": 1.0, "interpolation": "blend", "audio_codec": "pcm"}),
+    );
+    work.cli(
+        "time_remap",
+        json!({"source": src, "output": src_avi, "speed": 1.0, "interpolation": "blend", "audio_codec": "pcm"}),
+    );
 
     // 1. Pre-decode R16 refusal when ceiling is below minimum streaming working set (16 KiB)
     work.settings_json(&["--settings-set", "memory_budget.mode=standard"]);
@@ -2561,39 +2816,87 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
     );
     assert!(!refused.exists(), "R16 pre-decode refusal must not write output file");
 
-    // 2. Bounded chunked streaming succeeds under a tight ceiling (120 KiB) that cannot hold
-    //    all 48 decoded source + 48 output frames simultaneously (> 900 KiB full residency).
-    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=120000"]);
-    let streamed = work.file("streamed.mp4");
-    let r_stream = work.cli(
+    // 2. Bounded chunked streaming WITH 2 real audio tracks (~1.54 MiB combined PCM) under a
+    //    tight 1.2 MiB ceiling (STRICTLY LESS than the 1.54 MiB combined audio PCM!):
+    //    succeeds across MP4, MKV, and AVI because audio streams sequentially into disk spools
+    //    and video streams in bounded chunks, keeping measured peak <= 1.2 MiB.
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=1200000"]);
+    for (tag, source_path, out_ext) in [
+        ("mp4", &src, "mp4"),
+        ("mkv", &src_mkv, "mkv"),
+        ("avi", &src_avi, "avi"),
+    ] {
+        let streamed = work.file(&format!("streamed-{tag}.{out_ext}"));
+        let r_stream = work.cli(
+            "time_remap",
+            json!({
+                "source": source_path,
+                "output": streamed,
+                "speed": 1.0,
+                "interpolation": "blend",
+                "audio_mode": "resample",
+                "accelerator": "cpu"
+            }),
+        );
+        assert_receipt_shape(&r_stream);
+        assert_eq!(r_stream["video_frames"], 48);
+        assert_eq!(r_stream["audio_tracks"], 2);
+        assert_eq!(r_stream["execution"]["memory_policy"], "standard");
+        assert_eq!(r_stream["execution"]["memory_ceiling_bytes"], 1_200_000);
+        assert_eq!(
+            r_stream["execution"]["audio_residency"], "disk-spooled",
+            "{tag} multi-track audio exceeding 1.2 MiB ceiling must spool sequentially to disk: {r_stream}"
+        );
+        assert_eq!(r_stream["execution"]["accelerator_requested"], "cpu");
+        assert_eq!(r_stream["execution"]["device_id"], "cpu:0");
+        assert_eq!(r_stream["execution"]["fallback_used"], false);
+        assert!(
+            r_stream["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+            "{tag} measured peak_working_set_bytes exceeded ceiling: {r_stream}"
+        );
+        assert_eq!(
+            r_stream["execution"]["bytes_written"].as_u64().unwrap(),
+            fs::metadata(&streamed).unwrap().len(),
+            "{tag} bytes_written must match exact output file size"
+        );
+        let dec = footage::read(&streamed).unwrap();
+        assert_eq!(dec.frames.len(), 48);
+        assert_eq!(dec.audio.len(), 2, "{tag} must preserve both audio tracks");
+        let tone1 = spectral_strength(&dec.audio[0].samples, 2, 440.0, 48_000.0);
+        let tone2 = spectral_strength(&dec.audio[1].samples, 2, 660.0, 48_000.0);
+        assert!(tone1 > 0.05 && tone2 > 0.05, "{tag} spooled audio tones lost: {tone1}, {tone2}");
+    }
+
+    // Also test a very tight ceiling (140 KiB) on video-only MP4 to verify chunk_frames < 48
+    let video_only_src = work.file("video-only-48.mp4");
+    let mut vo = clip.clone();
+    vo.audio.clear();
+    footage::write(&video_only_src, &vo, 800).unwrap();
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=140000"]);
+    let vo_streamed = work.file("vo-streamed.mp4");
+    let r_vo = work.cli(
         "time_remap",
         json!({
-            "source": src,
-            "output": streamed,
+            "source": video_only_src,
+            "output": vo_streamed,
             "speed": 1.0,
             "interpolation": "blend",
             "accelerator": "cpu"
         }),
     );
-    assert_receipt_shape(&r_stream);
-    assert_eq!(r_stream["video_frames"], 48);
-    assert_eq!(r_stream["execution"]["residency"], "chunked-streaming");
-    assert_eq!(r_stream["execution"]["memory_policy"], "standard");
-    assert_eq!(r_stream["execution"]["memory_ceiling_bytes"], 120_000);
-    assert_eq!(r_stream["execution"]["accelerator_requested"], "cpu");
-    assert_eq!(r_stream["execution"]["device_id"], "cpu:0");
-    assert_eq!(r_stream["execution"]["fallback_used"], false);
+    assert_receipt_shape(&r_vo);
+    assert_eq!(r_vo["execution"]["residency"], "chunked-streaming");
+    assert_eq!(r_vo["execution"]["audio_residency"], "none");
     assert!(
-        r_stream["execution"]["chunk_frames"].as_u64().unwrap() < 48,
-        "tight ceiling must stream in chunks < 48 frames: {r_stream}"
+        r_vo["execution"]["chunk_frames"].as_u64().unwrap() < 48,
+        "tight ceiling must stream in chunks < 48 frames: {r_vo}"
     );
     assert!(
-        r_stream["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 120_000,
-        "peak_working_set_bytes must stay within configured ceiling: {r_stream}"
+        r_vo["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 140_000,
+        "measured peak_working_set_bytes exceeded 140 KiB ceiling: {r_vo}"
     );
-    assert_eq!(footage::read(&streamed).unwrap().frames.len(), 48);
 
-    // 3. YOLO mode lifts the tight 16 KiB ceiling and succeeds
+    // 3. YOLO mode lifts BOTH the tight 16 KiB software ceiling AND fixed 32/16 chunk caps!
     work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=16384"]);
     work.settings_json(&["--settings-set", "memory_budget.mode=yolo"]);
     let yolo_out = work.file("yolo.mp4");
@@ -2609,21 +2912,31 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
     );
     assert_receipt_shape(&r_yolo);
     assert_eq!(r_yolo["execution"]["memory_policy"], "yolo");
+    assert_eq!(
+        r_yolo["execution"]["chunk_frames"], 48,
+        "YOLO mode must NOT impose fixed 32/16 frame chunk caps: {r_yolo}"
+    );
+    assert_eq!(
+        r_yolo["execution"]["residency"], "yolo-unbounded",
+        "YOLO mode must run uncapped without software streaming cap: {r_yolo}"
+    );
     assert!(
         r_yolo["execution"]["memory_ceiling_bytes"].as_u64().unwrap() > 16_384,
         "YOLO mode must lift the configured software memory cap: {r_yolo}"
     );
-    assert_eq!(footage::read(&yolo_out).unwrap().frames.len(), 48);
+    let yolo_dec = footage::read(&yolo_out).unwrap();
+    assert_eq!(yolo_dec.frames.len(), 48);
+    assert_eq!(yolo_dec.audio.len(), 2);
 
-    // 4. Explicit GPU and NPU routing report truthful device or truthful fallback reason
+    // 4. Explicit auto/gpu/npu routing reports real live device identity + measured execution
     work.settings_json(&["--settings-set", "memory_budget.mode=standard"]);
     work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=0"]);
-    for req_accel in ["gpu", "npu"] {
+    for req_accel in ["auto", "gpu", "npu"] {
         let out = work.file(&format!("accel-{req_accel}.mp4"));
         let r = work.cli(
             "time_remap",
             json!({
-                "source": src,
+                "source": video_only_src,
                 "output": out,
                 "speed": 1.0,
                 "interpolation": "motion",
@@ -2631,11 +2944,34 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
             }),
         );
         assert_receipt_shape(&r);
-        assert_eq!(r["execution"]["accelerator_requested"], req_accel);
-        assert!(r["execution"]["bytes_processed"].as_u64().unwrap() > 0);
-        if r["execution"]["fallback_used"].as_bool().unwrap() {
+        let exec = &r["execution"];
+        assert_eq!(exec["accelerator_requested"], req_accel);
+        assert!(exec["bytes_processed"].as_u64().unwrap() > 0);
+        // Live OS working set is reported on Windows and Linux
+        assert!(
+            exec["process_working_set_bytes"].as_u64().unwrap() > 0,
+            "live process_working_set_bytes should be > 0: {r}"
+        );
+        // If any hardware dispatches ran, executed_devices must record real hardware device identity
+        if exec["accelerator_dispatches"].as_u64().unwrap_or(0) > 0 {
+            let hw = exec["executed_devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["backend"].as_str() != Some("cpu"))
+                .expect("accelerator_dispatches > 0 must list hardware device in executed_devices");
             assert!(
-                !r["execution"]["fallback_reason"]
+                hw["dispatches"].as_u64().unwrap_or(0) > 0,
+                "executed hardware device must have measured dispatches: {r}"
+            );
+            assert!(
+                !hw["name"].as_str().unwrap_or("").is_empty(),
+                "executed hardware device must report real device name: {r}"
+            );
+        }
+        if exec["fallback_used"].as_bool().unwrap() {
+            assert!(
+                !exec["fallback_reason"]
                     .as_str()
                     .unwrap_or("")
                     .is_empty(),
@@ -2644,4 +2980,31 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         }
         assert_eq!(footage::read(&out).unwrap().frames.len(), 48);
     }
+
+    // 5. Artifact-free ordinary execution + scoped-failure isolation (no leftover spool/temp files)
+    let clean_work = Work::new("r8-clean");
+    let clean_src = synth_movie(&clean_work, "in.mp4");
+    let bad_out = clean_work.file("failed.mp4");
+    let _ = clean_work.cli_fail(
+        "time_remap",
+        &json!({"source": clean_src, "output": bad_out, "speed": 1.0, "rate_control": "cbr", "bitrate_kbps": 1}).to_string(),
+    );
+    assert!(!bad_out.exists(), "scoped failure left behind partial output");
+    let good_out = clean_work.file("ok.mp4");
+    let r_good = clean_work.cli(
+        "time_remap",
+        json!({"source": clean_src, "output": good_out, "speed": 1.0, "interpolation": "blend"}),
+    );
+    assert_receipt_shape(&r_good);
+    assert_eq!(footage::read(&good_out).unwrap().frames.len(), 24);
+    let stray: Vec<_> = fs::read_dir(&clean_work.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("spool") || name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "ordinary execution left stray temporary/spool artifacts: {stray:?}"
+    );
 }

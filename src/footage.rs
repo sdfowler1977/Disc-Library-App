@@ -943,11 +943,15 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
     })
 }
 
-/// Decode only the audio tracks of an MP4/MOV file without decoding video frames.
-pub(crate) fn read_mp4_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+/// Decode a single audio track of an MP4/MOV file without decoding video
+/// frames, checking estimated decoded PCM residency against `budget_bytes`
+/// before reading/decoding samples and returning `(Soundtrack, compressed_bytes_read)`.
+pub(crate) fn read_mp4_audio_track(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+) -> Result<(Soundtrack, u64), String> {
     let tracks = mp4::read_tracks(path)?;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut audio = Vec::new();
     let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
     sound_tracks.sort_by_key(|track| {
         let english = track.language.eq_ignore_ascii_case(b"eng");
@@ -958,90 +962,129 @@ pub(crate) fn read_mp4_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String
             (false, false) => 3,
         }
     });
-    for track in sound_tracks {
-        let mut sound = if track.is_ac3 {
-            let mut bytes = Vec::new();
-            for index in 0..track.sizes.len() {
-                bytes.extend(mp4::read_sample(&mut file, track, index)?);
-            }
-            pcm_from_ac3(&bytes)?
-        } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
-            let mut bytes = Vec::new();
-            for index in 0..track.sizes.len() {
-                bytes.extend(mp4::read_sample(&mut file, track, index)?);
-            }
-            pcm_from_mp2(&bytes)?
-        } else if track.codec == "mp4a" {
-            let (rate, channels) =
-                crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
-            let mut samples = Vec::with_capacity(track.sizes.len());
-            for index in 0..track.sizes.len() {
-                samples.push(mp4::read_sample(&mut file, track, index)?);
-            }
-            let pcm = if rate == 48_000 {
-                crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
-            } else {
-                crate::media_pipeline::aac_lc::decode_audio_with_rate(
-                    &samples,
-                    usize::from(channels),
-                    rate,
-                )?
-            };
-            Soundtrack::new(rate, usize::from(channels), pcm)
-        } else if track.codec == "alac" {
-            let mut samples = Vec::with_capacity(track.sizes.len());
-            for index in 0..track.sizes.len() {
-                samples.push(mp4::read_sample(&mut file, track, index)?);
-            }
-            let decoded = disc_library::audio_codecs::alac::decode_alac_packets(
-                &track.alac_cookie,
-                &samples,
-            )?;
-            Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
-        } else if matches!(
-            track.codec.as_str(),
-            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
-        ) {
-            let raw = read_mp4_track_contiguous(&mut file, track)?;
-            let ch = usize::from(track.channels.max(1));
-            let rate = track.sample_rate.max(1);
-            let pcm: Vec<f32> = match track.codec.as_str() {
-                "sowt" => raw
-                    .chunks_exact(2)
-                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
-                    .collect(),
-                "twos" | "lpcm" => raw
-                    .chunks_exact(2)
-                    .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0)
-                    .collect(),
-                "in24" => raw
-                    .chunks_exact(3)
-                    .map(|c| {
-                        let v = ((i32::from(c[0]) << 24)
-                            | (i32::from(c[1]) << 16)
-                            | (i32::from(c[2]) << 8))
-                            >> 8;
-                        (f64::from(v) / 8_388_608.0) as f32
-                    })
-                    .collect(),
-                "in32" => raw
-                    .chunks_exact(4)
-                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-                    .collect(),
-                _ => raw
-                    .chunks_exact(4)
-                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
-            };
-            Soundtrack::new(rate, ch, pcm)
-        } else {
+    let track = sound_tracks
+        .get(track_index)
+        .copied()
+        .ok_or_else(|| format!("MP4 audio track {track_index} does not exist"))?;
+    let est_ticks: u64 = if !track.sample_durations.is_empty() {
+        track.sample_durations.iter().map(|&d| u64::from(d)).sum()
+    } else {
+        track.duration_ticks
+    };
+    let est_pcm_bytes = est_ticks
+        .saturating_mul(u64::from(track.channels.max(1)))
+        .saturating_mul(4);
+    if let Some(limit) = budget_bytes {
+        if est_pcm_bytes > limit {
             return Err(format!(
-                "Audio codec {} is not decodable; sound cannot be preserved",
-                track.codec
+                "MP4 audio track exceeds the current memory budget ({est_pcm_bytes} bytes estimated, ceiling {limit} bytes)"
             ));
+        }
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes_read = 0u64;
+    let mut sound = if track.is_ac3 {
+        let mut bytes = Vec::new();
+        for index in 0..track.sizes.len() {
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            bytes.extend(s);
+        }
+        pcm_from_ac3(&bytes)?
+    } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+        let mut bytes = Vec::new();
+        for index in 0..track.sizes.len() {
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            bytes.extend(s);
+        }
+        pcm_from_mp2(&bytes)?
+    } else if track.codec == "mp4a" {
+        let (rate, channels) =
+            crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
+        let mut samples = Vec::with_capacity(track.sizes.len());
+        for index in 0..track.sizes.len() {
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            samples.push(s);
+        }
+        let pcm = if rate == 48_000 {
+            crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
+        } else {
+            crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &samples,
+                usize::from(channels),
+                rate,
+            )?
         };
-        sound.language = track.language;
-        sound.name = track.name.clone();
+        Soundtrack::new(rate, usize::from(channels), pcm)
+    } else if track.codec == "alac" {
+        let mut samples = Vec::with_capacity(track.sizes.len());
+        for index in 0..track.sizes.len() {
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            samples.push(s);
+        }
+        let decoded = disc_library::audio_codecs::alac::decode_alac_packets(
+            &track.alac_cookie,
+            &samples,
+        )?;
+        Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+    } else if matches!(
+        track.codec.as_str(),
+        "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+    ) {
+        let raw = read_mp4_track_contiguous(&mut file, track)?;
+        bytes_read = bytes_read.saturating_add(raw.len() as u64);
+        let ch = usize::from(track.channels.max(1));
+        let rate = track.sample_rate.max(1);
+        let pcm: Vec<f32> = match track.codec.as_str() {
+            "sowt" => raw
+                .chunks_exact(2)
+                .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                .collect(),
+            "twos" | "lpcm" => raw
+                .chunks_exact(2)
+                .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0)
+                .collect(),
+            "in24" => raw
+                .chunks_exact(3)
+                .map(|c| {
+                    let v = ((i32::from(c[0]) << 24)
+                        | (i32::from(c[1]) << 16)
+                        | (i32::from(c[2]) << 8))
+                        >> 8;
+                    (f64::from(v) / 8_388_608.0) as f32
+                })
+                .collect(),
+            "in32" => raw
+                .chunks_exact(4)
+                .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
+                .collect(),
+            _ => raw
+                .chunks_exact(4)
+                .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        };
+        Soundtrack::new(rate, ch, pcm)
+    } else {
+        return Err(format!(
+            "Audio codec {} is not decodable; sound cannot be preserved",
+            track.codec
+        ));
+    };
+    sound.language = track.language;
+    sound.name = track.name.clone();
+    Ok((sound, bytes_read))
+}
+
+/// Decode only the audio tracks of an MP4/MOV file without decoding video frames.
+pub(crate) fn read_mp4_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+    let tracks = mp4::read_tracks(path)?;
+    let count = tracks.iter().filter(|t| &t.handler == b"soun").count();
+    let mut audio = Vec::with_capacity(count);
+    for idx in 0..count {
+        let (sound, _) = read_mp4_audio_track(path, idx, None)?;
         audio.push(sound);
     }
     Ok(audio)
@@ -1061,6 +1104,7 @@ pub struct PrecisionHeader {
     pub color: disc_library::time_remap::ColorMetadata,
     pub is_native_yuv: bool,
     pub audio_tracks: usize,
+    pub audio_track_estimated_bytes: Vec<u64>,
     pub estimated_audio_bytes: u64,
     pub supports_streaming: bool,
 }
@@ -1179,7 +1223,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         )
     };
     let sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
-    let est_audio: u64 = sound_tracks
+    let audio_track_estimated_bytes: Vec<u64> = sound_tracks
         .iter()
         .map(|t| {
             let ticks: u64 = if !t.sample_durations.is_empty() {
@@ -1190,7 +1234,8 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             let ch = u64::from(t.channels.max(1));
             ticks.saturating_mul(ch * 4)
         })
-        .sum();
+        .collect();
+    let est_audio: u64 = audio_track_estimated_bytes.iter().copied().sum();
     Ok(PrecisionHeader {
         width: video.width as usize,
         height: video.height as usize,
@@ -1202,6 +1247,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         color,
         is_native_yuv,
         audio_tracks: sound_tracks.len(),
+        audio_track_estimated_bytes,
         estimated_audio_bytes: est_audio,
         supports_streaming: true,
     })
@@ -1229,6 +1275,7 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                     color: idx.color,
                     is_native_yuv: !idx.has_alpha,
                     audio_tracks: idx.audio_tracks,
+                    audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
                     estimated_audio_bytes: idx.estimated_audio_bytes,
                     supports_streaming: true,
                 });
@@ -1252,6 +1299,7 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                         color: disc_library::time_remap::ColorMetadata::bt709(),
                         is_native_yuv,
                         audio_tracks: idx.audio_tracks,
+                        audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
                         estimated_audio_bytes: idx.estimated_audio_bytes,
                         supports_streaming: true,
                     });
@@ -1277,6 +1325,12 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     } else {
         1
     };
+    let audio_tracks = usize::from(info.audio != 0);
+    let est_audio = if audio_tracks > 0 && duration_secs > 0.0 && duration_secs.is_finite() {
+        ((duration_secs * 48_000.0).ceil() as u64).saturating_mul(2 * 4)
+    } else {
+        0
+    };
     Ok(PrecisionHeader {
         width: info.size.0 as usize,
         height: info.size.1 as usize,
@@ -1287,8 +1341,9 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         has_alpha: false,
         color: disc_library::time_remap::ColorMetadata::bt709(),
         is_native_yuv: false,
-        audio_tracks: usize::from(info.audio != 0),
-        estimated_audio_bytes: 0,
+        audio_tracks,
+        audio_track_estimated_bytes: if audio_tracks > 0 { vec![est_audio] } else { Vec::new() },
+        estimated_audio_bytes: est_audio,
         supports_streaming: false,
     })
 }
@@ -1359,6 +1414,8 @@ pub struct PrecisionVideoReader {
     cache: std::collections::HashMap<usize, PrecisionFrame>,
     lru: std::collections::VecDeque<usize>,
     max_cached_frames: usize,
+    bytes_read: u64,
+    cache_bytes: u64,
 }
 
 impl PrecisionVideoReader {
@@ -1402,6 +1459,8 @@ impl PrecisionVideoReader {
                 cache: std::collections::HashMap::with_capacity(cap),
                 lru: std::collections::VecDeque::with_capacity(cap + 1),
                 max_cached_frames: cap,
+                bytes_read: 0,
+                cache_bytes: 0,
             });
         }
         if let Ok(SourceKind::Matroska) = source::detect(path) {
@@ -1417,6 +1476,7 @@ impl PrecisionVideoReader {
                 color: index.color,
                 is_native_yuv: !index.has_alpha,
                 audio_tracks: index.audio_tracks,
+                audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
                 estimated_audio_bytes: index.estimated_audio_bytes,
                 supports_streaming: true,
             };
@@ -1432,6 +1492,8 @@ impl PrecisionVideoReader {
                 cache: std::collections::HashMap::with_capacity(cap),
                 lru: std::collections::VecDeque::with_capacity(cap + 1),
                 max_cached_frames: cap,
+                bytes_read: 0,
+                cache_bytes: 0,
             });
         }
         if let Ok(SourceKind::Avi) = source::detect(path) {
@@ -1453,6 +1515,7 @@ impl PrecisionVideoReader {
                     color: disc_library::time_remap::ColorMetadata::bt709(),
                     is_native_yuv,
                     audio_tracks: index.audio_tracks,
+                    audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
                     estimated_audio_bytes: index.estimated_audio_bytes,
                     supports_streaming: true,
                 };
@@ -1468,19 +1531,24 @@ impl PrecisionVideoReader {
                     cache: std::collections::HashMap::with_capacity(cap),
                     lru: std::collections::VecDeque::with_capacity(cap + 1),
                     max_cached_frames: cap,
+                    bytes_read: 0,
+                    cache_bytes: 0,
                 });
             }
         }
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let clip = read_precision(path)?;
         if clip.frames.is_empty() {
             return Err("Time remap requires video".into());
         }
         let is_native_yuv = matches!(clip.frames.first(), Some(PrecisionFrame::Yuv(_)));
-        let est_audio: u64 = clip
+        let audio_track_estimated_bytes: Vec<u64> = clip
             .audio
             .iter()
             .map(|a| (a.samples.len() * std::mem::size_of::<f32>()) as u64)
-            .sum();
+            .collect();
+        let est_audio: u64 = audio_track_estimated_bytes.iter().copied().sum();
+        let loaded_video_bytes: u64 = clip.frames.iter().map(precision_frame_bytes).sum();
         let header = PrecisionHeader {
             width: clip.width,
             height: clip.height,
@@ -1492,6 +1560,7 @@ impl PrecisionVideoReader {
             color: clip.color,
             is_native_yuv,
             audio_tracks: clip.audio.len(),
+            audio_track_estimated_bytes,
             estimated_audio_bytes: est_audio,
             supports_streaming: false,
         };
@@ -1504,6 +1573,8 @@ impl PrecisionVideoReader {
             cache: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
             max_cached_frames: cap,
+            bytes_read: file_len,
+            cache_bytes: loaded_video_bytes,
         })
     }
 
@@ -1515,20 +1586,44 @@ impl PrecisionVideoReader {
         self.header.supports_streaming
     }
 
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    pub fn cache_resident_bytes(&self) -> u64 {
+        self.cache_bytes
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.lru.clear();
+        if !matches!(self.backend, PrecisionReaderBackend::Loaded { .. }) {
+            self.cache_bytes = 0;
+        }
+    }
+
     fn cache_put(&mut self, index: usize, frame: PrecisionFrame) {
-        if self.cache.contains_key(&index) {
-            self.cache.insert(index, frame);
+        let fb = precision_frame_bytes(&frame);
+        if let Some(prev) = self.cache.insert(index, frame) {
+            self.cache_bytes = self
+                .cache_bytes
+                .saturating_sub(precision_frame_bytes(&prev))
+                .saturating_add(fb);
             return;
         }
-        while self.cache.len() >= self.max_cached_frames {
+        while self.cache.len() > self.max_cached_frames {
             if let Some(evict) = self.lru.pop_front() {
-                self.cache.remove(&evict);
+                if let Some(old) = self.cache.remove(&evict) {
+                    self.cache_bytes = self
+                        .cache_bytes
+                        .saturating_sub(precision_frame_bytes(&old));
+                }
             } else {
                 break;
             }
         }
         self.lru.push_back(index);
-        self.cache.insert(index, frame);
+        self.cache_bytes = self.cache_bytes.saturating_add(fb);
     }
 
     pub fn load_frame(&mut self, display_index: usize) -> Result<PrecisionFrame, String> {
@@ -1541,7 +1636,22 @@ impl PrecisionVideoReader {
         if let Some(cached) = self.cache.get(&display_index) {
             return Ok(cached.clone());
         }
+        let est_read = match &self.backend {
+            PrecisionReaderBackend::Mp4 {
+                video,
+                display_to_decode,
+                ..
+            } => u64::from(video.sizes.get(display_to_decode[display_index]).copied().unwrap_or(0)),
+            PrecisionReaderBackend::Matroska { index, .. } => {
+                index.frames.get(display_index).map_or(0, |f| f.1 as u64)
+            }
+            PrecisionReaderBackend::Avi { index, .. } => {
+                index.frames.get(display_index).map_or(0, |f| f.1 as u64)
+            }
+            PrecisionReaderBackend::Loaded { .. } => 0,
+        };
         let decoded = self.decode_frame_uncached(display_index)?;
+        self.bytes_read = self.bytes_read.saturating_add(est_read);
         self.cache_put(display_index, decoded.clone());
         Ok(decoded)
     }
@@ -1932,19 +2042,70 @@ impl PrecisionVideoReader {
         }
     }
 
+    pub fn read_audio_track(
+        &mut self,
+        index: usize,
+        budget_bytes: Option<u64>,
+    ) -> Result<Soundtrack, String> {
+        if index >= self.header.audio_tracks {
+            return Err(format!(
+                "Audio track {index} exceeds available track count {}",
+                self.header.audio_tracks
+            ));
+        }
+        match &mut self.backend {
+            PrecisionReaderBackend::Mp4 { path, .. } => {
+                let (sound, read) = read_mp4_audio_track(path, index, budget_bytes)?;
+                self.bytes_read = self.bytes_read.saturating_add(read);
+                Ok(sound)
+            }
+            PrecisionReaderBackend::Matroska { path, .. } => {
+                let (sound, read) =
+                    crate::legacy_footage::read_matroska_audio_track(path, index, budget_bytes)?;
+                self.bytes_read = self.bytes_read.saturating_add(read);
+                Ok(sound)
+            }
+            PrecisionReaderBackend::Avi { path, .. } => {
+                let (sound, read) =
+                    crate::legacy_footage::read_avi_audio_track(path, index, budget_bytes)?;
+                self.bytes_read = self.bytes_read.saturating_add(read);
+                Ok(sound)
+            }
+            PrecisionReaderBackend::Loaded { audio, .. } => {
+                if index < audio.len() {
+                    Ok(audio[index].clone())
+                } else {
+                    Err(format!("Loaded audio track {index} missing"))
+                }
+            }
+        }
+    }
+
     pub fn read_audio_tracks(&mut self) -> Result<Vec<Soundtrack>, String> {
         if self.header.audio_tracks == 0 {
             return Ok(Vec::new());
         }
-        match &mut self.backend {
-            PrecisionReaderBackend::Mp4 { path, .. } => read_mp4_audio_only(path),
-            PrecisionReaderBackend::Matroska { path, .. } => {
-                Ok(crate::legacy_footage::read_matroska_audio_only(path).unwrap_or_default())
-            }
-            PrecisionReaderBackend::Avi { path, .. } => {
-                Ok(crate::legacy_footage::read_avi_audio_only(path).unwrap_or_default())
-            }
-            PrecisionReaderBackend::Loaded { audio, .. } => Ok(std::mem::take(audio)),
+        let mut out = Vec::with_capacity(self.header.audio_tracks);
+        for idx in 0..self.header.audio_tracks {
+            out.push(self.read_audio_track(idx, None)?);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn precision_frame_bytes(frame: &PrecisionFrame) -> u64 {
+    match frame {
+        PrecisionFrame::Yuv(y) => {
+            let samples = y.y().len()
+                + y.cb().len()
+                + y.cr().len()
+                + y.alpha().map_or(0, <[u16]>::len);
+            (samples * std::mem::size_of::<u16>()) as u64
+        }
+        PrecisionFrame::Rgb16(p) => {
+            let pixels = (p.width() as usize).saturating_mul(p.height() as usize);
+            let per_px = if p.has_alpha() { 8usize } else { 6usize };
+            (pixels * per_px) as u64
         }
     }
 }

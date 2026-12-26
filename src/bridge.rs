@@ -6223,6 +6223,60 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "broadcast_capture" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut bc_props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": disc_library::broadcast_capture::ACTIONS})),
+                    ("id", json!({"type": "string", "minLength": 1})),
+                    ("name", json!({"type": "string", "minLength": 1})),
+                    ("url", json!({"type": "string", "minLength": 1})),
+                    ("stream_url", json!({"type": "string", "minLength": 1})),
+                    ("directory_url", json!({"type": "string", "minLength": 1})),
+                    ("feed_url", json!({"type": "string", "minLength": 1})),
+                    ("enclosure_url", json!({"type": "string", "minLength": 1})),
+                    ("station_id", json!({"type": "string", "minLength": 1})),
+                    ("station_ids", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("stations", json!({"type": "array", "items": {"type": "object"}})),
+                    ("podcast_id", json!({"type": "string", "minLength": 1})),
+                    ("episode_guid", json!({"type": "string", "minLength": 1})),
+                    ("episode_index", json!({"type": "integer", "minimum": 0})),
+                    ("query", json!({"type": "string"})),
+                    ("artist", json!({"type": "string"})),
+                    ("title", json!({"type": "string"})),
+                    ("genre", json!({"type": "string"})),
+                    ("country", json!({"type": "string"})),
+                    ("language", json!({"type": "string"})),
+                    ("codec", json!({"type": "string"})),
+                    ("min_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("limit", json!({"type": "integer", "minimum": 1})),
+                    ("max_episodes", json!({"type": "integer", "minimum": 1})),
+                    ("save_results", json!({"type": "boolean"})),
+                    ("output_dir", json!({"type": "string", "minLength": 1})),
+                    ("output_format", json!({"type": "string", "enum": ["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"]})),
+                    ("duration_seconds", json!({"type": "integer", "minimum": 1})),
+                    ("max_bytes", json!({"type": "integer", "minimum": 1})),
+                    ("auto_split", json!({"type": "boolean"})),
+                    ("acoustic_split", json!({"type": "boolean"})),
+                    ("write_tags", json!({"type": "boolean"})),
+                    ("track_sheet", json!({"type": "boolean"})),
+                    ("apply_wishlist", json!({"type": "boolean"})),
+                    ("deduplicate", json!({"type": "boolean"})),
+                    ("enabled", json!({"type": "boolean"})),
+                    ("schedule_kind", json!({"type": "string", "enum": ["once", "one_time", "weekly"]})),
+                    ("start_utc", json!({"type": "string", "minLength": 1})),
+                    ("start_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("weekdays", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("time_of_day", json!({"type": "string", "minLength": 1})),
+                    ("now_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("data_dir", json!({"type": "string", "minLength": 1})),
+                ] {
+                    bc_props.insert(k.to_owned(), v);
+                }
+                entry["inputSchema"]["properties"] = V::Object(bc_props);
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -6422,6 +6476,7 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "broadcast_capture"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

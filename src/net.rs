@@ -245,6 +245,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"

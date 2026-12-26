@@ -19,7 +19,7 @@ use crate::legacy_footage::{
     hevc::HevcPrecisionIntraEncoder, AviStreamWriter, AviVideoCodec,
 };
 use crate::media_pipeline::{
-    aac::AacEncoder,
+    aac::{AacEncoder, AacPcmStream},
     ac3,
     audio_sync::gcc_phat_lag,
     compute::{parallel_map, ComputeTopology},
@@ -39,9 +39,10 @@ use disc_library::time_remap::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1267,168 +1268,390 @@ fn resolve_topology(choice: AcceleratorChoice) -> ComputeTopology {
 }
 
 #[derive(Clone)]
+struct DiscoveredComputeDevice {
+    id: String,
+    route_id: String,
+    name: String,
+    backend: String,
+    dedicated_bytes: Option<u64>,
+    shared_bytes: Option<u64>,
+    unified_memory: bool,
+}
+
+impl DiscoveredComputeDevice {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.route_id,
+            "raw_id": self.id,
+            "name": self.name,
+            "backend": self.backend,
+            "dedicated_bytes": self.dedicated_bytes,
+            "shared_bytes": self.shared_bytes,
+            "unified_memory": self.unified_memory,
+        })
+    }
+}
+
+#[derive(Clone)]
 struct CachedAccelProbe {
-    has_gpu: bool,
-    has_npu: bool,
-    discovered: Vec<String>,
+    devices: Vec<DiscoveredComputeDevice>,
+    gpu_devices: Vec<DiscoveredComputeDevice>,
+    npu_devices: Vec<DiscoveredComputeDevice>,
+    discovered_ids: Vec<String>,
 }
 
 fn discover_accelerators_cached() -> &'static CachedAccelProbe {
     static PROBE: OnceLock<CachedAccelProbe> = OnceLock::new();
     PROBE.get_or_init(|| {
         let report = disc_os_ffi::compute::probe();
-        let has_gpu = report.gpu.is_ok();
-        let has_npu = report.npu.is_ok();
-        let mut discovered = Vec::new();
-        if has_gpu {
-            discovered.push("gpu:0".to_string());
+        let mut devices = Vec::new();
+        let mut gpu_devices = Vec::new();
+        let mut npu_devices = Vec::new();
+        for dev in &report.devices {
+            let backend = dev.backend.as_str();
+            let verified = match backend {
+                "gpu" => report.gpu.is_ok(),
+                "npu" => report.npu.is_ok(),
+                _ => false,
+            };
+            if !verified {
+                continue;
+            }
+            let ded = dev.dedicated_bytes.unwrap_or(0);
+            let shr = dev.shared_bytes.unwrap_or(0);
+            let unified_memory = ded == 0 && shr > 0;
+            let route_id = format!("{}:{}", dev.backend, dev.id);
+            let entry = DiscoveredComputeDevice {
+                id: dev.id.clone(),
+                route_id,
+                name: dev.name.clone(),
+                backend: dev.backend.clone(),
+                dedicated_bytes: dev.dedicated_bytes,
+                shared_bytes: dev.shared_bytes,
+                unified_memory,
+            };
+            if backend == "gpu" {
+                gpu_devices.push(entry.clone());
+            } else if backend == "npu" {
+                npu_devices.push(entry.clone());
+            }
+            devices.push(entry);
         }
-        if has_npu {
-            discovered.push("npu:0".to_string());
+        // Fallback metadata entry if probe verified a backend without populating DeviceInfo rows.
+        if report.gpu.is_ok() && gpu_devices.is_empty() {
+            let name = report.gpu.clone().unwrap_or_else(|_| "GPU".into());
+            let entry = DiscoveredComputeDevice {
+                id: "0".into(),
+                route_id: "gpu:0".into(),
+                name,
+                backend: "gpu".into(),
+                dedicated_bytes: None,
+                shared_bytes: None,
+                unified_memory: false,
+            };
+            gpu_devices.push(entry.clone());
+            devices.push(entry);
         }
+        if report.npu.is_ok() && npu_devices.is_empty() {
+            let name = report.npu.clone().unwrap_or_else(|_| "NPU".into());
+            let entry = DiscoveredComputeDevice {
+                id: "0".into(),
+                route_id: "npu:0".into(),
+                name,
+                backend: "npu".into(),
+                dedicated_bytes: None,
+                shared_bytes: None,
+                unified_memory: true,
+            };
+            npu_devices.push(entry.clone());
+            devices.push(entry);
+        }
+        let discovered_ids: Vec<String> = devices.iter().map(|d| d.route_id.clone()).collect();
         CachedAccelProbe {
-            has_gpu,
-            has_npu,
-            discovered,
+            devices,
+            gpu_devices,
+            npu_devices,
+            discovered_ids,
         }
     })
 }
 
-#[derive(Clone, Copy)]
-enum HwSmootherBackend {
-    None,
-    Gpu { min_pixels: usize, fallback_npu: bool },
-    Npu { min_pixels: usize },
-}
-
+/// Topology-aware concurrent multi-device schedule across all eligible
+/// discovered GPUs and NPUs with deterministic per-dispatch fallback.
 struct AccelRoutePlan {
-    backend: HwSmootherBackend,
-    discovered: Vec<String>,
-    device_id: &'static str,
-    engine: &'static str,
+    scheduled_devices: Vec<DiscoveredComputeDevice>,
+    discovered_devices: Vec<DiscoveredComputeDevice>,
+    discovered_ids: Vec<String>,
+    min_pixels: usize,
     uses_npu: bool,
     fallback_used: bool,
     fallback_reason: Option<String>,
+    rr_cursor: AtomicUsize,
+}
+
+fn cpu_device_name() -> String {
+    format!(
+        "Multicore CPU ({} {})",
+        std::env::consts::ARCH,
+        detect_simd_tier()
+    )
 }
 
 fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
+    let probe = discover_accelerators_cached();
+    let discovered_devices = probe.devices.clone();
+    let discovered_ids = probe.discovered_ids.clone();
+    const MIN_PIXELS: usize = 256;
+
     match choice {
         AcceleratorChoice::Cpu => AccelRoutePlan {
-            backend: HwSmootherBackend::None,
-            discovered: Vec::new(),
-            device_id: "cpu:0",
-            engine: "owned-time-remap-cpu",
+            scheduled_devices: Vec::new(),
+            discovered_devices,
+            discovered_ids,
+            min_pixels: MIN_PIXELS,
             uses_npu: false,
             fallback_used: false,
             fallback_reason: None,
+            rr_cursor: AtomicUsize::new(0),
         },
         AcceleratorChoice::Gpu => {
-            let probe = discover_accelerators_cached();
-            if probe.has_gpu {
+            if !probe.gpu_devices.is_empty() {
                 AccelRoutePlan {
-                    backend: HwSmootherBackend::Gpu {
-                        min_pixels: 4096,
-                        fallback_npu: false,
-                    },
-                    discovered: probe.discovered.clone(),
-                    device_id: "gpu:0",
-                    engine: "owned-time-remap-gpu-cpu",
+                    scheduled_devices: probe.gpu_devices.clone(),
+                    discovered_devices,
+                    discovered_ids,
+                    min_pixels: MIN_PIXELS,
                     uses_npu: false,
                     fallback_used: false,
                     fallback_reason: None,
+                    rr_cursor: AtomicUsize::new(0),
                 }
             } else {
                 AccelRoutePlan {
-                    backend: HwSmootherBackend::None,
-                    discovered: probe.discovered.clone(),
-                    device_id: "cpu:0",
-                    engine: "owned-time-remap-cpu",
+                    scheduled_devices: Vec::new(),
+                    discovered_devices,
+                    discovered_ids,
+                    min_pixels: MIN_PIXELS,
                     uses_npu: false,
                     fallback_used: true,
                     fallback_reason: Some("requested GPU unavailable; executed on multicore CPU".into()),
+                    rr_cursor: AtomicUsize::new(0),
                 }
             }
         }
         AcceleratorChoice::Npu => {
-            let probe = discover_accelerators_cached();
-            if probe.has_npu {
+            if !probe.npu_devices.is_empty() {
                 AccelRoutePlan {
-                    backend: HwSmootherBackend::Npu { min_pixels: 4096 },
-                    discovered: probe.discovered.clone(),
-                    device_id: "npu:0",
-                    engine: "owned-time-remap-npu-cpu",
+                    scheduled_devices: probe.npu_devices.clone(),
+                    discovered_devices,
+                    discovered_ids,
+                    min_pixels: MIN_PIXELS,
                     uses_npu: true,
                     fallback_used: false,
                     fallback_reason: None,
+                    rr_cursor: AtomicUsize::new(0),
                 }
             } else {
                 AccelRoutePlan {
-                    backend: HwSmootherBackend::None,
-                    discovered: probe.discovered.clone(),
-                    device_id: "cpu:0",
-                    engine: "owned-time-remap-cpu",
+                    scheduled_devices: Vec::new(),
+                    discovered_devices,
+                    discovered_ids,
+                    min_pixels: MIN_PIXELS,
                     uses_npu: false,
                     fallback_used: true,
                     fallback_reason: Some("requested NPU unavailable; executed on multicore CPU".into()),
+                    rr_cursor: AtomicUsize::new(0),
                 }
             }
         }
         AcceleratorChoice::Auto => {
             if !crate::overrides::accelerators_enabled() {
                 return AccelRoutePlan {
-                    backend: HwSmootherBackend::None,
-                    discovered: Vec::new(),
-                    device_id: "cpu:0",
-                    engine: "owned-time-remap-cpu",
+                    scheduled_devices: Vec::new(),
+                    discovered_devices,
+                    discovered_ids,
+                    min_pixels: MIN_PIXELS,
                     uses_npu: false,
                     fallback_used: false,
                     fallback_reason: None,
+                    rr_cursor: AtomicUsize::new(0),
                 };
             }
-            let probe = discover_accelerators_cached();
-            if probe.has_gpu {
-                AccelRoutePlan {
-                    backend: HwSmootherBackend::Gpu {
-                        min_pixels: 4096,
-                        fallback_npu: probe.has_npu,
-                    },
-                    discovered: probe.discovered.clone(),
-                    device_id: "gpu:0",
-                    engine: "owned-time-remap-gpu-cpu",
-                    uses_npu: probe.has_npu,
-                    fallback_used: false,
-                    fallback_reason: None,
+            // Schedule ALL eligible discovered GPUs and NPUs concurrently in
+            // topology order rather than holding secondary accelerators idle.
+            let mut scheduled = Vec::with_capacity(probe.devices.len());
+            let max_len = probe.gpu_devices.len().max(probe.npu_devices.len());
+            for i in 0..max_len {
+                if let Some(g) = probe.gpu_devices.get(i) {
+                    scheduled.push(g.clone());
                 }
-            } else if probe.has_npu {
-                AccelRoutePlan {
-                    backend: HwSmootherBackend::Npu { min_pixels: 4096 },
-                    discovered: probe.discovered.clone(),
-                    device_id: "npu:0",
-                    engine: "owned-time-remap-npu-cpu",
-                    uses_npu: true,
-                    fallback_used: false,
-                    fallback_reason: None,
-                }
-            } else {
-                AccelRoutePlan {
-                    backend: HwSmootherBackend::None,
-                    discovered: probe.discovered.clone(),
-                    device_id: "cpu:0",
-                    engine: "owned-time-remap-cpu",
-                    uses_npu: false,
-                    fallback_used: false,
-                    fallback_reason: None,
+                if let Some(n) = probe.npu_devices.get(i) {
+                    scheduled.push(n.clone());
                 }
             }
+            let uses_npu = scheduled.iter().any(|d| d.backend == "npu");
+            AccelRoutePlan {
+                scheduled_devices: scheduled,
+                discovered_devices,
+                discovered_ids,
+                min_pixels: MIN_PIXELS,
+                uses_npu,
+                fallback_used: false,
+                fallback_reason: None,
+                rr_cursor: AtomicUsize::new(0),
+            }
         }
+    }
+}
+
+#[derive(Default, Clone)]
+struct DeviceExecStats {
+    name: String,
+    backend: String,
+    unified_memory: bool,
+    dispatches: u64,
+    host_device_transfers: u64,
+    transfer_bytes: u64,
+}
+
+/// Live tracked memory high-water mark for R16/R20 measured residency reporting.
+struct WorkingSetTracker {
+    current: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl WorkingSetTracker {
+    fn new() -> Self {
+        Self {
+            current: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        }
+    }
+
+    fn alloc(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let after = self.current.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        let mut prev = self.peak.load(Ordering::Relaxed);
+        while after > prev {
+            match self.peak.compare_exchange_weak(
+                prev,
+                after,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn free(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .current
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+    }
+
+    fn observe_peak_with_extra(&self, extra_bytes: u64) {
+        let total = self.current.load(Ordering::Relaxed).saturating_add(extra_bytes);
+        let mut prev = self.peak.load(Ordering::Relaxed);
+        while total > prev {
+            match self.peak.compare_exchange_weak(
+                prev,
+                total,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn peak_bytes(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    fn lease(&self, bytes: u64) -> MemLease<'_> {
+        self.alloc(bytes);
+        MemLease {
+            tracker: self,
+            bytes,
+        }
+    }
+}
+
+struct MemLease<'a> {
+    tracker: &'a WorkingSetTracker,
+    bytes: u64,
+}
+
+impl Drop for MemLease<'_> {
+    fn drop(&mut self) {
+        self.tracker.free(self.bytes);
+    }
+}
+
+/// RAII guard that unlinks an in-progress output file if execution fails or is
+/// refused mid-stream so no truncated/violating output file is left behind.
+struct OutputFileGuard<'a> {
+    path: &'a Path,
+    committed: bool,
+}
+
+impl<'a> OutputFileGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OutputFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+struct JobDeviceGuard(Option<String>);
+
+impl JobDeviceGuard {
+    fn set(route_id: String) -> Self {
+        let prev = disc_os_ffi::compute::JOB_DEVICE.with_borrow(|c| c.clone());
+        disc_os_ffi::compute::JOB_DEVICE.set(Some(route_id));
+        Self(prev)
+    }
+}
+
+impl Drop for JobDeviceGuard {
+    fn drop(&mut self) {
+        disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
     }
 }
 
 struct RemapExecTelemetry {
     accelerator_dispatches: AtomicU64,
     host_device_transfers: AtomicU64,
+    host_device_transfer_bytes: AtomicU64,
     runtime_fallbacks: AtomicU64,
-    bytes_processed: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_computed: AtomicU64,
+    bytes_written: AtomicU64,
+    per_device: Mutex<BTreeMap<String, DeviceExecStats>>,
+    working_set: WorkingSetTracker,
 }
 
 impl RemapExecTelemetry {
@@ -1436,67 +1659,458 @@ impl RemapExecTelemetry {
         Self {
             accelerator_dispatches: AtomicU64::new(0),
             host_device_transfers: AtomicU64::new(0),
+            host_device_transfer_bytes: AtomicU64::new(0),
             runtime_fallbacks: AtomicU64::new(0),
-            bytes_processed: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            bytes_computed: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            per_device: Mutex::new(BTreeMap::new()),
+            working_set: WorkingSetTracker::new(),
         }
+    }
+
+    fn record_device_dispatch(
+        &self,
+        dev: &DiscoveredComputeDevice,
+        upload_bytes: u64,
+        download_bytes: u64,
+    ) {
+        let transfers = u64::from(upload_bytes > 0) + u64::from(download_bytes > 0);
+        let xfer_bytes = upload_bytes.saturating_add(download_bytes);
+        self.accelerator_dispatches.fetch_add(1, Ordering::Relaxed);
+        self.host_device_transfers
+            .fetch_add(transfers, Ordering::Relaxed);
+        self.host_device_transfer_bytes
+            .fetch_add(xfer_bytes, Ordering::Relaxed);
+        self.bytes_computed
+            .fetch_add(xfer_bytes, Ordering::Relaxed);
+        let mut map = self
+            .per_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(dev.route_id.clone())
+            .or_insert_with(|| DeviceExecStats {
+                name: dev.name.clone(),
+                backend: dev.backend.clone(),
+                unified_memory: dev.unified_memory,
+                dispatches: 0,
+                host_device_transfers: 0,
+                transfer_bytes: 0,
+            });
+        entry.dispatches = entry.dispatches.saturating_add(1);
+        entry.host_device_transfers = entry.host_device_transfers.saturating_add(transfers);
+        entry.transfer_bytes = entry.transfer_bytes.saturating_add(xfer_bytes);
+    }
+
+    fn total_bytes_processed(&self) -> u64 {
+        self.bytes_read
+            .load(Ordering::Relaxed)
+            .saturating_add(self.bytes_computed.load(Ordering::Relaxed))
+            .saturating_add(self.bytes_written.load(Ordering::Relaxed))
+    }
+
+    fn executed_devices_summary(&self) -> (Option<(String, String, String)>, Vec<Value>) {
+        let map = self
+            .per_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut primary: Option<(u64, String, String, String)> = None;
+        let mut rows = Vec::with_capacity(map.len());
+        for (id, st) in map.iter() {
+            if primary.as_ref().is_none_or(|p| st.dispatches > p.0) {
+                primary = Some((
+                    st.dispatches,
+                    id.clone(),
+                    st.name.clone(),
+                    st.backend.clone(),
+                ));
+            }
+            rows.push(json!({
+                "id": id,
+                "name": st.name,
+                "backend": st.backend,
+                "unified_memory": st.unified_memory,
+                "dispatches": st.dispatches,
+                "host_device_transfers": st.host_device_transfers,
+                "transfer_bytes": st.transfer_bytes,
+            }));
+        }
+        (
+            primary.map(|(_, id, name, backend)| (id, name, backend)),
+            rows,
+        )
     }
 }
 
 fn hw_smooth_1d(
-    backend: HwSmootherBackend,
+    plan: &AccelRoutePlan,
     telemetry: &RemapExecTelemetry,
     src: &[f64],
     width: u32,
     height: u32,
 ) -> Option<Vec<f64>> {
     const HORIZ_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0];
+    if plan.scheduled_devices.is_empty() {
+        return None;
+    }
     let w = width as usize;
     let h = height as usize;
     let pixels = w.checked_mul(h)?;
-    let (use_npu, fallback_npu) = match backend {
-        HwSmootherBackend::None => return None,
-        HwSmootherBackend::Gpu {
-            min_pixels,
-            fallback_npu,
-        } => {
-            if pixels < min_pixels {
-                return None;
-            }
-            (false, fallback_npu)
-        }
-        HwSmootherBackend::Npu { min_pixels } => {
-            if pixels < min_pixels {
-                return None;
-            }
-            (true, false)
-        }
-    };
+    if pixels < plan.min_pixels {
+        return None;
+    }
     let input_f32: Vec<f32> = src.iter().map(|&v| v as f32).collect();
-    let res = match disc_os_ffi::compute::convolve(use_npu, &input_f32, w, h, 1, 1, &HORIZ_KERNEL) {
-        Ok(out) => {
-            telemetry.accelerator_dispatches.fetch_add(1, Ordering::Relaxed);
-            telemetry.host_device_transfers.fetch_add(2, Ordering::Relaxed);
-            out
+    let upload_bytes = (input_f32.len() * size_of::<f32>()) as u64;
+    let _scratch_lease = telemetry.working_set.lease(upload_bytes.saturating_mul(2));
+
+    let n = plan.scheduled_devices.len();
+    let start_idx = plan.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+    for offset in 0..n {
+        let dev = &plan.scheduled_devices[(start_idx + offset) % n];
+        let _job_guard = JobDeviceGuard::set(dev.route_id.clone());
+        let use_npu = dev.backend == "npu";
+        if let Ok(out) =
+            disc_os_ffi::compute::convolve(use_npu, &input_f32, w, h, 1, 1, &HORIZ_KERNEL)
+        {
+            let download_bytes = (out.len() * size_of::<f32>()) as u64;
+            telemetry.record_device_dispatch(dev, upload_bytes, download_bytes);
+            return Some(out.into_iter().map(f64::from).collect());
         }
-        Err(_) if !use_npu && fallback_npu => {
-            match disc_os_ffi::compute::convolve(true, &input_f32, w, h, 1, 1, &HORIZ_KERNEL) {
-                Ok(out) => {
-                    telemetry.accelerator_dispatches.fetch_add(1, Ordering::Relaxed);
-                    telemetry.host_device_transfers.fetch_add(2, Ordering::Relaxed);
-                    out
-                }
-                Err(_) => {
-                    telemetry.runtime_fallbacks.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
+    }
+    telemetry.runtime_fallbacks.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// Metadata for a retimed audio track (whether resident in memory or spooled to disk).
+#[derive(Clone)]
+struct RetimedAudioMeta {
+    sample_rate: u32,
+    channels: usize,
+    frames: usize,
+    language: [u8; 3],
+    name: String,
+}
+
+/// RAII temporary disk spool storing f32 little-endian interleaved PCM samples
+/// for a retimed audio track when resident audio + video would exceed the R16
+/// memory ceiling. Automatically unlinked on drop.
+struct SpooledAudioTrack {
+    meta: RetimedAudioMeta,
+    path: PathBuf,
+}
+
+impl SpooledAudioTrack {
+    fn create_from_samples(track: &Soundtrack, offset_ms: i64) -> Result<Self, String> {
+        static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "disc-lib-remap-audio-spool-{}-{seq}.f32",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("Cannot create audio spool: {e}"))?;
+        let mut writer = BufWriter::with_capacity(32 * 1024, file);
+        let ch = track.channels.max(1);
+        let shift_frames = if offset_ms != 0 && track.sample_rate > 0 {
+            ((offset_ms.unsigned_abs() * u64::from(track.sample_rate) + 500) / 1000) as usize
+        } else {
+            0
+        };
+        let mut written_samples = 0usize;
+        if offset_ms > 0 && shift_frames > 0 {
+            let silence = vec![0u8; 4096 * 4];
+            let mut rem_samples = shift_frames * ch;
+            while rem_samples > 0 {
+                let n = rem_samples.min(4096);
+                writer
+                    .write_all(&silence[..n * 4])
+                    .map_err(|e| format!("Cannot write audio spool silence: {e}"))?;
+                written_samples += n;
+                rem_samples -= n;
             }
         }
-        Err(_) => {
-            telemetry.runtime_fallbacks.fetch_add(1, Ordering::Relaxed);
-            return None;
+        let start_idx = if offset_ms < 0 && shift_frames > 0 {
+            (shift_frames * ch).min(track.samples.len().saturating_sub(ch))
+        } else {
+            0
+        };
+        let mut raw_buf = Vec::with_capacity(4096 * 4);
+        for chunk in track.samples[start_idx..].chunks(4096) {
+            raw_buf.clear();
+            for &s in chunk {
+                raw_buf.extend_from_slice(&s.to_le_bytes());
+            }
+            writer
+                .write_all(&raw_buf)
+                .map_err(|e| format!("Cannot write audio spool samples: {e}"))?;
+            written_samples += chunk.len();
         }
-    };
-    Some(res.into_iter().map(f64::from).collect())
+        writer
+            .flush()
+            .map_err(|e| format!("Cannot flush audio spool: {e}"))?;
+        Ok(Self {
+            meta: RetimedAudioMeta {
+                sample_rate: track.sample_rate,
+                channels: ch,
+                frames: written_samples / ch,
+                language: track.language,
+                name: track.name.clone(),
+            },
+            path,
+        })
+    }
+
+    /// Stream-resample `track` along `layout` directly into a disk spool in
+    /// bounded 4096-frame (~32 KiB) chunks so full retimed output PCM is never
+    /// materialized in RAM when disk spooling is active.
+    fn create_streaming_resample(
+        track: &Soundtrack,
+        layout: &RampLayout,
+        offset_ms: i64,
+    ) -> Result<(Self, u64), String> {
+        static SPOOL_SEQ: AtomicU64 = AtomicU64::new(100_000);
+        let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "disc-lib-remap-audio-spool-{}-{seq}.f32",
+            std::process::id()
+        ));
+        let rate = f64::from(track.sample_rate.max(1));
+        let ch = track.channels.max(1);
+        let in_frames = track.frames();
+        if in_frames == 0 {
+            return Err("Empty soundtrack".into());
+        }
+        let out_frames = frame_count(layout, rate)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("Cannot create audio spool: {e}"))?;
+        let mut writer = BufWriter::with_capacity(32 * 1024, file);
+        let shift_frames = if offset_ms != 0 && track.sample_rate > 0 {
+            ((offset_ms.unsigned_abs() * u64::from(track.sample_rate) + 500) / 1000) as usize
+        } else {
+            0
+        };
+        let mut written_frames = 0usize;
+        if offset_ms > 0 && shift_frames > 0 {
+            let silence = vec![0u8; 4096 * ch * 4];
+            let mut rem = shift_frames;
+            while rem > 0 {
+                let n = rem.min(4096);
+                writer
+                    .write_all(&silence[..n * ch * 4])
+                    .map_err(|e| format!("Cannot write audio spool silence: {e}"))?;
+                written_frames += n;
+                rem -= n;
+            }
+        }
+        let start_frame = if offset_ms < 0 && shift_frames > 0 {
+            shift_frames.min(out_frames.saturating_sub(1))
+        } else {
+            0
+        };
+        let max_in = (in_frames - 1) as f64;
+        let mut raw_buf = Vec::with_capacity(4096 * ch * 4);
+        let mut f_idx = start_frame;
+        while f_idx < out_frames {
+            let end = (f_idx + 4096).min(out_frames);
+            raw_buf.clear();
+            for out_f in f_idx..end {
+                let out_t = out_f as f64 / rate;
+                let src_t = layout.source_at(out_t).map_or(0.0, |m| m.source_time);
+                let src_pos = (src_t * rate).clamp(0.0, max_in);
+                let i0 = src_pos.floor() as usize;
+                let i1 = (i0 + 1).min(in_frames - 1);
+                let frac = (src_pos - i0 as f64) as f32;
+                let base0 = i0 * ch;
+                let base1 = i1 * ch;
+                for c in 0..ch {
+                    let s0 = track.samples[base0 + c];
+                    let s1 = track.samples[base1 + c];
+                    let sample = s0 + (s1 - s0) * frac;
+                    raw_buf.extend_from_slice(&sample.to_le_bytes());
+                }
+            }
+            writer
+                .write_all(&raw_buf)
+                .map_err(|e| format!("Cannot write resampled audio spool: {e}"))?;
+            written_frames += end - f_idx;
+            f_idx = end;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Cannot flush audio spool: {e}"))?;
+        let out_bytes = (written_frames * ch * size_of::<f32>()) as u64;
+        Ok((
+            Self {
+                meta: RetimedAudioMeta {
+                    sample_rate: track.sample_rate,
+                    channels: ch,
+                    frames: written_frames,
+                    language: track.language,
+                    name: track.name.clone(),
+                },
+                path,
+            },
+            out_bytes,
+        ))
+    }
+
+    fn open_chunk_reader(&self, chunk_frames: usize) -> Result<SpooledAudioReader, String> {
+        let file = std::fs::File::open(&self.path)
+            .map_err(|e| format!("Cannot reopen audio spool: {e}"))?;
+        let chunk_samples = chunk_frames.max(256) * self.meta.channels.max(1);
+        Ok(SpooledAudioReader {
+            reader: BufReader::with_capacity(32 * 1024, file),
+            raw_buf: vec![0u8; chunk_samples * 4],
+        })
+    }
+}
+
+impl Drop for SpooledAudioTrack {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct SpooledAudioReader {
+    reader: BufReader<std::fs::File>,
+    raw_buf: Vec<u8>,
+}
+
+impl SpooledAudioReader {
+    fn next_chunk(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
+        out.clear();
+        let mut filled = 0usize;
+        while filled < self.raw_buf.len() {
+            let n = self
+                .reader
+                .read(&mut self.raw_buf[filled..])
+                .map_err(|e| format!("Cannot read audio spool: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let usable = filled - (filled % 4);
+        if usable == 0 {
+            return Ok(false);
+        }
+        out.reserve(usable / 4);
+        for chunk in self.raw_buf[..usable].chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(true)
+    }
+}
+
+enum RetimedAudioStore {
+    Memory(Vec<Soundtrack>),
+    DiskSpool(Vec<SpooledAudioTrack>),
+}
+
+impl RetimedAudioStore {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(v) => v.len(),
+            Self::DiskSpool(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn residency_label(&self) -> &'static str {
+        if self.is_empty() {
+            "none"
+        } else {
+            match self {
+                Self::Memory(_) => "in-memory",
+                Self::DiskSpool(_) => "disk-spooled",
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        match self {
+            Self::Memory(v) => v
+                .iter()
+                .map(|s| (s.samples.len() * size_of::<f32>()) as u64)
+                .sum(),
+            Self::DiskSpool(_) => 0,
+        }
+    }
+
+    fn max_frames(&self) -> usize {
+        match self {
+            Self::Memory(v) => v.iter().map(Soundtrack::frames).max().unwrap_or(0),
+            Self::DiskSpool(v) => v.iter().map(|s| s.meta.frames).max().unwrap_or(0),
+        }
+    }
+
+    fn metas(&self) -> Vec<RetimedAudioMeta> {
+        match self {
+            Self::Memory(v) => v
+                .iter()
+                .map(|s| RetimedAudioMeta {
+                    sample_rate: s.sample_rate,
+                    channels: s.channels,
+                    frames: s.frames(),
+                    language: s.language,
+                    name: s.name.clone(),
+                })
+                .collect(),
+            Self::DiskSpool(v) => v.iter().map(|s| s.meta.clone()).collect(),
+        }
+    }
+
+    fn stream_track<F>(&self, track_idx: usize, chunk_frames: usize, mut on_chunk: F) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
+        match self {
+            Self::Memory(v) => {
+                let s = &v[track_idx];
+                let step = chunk_frames.max(256) * s.channels.max(1);
+                for chunk in s.samples.chunks(step) {
+                    on_chunk(chunk)?;
+                }
+                Ok(())
+            }
+            Self::DiskSpool(v) => {
+                let mut reader = v[track_idx].open_chunk_reader(chunk_frames)?;
+                let mut buf = Vec::new();
+                while reader.next_chunk(&mut buf)? {
+                    on_chunk(&buf)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn load_track_full(&self, track_idx: usize) -> Result<Soundtrack, String> {
+        match self {
+            Self::Memory(v) => Ok(v[track_idx].clone()),
+            Self::DiskSpool(v) => {
+                let meta = &v[track_idx].meta;
+                let mut samples = Vec::with_capacity(meta.frames * meta.channels);
+                self.stream_track(track_idx, 4096, |chunk| {
+                    samples.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                let mut s = Soundtrack::new(meta.sample_rate, meta.channels, samples);
+                s.language = meta.language;
+                s.name = meta.name.clone();
+                Ok(s)
+            }
+        }
+    }
 }
 
 fn frame_count(layout: &RampLayout, rate: f64) -> Result<usize, String> {
@@ -1508,13 +2122,23 @@ fn frame_count(layout: &RampLayout, rate: f64) -> Result<usize, String> {
 }
 
 /// Retime a soundtrack within the active R16 memory budget. Checks full working
-/// set BEFORE allocation and batches channels so peak f64 scratch never exceeds
+/// set BEFORE allocation and batches channels so peak scratch never exceeds
 /// the resident ceiling.
 fn soundtrack(
+    input: Soundtrack,
+    layout: &RampLayout,
+    mode: AudioStretchMode,
+    accelerator: AcceleratorChoice,
+) -> Result<Soundtrack, String> {
+    soundtrack_with_budget(input, layout, mode, accelerator, None)
+}
+
+fn soundtrack_with_budget(
     mut input: Soundtrack,
     layout: &RampLayout,
     mode: AudioStretchMode,
     accelerator: AcceleratorChoice,
+    budget_override: Option<u64>,
 ) -> Result<Soundtrack, String> {
     let rate = f64::from(input.sample_rate);
     let out_frames = frame_count(layout, rate)?;
@@ -1531,24 +2155,61 @@ fn soundtrack(
         .checked_mul(channels as u128)
         .and_then(|n| n.checked_mul(size_of::<f32>() as u128))
         .ok_or("Audio output duration overflow")?;
-    let single_ch_scratch = ((in_frames as u128) + (out_frames as u128))
-        .checked_mul(size_of::<f64>() as u128)
-        .ok_or("Audio scratch overflow")?;
+    let single_ch_scratch = if mode == AudioStretchMode::Resample {
+        0u128
+    } else {
+        ((in_frames as u128) + (out_frames as u128))
+            .checked_mul(size_of::<f64>() as u128)
+            .ok_or("Audio scratch overflow")?
+    };
 
     let topology = resolve_topology(accelerator);
-    let ceiling = u128::from(topology.memory.resident_ceiling_bytes);
+    let is_yolo = topology.memory.policy == MemoryPolicy::Yolo;
+    let ceiling = u128::from(budget_override.unwrap_or(topology.memory.resident_ceiling_bytes));
     let min_bytes = in_bytes
         .saturating_add(out_bytes)
         .saturating_add(single_ch_scratch);
-    if min_bytes > ceiling {
+    if !is_yolo && min_bytes > ceiling {
         return Err(format!(
             "Retimed audio exceeds the current memory budget ({min_bytes} bytes required, ceiling {ceiling} bytes)"
         ));
     }
 
-    let rem_for_scratch = ceiling.saturating_sub(in_bytes.saturating_add(out_bytes));
-    let batch_channels = ((rem_for_scratch / single_ch_scratch.max(1)) as usize)
-        .clamp(1, channels.min(topology.default_workers.max(1)));
+    if mode == AudioStretchMode::Resample {
+        let mut interleaved = vec![0.0f32; out_frames * channels];
+        let max_in = (in_frames - 1) as f64;
+        for out_f in 0..out_frames {
+            let out_t = out_f as f64 / rate;
+            let src_t = layout.source_at(out_t).map_or(0.0, |m| m.source_time);
+            let src_pos = (src_t * rate).clamp(0.0, max_in);
+            let i0 = src_pos.floor() as usize;
+            let i1 = (i0 + 1).min(in_frames - 1);
+            let frac = (src_pos - i0 as f64) as f32;
+            let b0 = i0 * channels;
+            let b1 = i1 * channels;
+            let dst = out_f * channels;
+            for c in 0..channels {
+                let s0 = input.samples[b0 + c];
+                let s1 = input.samples[b1 + c];
+                interleaved[dst + c] = s0 + (s1 - s0) * frac;
+            }
+        }
+        input.samples = interleaved;
+        return Ok(input);
+    }
+
+    let max_workers = if is_yolo {
+        disc_library::memory_budget::host_cpu_cores()
+    } else {
+        topology.default_workers.max(1)
+    };
+    let batch_channels = if is_yolo {
+        channels.min(max_workers).max(1)
+    } else {
+        let rem_for_scratch = ceiling.saturating_sub(in_bytes.saturating_add(out_bytes));
+        ((rem_for_scratch / single_ch_scratch.max(1)) as usize)
+            .clamp(1, channels.min(max_workers))
+    };
 
     let mut interleaved = vec![0.0f32; out_frames * channels];
     let mut ch_start = 0usize;
@@ -1602,22 +2263,21 @@ fn downsample_mono_2khz(sound: &Soundtrack) -> Vec<f64> {
     out
 }
 
-fn compute_resync_offset_ms(
+fn compute_resync_offset_ms_from_preview(
     options: &Options,
-    tracks: &[Soundtrack],
+    primary_2k: Option<&[f64]>,
 ) -> Result<i64, String> {
     if options.audio_resync == AudioResyncMode::None {
         return Ok(0);
     }
     let mut total_ms = options.audio_sync_offset_ms;
     if let Some(ref_path) = options.sync_reference.as_deref() {
-        if let Some(primary) = tracks.first() {
+        if let Some(target_2k) = primary_2k {
             let ref_clip = footage::read(Path::new(ref_path))?;
             let ref_track = ref_clip
                 .audio
                 .first()
                 .ok_or("sync_reference has no audio track")?;
-            let target_2k = downsample_mono_2khz(primary);
             let ref_2k = downsample_mono_2khz(ref_track);
             let common = target_2k.len().min(ref_2k.len());
             if common >= 64 {
@@ -1632,6 +2292,14 @@ fn compute_resync_offset_ms(
         }
     }
     Ok(total_ms)
+}
+
+fn compute_resync_offset_ms(
+    options: &Options,
+    tracks: &[Soundtrack],
+) -> Result<i64, String> {
+    let preview = tracks.first().map(downsample_mono_2khz);
+    compute_resync_offset_ms_from_preview(options, preview.as_deref())
 }
 
 fn apply_audio_sync_shift(mut track: Soundtrack, offset_ms: i64) -> Soundtrack {
@@ -1661,28 +2329,57 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
     let layout = options.layout(input.duration())?;
     let topology = resolve_topology(options.accelerator);
     let in_bytes = (input.samples.len() * size_of::<f32>()) as u64;
+    let in_frames = input.frames();
+    let out_frames = frame_count(&layout, f64::from(input.sample_rate))?;
+    let single_ch_scratch = ((in_frames + out_frames) * size_of::<f64>()) as u64;
     let mut retimed = soundtrack(input, &layout, options.audio_mode, options.accelerator)?;
     let offset_ms = compute_resync_offset_ms(&options, std::slice::from_ref(&retimed))?;
     retimed = apply_audio_sync_shift(retimed, offset_ms);
     let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
-    let exec = json!({
+    let measured_peak = in_bytes
+        .saturating_add(out_bytes)
+        .saturating_add(single_ch_scratch);
+    let (proc_ws, proc_peak_ws) = disc_os_ffi::fs::process_memory_usage().unwrap_or((0, 0));
+    let cpu_name = cpu_device_name();
+    let mut exec = json!({
         "device_id": "cpu:0",
+        "device_name": cpu_name,
         "engine": "owned-time-remap-audio-cpu",
         "accelerator_requested": options.accelerator.key(),
         "discovered_accelerators": [],
+        "discovered_devices": [],
+        "executed_devices": [{
+            "id": "cpu:0",
+            "name": cpu_name,
+            "backend": "cpu",
+            "unified_memory": true,
+            "dispatches": 1,
+            "host_device_transfers": 0,
+            "transfer_bytes": 0
+        }],
         "workers": topology.default_workers.min(retimed.channels.max(1)),
         "simd_tier": detect_simd_tier(),
         "residency": "chunked-channel-streaming",
-        "memory_policy": memory_policy_key(topology.memory.policy),
-        "memory_ceiling_bytes": topology.memory.resident_ceiling_bytes,
-        "peak_working_set_bytes": in_bytes.saturating_add(out_bytes),
-        "bytes_processed": in_bytes.saturating_add(out_bytes),
-        "host_device_transfers": 0,
-        "accelerator_dispatches": 0,
-        "fallback_used": false,
-        "fallback_reason": Value::Null,
-        "elapsed_us": start.elapsed().as_micros() as u64,
+        "audio_residency": "in-memory",
     });
+    if let Some(map) = exec.as_object_mut() {
+        map.insert("memory_policy".into(), json!(memory_policy_key(topology.memory.policy)));
+        map.insert("memory_ceiling_bytes".into(), json!(topology.memory.resident_ceiling_bytes));
+        map.insert("planned_working_set_bytes".into(), json!(measured_peak));
+        map.insert("peak_working_set_bytes".into(), json!(measured_peak));
+        map.insert("process_working_set_bytes".into(), json!(proc_ws));
+        map.insert("process_peak_working_set_bytes".into(), json!(proc_peak_ws));
+        map.insert("bytes_read".into(), json!(in_bytes));
+        map.insert("bytes_computed".into(), json!(in_bytes.saturating_add(out_bytes)));
+        map.insert("bytes_written".into(), json!(out_bytes));
+        map.insert("bytes_processed".into(), json!(in_bytes.saturating_add(out_bytes)));
+        map.insert("host_device_transfers".into(), json!(0));
+        map.insert("host_device_transfer_bytes".into(), json!(0));
+        map.insert("accelerator_dispatches".into(), json!(0));
+        map.insert("fallback_used".into(), json!(false));
+        map.insert("fallback_reason".into(), Value::Null);
+        map.insert("elapsed_us".into(), json!(start.elapsed().as_micros() as u64));
+    }
     let detail = if !options.segments.is_empty() {
         json!({"segments": x["segments"], "audio_mode": options.audio_mode.key(), "execution": exec})
     } else if options.points.is_empty() {
@@ -2145,10 +2842,10 @@ impl ClosedLoopTwoPass {
         let mut qp = i32::from(planned_qp);
         if self.cum_planned_bits > 0.0 && self.cum_actual_bits > 0.0 {
             let drift = (self.cum_actual_bits / self.cum_planned_bits).clamp(0.25, 4.0);
-            if drift > 1.04 {
-                qp += (4.5 * drift.log2()).ceil() as i32;
-            } else if drift < 0.94 {
-                qp += (3.5 * drift.log2()).floor() as i32;
+            if drift > 1.03 {
+                qp += (5.5 * drift.log2()).ceil() as i32;
+            } else if drift < 0.96 {
+                qp += (4.5 * drift.log2()).floor() as i32;
             }
         }
         if let (Some(max_win), Some(max_frm)) = (self.max_window_bits, self.max_frame_bits) {
@@ -2163,7 +2860,7 @@ impl ClosedLoopTwoPass {
             if projected_sum > active_cap * 0.90 {
                 let over = (projected_sum / (active_cap * 0.88).max(1.0)).max(1.05);
                 qp += (6.0 * over.log2()).ceil().clamp(2.0, 12.0) as i32;
-            } else if planned_bits > max_frm * 0.95 {
+            } else if planned_bits > max_frm * 0.94 {
                 let over = (planned_bits / (max_frm * 0.92).max(1.0)).max(1.05);
                 qp += (6.0 * over.log2()).ceil().clamp(1.0, 10.0) as i32;
             }
@@ -2187,83 +2884,90 @@ impl ClosedLoopTwoPass {
 
 fn write_mp4_audio_tracks(
     writer: &mut Mp4Writer,
-    tracks: &[Soundtrack],
+    audio_store: &RetimedAudioStore,
     audio_codec: AudioCodecChoice,
     audio_bitrate_kbps: u32,
     audio_bit_depth: u16,
+    telemetry: &RemapExecTelemetry,
 ) -> Result<(), String> {
-    if tracks.is_empty() {
+    if audio_store.is_empty() {
         return Ok(());
     }
+    let metas = audio_store.metas();
     match audio_codec {
         AudioCodecChoice::Aac => {
-            let mut encoders = Vec::with_capacity(tracks.len());
-            for track in tracks {
-                if !matches!(track.channels, 1 | 2 | 6)
-                    || track.sample_rate == 0
-                    || track.samples.len() % track.channels != 0
-                {
+            let mut encoders = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                if !matches!(meta.channels, 1 | 2 | 6) || meta.sample_rate == 0 {
                     return Err("The soundtrack format is unsupported by the AAC encoder".into());
                 }
                 let rate = if matches!(
-                    track.sample_rate,
+                    meta.sample_rate,
                     32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
                 ) {
-                    track.sample_rate
+                    meta.sample_rate
                 } else {
                     48_000
                 };
-                let enc = AacEncoder::new(rate, track.channels as u16, audio_bitrate_kbps);
+                let enc = AacEncoder::new(rate, meta.channels as u16, audio_bitrate_kbps);
                 let idx = writer.add_audio(AudioTrackSpec::aac(
-                    &track.name,
-                    track.language,
+                    &meta.name,
+                    meta.language,
                     enc.sample_rate,
                     enc.channels,
                     enc.audio_specific_config(),
                 ));
-                encoders.push((idx, enc));
+                encoders.push((idx, rate, meta.sample_rate, meta.channels, AacPcmStream::new(enc)));
             }
-            for ((idx, enc), sound) in encoders.iter().zip(tracks) {
-                let mut pcm: Vec<i16> = sound
-                    .samples
-                    .iter()
-                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-                    .collect();
-                if enc.sample_rate != sound.sample_rate {
-                    pcm = crate::media_pipeline::aac::resample_pcm_i16(
-                        &pcm,
-                        sound.channels,
-                        sound.sample_rate,
-                        enc.sample_rate,
-                    );
-                }
-                let frame_len = 1024 * sound.channels;
-                if pcm.len() % frame_len != 0 {
-                    pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
-                }
-                for sample in enc.encode_pcm(&pcm, 0) {
-                    writer.set_audio_frame_samples(*idx, sample.samples_per_channel as u32);
-                    writer.write_audio_sample(*idx, &sample.data)?;
+            for (t_idx, (idx, out_rate, in_rate, channels, mut stream)) in
+                encoders.into_iter().enumerate()
+            {
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((4096 * channels * size_of::<f32>()) as u64);
+                audio_store.stream_track(t_idx, 4096, |chunk| {
+                    let mut pcm: Vec<i16> = chunk
+                        .iter()
+                        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                        .collect();
+                    if out_rate != in_rate {
+                        pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                            &pcm,
+                            channels,
+                            in_rate,
+                            out_rate,
+                        );
+                    }
+                    for sample in stream.push(&pcm) {
+                        writer.set_audio_frame_samples(idx, sample.samples_per_channel as u32);
+                        writer.write_audio_sample(idx, &sample.data)?;
+                    }
+                    Ok(())
+                })?;
+                for sample in stream.finish() {
+                    writer.set_audio_frame_samples(idx, sample.samples_per_channel as u32);
+                    writer.write_audio_sample(idx, &sample.data)?;
                 }
             }
         }
         AudioCodecChoice::Pcm => {
             let bits = if audio_bit_depth >= 24 { 24u16 } else { 16u16 };
-            let mut indices = Vec::with_capacity(tracks.len());
-            for track in tracks {
+            let mut indices = Vec::with_capacity(metas.len());
+            for meta in &metas {
                 let idx = writer.add_audio(AudioTrackSpec::pcm(
-                    &track.name,
-                    track.language,
-                    track.sample_rate,
-                    track.channels as u16,
+                    &meta.name,
+                    meta.language,
+                    meta.sample_rate,
+                    meta.channels as u16,
                     bits,
                 ));
-                indices.push(idx);
+                indices.push((idx, meta.channels.max(1)));
             }
-            for (idx, sound) in indices.into_iter().zip(tracks) {
-                let ch = sound.channels.max(1);
-                let chunk_samples = 1024 * ch;
-                for chunk in sound.samples.chunks(chunk_samples) {
+            for (t_idx, (idx, ch)) in indices.into_iter().enumerate() {
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((1024 * ch * size_of::<f32>()) as u64);
+                audio_store.stream_track(t_idx, 1024, |chunk| {
                     let spc = (chunk.len() / ch) as u32;
                     let mut raw = Vec::with_capacity(chunk.len() * usize::from(bits / 8));
                     if bits == 24 {
@@ -2279,25 +2983,27 @@ fn write_mp4_audio_tracks(
                         }
                     }
                     writer.write_audio_sample_with_duration(idx, &raw, spc)?;
-                }
+                    Ok(())
+                })?;
             }
         }
         AudioCodecChoice::Alac => {
-            let mut encoded_tracks = Vec::with_capacity(tracks.len());
-            for track in tracks {
+            let mut encoded_tracks = Vec::with_capacity(metas.len());
+            for (t_idx, meta) in metas.iter().enumerate() {
+                let track = audio_store.load_track_full(t_idx)?;
                 let pcm_track = PcmTrack {
                     sample_rate: track.sample_rate,
                     channels: track.channels,
-                    samples: track.samples.clone(),
+                    samples: track.samples,
                     language: track.language,
-                    name: track.name.clone(),
+                    name: track.name,
                 };
                 let (cookie, packets) = alac::encode_alac_packets(&pcm_track)?;
                 let idx = writer.add_audio(AudioTrackSpec::alac(
-                    &track.name,
-                    track.language,
-                    track.sample_rate,
-                    track.channels as u16,
+                    &meta.name,
+                    meta.language,
+                    meta.sample_rate,
+                    meta.channels as u16,
                     cookie,
                 ));
                 encoded_tracks.push((idx, packets));
@@ -2309,28 +3015,38 @@ fn write_mp4_audio_tracks(
             }
         }
         AudioCodecChoice::Ac3 => {
-            let mut specs = Vec::with_capacity(tracks.len());
-            for track in tracks {
-                if !(1..=6).contains(&track.channels) || track.sample_rate == 0 {
+            let mut specs = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                if !(1..=6).contains(&meta.channels) || meta.sample_rate == 0 {
                     return Err(format!(
                         "AC-3 supports 1..=6 channels with positive sample rate (got {} channels, {} Hz)",
-                        track.channels, track.sample_rate
+                        meta.channels, meta.sample_rate
                     ));
                 }
-                let out_sr = ac3::resolve_sample_rate(track.sample_rate);
-                let kbps = ac3::resolve_bitrate_kbps(track.channels, audio_bitrate_kbps);
+                let out_sr = ac3::resolve_sample_rate(meta.sample_rate);
+                let kbps = ac3::resolve_bitrate_kbps(meta.channels, audio_bitrate_kbps);
                 let idx = writer.add_audio(AudioTrackSpec::ac3(
-                    &track.name,
-                    track.language,
+                    &meta.name,
+                    meta.language,
                     out_sr,
-                    track.channels as u16,
+                    meta.channels as u16,
                 ));
-                specs.push((idx, kbps));
+                specs.push((idx, meta.channels, meta.sample_rate, kbps));
             }
-            for ((idx, kbps), sound) in specs.into_iter().zip(tracks) {
-                let raw = ac3::encode_pcm(&sound.samples, sound.channels, sound.sample_rate, kbps)?;
-                for frame in ac3::split_syncframes(&raw).frames {
-                    writer.set_audio_frame_samples(idx, 1536);
+            for (t_idx, (idx, channels, sample_rate, kbps)) in specs.into_iter().enumerate() {
+                let mut enc = ac3::Ac3StreamEncoder::new(sample_rate, channels, kbps)?;
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((3072 * channels * size_of::<f32>()) as u64);
+                audio_store.stream_track(t_idx, 3072, |chunk| {
+                    for (frame, spc) in enc.push_f32(chunk)? {
+                        writer.set_audio_frame_samples(idx, spc);
+                        writer.write_audio_sample(idx, &frame)?;
+                    }
+                    Ok(())
+                })?;
+                for (frame, spc) in enc.flush()? {
+                    writer.set_audio_frame_samples(idx, spc);
                     writer.write_audio_sample(idx, &frame)?;
                 }
             }
@@ -2345,6 +3061,16 @@ enum RenderedChunk {
     Rgb16(Vec<Picture>),
 }
 
+fn yuv_picture_bytes(p: &YuvPicture) -> u64 {
+    let n = p.y().len() + p.cb().len() + p.cr().len() + p.alpha().map_or(0, <[u16]>::len);
+    (n * size_of::<u16>()) as u64
+}
+
+fn rgb16_picture_bytes(p: &Picture) -> u64 {
+    let pixels = (p.width() as u64).saturating_mul(p.height() as u64);
+    pixels.saturating_mul(if p.has_alpha() { 8 } else { 6 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_chunk(
     reader: &mut PrecisionVideoReader,
@@ -2356,7 +3082,7 @@ fn render_chunk(
     method: Interpolation,
     motion: MotionSettings,
     topology: &ComputeTopology,
-    hw_smoother: HwSmootherBackend,
+    accel_plan: &AccelRoutePlan,
     telemetry: &RemapExecTelemetry,
 ) -> Result<RenderedChunk, String> {
     let mut index_map: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2391,23 +3117,36 @@ fn render_chunk(
     let groups: Vec<&[FrameSample]> = remapped
         .chunk_by(|a, b| a.source_frame == b.source_frame)
         .collect();
+    let has_motion = method == Interpolation::Motion && chunk.iter().any(|s| s.fraction > 0.0);
+    let motion_scratch_est = if has_motion {
+        let pixels = (reader.header().width as u64).saturating_mul(reader.header().height as u64);
+        let active_w = topology.default_workers.min(groups.len().max(1)) as u64;
+        pixels.saturating_mul(128).saturating_mul(active_w)
+    } else {
+        0
+    };
 
     if use_yuv_space {
         let mut local_yuv = Vec::with_capacity(ordered_indices.len());
         let yuv_bd = out_bit_depth.clamp(8, 16);
+        let mut local_bytes = 0u64;
         for &src_idx in &ordered_indices {
-            match reader.load_frame(src_idx)? {
-                PrecisionFrame::Yuv(p) => local_yuv.push(p),
+            let pic = match reader.load_frame(src_idx)? {
+                PrecisionFrame::Yuv(p) => p,
                 PrecisionFrame::Rgb16(p) => {
-                    local_yuv.push(YuvPicture::from_picture(&p, yuv_bd, out_chroma, color));
+                    YuvPicture::from_picture(&p, yuv_bd, out_chroma, color)
                 }
-            }
+            };
+            local_bytes = local_bytes.saturating_add(yuv_picture_bytes(&pic));
+            local_yuv.push(pic);
         }
+        let _src_lease = telemetry.working_set.lease(local_bytes);
+        let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
         let (rendered, _) = parallel_map(topology, "time_remap_yuv", &groups, |group| {
             let smoother_fn =
-                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(hw_smoother, telemetry, buf, w, h);
+                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(accel_plan, telemetry, buf, w, h);
             let smoother: Option<PyramidSmoother<'_>> =
-                if matches!(hw_smoother, HwSmootherBackend::None) {
+                if accel_plan.scheduled_devices.is_empty() {
                     None
                 } else {
                     Some(&smoother_fn)
@@ -2415,25 +3154,38 @@ fn render_chunk(
             render_yuv_samples_with_smoother(&local_yuv, group, method, motion, smoother)
         });
         let mut out = Vec::with_capacity(chunk.len());
+        let mut out_bytes = 0u64;
         for group in rendered {
             for pic in group.map_err(|e| e.to_string())? {
+                out_bytes = out_bytes.saturating_add(yuv_picture_bytes(&pic));
                 out.push(pic);
             }
         }
+        telemetry
+            .working_set
+            .observe_peak_with_extra(reader.cache_resident_bytes().saturating_add(out_bytes));
+        telemetry
+            .bytes_computed
+            .fetch_add(local_bytes.saturating_add(out_bytes), Ordering::Relaxed);
         Ok(RenderedChunk::Yuv(out))
     } else {
         let mut local_rgb = Vec::with_capacity(ordered_indices.len());
+        let mut local_bytes = 0u64;
         for &src_idx in &ordered_indices {
-            match reader.load_frame(src_idx)? {
-                PrecisionFrame::Rgb16(p) => local_rgb.push(p),
-                PrecisionFrame::Yuv(p) => local_rgb.push(p.to_picture16()),
-            }
+            let pic = match reader.load_frame(src_idx)? {
+                PrecisionFrame::Rgb16(p) => p,
+                PrecisionFrame::Yuv(p) => p.to_picture16(),
+            };
+            local_bytes = local_bytes.saturating_add(rgb16_picture_bytes(&pic));
+            local_rgb.push(pic);
         }
+        let _src_lease = telemetry.working_set.lease(local_bytes);
+        let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
         let (rendered, _) = parallel_map(topology, "time_remap_rgb", &groups, |group| {
             let smoother_fn =
-                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(hw_smoother, telemetry, buf, w, h);
+                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(accel_plan, telemetry, buf, w, h);
             let smoother: Option<PyramidSmoother<'_>> =
-                if matches!(hw_smoother, HwSmootherBackend::None) {
+                if accel_plan.scheduled_devices.is_empty() {
                     None
                 } else {
                     Some(&smoother_fn)
@@ -2441,11 +3193,19 @@ fn render_chunk(
             render_samples_with_smoother(&local_rgb, group, method, motion, smoother)
         });
         let mut out = Vec::with_capacity(chunk.len());
+        let mut out_bytes = 0u64;
         for group in rendered {
             for pic in group.map_err(|e| e.to_string())? {
+                out_bytes = out_bytes.saturating_add(rgb16_picture_bytes(&pic));
                 out.push(pic);
             }
         }
+        telemetry
+            .working_set
+            .observe_peak_with_extra(reader.cache_resident_bytes().saturating_add(out_bytes));
+        telemetry
+            .bytes_computed
+            .fetch_add(local_bytes.saturating_add(out_bytes), Ordering::Relaxed);
         Ok(RenderedChunk::Rgb16(out))
     }
 }
@@ -2524,7 +3284,7 @@ fn run_streaming_two_pass_pass1(
     options: &Options,
     motion: MotionSettings,
     topology: &ComputeTopology,
-    hw_smoother: HwSmootherBackend,
+    accel_plan: &AccelRoutePlan,
     telemetry: &RemapExecTelemetry,
 ) -> Result<Vec<(u8, f64)>, String> {
     enum Pass1Encoder {
@@ -2535,7 +3295,7 @@ fn run_streaming_two_pass_pass1(
     let target_kbps = options.bitrate_kbps.unwrap_or(8_000);
     let (mut p1_enc, qp_min, qp_max) = match video_codec {
         VideoCodecChoice::H264 | VideoCodecChoice::H264Intra => {
-            let cfg = build_h264_config(
+            let mut cfg = build_h264_config(
                 width,
                 height,
                 fps_rounded,
@@ -2544,9 +3304,14 @@ fn run_streaming_two_pass_pass1(
                 options,
                 color,
             );
+            // Pass 1 analyzes complexity cleanly without strict abort so Pass 2
+            // owns the exact ceiling enforcement against the planned curve.
+            cfg.max_bitrate_kbps = None;
             let qmin = cfg.qp_min;
             let qmax = cfg.qp_max;
-            (Pass1Encoder::H264(RealH264Encoder::with_config(cfg)), qmin, qmax)
+            let mut enc = RealH264Encoder::with_config(cfg);
+            enc.set_frame_rate(out_fps.0, out_fps.1);
+            (Pass1Encoder::H264(enc), qmin, qmax)
         }
         VideoCodecChoice::HevcIntra => {
             let enc = HevcPrecisionIntraEncoder::with_rate_control(
@@ -2557,20 +3322,21 @@ fn run_streaming_two_pass_pass1(
                 out_chroma,
                 color,
                 target_kbps,
-                options.max_bitrate_kbps,
+                None,
                 RateControlMode::Vbr,
             )?;
             (Pass1Encoder::Hevc(enc), 0u8, 51u8)
         }
         VideoCodecChoice::Vp8 => {
-            let enc = Vp8Encoder::with_rate_control(
+            let mut enc = Vp8Encoder::with_rate_control(
                 width,
                 height,
                 fps_rounded,
                 target_kbps,
-                options.max_bitrate_kbps,
+                None,
                 RateControlMode::Vbr,
             );
+            enc.set_frame_rate(out_fps.0, out_fps.1);
             (Pass1Encoder::Vp8(enc), 0u8, 51u8)
         }
         _ => return Ok(Vec::new()),
@@ -2591,7 +3357,7 @@ fn run_streaming_two_pass_pass1(
             options.method,
             motion,
             topology,
-            hw_smoother,
+            accel_plan,
             telemetry,
         )?;
         for i in 0..chunk.len() {
@@ -2704,6 +3470,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     let mut samples = sample_frames(&layout, header.frame_count as u64, src_rate, out_rate)
         .map_err(|e| e.to_string())?;
     let mut topology = resolve_topology(options.accelerator);
+    let is_yolo = topology.memory.policy == MemoryPolicy::Yolo;
     let ceiling = u128::from(topology.memory.resident_ceiling_bytes);
     let use_yuv_space = header.is_native_yuv && !out_alpha;
     let frame_bytes: u128 = if use_yuv_space {
@@ -2725,38 +3492,128 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     } else {
         0
     };
-    let audio_budget_est = u128::from(header.estimated_audio_bytes)
-        .saturating_mul(2)
-        .min(ceiling / 2);
+    let dur_scale = if duration > 0.0 {
+        (layout.output_duration() / duration).clamp(0.1, 64.0)
+    } else {
+        1.0
+    };
+    let est_retimed_audio_per_track: Vec<u128> = if !header.audio_track_estimated_bytes.is_empty() {
+        header
+            .audio_track_estimated_bytes
+            .iter()
+            .map(|&b| ((b as f64) * dur_scale).ceil() as u128)
+            .collect()
+    } else if header.audio_tracks > 0 && header.estimated_audio_bytes > 0 {
+        let per = ((header.estimated_audio_bytes as f64 / header.audio_tracks as f64) * dur_scale)
+            .ceil() as u128;
+        vec![per; header.audio_tracks]
+    } else {
+        Vec::new()
+    };
+    let total_resident_audio_est: u128 = est_retimed_audio_per_track.iter().copied().sum();
+    let mut in_memory_audio_build_peak = 0u128;
+    let mut max_single_track_spool_phase = 0u128;
+    let mut running_prev_tracks = 0u128;
+    for (&in_b, &out_b) in header
+        .audio_track_estimated_bytes
+        .iter()
+        .zip(est_retimed_audio_per_track.iter())
+    {
+        let in_u = u128::from(in_b);
+        let single_track_in_mem = if options.audio_mode == AudioStretchMode::Resample {
+            in_u.saturating_add(out_b)
+        } else {
+            // Stereo-conservative 1-channel f64 scratch: (in_frames + out_frames) * 8 <= in_u + out_b.
+            let scratch_1ch = in_u.saturating_add(out_b);
+            in_u.saturating_add(out_b).saturating_add(scratch_1ch)
+        };
+        let single_track_spool = if options.audio_mode == AudioStretchMode::Resample {
+            // Streaming chunked resample writes directly to disk with ~32 KiB working chunk.
+            in_u.saturating_add(64 * 1024)
+        } else {
+            single_track_in_mem
+        };
+        in_memory_audio_build_peak =
+            in_memory_audio_build_peak.max(running_prev_tracks.saturating_add(single_track_in_mem));
+        max_single_track_spool_phase = max_single_track_spool_phase.max(single_track_spool);
+        running_prev_tracks = running_prev_tracks.saturating_add(out_b);
+    }
 
-    // 2. Pre-decode R16 budget check & bounded streaming chunk sizing.
-    let (mut chunk_frames, reader_cache_frames, mut peak_working_set_bytes, residency_label) =
-        if header.supports_streaming {
-            let min_working = frame_bytes
-                .saturating_mul(3)
+    // 2. Pre-decode R16 budget check, audio residency decision, & chunk sizing.
+    //    YOLO lifts all software chunk, thread, and memory budget caps (R16).
+    let mut spool_audio_to_disk = false;
+    let (mut chunk_frames, reader_cache_frames, mut planned_working_set_bytes, residency_label) =
+        if is_yolo {
+            // YOLO mode: zero artificial chunk/thread/memory cap.
+            topology.default_workers = disc_library::memory_budget::host_cpu_cores();
+            let yolo_chunk = count.max(1);
+            let yolo_cache = header.frame_count.max(2);
+            let planned = frame_bytes
+                .saturating_mul((yolo_cache + yolo_chunk) as u128)
+                .saturating_add(encoder_state_bytes)
+                .saturating_add(sample_table_bytes)
+                .saturating_add(total_resident_audio_est)
+                .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
+                .min(u128::from(u64::MAX)) as u64;
+            let label = if header.supports_streaming {
+                "yolo-unbounded"
+            } else {
+                "yolo-resident"
+            };
+            (yolo_chunk, yolo_cache, planned, label)
+        } else if header.supports_streaming {
+            let min_video_working = frame_bytes
+                .saturating_mul(5)
                 .saturating_add(motion_per_worker)
                 .saturating_add(encoder_state_bytes)
                 .saturating_add(sample_table_bytes);
-            if min_working > ceiling {
+            if min_video_working > ceiling {
                 return Err(format!(
-                    "Retimed video exceeds the current memory budget ({min_working} bytes required for minimum streaming window, ceiling {ceiling} bytes)"
+                    "Retimed video exceeds the current memory budget ({min_video_working} bytes required for minimum streaming window, ceiling {ceiling} bytes)"
                 ));
             }
-            let max_chunk_cap = if topology.memory.policy == MemoryPolicy::Yolo {
-                32usize
+            // Check whether resident audio fits alongside the video streaming window
+            // AND whether building all tracks in memory stays inside `ceiling`.
+            // If not, verify sequential per-track audio processing fits inside `ceiling`
+            // and spool retimed audio to disk so audio NEVER overlaps video uncounted.
+            let audio_resident_for_video = if total_resident_audio_est > 0
+                && (min_video_working.saturating_add(total_resident_audio_est) > ceiling
+                    || in_memory_audio_build_peak.saturating_add(sample_table_bytes) > ceiling)
+            {
+                if max_single_track_spool_phase.saturating_add(sample_table_bytes) > ceiling {
+                    return Err(format!(
+                        "Retimed audio track exceeds the current memory budget ({} bytes required, ceiling {ceiling} bytes)",
+                        max_single_track_spool_phase.saturating_add(sample_table_bytes)
+                    ));
+                }
+                spool_audio_to_disk = true;
+                0u128
             } else {
-                16usize
+                total_resident_audio_est
             };
-            let max_chunk_by_clip = count.clamp(1, max_chunk_cap);
+            // Size streaming chunk directly from remaining R16 budget headroom,
+            // accounting for reader LRU cache + chunk local source slice + rendered output
+            // (no artificial fixed 16-frame ceiling when budget allows larger chunks).
+            let avail_for_frames = ceiling
+                .saturating_sub(encoder_state_bytes)
+                .saturating_sub(sample_table_bytes)
+                .saturating_sub(audio_resident_for_video)
+                .saturating_sub(motion_per_worker);
+            let max_by_mem = if frame_bytes > 0 {
+                ((avail_for_frames / frame_bytes).saturating_sub(4) / 3).max(1) as usize
+            } else {
+                count.max(1)
+            };
+            let max_chunk_by_clip = count.max(1).min(max_by_mem.max(1));
             let mut chosen_chunk = 1usize;
             let mut chosen_workers = 1usize;
             for cand_chunk in (1..=max_chunk_by_clip).rev() {
                 let cache_slots = (cand_chunk + 2).min(header.frame_count).max(2) as u128;
                 let base_bytes = frame_bytes
-                    .saturating_mul(cache_slots + cand_chunk as u128)
+                    .saturating_mul(cache_slots.saturating_mul(2).saturating_add(cand_chunk as u128))
                     .saturating_add(encoder_state_bytes)
                     .saturating_add(sample_table_bytes)
-                    .saturating_add(audio_budget_est);
+                    .saturating_add(audio_resident_for_video);
                 if base_bytes > ceiling {
                     continue;
                 }
@@ -2773,28 +3630,47 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                     break;
                 }
             }
-            // If even with audio estimate it didn't fit >1, check without audio overlap (audio runs after video or sequentially)
             let cache_slots = (chosen_chunk + 2).min(header.frame_count).max(2);
-            let base_no_audio = frame_bytes
-                .saturating_mul((cache_slots + chosen_chunk) as u128)
+            let video_phase_bytes = frame_bytes
+                .saturating_mul((cache_slots * 2 + chosen_chunk) as u128)
                 .saturating_add(encoder_state_bytes)
-                .saturating_add(sample_table_bytes);
-            if motion_per_worker > 0 && base_no_audio + motion_per_worker <= ceiling {
-                let w = ((ceiling - base_no_audio) / motion_per_worker) as usize;
-                chosen_workers = topology.default_workers.min(w.max(1)).max(1);
+                .saturating_add(sample_table_bytes)
+                .saturating_add(audio_resident_for_video)
+                .saturating_add(motion_per_worker.saturating_mul(chosen_workers as u128));
+            if video_phase_bytes > ceiling {
+                return Err(format!(
+                    "Retimed video and audio exceed the current memory budget ({video_phase_bytes} bytes required, ceiling {ceiling} bytes)"
+                ));
             }
             topology.default_workers = chosen_workers;
-            let peak = base_no_audio
-                .saturating_add(motion_per_worker.saturating_mul(chosen_workers as u128))
+            let planned = video_phase_bytes
+                .max(if spool_audio_to_disk {
+                    max_single_track_spool_phase.saturating_add(sample_table_bytes)
+                } else {
+                    in_memory_audio_build_peak.saturating_add(sample_table_bytes)
+                })
                 .min(u128::from(u64::MAX)) as u64;
-            (chosen_chunk, cache_slots, peak, "chunked-streaming")
+            (chosen_chunk, cache_slots, planned, "chunked-streaming")
         } else {
-            // Non-indexed legacy container: verify full decoded clip fits R16 ceiling BEFORE decoding.
-            let chunk_c = count.clamp(1, 16);
+            // Non-indexed legacy container: verify full decoded clip + resident audio
+            // fits R16 ceiling BEFORE decoding.
+            let avail_chunk = if frame_bytes > 0 {
+                let rem = ceiling
+                    .saturating_sub(frame_bytes.saturating_mul(header.frame_count as u128))
+                    .saturating_sub(encoder_state_bytes)
+                    .saturating_sub(sample_table_bytes)
+                    .saturating_sub(total_resident_audio_est)
+                    .saturating_sub(motion_per_worker);
+                (rem / frame_bytes).max(1) as usize
+            } else {
+                count.max(1)
+            };
+            let chunk_c = count.max(1).min(avail_chunk.max(1));
             let resident = frame_bytes
                 .saturating_mul(header.frame_count as u128 + chunk_c as u128)
                 .saturating_add(encoder_state_bytes)
-                .saturating_add(sample_table_bytes);
+                .saturating_add(sample_table_bytes)
+                .saturating_add(total_resident_audio_est);
             if resident + motion_per_worker > ceiling {
                 return Err(format!(
                     "Retimed video exceeds the current memory budget ({} bytes required, ceiling {ceiling} bytes)",
@@ -2808,10 +3684,10 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 }
                 topology.default_workers = topology.default_workers.min(w).max(1);
             }
-            let peak = resident
+            let planned = resident
                 .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
                 .min(u128::from(u64::MAX)) as u64;
-            (chunk_c, header.frame_count.max(2), peak, "bounded-resident")
+            (chunk_c, header.frame_count.max(2), planned, "bounded-resident")
         };
 
     // 3. Open bounded streaming reader and resolve R20 accelerator route + single NPU scope.
@@ -2828,21 +3704,38 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         count = frame_count(&layout, out_rate)?;
         samples = sample_frames(&layout, header.frame_count as u64, src_rate, out_rate)
             .map_err(|e| e.to_string())?;
-        chunk_frames = count.clamp(1, 16);
-        let actual_sample_table = (samples.len() as u128) * (size_of::<FrameSample>() as u128);
-        let actual_resident = frame_bytes
-            .saturating_mul(header.frame_count as u128 + chunk_frames as u128)
-            .saturating_add(encoder_state_bytes)
-            .saturating_add(actual_sample_table);
-        if actual_resident + motion_per_worker > ceiling {
-            return Err(format!(
-                "Retimed video exceeds the current memory budget ({} bytes required, ceiling {ceiling} bytes)",
-                actual_resident + motion_per_worker
-            ));
+        if is_yolo {
+            chunk_frames = count.max(1);
+        } else {
+            let actual_audio_est = u128::from(header.estimated_audio_bytes);
+            let actual_sample_table = (samples.len() as u128) * (size_of::<FrameSample>() as u128);
+            let avail_chunk = if frame_bytes > 0 {
+                let rem = ceiling
+                    .saturating_sub(frame_bytes.saturating_mul(header.frame_count as u128))
+                    .saturating_sub(encoder_state_bytes)
+                    .saturating_sub(actual_sample_table)
+                    .saturating_sub(actual_audio_est)
+                    .saturating_sub(motion_per_worker);
+                (rem / frame_bytes).max(1) as usize
+            } else {
+                count.max(1)
+            };
+            chunk_frames = count.max(1).min(avail_chunk.max(1));
+            let actual_resident = frame_bytes
+                .saturating_mul(header.frame_count as u128 + chunk_frames as u128)
+                .saturating_add(encoder_state_bytes)
+                .saturating_add(actual_sample_table)
+                .saturating_add(actual_audio_est);
+            if actual_resident + motion_per_worker > ceiling {
+                return Err(format!(
+                    "Retimed video exceeds the current memory budget ({} bytes required, ceiling {ceiling} bytes)",
+                    actual_resident + motion_per_worker
+                ));
+            }
+            planned_working_set_bytes = actual_resident
+                .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
+                .min(u128::from(u64::MAX)) as u64;
         }
-        peak_working_set_bytes = actual_resident
-            .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
-            .min(u128::from(u64::MAX)) as u64;
     }
     let mut motion = MotionSettings::for_picture(width, height);
     motion.refinements = options.refinements.unwrap_or(motion.refinements);
@@ -2856,28 +3749,133 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         None
     };
     let telemetry = RemapExecTelemetry::new();
-    let video_bytes_processed = (count as u64).saturating_mul(frame_bytes.min(u128::from(u64::MAX)) as u64);
-    telemetry
-        .bytes_processed
-        .fetch_add(video_bytes_processed, Ordering::Relaxed);
+    let _sample_table_lease = telemetry
+        .working_set
+        .lease(sample_table_bytes.min(u128::from(u64::MAX)) as u64);
 
-    // 4. Retime audio tracks within R16 budget and apply sample-accurate resync.
-    let raw_audio = reader.read_audio_tracks()?;
-    let mut audio_tracks = raw_audio
-        .into_iter()
-        .map(|track| soundtrack(track, &layout, options.audio_mode, options.accelerator))
-        .collect::<Result<Vec<_>, _>>()?;
-    let effective_sync_ms = compute_resync_offset_ms(&options, &audio_tracks)?;
-    if effective_sync_ms != 0 {
-        audio_tracks = audio_tracks
-            .into_iter()
-            .map(|track| apply_audio_sync_shift(track, effective_sync_ms))
-            .collect();
-    }
+    // 4. Retime audio tracks sequentially within R16 budget and apply resync.
+    //    When `spool_audio_to_disk` is active, each retimed track is written to
+    //    an auto-cleaned disk spool and dropped from RAM BEFORE Pass 1 & video
+    //    encoding so resident audio never overlaps the video working set uncounted.
+    let track_budget_opt = if is_yolo {
+        None
+    } else {
+        Some(topology.memory.resident_ceiling_bytes)
+    };
+    let audio_store = if header.audio_tracks == 0 {
+        RetimedAudioStore::Memory(Vec::new())
+    } else if spool_audio_to_disk {
+        let mut spooled = Vec::with_capacity(header.audio_tracks);
+        let mut sync_ms_resolved: Option<i64> = None;
+        for t_idx in 0..header.audio_tracks {
+            let raw_track = reader.read_audio_track(t_idx, track_budget_opt)?;
+            let in_bytes = (raw_track.samples.len() * size_of::<f32>()) as u64;
+            let raw_lease = telemetry.working_set.lease(in_bytes);
+            if options.audio_mode == AudioStretchMode::Resample && options.sync_reference.is_none()
+            {
+                let effective_sync = match sync_ms_resolved {
+                    Some(ms) => ms,
+                    None => {
+                        let ms = compute_resync_offset_ms_from_preview(&options, None)?;
+                        sync_ms_resolved = Some(ms);
+                        ms
+                    }
+                };
+                let chunk_lease = telemetry.working_set.lease(64 * 1024);
+                let (spool, out_bytes) = SpooledAudioTrack::create_streaming_resample(
+                    &raw_track,
+                    &layout,
+                    effective_sync,
+                )?;
+                drop(chunk_lease);
+                drop(raw_track);
+                drop(raw_lease);
+                telemetry
+                    .bytes_computed
+                    .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
+                spooled.push(spool);
+            } else {
+                let retimed = soundtrack_with_budget(
+                    raw_track,
+                    &layout,
+                    options.audio_mode,
+                    options.accelerator,
+                    track_budget_opt,
+                )?;
+                drop(raw_lease);
+                let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
+                let retimed_lease = telemetry.working_set.lease(out_bytes);
+                telemetry
+                    .bytes_computed
+                    .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
+                let effective_sync = match sync_ms_resolved {
+                    Some(ms) => ms,
+                    None => {
+                        let preview = downsample_mono_2khz(&retimed);
+                        let ms = compute_resync_offset_ms_from_preview(&options, Some(&preview))?;
+                        sync_ms_resolved = Some(ms);
+                        ms
+                    }
+                };
+                let spool = SpooledAudioTrack::create_from_samples(&retimed, effective_sync)?;
+                drop(retimed);
+                drop(retimed_lease);
+                spooled.push(spool);
+            }
+        }
+        RetimedAudioStore::DiskSpool(spooled)
+    } else {
+        let mut tracks = Vec::with_capacity(header.audio_tracks);
+        let mut cumulative_audio_bytes = 0u64;
+        for t_idx in 0..header.audio_tracks {
+            let rem_budget = track_budget_opt.map(|c| c.saturating_sub(cumulative_audio_bytes));
+            let raw_track = reader.read_audio_track(t_idx, rem_budget)?;
+            let in_bytes = (raw_track.samples.len() * size_of::<f32>()) as u64;
+            let raw_lease = telemetry.working_set.lease(in_bytes);
+            let retimed = soundtrack_with_budget(
+                raw_track,
+                &layout,
+                options.audio_mode,
+                options.accelerator,
+                rem_budget,
+            )?;
+            drop(raw_lease);
+            let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
+            cumulative_audio_bytes = cumulative_audio_bytes.saturating_add(out_bytes);
+            if !is_yolo && u128::from(cumulative_audio_bytes) > ceiling {
+                return Err(format!(
+                    "Multi-track retimed audio exceeds the current memory budget ({cumulative_audio_bytes} bytes required, ceiling {ceiling} bytes)"
+                ));
+            }
+            telemetry.working_set.alloc(out_bytes);
+            telemetry
+                .bytes_computed
+                .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
+            tracks.push(retimed);
+        }
+        let effective_sync_ms = compute_resync_offset_ms(&options, &tracks)?;
+        if effective_sync_ms != 0 {
+            let prev_bytes = cumulative_audio_bytes;
+            tracks = tracks
+                .into_iter()
+                .map(|track| apply_audio_sync_shift(track, effective_sync_ms))
+                .collect();
+            let new_bytes: u64 = tracks
+                .iter()
+                .map(|s| (s.samples.len() * size_of::<f32>()) as u64)
+                .sum();
+            telemetry.working_set.free(prev_bytes);
+            telemetry.working_set.alloc(new_bytes);
+        }
+        RetimedAudioStore::Memory(tracks)
+    };
+    let resident_audio_bytes = audio_store.resident_bytes();
+    let audio_residency_label = audio_store.residency_label();
 
     let video_frame_count = samples.len();
-    let audio_frame_count = audio_tracks.iter().map(Soundtrack::frames).max().unwrap_or(0);
-    let audio_track_count = audio_tracks.len();
+    let audio_frame_count = audio_store.max_frames();
+    let audio_track_count = audio_store.len();
+    let audio_metas = audio_store.metas();
     let fps_rounded = ((u64::from(out_fps.0) + u64::from(out_fps.1) / 2)
         / u64::from(out_fps.1.max(1)))
     .max(1) as u32;
@@ -2896,6 +3894,9 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 | VideoCodecChoice::Vp8
         )
     {
+        let _p1_enc_lease = telemetry
+            .working_set
+            .lease(encoder_state_bytes.min(u128::from(u64::MAX)) as u64);
         let schedule = run_streaming_two_pass_pass1(
             &mut reader,
             &samples,
@@ -2912,7 +3913,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             &options,
             motion,
             &topology,
-            accel_plan.backend,
+            &accel_plan,
             &telemetry,
         )?;
         let (qmin, qmax) = match video_codec {
@@ -2931,6 +3932,9 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     };
 
     // 6. Stream chunk-by-chunk directly into the selected output container writer.
+    //    `OutputFileGuard` ensures any encode or strict-ceiling refusal cleans up
+    //    partial output bytes and never leaves a non-compliant file behind.
+    let out_guard = OutputFileGuard::new(output_path);
     let hevc_rc_mode = rate_control_mode_from_choice(effective_rc, &options);
     match container {
         VideoContainer::Mp4 | VideoContainer::Mov if audio_codec != AudioCodecChoice::Flac => {
@@ -2956,192 +3960,202 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 header.color.full_range,
             );
 
-            match video_codec {
-                VideoCodecChoice::H264 | VideoCodecChoice::H264Intra => {
-                    let cfg = build_h264_config(
-                        header.width,
-                        header.height,
-                        fps_rounded,
-                        video_codec,
-                        effective_rc,
-                        &options,
-                        header.color,
-                    );
-                    let mut encoder = RealH264Encoder::with_config(cfg);
-                    writer.set_video_config(encoder.avcc_record());
-                    let mut idx = 0usize;
-                    for chunk in samples.chunks(chunk_frames) {
-                        let rendered = render_chunk(
-                            &mut reader,
-                            chunk,
-                            use_yuv_space,
-                            out_bit_depth,
-                            out_chroma,
+            {
+                let _enc_lease = telemetry
+                    .working_set
+                    .lease(encoder_state_bytes.min(u128::from(u64::MAX)) as u64);
+                match video_codec {
+                    VideoCodecChoice::H264 | VideoCodecChoice::H264Intra => {
+                        let cfg = build_h264_config(
+                            header.width,
+                            header.height,
+                            fps_rounded,
+                            video_codec,
+                            effective_rc,
+                            &options,
                             header.color,
-                            options.method,
-                            motion,
-                            &topology,
-                            accel_plan.backend,
-                            &telemetry,
-                        )?;
-                        for i in 0..chunk.len() {
-                            if let Some(tp) = two_pass_ctrl.as_ref() {
-                                encoder.set_next_qp_override(tp.select_qp(idx));
-                            }
-                            let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, header.color);
-                            let pts = (idx as u128 * 1_000_000 * u128::from(out_fps.1)
-                                / u128::from(out_fps.0)) as u64;
-                            let force_key =
-                                idx == 0 || video_codec == VideoCodecChoice::H264Intra;
-                            let (coded, _) =
-                                encoder.encode_yuv420p(&topology, &y, &u, &v, pts, force_key);
-                            if let Some(tp) = two_pass_ctrl.as_mut() {
-                                tp.record_frame(idx, (coded.avcc_sample.len() as u64) * 8);
-                            }
-                            writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
-                            idx += 1;
-                        }
-                    }
-                }
-                VideoCodecChoice::HevcIntra => {
-                    let mut enc = HevcPrecisionIntraEncoder::with_rate_control(
-                        header.width,
-                        header.height,
-                        out_fps,
-                        out_bit_depth,
-                        out_chroma,
-                        header.color,
-                        target_bitrate,
-                        options.max_bitrate_kbps,
-                        hevc_rc_mode,
-                    )?;
-                    writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
-                    let mut idx = 0usize;
-                    for chunk in samples.chunks(chunk_frames) {
-                        let rendered = render_chunk(
-                            &mut reader,
-                            chunk,
-                            use_yuv_space,
-                            out_bit_depth,
-                            out_chroma,
-                            header.color,
-                            options.method,
-                            motion,
-                            &topology,
-                            accel_plan.backend,
-                            &telemetry,
-                        )?;
-                        for i in 0..chunk.len() {
-                            if let Some(tp) = two_pass_ctrl.as_ref() {
-                                enc.set_next_qp_override(tp.select_qp(idx));
-                            }
-                            let frame = rendered_to_yuv_frame(
-                                &rendered,
-                                i,
+                        );
+                        let mut encoder = RealH264Encoder::with_config(cfg);
+                        encoder.set_frame_rate(out_fps.0, out_fps.1);
+                        writer.set_video_config(encoder.avcc_record());
+                        let mut idx = 0usize;
+                        for chunk in samples.chunks(chunk_frames) {
+                            let rendered = render_chunk(
+                                &mut reader,
+                                chunk,
+                                use_yuv_space,
                                 out_bit_depth,
                                 out_chroma,
                                 header.color,
-                            );
-                            let (sample, _) = enc.encode_idr_hvcc_rc(&frame)?;
-                            if let Some(tp) = two_pass_ctrl.as_mut() {
-                                tp.record_frame(idx, (sample.len() as u64) * 8);
+                                options.method,
+                                motion,
+                                &topology,
+                                &accel_plan,
+                                &telemetry,
+                            )?;
+                            for i in 0..chunk.len() {
+                                if let Some(tp) = two_pass_ctrl.as_ref() {
+                                    encoder.set_next_qp_override(tp.select_qp(idx));
+                                }
+                                let (y, u, v) =
+                                    rendered_to_yuv420p8_frame(&rendered, i, header.color);
+                                let pts = (idx as u128 * 1_000_000 * u128::from(out_fps.1)
+                                    / u128::from(out_fps.0)) as u64;
+                                let force_key =
+                                    idx == 0 || video_codec == VideoCodecChoice::H264Intra;
+                                let (coded, _) = encoder.encode_yuv420p_checked(
+                                    &topology, &y, &u, &v, pts, force_key,
+                                )?;
+                                if let Some(tp) = two_pass_ctrl.as_mut() {
+                                    tp.record_frame(idx, (coded.avcc_sample.len() as u64) * 8);
+                                }
+                                writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
+                                idx += 1;
                             }
-                            writer.write_video_sample(&sample, true)?;
-                            idx += 1;
                         }
                     }
-                }
-                VideoCodecChoice::V210 => {
-                    writer.set_video_codec(*b"v210", [0; 4], Vec::new());
-                    for chunk in samples.chunks(chunk_frames) {
-                        let rendered = render_chunk(
-                            &mut reader,
-                            chunk,
-                            use_yuv_space,
-                            10,
-                            ChromaSubsampling::Yuv422,
+                    VideoCodecChoice::HevcIntra => {
+                        let mut enc = HevcPrecisionIntraEncoder::with_rate_control(
+                            header.width,
+                            header.height,
+                            out_fps,
+                            out_bit_depth,
+                            out_chroma,
                             header.color,
-                            options.method,
-                            motion,
-                            &topology,
-                            accel_plan.backend,
-                            &telemetry,
+                            target_bitrate,
+                            options.max_bitrate_kbps,
+                            hevc_rc_mode,
                         )?;
-                        for i in 0..chunk.len() {
-                            let frame = rendered_to_yuv_frame(
-                                &rendered,
-                                i,
+                        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+                        let mut idx = 0usize;
+                        for chunk in samples.chunks(chunk_frames) {
+                            let rendered = render_chunk(
+                                &mut reader,
+                                chunk,
+                                use_yuv_space,
+                                out_bit_depth,
+                                out_chroma,
+                                header.color,
+                                options.method,
+                                motion,
+                                &topology,
+                                &accel_plan,
+                                &telemetry,
+                            )?;
+                            for i in 0..chunk.len() {
+                                if let Some(tp) = two_pass_ctrl.as_ref() {
+                                    enc.set_next_qp_override(tp.select_qp(idx));
+                                }
+                                let frame = rendered_to_yuv_frame(
+                                    &rendered,
+                                    i,
+                                    out_bit_depth,
+                                    out_chroma,
+                                    header.color,
+                                );
+                                let (sample, _) = enc.encode_idr_hvcc_rc(&frame)?;
+                                if let Some(tp) = two_pass_ctrl.as_mut() {
+                                    tp.record_frame(idx, (sample.len() as u64) * 8);
+                                }
+                                writer.write_video_sample(&sample, true)?;
+                                idx += 1;
+                            }
+                        }
+                    }
+                    VideoCodecChoice::V210 => {
+                        writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+                        for chunk in samples.chunks(chunk_frames) {
+                            let rendered = render_chunk(
+                                &mut reader,
+                                chunk,
+                                use_yuv_space,
                                 10,
                                 ChromaSubsampling::Yuv422,
                                 header.color,
-                            );
-                            let packed = pack_v210(&frame)?;
-                            writer.write_video_sample(&packed, true)?;
+                                options.method,
+                                motion,
+                                &topology,
+                                &accel_plan,
+                                &telemetry,
+                            )?;
+                            for i in 0..chunk.len() {
+                                let frame = rendered_to_yuv_frame(
+                                    &rendered,
+                                    i,
+                                    10,
+                                    ChromaSubsampling::Yuv422,
+                                    header.color,
+                                );
+                                let packed = pack_v210(&frame)?;
+                                writer.write_video_sample(&packed, true)?;
+                            }
                         }
                     }
-                }
-                VideoCodecChoice::Yuv16 => {
-                    let fourcc = yuv16_fourcc(out_chroma);
-                    writer.set_video_codec(fourcc, [0; 4], Vec::new());
-                    for chunk in samples.chunks(chunk_frames) {
-                        let rendered = render_chunk(
-                            &mut reader,
-                            chunk,
-                            use_yuv_space,
-                            16,
-                            out_chroma,
-                            header.color,
-                            options.method,
-                            motion,
-                            &topology,
-                            accel_plan.backend,
-                            &telemetry,
-                        )?;
-                        for i in 0..chunk.len() {
-                            let frame = rendered_to_yuv_frame(
-                                &rendered,
-                                i,
+                    VideoCodecChoice::Yuv16 => {
+                        let fourcc = yuv16_fourcc(out_chroma);
+                        writer.set_video_codec(fourcc, [0; 4], Vec::new());
+                        for chunk in samples.chunks(chunk_frames) {
+                            let rendered = render_chunk(
+                                &mut reader,
+                                chunk,
+                                use_yuv_space,
                                 16,
                                 out_chroma,
                                 header.color,
-                            );
-                            let (_, packed) = pack_yuv16(&frame)?;
-                            writer.write_video_sample(&packed, true)?;
+                                options.method,
+                                motion,
+                                &topology,
+                                &accel_plan,
+                                &telemetry,
+                            )?;
+                            for i in 0..chunk.len() {
+                                let frame = rendered_to_yuv_frame(
+                                    &rendered,
+                                    i,
+                                    16,
+                                    out_chroma,
+                                    header.color,
+                                );
+                                let (_, packed) = pack_yuv16(&frame)?;
+                                writer.write_video_sample(&packed, true)?;
+                            }
                         }
                     }
-                }
-                VideoCodecChoice::Rgba16 => {
-                    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-                    for chunk in samples.chunks(chunk_frames) {
-                        let rendered = render_chunk(
-                            &mut reader,
-                            chunk,
-                            false,
-                            16,
-                            ChromaSubsampling::Yuv444,
-                            header.color,
-                            options.method,
-                            motion,
-                            &topology,
-                            accel_plan.backend,
-                            &telemetry,
-                        )?;
-                        for i in 0..chunk.len() {
-                            let pic = rendered_to_rgb16_frame(&rendered, i);
-                            let packed = pack_b64a(&pic);
-                            writer.write_video_sample(&packed, true)?;
+                    VideoCodecChoice::Rgba16 => {
+                        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+                        for chunk in samples.chunks(chunk_frames) {
+                            let rendered = render_chunk(
+                                &mut reader,
+                                chunk,
+                                false,
+                                16,
+                                ChromaSubsampling::Yuv444,
+                                header.color,
+                                options.method,
+                                motion,
+                                &topology,
+                                &accel_plan,
+                                &telemetry,
+                            )?;
+                            for i in 0..chunk.len() {
+                                let pic = rendered_to_rgb16_frame(&rendered, i);
+                                let packed = pack_b64a(&pic);
+                                writer.write_video_sample(&packed, true)?;
+                            }
                         }
                     }
+                    _ => return Err("Unsupported video codec for MP4/MOV output".into()),
                 }
-                _ => return Err("Unsupported video codec for MP4/MOV output".into()),
             }
+            reader.clear_cache();
 
             write_mp4_audio_tracks(
                 &mut writer,
-                &audio_tracks,
+                &audio_store,
                 audio_codec,
                 audio_bitrate,
                 options.audio_bit_depth,
+                &telemetry,
             )?;
             writer.finish()?;
         }
@@ -3160,7 +4174,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 header.height,
                 out_fps,
                 target_bitrate,
-                audio_tracks.first().map(|a| (a.sample_rate, a.channels)),
+                audio_metas.first().map(|a| (a.sample_rate, a.channels)),
             );
             enc_opts.cfr = options.cfr;
             enc_opts.video_bit_depth = out_bit_depth;
@@ -3177,13 +4191,16 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 AudioCodecChoice::Ac3 => RecordingAudioCodec::Ac3,
                 _ => RecordingAudioCodec::Aac,
             };
-            let audio_meta: Vec<(u32, usize, [u8; 3], String)> = audio_tracks
+            let audio_meta: Vec<(u32, usize, [u8; 3], String)> = audio_metas
                 .iter()
                 .map(|s| (s.sample_rate, s.channels, s.language, s.name.clone()))
                 .collect();
 
-            match video_codec {
+            let mut sink = match video_codec {
                 VideoCodecChoice::HevcIntra => {
+                    let _enc_lease = telemetry
+                        .working_set
+                        .lease(encoder_state_bytes.min(u128::from(u64::MAX)) as u64);
                     let mut enc = HevcPrecisionIntraEncoder::with_rate_control(
                         header.width,
                         header.height,
@@ -3214,7 +4231,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3236,18 +4253,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             idx += 1;
                         }
                     }
-                    let pcm_tracks: Vec<PcmTrack> = audio_tracks
-                        .into_iter()
-                        .map(|s| PcmTrack {
-                            sample_rate: s.sample_rate,
-                            channels: s.channels,
-                            samples: s.samples,
-                            language: s.language,
-                            name: s.name,
-                        })
-                        .collect();
-                    sink.write_audio_tracks(&pcm_tracks)?;
-                    sink.finish()?;
+                    sink
                 }
                 VideoCodecChoice::V210 => {
                     let mut sink = PrecisionMatroskaSink::create(
@@ -3268,7 +4274,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3283,18 +4289,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
-                    let pcm_tracks: Vec<PcmTrack> = audio_tracks
-                        .into_iter()
-                        .map(|s| PcmTrack {
-                            sample_rate: s.sample_rate,
-                            channels: s.channels,
-                            samples: s.samples,
-                            language: s.language,
-                            name: s.name,
-                        })
-                        .collect();
-                    sink.write_audio_tracks(&pcm_tracks)?;
-                    sink.finish()?;
+                    sink
                 }
                 VideoCodecChoice::Yuv16 => {
                     let fourcc = yuv16_fourcc(out_chroma);
@@ -3316,7 +4311,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3331,18 +4326,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
-                    let pcm_tracks: Vec<PcmTrack> = audio_tracks
-                        .into_iter()
-                        .map(|s| PcmTrack {
-                            sample_rate: s.sample_rate,
-                            channels: s.channels,
-                            samples: s.samples,
-                            language: s.language,
-                            name: s.name,
-                        })
-                        .collect();
-                    sink.write_audio_tracks(&pcm_tracks)?;
-                    sink.finish()?;
+                    sink
                 }
                 VideoCodecChoice::Rgba16 => {
                     let mut sink = PrecisionMatroskaSink::create(
@@ -3363,7 +4347,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3372,28 +4356,55 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
-                    let pcm_tracks: Vec<PcmTrack> = audio_tracks
-                        .into_iter()
-                        .map(|s| PcmTrack {
-                            sample_rate: s.sample_rate,
-                            channels: s.channels,
-                            samples: s.samples,
-                            language: s.language,
-                            name: s.name,
-                        })
-                        .collect();
-                    sink.write_audio_tracks(&pcm_tracks)?;
-                    sink.finish()?;
+                    sink
                 }
                 _ => unreachable!(),
+            };
+            reader.clear_cache();
+            for (t_idx, meta) in audio_metas.iter().enumerate() {
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((4096 * meta.channels * size_of::<f32>()) as u64);
+                match &audio_store {
+                    RetimedAudioStore::Memory(tracks) => {
+                        let mut offset = 0usize;
+                        let step = 4096 * meta.channels.max(1);
+                        let src = &tracks[t_idx].samples;
+                        sink.write_audio_track_streaming(
+                            t_idx,
+                            meta.sample_rate,
+                            meta.channels,
+                            |buf| {
+                                buf.clear();
+                                if offset >= src.len() {
+                                    return Ok(false);
+                                }
+                                let end = (offset + step).min(src.len());
+                                buf.extend_from_slice(&src[offset..end]);
+                                offset = end;
+                                Ok(true)
+                            },
+                        )?;
+                    }
+                    RetimedAudioStore::DiskSpool(spools) => {
+                        let mut sr = spools[t_idx].open_chunk_reader(4096)?;
+                        sink.write_audio_track_streaming(
+                            t_idx,
+                            meta.sample_rate,
+                            meta.channels,
+                            |buf| sr.next_chunk(buf),
+                        )?;
+                    }
+                }
             }
+            sink.finish()?;
         }
         VideoContainer::Avi => {
-            let audio_specs: Vec<(u32, usize, u16)> = audio_tracks
+            let audio_specs: Vec<(u32, usize, u16)> = audio_metas
                 .iter()
                 .map(|s| (s.sample_rate, s.channels, options.audio_bit_depth))
                 .collect();
-            match video_codec {
+            let mut writer = match video_codec {
                 VideoCodecChoice::V210 => {
                     let mut writer = AviStreamWriter::create(
                         output_path,
@@ -3414,7 +4425,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3428,10 +4439,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             writer.push_video_frame(&pack_v210(&frame)?)?;
                         }
                     }
-                    for (idx, sound) in audio_tracks.iter().enumerate() {
-                        writer.push_audio_track(idx, sound, options.audio_bit_depth)?;
-                    }
-                    writer.finish()?;
+                    writer
                 }
                 VideoCodecChoice::Yuv16 => {
                     let mut writer = AviStreamWriter::create(
@@ -3453,7 +4461,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3468,10 +4476,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             writer.push_video_frame(&packed)?;
                         }
                     }
-                    for (idx, sound) in audio_tracks.iter().enumerate() {
-                        writer.push_audio_track(idx, sound, options.audio_bit_depth)?;
-                    }
-                    writer.finish()?;
+                    writer
                 }
                 VideoCodecChoice::Rgba16 => {
                     let mut writer = AviStreamWriter::create(
@@ -3493,7 +4498,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3505,12 +4510,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             ))?;
                         }
                     }
-                    for (idx, sound) in audio_tracks.iter().enumerate() {
-                        writer.push_audio_track(idx, sound, options.audio_bit_depth)?;
-                    }
-                    writer.finish()?;
+                    writer
                 }
                 VideoCodecChoice::H264 | VideoCodecChoice::H264Intra => {
+                    let _enc_lease = telemetry
+                        .working_set
+                        .lease(encoder_state_bytes.min(u128::from(u64::MAX)) as u64);
                     let cfg = build_h264_config(
                         header.width,
                         header.height,
@@ -3521,6 +4526,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                         header.color,
                     );
                     let mut encoder = RealH264Encoder::with_config(cfg);
+                    encoder.set_frame_rate(out_fps.0, out_fps.1);
                     let avcc = encoder.avcc_record();
                     let mut writer = AviStreamWriter::create(
                         output_path,
@@ -3542,7 +4548,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             options.method,
                             motion,
                             &topology,
-                            accel_plan.backend,
+                            &accel_plan,
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
@@ -3554,8 +4560,9 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 / u128::from(out_fps.0)) as u64;
                             let force_key =
                                 idx == 0 || video_codec == VideoCodecChoice::H264Intra;
-                            let (coded, _) =
-                                encoder.encode_yuv420p(&topology, &y, &u, &v, pts, force_key);
+                            let (coded, _) = encoder.encode_yuv420p_checked(
+                                &topology, &y, &u, &v, pts, force_key,
+                            )?;
                             if let Some(tp) = two_pass_ctrl.as_mut() {
                                 tp.record_frame(idx, (coded.avcc_sample.len() as u64) * 8);
                             }
@@ -3563,19 +4570,40 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             idx += 1;
                         }
                     }
-                    for (idx, sound) in audio_tracks.iter().enumerate() {
-                        writer.push_audio_track(idx, sound, options.audio_bit_depth)?;
-                    }
-                    writer.finish()?;
+                    writer
                 }
                 _ => return Err("Unsupported video codec for AVI output".into()),
+            };
+            reader.clear_cache();
+            match &audio_store {
+                RetimedAudioStore::Memory(tracks) => {
+                    for (idx, sound) in tracks.iter().enumerate() {
+                        writer.push_audio_track(idx, sound, options.audio_bit_depth)?;
+                    }
+                }
+                RetimedAudioStore::DiskSpool(spools) => {
+                    for (idx, spool) in spools.iter().enumerate() {
+                        let _buf_lease = telemetry
+                            .working_set
+                            .lease((4096 * spool.meta.channels * size_of::<f32>()) as u64);
+                        let mut sr = spool.open_chunk_reader(4096)?;
+                        writer.push_audio_track_streaming(
+                            idx,
+                            spool.meta.channels,
+                            spool.meta.frames,
+                            options.audio_bit_depth,
+                            |buf| sr.next_chunk(buf),
+                        )?;
+                    }
+                }
             }
+            writer.finish()?;
         }
         other => {
             let rec_container = other
                 .to_recording_container()
                 .ok_or("Unsupported output container")?;
-            let primary_audio = audio_tracks.first().map(|a| (a.sample_rate, a.channels));
+            let primary_audio = audio_metas.first().map(|a| (a.sample_rate, a.channels));
             let mut enc_opts = ContainerEncodeOptions::basic_default(
                 rec_container,
                 header.width,
@@ -3624,11 +4652,11 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             enc_opts.transfer_characteristics = header.color.transfer_characteristics;
             enc_opts.matrix_coefficients = header.color.matrix_coefficients;
             enc_opts.full_range = header.color.full_range;
-            if let Some(first) = audio_tracks.first() {
+            if let Some(first) = audio_metas.first() {
                 enc_opts.primary_audio_name = first.name.clone();
                 enc_opts.primary_audio_language = first.language;
             }
-            for extra in audio_tracks.iter().skip(1) {
+            for extra in audio_metas.iter().skip(1) {
                 enc_opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
                     name: extra.name.clone(),
                     language: extra.language,
@@ -3638,69 +4666,159 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             }
 
             let mut sink = ContainerMediaSink::create(output_path, enc_opts)?;
-            let mut idx = 0usize;
-            for chunk in samples.chunks(chunk_frames) {
-                let rendered = render_chunk(
-                    &mut reader,
-                    chunk,
-                    use_yuv_space,
-                    8,
-                    ChromaSubsampling::Yuv420,
-                    header.color,
-                    options.method,
-                    motion,
-                    &topology,
-                    accel_plan.backend,
-                    &telemetry,
-                )?;
-                for i in 0..chunk.len() {
-                    if let Some(tp) = two_pass_ctrl.as_ref() {
-                        sink.set_next_qp_override(tp.select_qp(idx));
+            {
+                let _enc_lease = telemetry
+                    .working_set
+                    .lease(encoder_state_bytes.min(u128::from(u64::MAX)) as u64);
+                let mut idx = 0usize;
+                for chunk in samples.chunks(chunk_frames) {
+                    let rendered = render_chunk(
+                        &mut reader,
+                        chunk,
+                        use_yuv_space,
+                        8,
+                        ChromaSubsampling::Yuv420,
+                        header.color,
+                        options.method,
+                        motion,
+                        &topology,
+                        &accel_plan,
+                        &telemetry,
+                    )?;
+                    for i in 0..chunk.len() {
+                        if let Some(tp) = two_pass_ctrl.as_ref() {
+                            sink.set_next_qp_override(tp.select_qp(idx));
+                        }
+                        if video_codec == VideoCodecChoice::H264Intra {
+                            sink.request_keyframe();
+                        }
+                        let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, header.color);
+                        let before_bytes = sink.segment_bytes_written();
+                        sink.push_yuv420p(&y, &u, &v)?;
+                        let after_bytes = sink.segment_bytes_written();
+                        if let Some(tp) = two_pass_ctrl.as_mut() {
+                            tp.record_frame(idx, after_bytes.saturating_sub(before_bytes) * 8);
+                        }
+                        idx += 1;
                     }
-                    if video_codec == VideoCodecChoice::H264Intra {
-                        sink.request_keyframe();
-                    }
-                    let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, header.color);
-                    let before_bytes = sink.segment_bytes_written();
-                    sink.push_yuv420p(&y, &u, &v)?;
-                    let after_bytes = sink.segment_bytes_written();
-                    if let Some(tp) = two_pass_ctrl.as_mut() {
-                        tp.record_frame(idx, after_bytes.saturating_sub(before_bytes) * 8);
-                    }
-                    idx += 1;
                 }
             }
-            if let Some(first) = audio_tracks.first() {
-                sink.push_audio(&first.samples)?;
+            reader.clear_cache();
+            if !audio_store.is_empty() {
+                let ch0 = audio_metas[0].channels.max(1);
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((4096 * ch0 * size_of::<f32>()) as u64);
+                audio_store.stream_track(0, 4096, |chunk| sink.push_audio(chunk))?;
             }
-            for (ex_idx, extra) in audio_tracks.iter().skip(1).enumerate() {
+            for ex_idx in 0..audio_metas.len().saturating_sub(1) {
                 if ex_idx < sink.extra_audio_tracks_carried() {
-                    sink.push_extra_audio(ex_idx, &extra.samples)?;
+                    let ch = audio_metas[ex_idx + 1].channels.max(1);
+                    let _buf_lease = telemetry
+                        .working_set
+                        .lease((4096 * ch * size_of::<f32>()) as u64);
+                    audio_store.stream_track(ex_idx + 1, 4096, |chunk| {
+                        sink.push_extra_audio(ex_idx, chunk)
+                    })?;
                 }
             }
             let _ = sink.finish()?;
         }
     }
+    out_guard.commit();
+    telemetry.working_set.free(resident_audio_bytes);
+
+    let bytes_read = reader.bytes_read();
+    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    telemetry.bytes_read.store(bytes_read, Ordering::Relaxed);
+    telemetry.bytes_written.store(bytes_written, Ordering::Relaxed);
 
     let runtime_fallbacks = telemetry.runtime_fallbacks.load(Ordering::Relaxed);
     let dispatches = telemetry.accelerator_dispatches.load(Ordering::Relaxed);
     let transfers = telemetry.host_device_transfers.load(Ordering::Relaxed);
-    let total_bytes = telemetry.bytes_processed.load(Ordering::Relaxed);
+    let transfer_bytes = telemetry.host_device_transfer_bytes.load(Ordering::Relaxed);
+    let bytes_computed = telemetry.bytes_computed.load(Ordering::Relaxed);
+    let total_bytes = telemetry.total_bytes_processed();
+    let measured_peak_ws = telemetry.working_set.peak_bytes();
+    let (proc_ws, proc_peak_ws) = disc_os_ffi::fs::process_memory_usage().unwrap_or((0, 0));
+
     let fallback_used = accel_plan.fallback_used || runtime_fallbacks > 0;
     let fallback_reason = accel_plan.fallback_reason.or_else(|| {
         (runtime_fallbacks > 0)
             .then(|| format!("{runtime_fallbacks} accelerator dispatch(es) fell back to CPU"))
     });
-    let effective_device_id = if dispatches > 0 {
-        accel_plan.device_id
-    } else {
-        "cpu:0"
-    };
-    let effective_engine = if dispatches > 0 {
-        accel_plan.engine
-    } else {
-        "owned-time-remap-cpu"
-    };
+    let (primary_accel, mut executed_devices) = telemetry.executed_devices_summary();
+    let cpu_name = cpu_device_name();
+    let cpu_row = json!({
+        "id": "cpu:0",
+        "name": cpu_name,
+        "backend": "cpu",
+        "unified_memory": true,
+        "dispatches": video_frame_count.max(1),
+        "host_device_transfers": 0,
+        "transfer_bytes": 0,
+    });
+    executed_devices.push(cpu_row);
+
+    let (effective_device_id, effective_device_name, effective_engine) =
+        if let Some((id, name, backend)) = primary_accel {
+            let engine = match backend.as_str() {
+                "npu" => "owned-time-remap-npu-cpu",
+                "gpu" => "owned-time-remap-gpu-cpu",
+                _ => "owned-time-remap-accel-cpu",
+            };
+            (id, name, engine)
+        } else {
+            ("cpu:0".to_string(), cpu_name, "owned-time-remap-cpu")
+        };
+    let discovered_devices_json: Vec<Value> = accel_plan
+        .discovered_devices
+        .iter()
+        .map(DiscoveredComputeDevice::to_json)
+        .collect();
+
+    let precision = json!({
+        "bit_depth": out_bit_depth,
+        "chroma": out_chroma.label(),
+        "alpha": out_alpha,
+        "hdr": header.color.is_hdr(),
+        "video_codec": video_codec.key(),
+        "audio_codec": audio_codec.key(),
+        "rate_control": effective_rc.key(),
+    });
+    let mut execution = json!({
+        "device_id": effective_device_id,
+        "device_name": effective_device_name,
+        "engine": effective_engine,
+        "accelerator_requested": options.accelerator.key(),
+        "discovered_accelerators": accel_plan.discovered_ids,
+        "discovered_devices": discovered_devices_json,
+        "executed_devices": executed_devices,
+        "workers": topology.default_workers,
+        "simd_tier": detect_simd_tier(),
+        "residency": residency_label,
+        "audio_residency": audio_residency_label,
+    });
+    if let Some(map) = execution.as_object_mut() {
+        map.insert("memory_policy".into(), json!(memory_policy_key(topology.memory.policy)));
+        map.insert("memory_ceiling_bytes".into(), json!(topology.memory.resident_ceiling_bytes));
+        map.insert("planned_working_set_bytes".into(), json!(planned_working_set_bytes));
+        map.insert("peak_working_set_bytes".into(), json!(measured_peak_ws));
+        map.insert("process_working_set_bytes".into(), json!(proc_ws));
+        map.insert("process_peak_working_set_bytes".into(), json!(proc_peak_ws));
+        map.insert("chunk_frames".into(), json!(chunk_frames));
+        map.insert("bytes_read".into(), json!(bytes_read));
+        map.insert("bytes_computed".into(), json!(bytes_computed));
+        map.insert("bytes_written".into(), json!(bytes_written));
+        map.insert("bytes_processed".into(), json!(total_bytes));
+        map.insert("host_device_transfers".into(), json!(transfers));
+        map.insert("host_device_transfer_bytes".into(), json!(transfer_bytes));
+        map.insert("accelerator_dispatches".into(), json!(dispatches));
+        map.insert("fallback_used".into(), json!(fallback_used));
+        map.insert("fallback_reason".into(), json!(fallback_reason));
+        map.insert("elapsed_us".into(), json!(start.elapsed().as_micros() as u64));
+        map.insert("precision".into(), precision);
+    }
 
     Ok(json!({
         "output": output,
@@ -3709,33 +4827,6 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         "audio_tracks": audio_track_count,
         "width": header.width,
         "height": header.height,
-        "execution": {
-            "device_id": effective_device_id,
-            "engine": effective_engine,
-            "accelerator_requested": options.accelerator.key(),
-            "discovered_accelerators": accel_plan.discovered,
-            "workers": topology.default_workers,
-            "simd_tier": detect_simd_tier(),
-            "residency": residency_label,
-            "memory_policy": memory_policy_key(topology.memory.policy),
-            "memory_ceiling_bytes": topology.memory.resident_ceiling_bytes,
-            "peak_working_set_bytes": peak_working_set_bytes,
-            "chunk_frames": chunk_frames,
-            "bytes_processed": total_bytes,
-            "host_device_transfers": transfers,
-            "accelerator_dispatches": dispatches,
-            "fallback_used": fallback_used,
-            "fallback_reason": fallback_reason,
-            "elapsed_us": start.elapsed().as_micros() as u64,
-            "precision": {
-                "bit_depth": out_bit_depth,
-                "chroma": out_chroma.label(),
-                "alpha": out_alpha,
-                "hdr": header.color.is_hdr(),
-                "video_codec": video_codec.key(),
-                "audio_codec": audio_codec.key(),
-                "rate_control": effective_rc.key(),
-            }
-        }
+        "execution": execution,
     }))
 }

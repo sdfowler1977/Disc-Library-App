@@ -1640,6 +1640,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
         }
+        "broadcast_capture" => {
+            crate::broadcast_capture::validate_request(fields)?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -4908,6 +4911,13 @@ Time remap settings include time_remap.speed, time_remap.direction, time_remap.r
 --disc-mastering verify '{"path":"archive.iso"}'
 --disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
 --disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
+--broadcast-capture radio_discover '{"directory_url":"https://example.org/stations.json","genre":"jazz"}'
+--broadcast-capture radio_record '{"stream_url":"https://example.org/stream","output_dir":"captures","duration_seconds":30,"auto_split":true,"write_tags":true}'
+--broadcast-capture radio_record_parallel '{"station_ids":["rad-1","rad-2"],"output_dir":"captures","duration_seconds":30}'
+--broadcast-capture wishlist_add '{"artist":"Miles Davis","title":"So What"}'
+--broadcast-capture podcast_subscribe '{"feed_url":"https://example.org/podcast.xml"}'
+--broadcast-capture podcast_sync '{"output_dir":"podcasts","max_episodes":5}'
+--broadcast-capture schedule_add '{"name":"Evening Jazz","station_id":"rad-1","schedule_kind":"weekly","weekdays":["mon","fri"],"time_of_day":"20:00","duration_seconds":1800}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
@@ -4950,6 +4960,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "broadcast_capture"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5667,6 +5678,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -5828,6 +5840,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        "broadcast_capture" => Some("broadcast_capture."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
@@ -5932,6 +5945,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                             ))
                         || saved.to_json() == ""
                         || name == "output_projector"
+                        || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
@@ -6357,6 +6371,11 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "broadcast_capture" => {
+            sync_memory_budget_settings()?;
+            let mode = effective_memory_budget_policy()?.mode;
+            crate::broadcast_capture::operation_in(&x, &crate::queue::home(), mode)
+        }
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

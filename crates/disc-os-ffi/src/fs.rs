@@ -405,3 +405,80 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+/// Measure live OS process memory residency `(working_set_bytes, peak_working_set_bytes)`.
+/// Uses `K32GetProcessMemoryInfo` on Windows and `/proc/self/status` on Linux.
+#[cfg(windows)]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    use core::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ProcessMemoryCounters>() == 72);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut pmc = ProcessMemoryCounters {
+        cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: GetCurrentProcess returns the valid pseudo-handle for this
+    // process and `pmc` matches PROCESS_MEMORY_COUNTERS with exact `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 {
+        Some((
+            pmc.working_set_size as u64,
+            pmc.peak_working_set_size as u64,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = None;
+    let mut hwm = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        }
+    }
+    rss.map(|cur| (cur, hwm.unwrap_or(cur).max(cur)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    None
+}

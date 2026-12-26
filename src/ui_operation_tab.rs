@@ -798,6 +798,51 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    push_wrapped(&mut lines, format!("Broadcast capture: {action}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(stations) = response["stations_count"].as_u64() {
+        let wishlist = response["wishlist_count"].as_u64().unwrap_or(0);
+        let podcasts = response["podcasts_count"].as_u64().unwrap_or(0);
+        let schedules = response["schedules_count"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stations: {stations}  ·  Wish list: {wishlist}  ·  Podcasts: {podcasts}  ·  Schedules: {schedules}"
+            ),
+        );
+    }
+    if let Some(next_utc) = response["next_scheduled_utc"].as_str() {
+        push_wrapped(&mut lines, format!("Next scheduled recording: {next_utc}"));
+    }
+    if let Some(station) = response["station"].as_str() {
+        let tracks = response["tracks_written"].as_u64().unwrap_or(0);
+        let bytes = response["bytes_received"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Station: {station}  ·  Tracks written: {tracks}  ·  Bytes received: {bytes}"),
+        );
+    }
+    if let Some(downloaded) = response["downloaded"].as_u64() {
+        let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Downloaded episodes: {downloaded}  ·  Bytes written: {bytes}"),
+        );
+    }
+    if let Some(ran) = response["executed_count"].as_u64() {
+        push_wrapped(&mut lines, format!("Due schedules executed: {ran}"));
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -3972,6 +4017,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "broadcast_capture" {
+            let lines = format_broadcast_capture_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -4654,6 +4705,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());

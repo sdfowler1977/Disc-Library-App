@@ -2243,14 +2243,15 @@ impl HevcPrecisionIntraEncoder {
         let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2)
             / u64::from(fps.1.max(1)))
         .max(1) as u32;
-        let rate_ctrl = RateController::with_mode(
-            target_bitrate_kbps.max(32),
+        let mut rate_ctrl = RateController::with_mode(
+            target_bitrate_kbps.max(1),
             max_bitrate_kbps,
             rounded_fps,
             mode,
             0,
             51,
         );
+        rate_ctrl.set_frame_rate(fps.0, fps.1);
         let init_qp = rate_ctrl.select_qp(false);
         let vps = Self::build_vps(profile_idc);
         let sps = Self::build_sps(
@@ -2584,6 +2585,15 @@ impl HevcPrecisionIntraEncoder {
     }
 
     fn encode_idr_nal_cabac(&self, src: &disc_library::time_remap::YuvPicture, qp: u8) -> R<Vec<u8>> {
+        self.encode_idr_nal_cabac_mode(src, qp, HevcResidualMode::Full)
+    }
+
+    fn encode_idr_nal_cabac_mode(
+        &self,
+        src: &disc_library::time_remap::YuvPicture,
+        qp: u8,
+        res_mode: HevcResidualMode,
+    ) -> R<Vec<u8>> {
         let qp_i = i32::from(qp.min(51));
         let mut b = PrecisionBitWriter::new();
         b.bit(true); // first_slice_segment_in_pic_flag
@@ -2721,32 +2731,48 @@ impl HevcPrecisionIntraEncoder {
             cabac.encode_bin(ctx::INTRA_CHROMA_PRED_MODE, 0);
 
             // 4. Luma 16x16 forward transform + quantize + dequantize + reconstruct
-            let mut res_y = vec![0i32; 256];
-            for dy in 0..16 {
-                let row = (y0 + dy) * coded_w + x0;
-                for dx in 0..16 {
-                    res_y[dy * 16 + dx] =
-                        i32::from(padded_y[row + dx]) - i32::from(best_pred_y[dy * 16 + dx]);
-                }
-            }
-            let coeff_y = hevc_forward_transform_2d(&res_y, 4, self.bit_depth);
-            let (lvl_y, mut dq_y, cbf_luma) =
-                hevc_quantize_and_dequantize(&coeff_y, 4, qp_y_prime, self.bit_depth);
-            if cbf_luma {
-                hevc_inverse_transform_2d(&mut dq_y, 4, self.bit_depth);
-                for dy in 0..16 {
-                    let row = (y0 + dy) * coded_w + x0;
-                    for dx in 0..16 {
-                        rec_y[row + dx] = (i32::from(best_pred_y[dy * 16 + dx]) + dq_y[dy * 16 + dx])
-                            .clamp(0, max_val) as u16;
-                    }
-                }
-            } else {
+            let (lvl_y, cbf_luma) = if res_mode == HevcResidualMode::Zero {
                 for dy in 0..16 {
                     let row = (y0 + dy) * coded_w + x0;
                     rec_y[row..row + 16].copy_from_slice(&best_pred_y[dy * 16..dy * 16 + 16]);
                 }
-            }
+                (Vec::new(), false)
+            } else {
+                let mut res_y = vec![0i32; 256];
+                for dy in 0..16 {
+                    let row = (y0 + dy) * coded_w + x0;
+                    for dx in 0..16 {
+                        res_y[dy * 16 + dx] =
+                            i32::from(padded_y[row + dx]) - i32::from(best_pred_y[dy * 16 + dx]);
+                    }
+                }
+                let coeff_y = hevc_forward_transform_2d(&res_y, 4, self.bit_depth);
+                let (mut lvl_y, mut dq_y, mut cbf_luma) =
+                    hevc_quantize_and_dequantize(&coeff_y, 4, qp_y_prime, self.bit_depth);
+                if res_mode == HevcResidualMode::DcOnly {
+                    lvl_y[1..].fill(0);
+                    dq_y[1..].fill(0);
+                    cbf_luma = lvl_y[0] != 0;
+                }
+                if cbf_luma {
+                    hevc_inverse_transform_2d(&mut dq_y, 4, self.bit_depth);
+                    for dy in 0..16 {
+                        let row = (y0 + dy) * coded_w + x0;
+                        for dx in 0..16 {
+                            rec_y[row + dx] = (i32::from(best_pred_y[dy * 16 + dx])
+                                + dq_y[dy * 16 + dx])
+                                .clamp(0, max_val)
+                                as u16;
+                        }
+                    }
+                } else {
+                    for dy in 0..16 {
+                        let row = (y0 + dy) * coded_w + x0;
+                        rec_y[row..row + 16].copy_from_slice(&best_pred_y[dy * 16..dy * 16 + 16]);
+                    }
+                }
+                (lvl_y, cbf_luma)
+            };
 
             // 5. Chroma TUs (one 8x8 per plane for 4:2:0, two stacked 8x8 per plane for 4:2:2,
             //    one 16x16 per plane for 4:4:4)
@@ -2788,6 +2814,15 @@ impl HevcPrecisionIntraEncoder {
                         self.bit_depth,
                         &avail_c,
                     );
+                    if res_mode == HevcResidualMode::Zero {
+                        for dy in 0..nc {
+                            let row = (sy0 + dy) * coded_cw + cx0;
+                            rec_c[row..row + nc]
+                                .copy_from_slice(&pred_c[dy * nc..dy * nc + nc]);
+                        }
+                        dst_lvls.push((false, Vec::new()));
+                        continue;
+                    }
                     let mut res_c = vec![0i32; nc * nc];
                     for dy in 0..nc {
                         let row = (sy0 + dy) * coded_cw + cx0;
@@ -2797,8 +2832,13 @@ impl HevcPrecisionIntraEncoder {
                         }
                     }
                     let coeff_c = hevc_forward_transform_2d(&res_c, log2_c, self.bit_depth);
-                    let (lvl_c, mut dq_c, cbf_c) =
+                    let (mut lvl_c, mut dq_c, mut cbf_c) =
                         hevc_quantize_and_dequantize(&coeff_c, log2_c, qp_c_prime, self.bit_depth);
+                    if res_mode == HevcResidualMode::DcOnly {
+                        lvl_c[1..].fill(0);
+                        dq_c[1..].fill(0);
+                        cbf_c = lvl_c[0] != 0;
+                    }
                     if cbf_c {
                         hevc_inverse_transform_2d(&mut dq_c, log2_c, self.bit_depth);
                         for dy in 0..nc {
@@ -2875,20 +2915,61 @@ impl HevcPrecisionIntraEncoder {
         };
         let mut qp = self.rate_ctrl.select_qp(false);
         let mut nal = self.encode_idr_nal_cabac(src, qp)?;
-        if let Some(max_kbps) = self.rate_ctrl.max_bitrate_kbps.filter(|&m| m > 0) {
-            if !matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. }) {
-                let max_frame_bits =
-                    ((u64::from(max_kbps) * 1000) / u64::from(self.rate_ctrl.fps.max(1))).max(512);
-                for _ in 0..3 {
-                    let bits = ((nal.len() + 4) as u64) * 8;
-                    if bits <= max_frame_bits || qp >= 51 {
-                        break;
+        if let Some(frame_cap) = self.rate_ctrl.strict_frame_bit_ceiling(true, true) {
+            let hard_rem = self
+                .rate_ctrl
+                .strict_remaining_window_bits()
+                .unwrap_or(frame_cap);
+            let max_kbps = self.rate_ctrl.strict_max_bitrate_kbps().unwrap_or(0);
+            let mut bits = ((nal.len() + 4) as u64) * 8;
+            if bits > frame_cap {
+                let mut best: Option<(u8, Vec<u8>)> = None;
+                if qp < 51 {
+                    let mut lo = qp.saturating_add(1).min(51);
+                    let mut hi = 51u8;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let cand = self.encode_idr_nal_cabac(src, mid)?;
+                        let cbits = ((cand.len() + 4) as u64) * 8;
+                        if cbits <= frame_cap {
+                            best = Some((mid, cand));
+                            if mid == lo {
+                                break;
+                            }
+                            hi = mid - 1;
+                        } else {
+                            if mid == 51 {
+                                break;
+                            }
+                            lo = mid + 1;
+                        }
                     }
-                    let ratio = (bits as f64) / (max_frame_bits as f64);
-                    let bump = (6.0 * ratio.log2()).ceil().clamp(2.0, 14.0) as u8;
-                    qp = qp.saturating_add(bump).min(51);
-                    nal = self.encode_idr_nal_cabac(src, qp)?;
                 }
+                if let Some((bqp, bnal)) = best {
+                    qp = bqp;
+                    nal = bnal;
+                    bits = ((nal.len() + 4) as u64) * 8;
+                } else {
+                    qp = 51;
+                    let dc = self.encode_idr_nal_cabac_mode(src, 51, HevcResidualMode::DcOnly)?;
+                    let dc_bits = ((dc.len() + 4) as u64) * 8;
+                    if dc_bits <= frame_cap {
+                        nal = dc;
+                        bits = dc_bits;
+                    } else {
+                        let zero =
+                            self.encode_idr_nal_cabac_mode(src, 51, HevcResidualMode::Zero)?;
+                        let z_bits = ((zero.len() + 4) as u64) * 8;
+                        nal = zero;
+                        bits = z_bits;
+                    }
+                }
+            }
+            if bits > hard_rem {
+                return Err(format!(
+                    "Requested max_bitrate_kbps ({max_kbps} kbps) cannot be satisfied for {}x{} {}-bit HEVC: minimum spec-compliant frame size ({bits} bits) exceeds strict 1-second ceiling ({hard_rem} bits remaining)",
+                    self.display_w, self.display_h, self.bit_depth
+                ));
             }
         }
         self.last_qp = qp;
@@ -2920,6 +3001,13 @@ impl HevcPrecisionIntraEncoder {
         .map_err(|e| e.to_string())?;
         self.encode_idr_hvcc_rc(&yuv)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HevcResidualMode {
+    Full,
+    DcOnly,
+    Zero,
 }
 
 #[derive(Clone)]

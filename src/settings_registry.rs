@@ -3677,6 +3677,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "broadcast_capture",
+        "Broadcast radio discovery, live and parallel multi-station recording with automatic splitting and tagging, wish-list matching, podcast subscriptions and downloads, and scheduled station recording (action, directory_url, stream_url, station_id, station_ids, feed_url, podcast_id, output_dir, output_format, duration_seconds, auto_split, write_tags, schedule_kind, start_utc, weekdays, time_of_day)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
@@ -4588,6 +4593,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["rtmp", "rtmps", "srt", "custom"],
         ),
         (
+            "stream.video_encoder",
+            "Stream video encoder codec",
+            "h264",
+            &["auto", "h264", "hevc", "av1"],
+        ),
+        (
+            "stream.rate_control",
+            "Stream video rate control",
+            "cbr",
+            &["cbr", "vbr", "cqp", "crf", "abr"],
+        ),
+        (
+            "broadcast_capture.output_format",
+            "Broadcast capture output container",
+            "source",
+            &["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"],
+        ),
+        (
             "output.container",
             "Recording container format",
             "mp4",
@@ -4918,6 +4941,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("broadcast_capture.auto_split", "Automatically split recorded radio streams into individual tracks", true),
+        ("broadcast_capture.write_tags", "Write playback tags on recorded radio tracks and podcast episodes", true),
+        ("broadcast_capture.track_sheet", "Write track-sheet metadata alongside split radio captures", true),
+        ("broadcast_capture.deduplicate", "Deduplicate wish-list matches and podcast downloads", true),
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
@@ -4974,8 +5001,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.snap_distance_px", "Source snap distance", 10, Unit::Pixels, Rule::NonNegative),
         ("stream.reconnect_delay_sec", "Stream reconnect delay", 2, Unit::Seconds, Rule::Positive),
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
+        ("stream.video_bitrate_kbps", "Stream video bitrate", 6000, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.video_max_bitrate_kbps", "Stream peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("stream.audio_bitrate_kbps", "Stream audio bitrate", 160, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.keyframe_interval_sec", "Stream keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("broadcast_capture.duration_seconds", "Default timed radio recording duration", 60, Unit::Seconds, Rule::Positive),
+        ("broadcast_capture.max_episodes", "Default maximum podcast episodes per sync", 10, Unit::Count, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5049,6 +5082,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
         ("output.directory", "Recording output folder", ""),
+        ("broadcast_capture.output_dir", "Broadcast radio and podcast output folder (blank uses default)", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
@@ -5219,6 +5253,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
+        || key.starts_with("broadcast_capture.")
         || key.starts_with("srt.")
         || key.starts_with("captions.")
         || key.starts_with("studio.")

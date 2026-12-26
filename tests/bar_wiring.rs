@@ -472,17 +472,23 @@ fn commands_and_served_operations_share_settings_and_results() {
                 .pointer_mut("/detail/execution")
                 .and_then(Value::as_object_mut),
         ) {
-            if e_exec.contains_key("elapsed_us") || a_exec.contains_key("elapsed_us") {
-                assert!(
-                    e_exec.get("elapsed_us").and_then(Value::as_u64).is_some(),
-                    "{name}: missing numeric elapsed_us in CLI receipt: {expected}"
-                );
-                assert!(
-                    a_exec.get("elapsed_us").and_then(Value::as_u64).is_some(),
-                    "{name}: missing numeric elapsed_us in served receipt: {actual}"
-                );
-                e_exec.insert("elapsed_us".into(), json!(0));
-                a_exec.insert("elapsed_us".into(), json!(0));
+            for live_metric in [
+                "elapsed_us",
+                "process_working_set_bytes",
+                "process_peak_working_set_bytes",
+            ] {
+                if e_exec.contains_key(live_metric) || a_exec.contains_key(live_metric) {
+                    assert!(
+                        e_exec.get(live_metric).and_then(Value::as_u64).is_some(),
+                        "{name}: missing numeric {live_metric} in CLI receipt: {expected}"
+                    );
+                    assert!(
+                        a_exec.get(live_metric).and_then(Value::as_u64).is_some(),
+                        "{name}: missing numeric {live_metric} in served receipt: {actual}"
+                    );
+                    e_exec.insert(live_metric.into(), json!(0));
+                    a_exec.insert(live_metric.into(), json!(0));
+                }
             }
         }
         assert_eq!(actual, expected, "{name}: {served}");

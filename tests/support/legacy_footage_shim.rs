@@ -1230,6 +1230,7 @@ pub(crate) struct MkvPrecisionIndex {
     pub(crate) frames: Vec<(u64, usize, bool)>,
     pub(crate) audio_tracks: usize,
     pub(crate) estimated_audio_bytes: u64,
+    pub(crate) audio_track_estimated_bytes: Vec<u64>,
 }
 
 pub(crate) enum AviFrameEncoding {
@@ -1251,10 +1252,17 @@ pub(crate) struct AviPrecisionIndex {
     pub(crate) frames: Vec<(u64, usize)>,
     pub(crate) audio_tracks: usize,
     pub(crate) estimated_audio_bytes: u64,
+    pub(crate) audio_track_estimated_bytes: Vec<u64>,
 }
 
 pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecisionIndex, String> {
     let clip = read_matroska(path)?;
+    let audio_track_estimated_bytes: Vec<u64> = clip
+        .audio
+        .iter()
+        .map(|t| (t.samples.len() * std::mem::size_of::<f32>()) as u64)
+        .collect();
+    let estimated_audio_bytes: u64 = audio_track_estimated_bytes.iter().copied().sum();
     Ok(MkvPrecisionIndex {
         width: clip.width,
         height: clip.height,
@@ -1268,7 +1276,8 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         fourcc: [0; 4],
         frames: Vec::new(),
         audio_tracks: clip.audio.len(),
-        estimated_audio_bytes: 0,
+        estimated_audio_bytes,
+        audio_track_estimated_bytes,
     })
 }
 
@@ -1280,8 +1289,36 @@ pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, S
     Ok(read_matroska(path)?.audio)
 }
 
+pub(crate) fn read_matroska_audio_track(
+    path: &Path,
+    audio_track_index: usize,
+    _budget_bytes: Option<u64>,
+) -> Result<(Soundtrack, u64), String> {
+    let tracks = read_matroska_audio_only(path)?;
+    let tr = tracks
+        .into_iter()
+        .nth(audio_track_index)
+        .ok_or_else(|| format!("Matroska audio track {audio_track_index} not found"))?;
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok((tr, bytes))
+}
+
 pub(crate) fn read_avi_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
     Ok(read_avi(path)?.audio)
+}
+
+pub(crate) fn read_avi_audio_track(
+    path: &Path,
+    audio_track_index: usize,
+    _budget_bytes: Option<u64>,
+) -> Result<(Soundtrack, u64), String> {
+    let tracks = read_avi_audio_only(path)?;
+    let tr = tracks
+        .into_iter()
+        .nth(audio_track_index)
+        .ok_or_else(|| format!("AVI audio track {audio_track_index} not found"))?;
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok((tr, bytes))
 }
 
 #[cfg(test)]
