@@ -3904,7 +3904,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "time_remap.video_codec", "Video output codec", ValueType::Text, Unit::Choice,
         SettingValue::Text("auto".into()),
-        Rule::Choice(&["auto", "h264", "h264_intra", "hevc_intra", "v210", "rgba16", "vp8"]),
+        Rule::Choice(&["auto", "h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16", "vp8"]),
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(

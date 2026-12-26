@@ -1216,6 +1216,74 @@ pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::Precisio
     clip_to_precision(read_avi(path)?)
 }
 
+pub(crate) struct MkvPrecisionIndex {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) fps: (u32, u32),
+    pub(crate) bit_depth: u8,
+    pub(crate) chroma: disc_library::time_remap::ChromaSubsampling,
+    pub(crate) has_alpha: bool,
+    pub(crate) color: disc_library::time_remap::ColorMetadata,
+    pub(crate) codec: String,
+    pub(crate) private: Vec<u8>,
+    pub(crate) fourcc: [u8; 4],
+    pub(crate) frames: Vec<(u64, usize, bool)>,
+    pub(crate) audio_tracks: usize,
+    pub(crate) estimated_audio_bytes: u64,
+}
+
+pub(crate) enum AviFrameEncoding {
+    Rgb24 { top_down: bool },
+    Rgba32 { top_down: bool },
+    V210,
+    Yuv16 { chroma: disc_library::time_remap::ChromaSubsampling },
+    H264Avcc { avcc: Vec<u8> },
+}
+
+pub(crate) struct AviPrecisionIndex {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) fps: (u32, u32),
+    pub(crate) bit_depth: u8,
+    pub(crate) chroma: disc_library::time_remap::ChromaSubsampling,
+    pub(crate) has_alpha: bool,
+    pub(crate) encoding: AviFrameEncoding,
+    pub(crate) frames: Vec<(u64, usize)>,
+    pub(crate) audio_tracks: usize,
+    pub(crate) estimated_audio_bytes: u64,
+}
+
+pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecisionIndex, String> {
+    let clip = read_matroska(path)?;
+    Ok(MkvPrecisionIndex {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        bit_depth: 8,
+        chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+        has_alpha: false,
+        color: disc_library::time_remap::ColorMetadata::bt709(),
+        codec: String::new(),
+        private: Vec::new(),
+        fourcc: [0; 4],
+        frames: Vec::new(),
+        audio_tracks: clip.audio.len(),
+        estimated_audio_bytes: 0,
+    })
+}
+
+pub(crate) fn probe_avi_precision_index(_path: &Path) -> Result<Option<AviPrecisionIndex>, String> {
+    Ok(None)
+}
+
+pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+    Ok(read_matroska(path)?.audio)
+}
+
+pub(crate) fn read_avi_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+    Ok(read_avi(path)?.audio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

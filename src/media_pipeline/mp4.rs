@@ -3024,7 +3024,18 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut sample_rate = 0u32;
     if matches!(
         &code,
-        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v" | b"v210" | b"b64a"
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+            | b"v210"
+            | b"b64a"
+            | b"P016"
+            | b"Y216"
+            | b"Y416"
     ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));

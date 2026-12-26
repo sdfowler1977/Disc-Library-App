@@ -15,6 +15,12 @@ use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
+use crate::media_pipeline::h264::{RateControlMode, RateController};
+use tables::{
+    ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y, DIAG_SCAN_4X4_X,
+    DIAG_SCAN_4X4_Y, HEVC_CONTEXT_COUNT, IDCT_MATRIX_32, LEVEL_SCALE, RANGE_TAB_LPS, SIG_CTX_MAP,
+    TRANS_IDX_LPS, TRANS_IDX_MPS,
+};
 
 type R<T> = Result<T, String>;
 
@@ -1025,10 +1031,11 @@ impl PrecisionBitWriter {
     }
 }
 
-/// ITU-T H.265 / ISO 23008-2 intraframe 16x16 PCM encoder supporting
-/// 8/10/12-bit precision, 4:2:0 / 4:2:2 / 4:4:4 chroma subsampling,
-/// conformance crop windows, and full VUI colourimetry (BT.601 / BT.709 /
-/// BT.2020 / PQ / HLG).
+/// ITU-T H.265 / ISO 23008-2 intraframe 16x16 encoder supporting 8/10/12-bit
+/// precision, 4:2:0 / 4:2:2 / 4:4:4 chroma subsampling, conformance crop
+/// windows, VUI colourimetry (BT.601 / BT.709 / BT.2020 / PQ / HLG), bit-exact
+/// `I_PCM` lossless coding, and CABAC transform-coded VBR/CBR/CQP/CRF/2-pass
+/// rate control.
 pub struct HevcPrecisionIntraEncoder {
     coded_w: usize,
     coded_h: usize,
@@ -1036,10 +1043,1136 @@ pub struct HevcPrecisionIntraEncoder {
     display_h: usize,
     bit_depth: u8,
     chroma: disc_library::time_remap::ChromaSubsampling,
+    color: disc_library::time_remap::ColorMetadata,
+    rate_ctrl: RateController,
+    last_qp: u8,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
     hvcc: Vec<u8>,
+}
+
+/// Forward quantization scaling factors matched to `LEVEL_SCALE` (ITU-T H.265 HM).
+const HEVC_QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
+
+#[derive(Clone, Copy)]
+struct HevcCabacState {
+    state: u8,
+    mps: u8,
+}
+
+impl HevcCabacState {
+    fn from_init(init_val: u8, slice_qp_y: i32) -> Self {
+        let qp = slice_qp_y.clamp(0, 51);
+        let slope = i32::from(init_val >> 4) * 5 - 45;
+        let offset = (i32::from(init_val & 15) << 3) - 16;
+        let pre = (((slope * qp) >> 4) + offset).clamp(1, 126);
+        if pre <= 63 {
+            Self {
+                state: (63 - pre) as u8,
+                mps: 0,
+            }
+        } else {
+            Self {
+                state: (pre - 64) as u8,
+                mps: 1,
+            }
+        }
+    }
+}
+
+struct HevcCabacEncoder {
+    range: u16,
+    low: u32,
+    bits_outstanding: u32,
+    first_bit_flag: bool,
+    out: Vec<u8>,
+    cur_byte: u8,
+    cur_bits: u8,
+    ctxs: [HevcCabacState; HEVC_CONTEXT_COUNT],
+}
+
+impl HevcCabacEncoder {
+    fn new(slice_qp_y: i32) -> Self {
+        let mut ctxs = [HevcCabacState { state: 0, mps: 0 }; HEVC_CONTEXT_COUNT];
+        for (i, slot) in ctxs.iter_mut().enumerate() {
+            *slot = HevcCabacState::from_init(CABAC_INIT_VALUES[0][i], slice_qp_y);
+        }
+        Self {
+            range: 510,
+            low: 0,
+            bits_outstanding: 0,
+            first_bit_flag: true,
+            out: Vec::new(),
+            cur_byte: 0,
+            cur_bits: 0,
+            ctxs,
+        }
+    }
+
+    #[inline]
+    fn write_raw_bit(&mut self, bit: u8) {
+        self.cur_byte = (self.cur_byte << 1) | (bit & 1);
+        self.cur_bits += 1;
+        if self.cur_bits == 8 {
+            self.out.push(self.cur_byte);
+            self.cur_byte = 0;
+            self.cur_bits = 0;
+        }
+    }
+
+    #[inline]
+    fn put_bit(&mut self, bit: u8) {
+        if self.first_bit_flag {
+            self.first_bit_flag = false;
+        } else {
+            self.write_raw_bit(bit);
+        }
+        while self.bits_outstanding > 0 {
+            self.write_raw_bit(bit ^ 1);
+            self.bits_outstanding -= 1;
+        }
+    }
+
+    #[inline]
+    fn renorm(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put_bit(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put_bit(1);
+            } else {
+                self.low -= 256;
+                self.bits_outstanding += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    #[inline]
+    fn encode_bin(&mut self, ctx_idx: usize, bin: u8) {
+        let q = usize::from((self.range >> 6) & 3);
+        let c = &mut self.ctxs[ctx_idx];
+        let r_lps = RANGE_TAB_LPS[usize::from(c.state)][q];
+        self.range -= r_lps;
+        if bin != c.mps {
+            self.low += u32::from(self.range);
+            self.range = r_lps;
+            if c.state == 0 {
+                c.mps ^= 1;
+            }
+            c.state = TRANS_IDX_LPS[usize::from(c.state)];
+        } else {
+            c.state = TRANS_IDX_MPS[usize::from(c.state)];
+        }
+        self.renorm();
+    }
+
+    #[inline]
+    fn encode_bypass(&mut self, bin: u8) {
+        self.low <<= 1;
+        if bin != 0 {
+            self.low += u32::from(self.range);
+        }
+        if self.low >= 1024 {
+            self.put_bit(1);
+            self.low -= 1024;
+        } else if self.low < 512 {
+            self.put_bit(0);
+        } else {
+            self.low -= 512;
+            self.bits_outstanding += 1;
+        }
+    }
+
+    #[inline]
+    fn encode_bypass_bits(&mut self, val: u32, count: usize) {
+        for i in (0..count).rev() {
+            self.encode_bypass(((val >> i) & 1) as u8);
+        }
+    }
+
+    fn encode_tu_bypass(&mut self, val: usize, max_val: usize) {
+        for _ in 0..val {
+            self.encode_bypass(1);
+        }
+        if val < max_val {
+            self.encode_bypass(0);
+        }
+    }
+
+    fn encode_terminate(&mut self, bin: u8) {
+        self.range -= 2;
+        if bin != 0 {
+            self.low += u32::from(self.range);
+            self.range = 2;
+            self.renorm();
+            self.put_bit(((self.low >> 9) & 1) as u8);
+            self.write_raw_bit(((self.low >> 8) & 1) as u8);
+            self.write_raw_bit(1); // rbsp_stop_one_bit
+            while self.cur_bits != 0 {
+                self.write_raw_bit(0);
+            }
+        } else {
+            self.renorm();
+        }
+    }
+
+    fn finish_bytes(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+struct HevcPrecisionCabacDecoder<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u32,
+    bits_left: u8,
+    range: u16,
+    offset: u16,
+    ctxs: [HevcCabacState; HEVC_CONTEXT_COUNT],
+}
+
+impl<'a> HevcPrecisionCabacDecoder<'a> {
+    fn new(data: &'a [u8], start_byte: usize, slice_qp_y: i32) -> Self {
+        let mut ctxs = [HevcCabacState { state: 0, mps: 0 }; HEVC_CONTEXT_COUNT];
+        for (i, slot) in ctxs.iter_mut().enumerate() {
+            *slot = HevcCabacState::from_init(CABAC_INIT_VALUES[0][i], slice_qp_y);
+        }
+        let mut dec = Self {
+            data,
+            byte_pos: start_byte.min(data.len()),
+            bit_buf: 0,
+            bits_left: 0,
+            range: 510,
+            offset: 0,
+            ctxs,
+        };
+        for _ in 0..9 {
+            dec.offset = (dec.offset << 1) | dec.read_bit();
+        }
+        dec
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> u16 {
+        if self.bits_left == 0 {
+            let b = self.data.get(self.byte_pos).copied().unwrap_or(0);
+            if self.byte_pos < self.data.len() {
+                self.byte_pos += 1;
+            }
+            self.bit_buf = u32::from(b);
+            self.bits_left = 8;
+        }
+        self.bits_left -= 1;
+        ((self.bit_buf >> self.bits_left) & 1) as u16
+    }
+
+    #[inline]
+    fn decode_bin(&mut self, ctx_idx: usize) -> u8 {
+        let q = usize::from((self.range >> 6) & 3);
+        let c = &mut self.ctxs[ctx_idx];
+        let r_lps = RANGE_TAB_LPS[usize::from(c.state)][q];
+        self.range -= r_lps;
+        let bin;
+        if self.offset >= self.range {
+            bin = 1 - c.mps;
+            self.offset -= self.range;
+            self.range = r_lps;
+            if c.state == 0 {
+                c.mps ^= 1;
+            }
+            c.state = TRANS_IDX_LPS[usize::from(c.state)];
+        } else {
+            bin = c.mps;
+            c.state = TRANS_IDX_MPS[usize::from(c.state)];
+        }
+        while self.range < 256 {
+            self.range <<= 1;
+            self.offset = (self.offset << 1) | self.read_bit();
+        }
+        bin
+    }
+
+    #[inline]
+    fn decode_bypass(&mut self) -> u8 {
+        self.offset = (self.offset << 1) | self.read_bit();
+        if self.offset >= self.range {
+            self.offset -= self.range;
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn decode_bypass_bits(&mut self, count: usize) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..count {
+            v = (v << 1) | u32::from(self.decode_bypass());
+        }
+        v
+    }
+
+    fn decode_tu_bypass(&mut self, max_val: usize) -> usize {
+        let mut v = 0usize;
+        while v < max_val && self.decode_bypass() != 0 {
+            v += 1;
+        }
+        v
+    }
+
+    fn decode_terminate(&mut self) -> u8 {
+        self.range -= 2;
+        if self.offset >= self.range {
+            1
+        } else {
+            while self.range < 256 {
+                self.range <<= 1;
+                self.offset = (self.offset << 1) | self.read_bit();
+            }
+            0
+        }
+    }
+}
+
+fn hevc_fdct_1d(src: &[i32], dst: &mut [i32], n: usize, shift: i32) {
+    let step = 32 / n;
+    let add = 1i64 << (shift - 1);
+    let half = n / 2;
+    let mut sum = [0i32; 16];
+    let mut diff = [0i32; 16];
+    for i in 0..half {
+        sum[i] = src[i] + src[n - 1 - i];
+        diff[i] = src[i] - src[n - 1 - i];
+    }
+    for k in (0..n).step_by(2) {
+        let mut acc = 0i64;
+        for i in 0..half {
+            acc += i64::from(IDCT_MATRIX_32[k * step][i]) * i64::from(sum[i]);
+        }
+        dst[k] = ((acc + add) >> shift) as i32;
+    }
+    for k in (1..n).step_by(2) {
+        let mut acc = 0i64;
+        for i in 0..half {
+            acc += i64::from(IDCT_MATRIX_32[k * step][i]) * i64::from(diff[i]);
+        }
+        dst[k] = ((acc + add) >> shift) as i32;
+    }
+}
+
+fn hevc_idct_1d(src: &[i32], dst: &mut [i32], n: usize, shift: i32) {
+    let step = 32 / n;
+    let add = 1i64 << (shift - 1);
+    let half = n / 2;
+    let mut even = [0i64; 16];
+    let mut odd = [0i64; 16];
+    for i in 0..half {
+        let mut e = 0i64;
+        let mut o = 0i64;
+        for k in (0..n).step_by(2) {
+            e += i64::from(IDCT_MATRIX_32[k * step][i]) * i64::from(src[k]);
+        }
+        for k in (1..n).step_by(2) {
+            o += i64::from(IDCT_MATRIX_32[k * step][i]) * i64::from(src[k]);
+        }
+        even[i] = e;
+        odd[i] = o;
+    }
+    for i in 0..half {
+        dst[i] = (((even[i] + odd[i] + add) >> shift) as i32).clamp(-32768, 32767);
+        dst[n - 1 - i] = (((even[i] - odd[i] + add) >> shift) as i32).clamp(-32768, 32767);
+    }
+}
+
+fn hevc_forward_transform_2d(residual: &[i32], log2_size: usize, bit_depth: u8) -> Vec<i32> {
+    let n = 1usize << log2_size;
+    let shift1 = (log2_size as i32) + i32::from(bit_depth) - 9;
+    let shift2 = (log2_size as i32) + 6;
+    let mut tmp = vec![0i32; n * n];
+    let mut line_in = [0i32; 16];
+    let mut line_out = [0i32; 16];
+    // Horizontal pass (rows)
+    for y in 0..n {
+        line_in[..n].copy_from_slice(&residual[y * n..y * n + n]);
+        hevc_fdct_1d(&line_in[..n], &mut line_out[..n], n, shift1);
+        tmp[y * n..y * n + n].copy_from_slice(&line_out[..n]);
+    }
+    // Vertical pass (columns)
+    let mut out = vec![0i32; n * n];
+    for x in 0..n {
+        for y in 0..n {
+            line_in[y] = tmp[y * n + x];
+        }
+        hevc_fdct_1d(&line_in[..n], &mut line_out[..n], n, shift2);
+        for y in 0..n {
+            out[y * n + x] = line_out[y];
+        }
+    }
+    out
+}
+
+fn hevc_inverse_transform_2d(coeffs: &mut [i32], log2_size: usize, bit_depth: u8) {
+    let n = 1usize << log2_size;
+    let shift1 = 7i32;
+    let shift2 = 20 - i32::from(bit_depth);
+    let mut tmp = [0i32; 16 * 16];
+    let mut line_in = [0i32; 16];
+    let mut line_out = [0i32; 16];
+    // Vertical pass (columns)
+    for x in 0..n {
+        for y in 0..n {
+            line_in[y] = coeffs[y * n + x];
+        }
+        hevc_idct_1d(&line_in[..n], &mut line_out[..n], n, shift1);
+        for y in 0..n {
+            tmp[y * n + x] = line_out[y];
+        }
+    }
+    // Horizontal pass (rows)
+    for y in 0..n {
+        line_in[..n].copy_from_slice(&tmp[y * n..y * n + n]);
+        hevc_idct_1d(&line_in[..n], &mut coeffs[y * n..y * n + n], n, shift2);
+    }
+}
+
+fn hevc_qp_for_comp(
+    slice_qp_y: i32,
+    c_idx: usize,
+    chroma: disc_library::time_remap::ChromaSubsampling,
+    bit_depth: u8,
+) -> i32 {
+    let qp_bd_offset = 6 * (i32::from(bit_depth) - 8);
+    if c_idx == 0 {
+        slice_qp_y.clamp(0, 51) + qp_bd_offset
+    } else if chroma == disc_library::time_remap::ChromaSubsampling::Yuv420 {
+        map_chroma_qp_420(slice_qp_y) + qp_bd_offset
+    } else {
+        slice_qp_y.clamp(0, 51) + qp_bd_offset
+    }
+}
+
+fn hevc_quantize_and_dequantize(
+    coeffs: &[i32],
+    log2_tb: usize,
+    qp_prime: i32,
+    bit_depth: u8,
+) -> (Vec<i32>, Vec<i32>, bool) {
+    let n = 1usize << log2_tb;
+    let qp_div6 = (qp_prime / 6) as u32;
+    let qp_rem = (qp_prime % 6) as usize;
+    let q_scale = HEVC_QUANT_SCALE[qp_rem];
+    let q_bits = (29 - i32::from(bit_depth) - (log2_tb as i32) + (qp_div6 as i32)).max(1) as u32;
+    let q_add = (1i64 << q_bits) / 3; // intra rounding offset
+    let bd_shift = i32::from(bit_depth) + (log2_tb as i32) - 5;
+    let bd_add = 1i64 << (bd_shift - 1);
+    let scale_m = i64::from(LEVEL_SCALE[qp_rem]);
+
+    let mut levels = vec![0i32; n * n];
+    let mut dequant = vec![0i32; n * n];
+    let mut any_nz = false;
+    for i in 0..(n * n) {
+        let c = i64::from(coeffs[i]);
+        let sign = if c < 0 { -1i64 } else { 1i64 };
+        let mag = ((c.abs() * q_scale) + q_add) >> q_bits;
+        let lvl = (sign * mag).clamp(-32768, 32767) as i32;
+        if lvl != 0 {
+            any_nz = true;
+            levels[i] = lvl;
+            let dq = (((i64::from(lvl) * 16 * scale_m) << qp_div6) + bd_add) >> bd_shift;
+            dequant[i] = dq.clamp(-32768, 32767) as i32;
+        }
+    }
+    (levels, dequant, any_nz)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intra_predict_block_u16(
+    plane: &[u16],
+    stride: usize,
+    pic_w: usize,
+    pic_h: usize,
+    x0: usize,
+    y0: usize,
+    log2_size: usize,
+    mode: u8,
+    is_luma: bool,
+    bit_depth: u8,
+    is_avail: &dyn Fn(i32, i32) -> bool,
+) -> Vec<u16> {
+    let n = 1usize << log2_size;
+    let total_ref = 4 * n + 1;
+    let mid = 1u16 << (bit_depth - 1);
+    let max_val = ((1u32 << bit_depth) - 1) as i32;
+    let mut ring_val = [mid; 4 * 16 + 1];
+    let mut ring_avail = [false; 4 * 16 + 1];
+    let ix0 = x0 as i32;
+    let iy0 = y0 as i32;
+    let mut first_avail: Option<usize> = None;
+
+    for i in 0..(2 * n) {
+        let y = (2 * n - 1 - i) as i32;
+        let px = ix0 - 1;
+        let py = iy0 + y;
+        if px >= 0 && py >= 0 && (px as usize) < pic_w && (py as usize) < pic_h && is_avail(px, py) {
+            ring_val[i] = plane[py as usize * stride + px as usize];
+            ring_avail[i] = true;
+            if first_avail.is_none() {
+                first_avail = Some(i);
+            }
+        }
+    }
+    {
+        let px = ix0 - 1;
+        let py = iy0 - 1;
+        if px >= 0 && py >= 0 && (px as usize) < pic_w && (py as usize) < pic_h && is_avail(px, py) {
+            ring_val[2 * n] = plane[py as usize * stride + px as usize];
+            ring_avail[2 * n] = true;
+            if first_avail.is_none() {
+                first_avail = Some(2 * n);
+            }
+        }
+    }
+    for x in 0..(2 * n) {
+        let px = ix0 + x as i32;
+        let py = iy0 - 1;
+        let idx = 2 * n + 1 + x;
+        if px >= 0 && py >= 0 && (px as usize) < pic_w && (py as usize) < pic_h && is_avail(px, py) {
+            ring_val[idx] = plane[py as usize * stride + px as usize];
+            ring_avail[idx] = true;
+            if first_avail.is_none() {
+                first_avail = Some(idx);
+            }
+        }
+    }
+    if let Some(first) = first_avail {
+        let seed = ring_val[first];
+        for v in ring_val.iter_mut().take(first) {
+            *v = seed;
+        }
+        for i in (first + 1)..total_ref {
+            if !ring_avail[i] {
+                ring_val[i] = ring_val[i - 1];
+            }
+        }
+    }
+
+    let mut top = [mid; 33];
+    let mut left = [mid; 33];
+    top[0] = ring_val[2 * n];
+    left[0] = ring_val[2 * n];
+    for i in 0..(2 * n) {
+        left[1 + i] = ring_val[2 * n - 1 - i];
+        top[1 + i] = ring_val[2 * n + 1 + i];
+    }
+
+    // Reference sample smoothing (Clause 8.4.4.2.3): among {0, 1, 10, 26}, only Planar (0) filters.
+    if is_luma && n >= 8 && mode == 0 {
+        let orig_top = top;
+        let orig_left = left;
+        let corner = ((i32::from(orig_left[1]) + 2 * i32::from(orig_top[0]) + i32::from(orig_top[1]) + 2) >> 2) as u16;
+        top[0] = corner;
+        left[0] = corner;
+        for i in 1..(2 * n) {
+            left[i] = ((i32::from(orig_left[i - 1]) + 2 * i32::from(orig_left[i]) + i32::from(orig_left[i + 1]) + 2) >> 2) as u16;
+            top[i] = ((i32::from(orig_top[i - 1]) + 2 * i32::from(orig_top[i]) + i32::from(orig_top[i + 1]) + 2) >> 2) as u16;
+        }
+    }
+
+    let mut pred = vec![mid; n * n];
+    match mode {
+        0 => {
+            let tr = i32::from(top[n + 1]);
+            let bl = i32::from(left[n + 1]);
+            let shift = log2_size + 1;
+            let ni = n as i32;
+            for y in 0..n {
+                let ly = i32::from(left[1 + y]);
+                for x in 0..n {
+                    let h = (ni - 1 - x as i32) * ly + (x as i32 + 1) * tr;
+                    let v = (ni - 1 - y as i32) * i32::from(top[1 + x]) + (y as i32 + 1) * bl;
+                    pred[y * n + x] = ((h + v + ni) >> shift).clamp(0, max_val) as u16;
+                }
+            }
+        }
+        1 => {
+            let mut sum = n as i32;
+            for i in 0..n {
+                sum += i32::from(top[1 + i]) + i32::from(left[1 + i]);
+            }
+            let dc = sum >> (log2_size + 1);
+            pred.fill(dc.clamp(0, max_val) as u16);
+            if is_luma && n < 32 {
+                pred[0] = ((i32::from(left[1]) + 2 * dc + i32::from(top[1]) + 2) >> 2)
+                    .clamp(0, max_val) as u16;
+                for x in 1..n {
+                    pred[x] = ((i32::from(top[1 + x]) + 3 * dc + 2) >> 2).clamp(0, max_val) as u16;
+                }
+                for y in 1..n {
+                    pred[y * n] =
+                        ((i32::from(left[1 + y]) + 3 * dc + 2) >> 2).clamp(0, max_val) as u16;
+                }
+            }
+        }
+        10 => {
+            for y in 0..n {
+                let lv = left[1 + y];
+                pred[y * n..y * n + n].fill(lv);
+            }
+            if is_luma && n < 32 {
+                let l0 = i32::from(left[1]);
+                let tl = i32::from(top[0]);
+                for x in 0..n {
+                    pred[x] = (l0 + ((i32::from(top[1 + x]) - tl) >> 1)).clamp(0, max_val) as u16;
+                }
+            }
+        }
+        26 => {
+            for y in 0..n {
+                pred[y * n..y * n + n].copy_from_slice(&top[1..1 + n]);
+            }
+            if is_luma && n < 32 {
+                let t0 = i32::from(top[1]);
+                let tl = i32::from(left[0]);
+                for y in 0..n {
+                    pred[y * n] =
+                        (t0 + ((i32::from(left[1 + y]) - tl) >> 1)).clamp(0, max_val) as u16;
+                }
+            }
+        }
+        _ => {}
+    }
+    pred
+}
+
+fn derive_luma_mpm_16x16(left_mode: Option<u8>) -> [u8; 3] {
+    let cand_a = left_mode.unwrap_or(1);
+    let cand_b = 1u8; // Above neighbor is in a different 16x16 CTU row => INTRA_DC per Clause 8.4.2
+    if cand_a == cand_b {
+        if cand_a < 2 {
+            [0, 1, 26]
+        } else {
+            [
+                cand_a,
+                2 + ((cand_a + 29) % 32),
+                2 + ((cand_a - 1) % 32),
+            ]
+        }
+    } else {
+        let c2 = if cand_a != 0 && cand_b != 0 {
+            0
+        } else if cand_a != 1 && cand_b != 1 {
+            1
+        } else {
+            26
+        };
+        [cand_a, cand_b, c2]
+    }
+}
+
+fn hevc_last_sig_prefix_suffix(val: usize) -> (usize, usize, usize) {
+    match val {
+        0..=3 => (val, 0, 0),
+        4..=5 => (4, val - 4, 1),
+        6..=7 => (5, val - 6, 1),
+        8..=11 => (6, val - 8, 2),
+        _ => (7, val.saturating_sub(12), 2),
+    }
+}
+
+fn hevc_encode_last_sig_prefix(
+    cabac: &mut HevcCabacEncoder,
+    base_ctx: usize,
+    c_idx: usize,
+    log2_tb: usize,
+    prefix: usize,
+) {
+    let max_prefix = (log2_tb << 1) - 1;
+    let (ctx_off, ctx_shift) = if c_idx == 0 {
+        (3 * (log2_tb - 2) + ((log2_tb - 1) >> 2), (log2_tb + 1) >> 2)
+    } else {
+        (15, log2_tb - 2)
+    };
+    for i in 0..prefix {
+        cabac.encode_bin(base_ctx + ctx_off + (i >> ctx_shift), 1);
+    }
+    if prefix < max_prefix {
+        cabac.encode_bin(base_ctx + ctx_off + (prefix >> ctx_shift), 0);
+    }
+}
+
+fn hevc_encode_coeff_abs_level_remaining(
+    cabac: &mut HevcCabacEncoder,
+    rem: i32,
+    rice_param: usize,
+) {
+    let r = rem.max(0) as u32;
+    let prefix_q = r >> rice_param;
+    if prefix_q < 3 {
+        for _ in 0..prefix_q {
+            cabac.encode_bypass(1);
+        }
+        cabac.encode_bypass(0);
+        if rice_param > 0 {
+            cabac.encode_bypass_bits(r & ((1u32 << rice_param) - 1), rice_param);
+        }
+    } else {
+        let q = prefix_q - 2;
+        let pm3 = (31 - q.leading_zeros()) as usize;
+        let prefix = 3 + pm3;
+        for _ in 0..prefix {
+            cabac.encode_bypass(1);
+        }
+        cabac.encode_bypass(0);
+        let suf_bits = pm3 + rice_param;
+        let base = ((1u32 << pm3) + 2) << rice_param;
+        let suf = r - base;
+        cabac.encode_bypass_bits(suf, suf_bits);
+    }
+}
+
+fn hevc_diag_cg_pos(log2_tb: usize, cg_idx: usize) -> (usize, usize) {
+    match log2_tb {
+        3 => (
+            usize::from(DIAG_SCAN_2X2_X[cg_idx]),
+            usize::from(DIAG_SCAN_2X2_Y[cg_idx]),
+        ),
+        _ => (
+            usize::from(DIAG_SCAN_4X4_X[cg_idx]),
+            usize::from(DIAG_SCAN_4X4_Y[cg_idx]),
+        ),
+    }
+}
+
+fn hevc_encode_residual_block(
+    cabac: &mut HevcCabacEncoder,
+    levels: &[i32],
+    log2_tb: usize,
+    c_idx: usize,
+) {
+    let n = 1usize << log2_tb;
+    let cg_dim = n >> 2;
+    let num_cgs = cg_dim * cg_dim;
+
+    let mut last_sub_block = 0usize;
+    let mut last_scan_in_cg = 0usize;
+    let mut last_x = 0usize;
+    let mut last_y = 0usize;
+    'outer: for sub_idx in (0..num_cgs).rev() {
+        let (x_cg, y_cg) = hevc_diag_cg_pos(log2_tb, sub_idx);
+        for p in (0..16usize).rev() {
+            let xc = (x_cg << 2) + usize::from(DIAG_SCAN_4X4_X[p]);
+            let yc = (y_cg << 2) + usize::from(DIAG_SCAN_4X4_Y[p]);
+            if levels[yc * n + xc] != 0 {
+                last_sub_block = sub_idx;
+                last_scan_in_cg = p;
+                last_x = xc;
+                last_y = yc;
+                break 'outer;
+            }
+        }
+    }
+
+    let (lx_pre, lx_suf, lx_bits) = hevc_last_sig_prefix_suffix(last_x);
+    let (ly_pre, ly_suf, ly_bits) = hevc_last_sig_prefix_suffix(last_y);
+    hevc_encode_last_sig_prefix(cabac, ctx::LAST_SIG_COEFF_X_PREFIX, c_idx, log2_tb, lx_pre);
+    hevc_encode_last_sig_prefix(cabac, ctx::LAST_SIG_COEFF_Y_PREFIX, c_idx, log2_tb, ly_pre);
+    if lx_bits > 0 {
+        cabac.encode_bypass_bits(lx_suf as u32, lx_bits);
+    }
+    if ly_bits > 0 {
+        cabac.encode_bypass_bits(ly_suf as u32, ly_bits);
+    }
+
+    let mut csbf = [[0u8; 4]; 4];
+    let mut last_greater1_ctx = 1usize;
+
+    for sub_idx in (0..=last_sub_block).rev() {
+        let (x_cg, y_cg) = hevc_diag_cg_pos(log2_tb, sub_idx);
+        let mut cg_vals = [0i32; 16];
+        let mut has_nz = false;
+        for p in 0..16usize {
+            let xc = (x_cg << 2) + usize::from(DIAG_SCAN_4X4_X[p]);
+            let yc = (y_cg << 2) + usize::from(DIAG_SCAN_4X4_Y[p]);
+            cg_vals[p] = levels[yc * n + xc];
+            if cg_vals[p] != 0 {
+                has_nz = true;
+            }
+        }
+
+        let mut infer_sb_dc = false;
+        if sub_idx == last_sub_block || sub_idx == 0 {
+            csbf[x_cg][y_cg] = 1;
+        } else {
+            let right = if x_cg + 1 < cg_dim { csbf[x_cg + 1][y_cg] } else { 0 };
+            let below = if y_cg + 1 < cg_dim { csbf[x_cg][y_cg + 1] } else { 0 };
+            let ctx_inc = usize::from((right | below) != 0) + if c_idx > 0 { 2 } else { 0 };
+            cabac.encode_bin(ctx::CODED_SUB_BLOCK_FLAG + ctx_inc, u8::from(has_nz));
+            csbf[x_cg][y_cg] = u8::from(has_nz);
+            infer_sb_dc = true;
+        }
+        if csbf[x_cg][y_cg] == 0 {
+            continue;
+        }
+
+        let mut sig_positions = [0usize; 16];
+        let mut num_sig = 0usize;
+        let n_end = if sub_idx == last_sub_block {
+            sig_positions[0] = last_scan_in_cg;
+            num_sig = 1;
+            last_scan_in_cg as i32 - 1
+        } else {
+            15i32
+        };
+
+        if n_end >= 0 {
+            let right = if x_cg + 1 < cg_dim { usize::from(csbf[x_cg + 1][y_cg] != 0) } else { 0 };
+            let below = if y_cg + 1 < cg_dim { usize::from(csbf[x_cg][y_cg + 1] != 0) } else { 0 };
+            let prev_sig = right + (below << 1);
+            let map_row = (prev_sig + 1) * 16;
+            let mut scf_offset = if c_idx != 0 { 27 } else { 0 };
+            if c_idx == 0 {
+                if x_cg > 0 || y_cg > 0 {
+                    scf_offset += 3;
+                }
+                scf_offset += if log2_tb == 3 { 9 } else { 21 };
+            } else if log2_tb == 3 {
+                scf_offset += 9;
+            } else {
+                scf_offset += 12;
+            }
+
+            let sig_before = num_sig;
+            let mut p = n_end;
+            while p > 0 {
+                let nz = cg_vals[p as usize] != 0;
+                let inc = usize::from(SIG_CTX_MAP[0][map_row + p as usize]) + scf_offset;
+                cabac.encode_bin(ctx::SIG_COEFF_FLAG + inc, u8::from(nz));
+                if nz {
+                    sig_positions[num_sig] = p as usize;
+                    num_sig += 1;
+                }
+                p -= 1;
+            }
+            if num_sig != sig_before {
+                infer_sb_dc = false;
+            }
+            if infer_sb_dc {
+                sig_positions[num_sig] = 0;
+                num_sig += 1;
+            } else {
+                let nz0 = cg_vals[0] != 0;
+                let dc_ctx = if sub_idx == 0 {
+                    if c_idx == 0 { 0 } else { 27 }
+                } else {
+                    scf_offset + 2
+                };
+                cabac.encode_bin(ctx::SIG_COEFF_FLAG + dc_ctx, u8::from(nz0));
+                if nz0 {
+                    sig_positions[num_sig] = 0;
+                    num_sig += 1;
+                }
+            }
+        }
+
+        if num_sig == 0 {
+            continue;
+        }
+
+        let mut ctx_set = if sub_idx == 0 || c_idx > 0 { 0usize } else { 2usize };
+        if sub_idx != last_sub_block && last_greater1_ctx == 0 {
+            ctx_set += 1;
+        }
+        let mut greater1_ctx = 1usize;
+        let mut gt1_flags = [false; 16];
+        let mut first_gt1_idx: Option<usize> = None;
+        let gt1_count = num_sig.min(8);
+        let gt1_base = if c_idx > 0 { 16 } else { 0 } + ctx_set * 4;
+        for k in 0..gt1_count {
+            let abs_l = cg_vals[sig_positions[k]].abs();
+            let f = abs_l > 1;
+            cabac.encode_bin(
+                ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + gt1_base + greater1_ctx,
+                u8::from(f),
+            );
+            gt1_flags[k] = f;
+            if f {
+                if first_gt1_idx.is_none() {
+                    first_gt1_idx = Some(k);
+                }
+                greater1_ctx = 0;
+            } else if greater1_ctx > 0 && greater1_ctx < 3 {
+                greater1_ctx += 1;
+            }
+        }
+        last_greater1_ctx = greater1_ctx;
+
+        let mut first_gt2 = false;
+        if let Some(fi) = first_gt1_idx {
+            first_gt2 = cg_vals[sig_positions[fi]].abs() > 2;
+            let gt2_ctx = (if c_idx > 0 { 4 } else { 0 }) + ctx_set;
+            cabac.encode_bin(ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + gt2_ctx, u8::from(first_gt2));
+        }
+
+        for k in 0..num_sig {
+            cabac.encode_bypass(u8::from(cg_vals[sig_positions[k]] < 0));
+        }
+
+        let mut rice_param = 0usize;
+        for k in 0..num_sig {
+            let base_level = 1
+                + i32::from(k < 8 && gt1_flags[k])
+                + i32::from(first_gt1_idx == Some(k) && first_gt2);
+            let need_rem = (k >= 8) || (gt1_flags[k] && (first_gt1_idx != Some(k) || first_gt2));
+            if need_rem {
+                let abs_l = cg_vals[sig_positions[k]].abs();
+                let rem = (abs_l - base_level).max(0);
+                hevc_encode_coeff_abs_level_remaining(cabac, rem, rice_param);
+                if abs_l > (3 << rice_param) {
+                    rice_param = (rice_param + 1).min(4);
+                }
+            }
+        }
+    }
+}
+
+fn hevc_decode_last_sig_prefix(
+    cabac: &mut HevcPrecisionCabacDecoder<'_>,
+    base_ctx: usize,
+    c_idx: usize,
+    log2_tb: usize,
+) -> usize {
+    let max_prefix = (log2_tb << 1) - 1;
+    let (ctx_off, ctx_shift) = if c_idx == 0 {
+        (3 * (log2_tb - 2) + ((log2_tb - 1) >> 2), (log2_tb + 1) >> 2)
+    } else {
+        (15, log2_tb - 2)
+    };
+    let mut prefix = 0usize;
+    while prefix < max_prefix {
+        if cabac.decode_bin(base_ctx + ctx_off + (prefix >> ctx_shift)) == 0 {
+            break;
+        }
+        prefix += 1;
+    }
+    prefix
+}
+
+fn hevc_decode_last_sig_suffix(cabac: &mut HevcPrecisionCabacDecoder<'_>, prefix: usize) -> usize {
+    if prefix > 3 {
+        let suf_bits = (prefix - 2) >> 1;
+        let suf = cabac.decode_bypass_bits(suf_bits) as usize;
+        ((2 + (prefix & 1)) << suf_bits) + suf
+    } else {
+        prefix
+    }
+}
+
+fn hevc_decode_coeff_abs_level_remaining(
+    cabac: &mut HevcPrecisionCabacDecoder<'_>,
+    rice_param: usize,
+) -> i32 {
+    let mut prefix = 0usize;
+    while prefix < 31 && cabac.decode_bypass() != 0 {
+        prefix += 1;
+    }
+    if prefix < 3 {
+        let suf = cabac.decode_bypass_bits(rice_param) as i32;
+        ((prefix as i32) << rice_param) + suf
+    } else {
+        let pm3 = prefix - 3;
+        let suf_bits = (pm3 + rice_param).min(24);
+        let suf = cabac.decode_bypass_bits(suf_bits) as i32;
+        (((1i32 << pm3.min(20)) + 2) << rice_param) + suf
+    }
+}
+
+fn hevc_decode_residual_block_bd(
+    cabac: &mut HevcPrecisionCabacDecoder<'_>,
+    log2_tb: usize,
+    c_idx: usize,
+    qp_prime: i32,
+    bit_depth: u8,
+) -> R<Vec<i32>> {
+    let n = 1usize << log2_tb;
+    let lx_pre = hevc_decode_last_sig_prefix(cabac, ctx::LAST_SIG_COEFF_X_PREFIX, c_idx, log2_tb);
+    let ly_pre = hevc_decode_last_sig_prefix(cabac, ctx::LAST_SIG_COEFF_Y_PREFIX, c_idx, log2_tb);
+    let last_x = hevc_decode_last_sig_suffix(cabac, lx_pre);
+    let last_y = hevc_decode_last_sig_suffix(cabac, ly_pre);
+    if last_x >= n || last_y >= n {
+        return Err(format!("HEVC precision last_sig_coeff ({last_x},{last_y}) outside {n}x{n}"));
+    }
+
+    let cg_dim = n >> 2;
+    let num_cgs = cg_dim * cg_dim;
+    let last_x_cg = last_x >> 2;
+    let last_y_cg = last_y >> 2;
+    let mut last_sub_block = 0usize;
+    for idx in 0..num_cgs {
+        if hevc_diag_cg_pos(log2_tb, idx) == (last_x_cg, last_y_cg) {
+            last_sub_block = idx;
+            break;
+        }
+    }
+    let mut last_scan_in_cg = 0usize;
+    let lx_in = last_x & 3;
+    let ly_in = last_y & 3;
+    for p in 0..16usize {
+        if (usize::from(DIAG_SCAN_4X4_X[p]), usize::from(DIAG_SCAN_4X4_Y[p])) == (lx_in, ly_in) {
+            last_scan_in_cg = p;
+            break;
+        }
+    }
+
+    let qp_div6 = (qp_prime / 6) as u32;
+    let scale_m = i64::from(LEVEL_SCALE[(qp_prime % 6) as usize]);
+    let bd_shift = i32::from(bit_depth) + (log2_tb as i32) - 5;
+    let bd_add = 1i64 << (bd_shift - 1);
+
+    let mut coeffs = vec![0i32; n * n];
+    let mut csbf = [[0u8; 4]; 4];
+    let mut last_greater1_ctx = 1usize;
+
+    for sub_idx in (0..=last_sub_block).rev() {
+        let (x_cg, y_cg) = hevc_diag_cg_pos(log2_tb, sub_idx);
+        let mut infer_sb_dc = false;
+        if sub_idx == last_sub_block || sub_idx == 0 {
+            csbf[x_cg][y_cg] = 1;
+        } else {
+            let right = if x_cg + 1 < cg_dim { csbf[x_cg + 1][y_cg] } else { 0 };
+            let below = if y_cg + 1 < cg_dim { csbf[x_cg][y_cg + 1] } else { 0 };
+            let ctx_inc = usize::from((right | below) != 0) + if c_idx > 0 { 2 } else { 0 };
+            csbf[x_cg][y_cg] = cabac.decode_bin(ctx::CODED_SUB_BLOCK_FLAG + ctx_inc);
+            infer_sb_dc = true;
+        }
+        if csbf[x_cg][y_cg] == 0 {
+            continue;
+        }
+
+        let mut sig_positions = [0usize; 16];
+        let mut num_sig = 0usize;
+        let n_end = if sub_idx == last_sub_block {
+            sig_positions[0] = last_scan_in_cg;
+            num_sig = 1;
+            last_scan_in_cg as i32 - 1
+        } else {
+            15i32
+        };
+
+        if n_end >= 0 {
+            let right = if x_cg + 1 < cg_dim { usize::from(csbf[x_cg + 1][y_cg] != 0) } else { 0 };
+            let below = if y_cg + 1 < cg_dim { usize::from(csbf[x_cg][y_cg + 1] != 0) } else { 0 };
+            let prev_sig = right + (below << 1);
+            let map_row = (prev_sig + 1) * 16;
+            let mut scf_offset = if c_idx != 0 { 27 } else { 0 };
+            if c_idx == 0 {
+                if x_cg > 0 || y_cg > 0 {
+                    scf_offset += 3;
+                }
+                scf_offset += if log2_tb == 3 { 9 } else { 21 };
+            } else if log2_tb == 3 {
+                scf_offset += 9;
+            } else {
+                scf_offset += 12;
+            }
+
+            let sig_before = num_sig;
+            let mut p = n_end;
+            while p > 0 {
+                let inc = usize::from(SIG_CTX_MAP[0][map_row + p as usize]) + scf_offset;
+                if cabac.decode_bin(ctx::SIG_COEFF_FLAG + inc) != 0 {
+                    sig_positions[num_sig] = p as usize;
+                    num_sig += 1;
+                }
+                p -= 1;
+            }
+            if num_sig != sig_before {
+                infer_sb_dc = false;
+            }
+            if infer_sb_dc {
+                sig_positions[num_sig] = 0;
+                num_sig += 1;
+            } else {
+                let dc_ctx = if sub_idx == 0 {
+                    if c_idx == 0 { 0 } else { 27 }
+                } else {
+                    scf_offset + 2
+                };
+                if cabac.decode_bin(ctx::SIG_COEFF_FLAG + dc_ctx) != 0 {
+                    sig_positions[num_sig] = 0;
+                    num_sig += 1;
+                }
+            }
+        }
+
+        if num_sig == 0 {
+            continue;
+        }
+
+        let mut ctx_set = if sub_idx == 0 || c_idx > 0 { 0usize } else { 2usize };
+        if sub_idx != last_sub_block && last_greater1_ctx == 0 {
+            ctx_set += 1;
+        }
+        let mut greater1_ctx = 1usize;
+        let mut gt1_flags = [false; 16];
+        let mut first_gt1_idx: Option<usize> = None;
+        let gt1_count = num_sig.min(8);
+        let gt1_base = if c_idx > 0 { 16 } else { 0 } + ctx_set * 4;
+        for k in 0..gt1_count {
+            let f = cabac.decode_bin(ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + gt1_base + greater1_ctx) != 0;
+            gt1_flags[k] = f;
+            if f {
+                if first_gt1_idx.is_none() {
+                    first_gt1_idx = Some(k);
+                }
+                greater1_ctx = 0;
+            } else if greater1_ctx > 0 && greater1_ctx < 3 {
+                greater1_ctx += 1;
+            }
+        }
+        last_greater1_ctx = greater1_ctx;
+
+        let first_gt2 = if first_gt1_idx.is_some() {
+            let gt2_ctx = (if c_idx > 0 { 4 } else { 0 }) + ctx_set;
+            cabac.decode_bin(ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + gt2_ctx) != 0
+        } else {
+            false
+        };
+
+        let mut signs = [false; 16];
+        for s in signs.iter_mut().take(num_sig) {
+            *s = cabac.decode_bypass() != 0;
+        }
+
+        let mut rice_param = 0usize;
+        for k in 0..num_sig {
+            let base_level = 1
+                + i32::from(k < 8 && gt1_flags[k])
+                + i32::from(first_gt1_idx == Some(k) && first_gt2);
+            let need_rem = (k >= 8) || (gt1_flags[k] && (first_gt1_idx != Some(k) || first_gt2));
+            let abs_level = if need_rem {
+                let rem = hevc_decode_coeff_abs_level_remaining(cabac, rice_param);
+                let lvl = base_level + rem;
+                if lvl > (3 << rice_param) {
+                    rice_param = (rice_param + 1).min(4);
+                }
+                lvl
+            } else {
+                base_level
+            };
+            let signed_lvl = if signs[k] { -abs_level } else { abs_level };
+            let xc = (x_cg << 2) + usize::from(DIAG_SCAN_4X4_X[sig_positions[k]]);
+            let yc = (y_cg << 2) + usize::from(DIAG_SCAN_4X4_Y[sig_positions[k]]);
+            let dq = (((i64::from(signed_lvl) * 16 * scale_m) << qp_div6) + bd_add) >> bd_shift;
+            coeffs[yc * n + xc] = dq.clamp(-32768, 32767) as i32;
+        }
+    }
+
+    hevc_inverse_transform_2d(&mut coeffs, log2_tb, bit_depth);
+    Ok(coeffs)
 }
 
 impl HevcPrecisionIntraEncoder {
@@ -1050,6 +2183,31 @@ impl HevcPrecisionIntraEncoder {
         bit_depth: u8,
         chroma: disc_library::time_remap::ChromaSubsampling,
         color: disc_library::time_remap::ColorMetadata,
+    ) -> R<Self> {
+        Self::with_rate_control(
+            width,
+            height,
+            fps,
+            bit_depth,
+            chroma,
+            color,
+            0,
+            None,
+            RateControlMode::Lossless,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_rate_control(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        bit_depth: u8,
+        chroma: disc_library::time_remap::ChromaSubsampling,
+        color: disc_library::time_remap::ColorMetadata,
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        mode: RateControlMode,
     ) -> R<Self> {
         if !matches!(bit_depth, 8 | 10 | 12) {
             return Err(format!(
@@ -1081,6 +2239,19 @@ impl HevcPrecisionIntraEncoder {
         } else {
             1 // Main
         };
+        let is_lossless = mode == RateControlMode::Lossless;
+        let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2)
+            / u64::from(fps.1.max(1)))
+        .max(1) as u32;
+        let rate_ctrl = RateController::with_mode(
+            target_bitrate_kbps.max(32),
+            max_bitrate_kbps,
+            rounded_fps,
+            mode,
+            0,
+            51,
+        );
+        let init_qp = rate_ctrl.select_qp(false);
         let vps = Self::build_vps(profile_idc);
         let sps = Self::build_sps(
             profile_idc,
@@ -1094,8 +2265,9 @@ impl HevcPrecisionIntraEncoder {
             sub_h,
             fps,
             color,
+            is_lossless,
         );
-        let pps = Self::build_pps();
+        let pps = Self::build_pps(!is_lossless);
         let hvcc = crate::hevc_av1::build_hvcc(&crate::hevc_av1::HevcConfiguration {
             profile_tier_level: crate::hevc_av1::ProfileTierLevel {
                 profile_idc,
@@ -1137,11 +2309,26 @@ impl HevcPrecisionIntraEncoder {
             display_h: height,
             bit_depth,
             chroma,
+            color,
+            rate_ctrl,
+            last_qp: init_qp,
             vps,
             sps,
             pps,
             hvcc,
         })
+    }
+
+    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
+        self.rate_ctrl.set_next_qp_override(qp);
+    }
+
+    pub fn last_qp(&self) -> u8 {
+        self.last_qp
+    }
+
+    pub fn rate_controller(&self) -> &RateController {
+        &self.rate_ctrl
     }
 
     pub fn hvcc(&self) -> Vec<u8> {
@@ -1204,6 +2391,7 @@ impl HevcPrecisionIntraEncoder {
         sub_h: usize,
         fps: (u32, u32),
         color: disc_library::time_remap::ColorMetadata,
+        pcm_enabled: bool,
     ) -> Vec<u8> {
         let mut b = PrecisionBitWriter::new();
         b.bits(4, 0);
@@ -1246,12 +2434,14 @@ impl HevcPrecisionIntraEncoder {
         b.bit(false); // scaling_list_enabled_flag
         b.bit(false); // amp_enabled_flag
         b.bit(false); // sample_adaptive_offset_enabled_flag
-        b.bit(true); // pcm_enabled_flag
-        b.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_luma_minus1
-        b.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_chroma_minus1
-        b.ue(1); // log2_min_pcm_luma_coding_block_size_minus3 = 1 (16x16)
-        b.ue(0); // log2_diff_max_min_pcm_luma_coding_block_size = 0 (16x16)
-        b.bit(true); // pcm_loop_filter_disabled_flag
+        b.bit(pcm_enabled); // pcm_enabled_flag
+        if pcm_enabled {
+            b.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_luma_minus1
+            b.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_chroma_minus1
+            b.ue(1); // log2_min_pcm_luma_coding_block_size_minus3 = 1 (16x16)
+            b.ue(0); // log2_diff_max_min_pcm_luma_coding_block_size = 0 (16x16)
+            b.bit(true); // pcm_loop_filter_disabled_flag
+        }
         b.ue(0); // num_short_term_ref_pic_sets
         b.bit(false); // long_term_ref_pics_present_flag
         b.bit(false); // sps_temporal_mvp_enabled_flag
@@ -1281,27 +2471,36 @@ impl HevcPrecisionIntraEncoder {
         Self::wrap_nal(SEQUENCE_PARAMETER_SET, &b.finish_rbsp())
     }
 
-    fn build_pps() -> Vec<u8> {
+    fn build_pps(disable_deblocking: bool) -> Vec<u8> {
         let mut b = PrecisionBitWriter::new();
-        b.ue(0);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        b.bits(3, 0);
-        b.bit(false);
-        b.bit(false);
-        b.ue(0);
-        b.ue(0);
-        b.se(0);
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        b.se(0);
-        b.se(0);
-        b.zeroes(10);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
+        b.ue(0); // pps_pic_parameter_set_id
+        b.ue(0); // pps_seq_parameter_set_id
+        b.bit(false); // dependent_slice_segments_enabled_flag
+        b.bit(false); // output_flag_present_flag
+        b.bits(3, 0); // num_extra_slice_header_bits
+        b.bit(false); // sign_data_hiding_enabled_flag
+        b.bit(false); // cabac_init_present_flag
+        b.ue(0); // num_ref_idx_l0_default_active_minus1
+        b.ue(0); // num_ref_idx_l1_default_active_minus1
+        b.se(0); // init_qp_minus26
+        b.bit(false); // constrained_intra_pred_flag
+        b.bit(false); // transform_skip_enabled_flag
+        b.bit(false); // cu_qp_delta_enabled_flag
+        b.se(0); // pps_cb_qp_offset
+        b.se(0); // pps_cr_qp_offset
+        b.zeroes(7); // slice_chroma_qp..loop_filter_across_slices
+        if disable_deblocking {
+            b.bit(true); // deblocking_filter_control_present_flag
+            b.bit(false); // deblocking_filter_override_enabled_flag
+            b.bit(true); // pps_deblocking_filter_disabled_flag
+        } else {
+            b.bit(false); // deblocking_filter_control_present_flag
+        }
+        b.bit(false); // pps_scaling_list_data_present_flag
+        b.bit(false); // lists_modification_present_flag
+        b.ue(0); // log2_parallel_merge_level_minus2
+        b.bit(false); // slice_segment_header_extension_present_flag
+        b.bit(false); // pps_extension_present_flag
         Self::wrap_nal(PICTURE_PARAMETER_SET, &b.finish_rbsp())
     }
 
@@ -1382,6 +2581,344 @@ impl HevcPrecisionIntraEncoder {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(&nal);
         Ok(out)
+    }
+
+    fn encode_idr_nal_cabac(&self, src: &disc_library::time_remap::YuvPicture, qp: u8) -> R<Vec<u8>> {
+        let qp_i = i32::from(qp.min(51));
+        let mut b = PrecisionBitWriter::new();
+        b.bit(true); // first_slice_segment_in_pic_flag
+        b.bit(false); // no_output_of_prior_pics_flag
+        b.ue(0); // slice_pic_parameter_set_id
+        b.ue(2); // slice_type = I
+        b.se(qp_i - 26); // slice_qp_delta
+        b.byte_align_one();
+
+        let (sub_w, sub_h) = match self.chroma {
+            disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
+            disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
+            disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
+        };
+        let cw_ctu = 16 / sub_w;
+        let ch_ctu = 16 / sub_h;
+        let coded_w = self.coded_w;
+        let coded_h = self.coded_h;
+        let coded_cw = coded_w / sub_w;
+        let coded_ch = coded_h / sub_h;
+        let (src_cw_u, src_ch_u) = src.chroma_dimensions();
+        let (src_cw, src_ch) = (src_cw_u as usize, src_ch_u as usize);
+        let y_src = src.y();
+        let cb_src = src.cb();
+        let cr_src = src.cr();
+        let max_val = ((1u32 << self.bit_depth) - 1) as i32;
+        let mid = 1u16 << (self.bit_depth - 1);
+
+        let mut padded_y = vec![mid; coded_w * coded_h];
+        for py in 0..coded_h {
+            let sy = py.min(self.display_h - 1);
+            for px in 0..coded_w {
+                let sx = px.min(self.display_w - 1);
+                padded_y[py * coded_w + px] = y_src[sy * self.display_w + sx].min(max_val as u16);
+            }
+        }
+        let mut padded_cb = vec![mid; coded_cw * coded_ch];
+        let mut padded_cr = vec![mid; coded_cw * coded_ch];
+        for py in 0..coded_ch {
+            let sy = py.min(src_ch - 1);
+            for px in 0..coded_cw {
+                let sx = px.min(src_cw - 1);
+                padded_cb[py * coded_cw + px] = cb_src[sy * src_cw + sx].min(max_val as u16);
+                padded_cr[py * coded_cw + px] = cr_src[sy * src_cw + sx].min(max_val as u16);
+            }
+        }
+
+        let mut rec_y = vec![mid; coded_w * coded_h];
+        let mut rec_cb = vec![mid; coded_cw * coded_ch];
+        let mut rec_cr = vec![mid; coded_cw * coded_ch];
+
+        let ctu_cols = coded_w / 16;
+        let ctu_rows = coded_h / 16;
+        let total_ctus = ctu_cols * ctu_rows;
+        let mut luma_modes = vec![1u8; total_ctus];
+
+        let qp_y_prime = hevc_qp_for_comp(qp_i, 0, self.chroma, self.bit_depth);
+        let qp_c_prime = hevc_qp_for_comp(qp_i, 1, self.chroma, self.bit_depth);
+        let log2_c = if self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv444 {
+            4usize
+        } else {
+            3usize
+        };
+        let nc = 1usize << log2_c;
+
+        let mut cabac = HevcCabacEncoder::new(qp_i);
+        for idx in 0..total_ctus {
+            let cy = idx / ctu_cols;
+            let cx = idx % ctu_cols;
+            let x0 = cx * 16;
+            let y0 = cy * 16;
+
+            // 1. part_mode = Part2Nx2N (16x16 single PU)
+            cabac.encode_bin(ctx::PART_MODE, 1);
+
+            // 2. Choose best luma intra mode from {Planar(0), DC(1), Horizontal(10), Vertical(26)}
+            let avail_luma = |px: i32, py: i32| -> bool {
+                let ux = px as usize;
+                let uy = py as usize;
+                let ncy = uy >> 4;
+                let ncx = ux >> 4;
+                ncy < cy || (ncy == cy && ncx < cx)
+            };
+            let mut best_mode = 1u8;
+            let mut best_pred_y = Vec::new();
+            let mut best_sad = u64::MAX;
+            for &cand in &[1u8, 0, 26, 10] {
+                let pred = intra_predict_block_u16(
+                    &rec_y,
+                    coded_w,
+                    coded_w,
+                    coded_h,
+                    x0,
+                    y0,
+                    4,
+                    cand,
+                    true,
+                    self.bit_depth,
+                    &avail_luma,
+                );
+                let mut sad = 0u64;
+                for dy in 0..16 {
+                    let row = (y0 + dy) * coded_w + x0;
+                    for dx in 0..16 {
+                        sad += u64::from(padded_y[row + dx].abs_diff(pred[dy * 16 + dx]));
+                    }
+                }
+                if sad < best_sad {
+                    best_sad = sad;
+                    best_mode = cand;
+                    best_pred_y = pred;
+                }
+            }
+            luma_modes[idx] = best_mode;
+
+            let left_mode = if cx > 0 { Some(luma_modes[idx - 1]) } else { None };
+            let mpm = derive_luma_mpm_16x16(left_mode);
+            if let Some(pos) = mpm.iter().position(|&m| m == best_mode) {
+                cabac.encode_bin(ctx::PREV_INTRA_LUMA_PRED_FLAG, 1);
+                cabac.encode_tu_bypass(pos, 2);
+            } else {
+                cabac.encode_bin(ctx::PREV_INTRA_LUMA_PRED_FLAG, 0);
+                let mut sorted = mpm;
+                sorted.sort_unstable();
+                let mut rem = best_mode;
+                for m in sorted.into_iter().rev() {
+                    if rem > m {
+                        rem -= 1;
+                    }
+                }
+                cabac.encode_bypass_bits(u32::from(rem), 5);
+            }
+
+            // 3. intra_chroma_pred_mode: 0 => DM mode (matches luma_mode across 4:2:0/4:2:2/4:4:4)
+            cabac.encode_bin(ctx::INTRA_CHROMA_PRED_MODE, 0);
+
+            // 4. Luma 16x16 forward transform + quantize + dequantize + reconstruct
+            let mut res_y = vec![0i32; 256];
+            for dy in 0..16 {
+                let row = (y0 + dy) * coded_w + x0;
+                for dx in 0..16 {
+                    res_y[dy * 16 + dx] =
+                        i32::from(padded_y[row + dx]) - i32::from(best_pred_y[dy * 16 + dx]);
+                }
+            }
+            let coeff_y = hevc_forward_transform_2d(&res_y, 4, self.bit_depth);
+            let (lvl_y, mut dq_y, cbf_luma) =
+                hevc_quantize_and_dequantize(&coeff_y, 4, qp_y_prime, self.bit_depth);
+            if cbf_luma {
+                hevc_inverse_transform_2d(&mut dq_y, 4, self.bit_depth);
+                for dy in 0..16 {
+                    let row = (y0 + dy) * coded_w + x0;
+                    for dx in 0..16 {
+                        rec_y[row + dx] = (i32::from(best_pred_y[dy * 16 + dx]) + dq_y[dy * 16 + dx])
+                            .clamp(0, max_val) as u16;
+                    }
+                }
+            } else {
+                for dy in 0..16 {
+                    let row = (y0 + dy) * coded_w + x0;
+                    rec_y[row..row + 16].copy_from_slice(&best_pred_y[dy * 16..dy * 16 + 16]);
+                }
+            }
+
+            // 5. Chroma TUs (one 8x8 per plane for 4:2:0, two stacked 8x8 per plane for 4:2:2,
+            //    one 16x16 per plane for 4:4:4)
+            let num_c_subs = if self.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
+                2usize
+            } else {
+                1usize
+            };
+            let cx0 = cx * cw_ctu;
+            let cy0 = cy * ch_ctu;
+            let mut cb_lvls: Vec<(bool, Vec<i32>)> = Vec::with_capacity(num_c_subs);
+            let mut cr_lvls: Vec<(bool, Vec<i32>)> = Vec::with_capacity(num_c_subs);
+            for sub in 0..num_c_subs {
+                let sy0 = cy0 + sub * nc;
+                let avail_c = |px: i32, py: i32| -> bool {
+                    let ux = px as usize;
+                    let uy = py as usize;
+                    let ncy = uy / ch_ctu;
+                    let ncx = ux / cw_ctu;
+                    if ncy < cy || (ncy == cy && ncx < cx) {
+                        return true;
+                    }
+                    ncy == cy && ncx == cx && uy < sy0
+                };
+                for (padded_c, rec_c, dst_lvls) in [
+                    (&padded_cb, &mut rec_cb, &mut cb_lvls),
+                    (&padded_cr, &mut rec_cr, &mut cr_lvls),
+                ] {
+                    let pred_c = intra_predict_block_u16(
+                        rec_c,
+                        coded_cw,
+                        coded_cw,
+                        coded_ch,
+                        cx0,
+                        sy0,
+                        log2_c,
+                        best_mode,
+                        false,
+                        self.bit_depth,
+                        &avail_c,
+                    );
+                    let mut res_c = vec![0i32; nc * nc];
+                    for dy in 0..nc {
+                        let row = (sy0 + dy) * coded_cw + cx0;
+                        for dx in 0..nc {
+                            res_c[dy * nc + dx] =
+                                i32::from(padded_c[row + dx]) - i32::from(pred_c[dy * nc + dx]);
+                        }
+                    }
+                    let coeff_c = hevc_forward_transform_2d(&res_c, log2_c, self.bit_depth);
+                    let (lvl_c, mut dq_c, cbf_c) =
+                        hevc_quantize_and_dequantize(&coeff_c, log2_c, qp_c_prime, self.bit_depth);
+                    if cbf_c {
+                        hevc_inverse_transform_2d(&mut dq_c, log2_c, self.bit_depth);
+                        for dy in 0..nc {
+                            let row = (sy0 + dy) * coded_cw + cx0;
+                            for dx in 0..nc {
+                                rec_c[row + dx] = (i32::from(pred_c[dy * nc + dx])
+                                    + dq_c[dy * nc + dx])
+                                    .clamp(0, max_val)
+                                    as u16;
+                            }
+                        }
+                    } else {
+                        for dy in 0..nc {
+                            let row = (sy0 + dy) * coded_cw + cx0;
+                            rec_c[row..row + nc]
+                                .copy_from_slice(&pred_c[dy * nc..dy * nc + nc]);
+                        }
+                    }
+                    dst_lvls.push((cbf_c, lvl_c));
+                }
+            }
+
+            // 6. Emit CBF flags (Cb, Cr, then Luma per ITU-T H.265 Clause 7.3.8.8)
+            for &(cbf_cb, _) in &cb_lvls {
+                cabac.encode_bin(ctx::CBF_CB_CR, u8::from(cbf_cb));
+            }
+            for &(cbf_cr, _) in &cr_lvls {
+                cabac.encode_bin(ctx::CBF_CB_CR, u8::from(cbf_cr));
+            }
+            cabac.encode_bin(ctx::CBF_LUMA + 1, u8::from(cbf_luma));
+
+            // 7. Emit coded residuals (Luma, then Cb sub-TUs, then Cr sub-TUs)
+            if cbf_luma {
+                hevc_encode_residual_block(&mut cabac, &lvl_y, 4, 0);
+            }
+            for (cbf_cb, lvl_cb) in &cb_lvls {
+                if *cbf_cb {
+                    hevc_encode_residual_block(&mut cabac, lvl_cb, log2_c, 1);
+                }
+            }
+            for (cbf_cr, lvl_cr) in &cr_lvls {
+                if *cbf_cr {
+                    hevc_encode_residual_block(&mut cabac, lvl_cr, log2_c, 2);
+                }
+            }
+
+            // 8. end_of_slice_segment_flag
+            cabac.encode_terminate(u8::from(idx + 1 == total_ctus));
+        }
+
+        b.bytes.extend_from_slice(&cabac.finish_bytes());
+        Ok(Self::wrap_nal(19, &b.bytes))
+    }
+
+    /// Encode one `YuvPicture` honoring the configured rate-control mode
+    /// (`Lossless` -> bit-exact `I_PCM`; `Vbr`/`Cbr`/`Cqp`/`Crf` -> CABAC
+    /// transform coding with peak-bitrate ceiling guard). Returns `(nal, qp_used)`.
+    pub fn encode_idr_nal_rc(&mut self, frame: &disc_library::time_remap::YuvPicture) -> R<(Vec<u8>, u8)> {
+        if frame.width() as usize != self.display_w || frame.height() as usize != self.display_h {
+            return Err("HEVC precision picture dimensions differ from encoder".into());
+        }
+        if self.rate_ctrl.mode == RateControlMode::Lossless {
+            let nal = self.encode_idr_nal(frame)?;
+            self.last_qp = 0;
+            self.rate_ctrl.update_after_frame(((nal.len() + 4) as u64) * 8);
+            return Ok((nal, 0));
+        }
+        let converted;
+        let src = if frame.bit_depth() == self.bit_depth && frame.chroma() == self.chroma {
+            frame
+        } else {
+            converted = frame.convert(self.bit_depth, self.chroma);
+            &converted
+        };
+        let mut qp = self.rate_ctrl.select_qp(false);
+        let mut nal = self.encode_idr_nal_cabac(src, qp)?;
+        if let Some(max_kbps) = self.rate_ctrl.max_bitrate_kbps.filter(|&m| m > 0) {
+            if !matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. }) {
+                let max_frame_bits =
+                    ((u64::from(max_kbps) * 1000) / u64::from(self.rate_ctrl.fps.max(1))).max(512);
+                for _ in 0..3 {
+                    let bits = ((nal.len() + 4) as u64) * 8;
+                    if bits <= max_frame_bits || qp >= 51 {
+                        break;
+                    }
+                    let ratio = (bits as f64) / (max_frame_bits as f64);
+                    let bump = (6.0 * ratio.log2()).ceil().clamp(2.0, 14.0) as u8;
+                    qp = qp.saturating_add(bump).min(51);
+                    nal = self.encode_idr_nal_cabac(src, qp)?;
+                }
+            }
+        }
+        self.last_qp = qp;
+        self.rate_ctrl.update_after_frame(((nal.len() + 4) as u64) * 8);
+        Ok((nal, qp))
+    }
+
+    /// Encode one `YuvPicture` into a 4-byte-length-prefixed `hvc1` IDR sample
+    /// with active rate control. Returns `(sample, qp_used)`.
+    pub fn encode_idr_hvcc_rc(&mut self, frame: &disc_library::time_remap::YuvPicture) -> R<(Vec<u8>, u8)> {
+        let (nal, qp) = self.encode_idr_nal_rc(frame)?;
+        let mut out = Vec::with_capacity(4 + nal.len());
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(&nal);
+        Ok((out, qp))
+    }
+
+    /// Convenience helper encoding 8-bit YUV420p planes into a length-prefixed
+    /// `hvc1` IDR sample using this encoder's active rate control.
+    pub fn encode_yuv420p8_hvcc(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> R<(Vec<u8>, u8)> {
+        let yuv = disc_library::time_remap::YuvPicture::from_yuv420p8(
+            self.display_w,
+            self.display_h,
+            self.color,
+            y,
+            u,
+            v,
+        )
+        .map_err(|e| e.to_string())?;
+        self.encode_idr_hvcc_rc(&yuv)
     }
 }
 
@@ -1500,6 +3037,11 @@ fn parse_vui_color_and_timing(
         }
     }
     Ok((color, frame_rate))
+}
+
+/// Extract VUI colourimetry from an HEVC SPS NAL unit without decoding pixels.
+pub fn probe_sps_color(nal: &[u8]) -> R<disc_library::time_remap::ColorMetadata> {
+    parse_precision_sequence(nal).map(|seq| seq.color)
 }
 
 fn parse_precision_sequence(nal: &[u8]) -> R<PrecisionSequence> {
@@ -1813,6 +3355,269 @@ fn decode_precision_pcm_idr(
     })
 }
 
+fn decode_precision_cabac_idr(
+    nal: &[u8],
+    sequence: &PrecisionSequence,
+    picture: &Picture,
+) -> R<HevcPrecisionFrame> {
+    let header = parse_nal_header(nal)?;
+    if !matches!(header.unit_type, 19 | 20) || header.layer_id != 0 {
+        return Err("HEVC precision CABAC decoding accepts IDR pictures from layer zero only".into());
+    }
+    if sequence.pcm_enabled
+        || sequence.min_cb_log2 != 4
+        || sequence.max_cb_log2 != 4
+        || sequence.sao_enabled
+        || sequence.separate_colour_plane
+    {
+        return Err("HEVC precision CABAC sequence parameters are outside supported subset".into());
+    }
+    if sequence.coded_width % 16 != 0 || sequence.coded_height % 16 != 0 {
+        return Err("HEVC coded dimensions are not aligned to 16x16 CTU".into());
+    }
+    if picture.id != 0
+        || picture.sequence_id != sequence.id
+        || picture.dependent_slices
+        || picture.output_flag_present
+        || picture.extra_header_bits != 0
+        || picture.cabac_init_present
+        || picture.loop_filter_across_slices
+        || !picture.deblocking_disabled
+        || picture.deblocking_override_present
+        || picture.slice_header_extension
+        || picture.tiles
+        || picture.entropy_coding_sync
+        || picture.transquant_bypass
+    {
+        return Err("HEVC precision CABAC picture parameters are outside supported subset".into());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = BitReader::new(&rbsp);
+    if !bits.bit()? {
+        return Err("HEVC IDR slice is not the first slice of its picture".into());
+    }
+    bits.bit()?;
+    if bits.ue()? != picture.id {
+        return Err("HEVC IDR slice references a different picture parameter set".into());
+    }
+    if bits.ue()? != 2 {
+        return Err("HEVC precision CABAC decoding supports intra slices only".into());
+    }
+    let slice_qp_delta = bits.se()?;
+    let slice_qp_y = (26 + picture.init_qp_minus26 + slice_qp_delta).clamp(0, 51);
+    bits.byte_align_one()?;
+    let cabac_start_byte = bits.position / 8;
+
+    let (sub_w, sub_h) = match sequence.chroma {
+        disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
+        disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
+        disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
+    };
+    let cw_ctu = 16 / sub_w;
+    let ch_ctu = 16 / sub_h;
+    let coded_w = sequence.coded_width;
+    let coded_h = sequence.coded_height;
+    let coded_cw = coded_w / sub_w;
+    let coded_ch = coded_h / sub_h;
+    let bd = sequence.bit_depth;
+    let mid = 1u16 << (bd - 1);
+    let max_val = ((1u32 << bd) - 1) as i32;
+    let mut y_coded = vec![mid; coded_w * coded_h];
+    let mut cb_coded = vec![mid; coded_cw * coded_ch];
+    let mut cr_coded = vec![mid; coded_cw * coded_ch];
+    let ctu_cols = coded_w / 16;
+    let ctu_rows = coded_h / 16;
+    let total_ctus = ctu_cols * ctu_rows;
+    let mut luma_modes = vec![1u8; total_ctus];
+
+    let qp_y_prime = hevc_qp_for_comp(slice_qp_y, 0, sequence.chroma, bd);
+    let qp_c_prime = hevc_qp_for_comp(slice_qp_y, 1, sequence.chroma, bd);
+    let log2_c = if sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv444 {
+        4usize
+    } else {
+        3usize
+    };
+    let nc = 1usize << log2_c;
+    let num_c_subs = if sequence.chroma == disc_library::time_remap::ChromaSubsampling::Yuv422 {
+        2usize
+    } else {
+        1usize
+    };
+
+    let mut cabac = HevcPrecisionCabacDecoder::new(&rbsp, cabac_start_byte, slice_qp_y);
+    for idx in 0..total_ctus {
+        let cy = idx / ctu_cols;
+        let cx = idx % ctu_cols;
+        let x0 = cx * 16;
+        let y0 = cy * 16;
+
+        let part_2nx2n = cabac.decode_bin(ctx::PART_MODE) != 0;
+        if !part_2nx2n {
+            return Err("HEVC precision CABAC decoder expects Part2Nx2N intra CTUs".into());
+        }
+        let prev_flag = cabac.decode_bin(ctx::PREV_INTRA_LUMA_PRED_FLAG) != 0;
+        let left_mode = if cx > 0 { Some(luma_modes[idx - 1]) } else { None };
+        let mpm = derive_luma_mpm_16x16(left_mode);
+        let luma_mode = if prev_flag {
+            let pos = cabac.decode_tu_bypass(2);
+            mpm[pos]
+        } else {
+            let mut sorted = mpm;
+            sorted.sort_unstable();
+            let mut rem = cabac.decode_bypass_bits(5) as u8;
+            for m in sorted {
+                if rem >= m {
+                    rem += 1;
+                }
+            }
+            rem
+        };
+        luma_modes[idx] = luma_mode;
+
+        let chroma_mode = if cabac.decode_bin(ctx::INTRA_CHROMA_PRED_MODE) == 0 {
+            luma_mode
+        } else {
+            let c_idx_m = cabac.decode_bypass_bits(2) as usize;
+            let cand = [0u8, 26, 10, 1][c_idx_m];
+            if cand == luma_mode { 34 } else { cand }
+        };
+
+        let mut cbf_cb = [false; 2];
+        let mut cbf_cr = [false; 2];
+        for sub in 0..num_c_subs {
+            cbf_cb[sub] = cabac.decode_bin(ctx::CBF_CB_CR) != 0;
+        }
+        for sub in 0..num_c_subs {
+            cbf_cr[sub] = cabac.decode_bin(ctx::CBF_CB_CR) != 0;
+        }
+        let cbf_luma = cabac.decode_bin(ctx::CBF_LUMA + 1) != 0;
+
+        // Reconstruct luma
+        let avail_luma = |px: i32, py: i32| -> bool {
+            let ux = px as usize;
+            let uy = py as usize;
+            let ncy = uy >> 4;
+            let ncx = ux >> 4;
+            ncy < cy || (ncy == cy && ncx < cx)
+        };
+        let pred_y = intra_predict_block_u16(
+            &y_coded,
+            coded_w,
+            coded_w,
+            coded_h,
+            x0,
+            y0,
+            4,
+            luma_mode,
+            true,
+            bd,
+            &avail_luma,
+        );
+        if cbf_luma {
+            let res = hevc_decode_residual_block_bd(&mut cabac, 4, 0, qp_y_prime, bd)?;
+            for dy in 0..16 {
+                let row = (y0 + dy) * coded_w + x0;
+                for dx in 0..16 {
+                    y_coded[row + dx] = (i32::from(pred_y[dy * 16 + dx]) + res[dy * 16 + dx])
+                        .clamp(0, max_val) as u16;
+                }
+            }
+        } else {
+            for dy in 0..16 {
+                let row = (y0 + dy) * coded_w + x0;
+                y_coded[row..row + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
+            }
+        }
+
+        // Reconstruct Cb & Cr sub-TUs
+        let cx0 = cx * cw_ctu;
+        let cy0 = cy * ch_ctu;
+        for (c_comp, plane_c, cbf_arr) in [
+            (1usize, &mut cb_coded, &cbf_cb),
+            (2usize, &mut cr_coded, &cbf_cr),
+        ] {
+            for sub in 0..num_c_subs {
+                let sy0 = cy0 + sub * nc;
+                let avail_c = |px: i32, py: i32| -> bool {
+                    let ux = px as usize;
+                    let uy = py as usize;
+                    let ncy = uy / ch_ctu;
+                    let ncx = ux / cw_ctu;
+                    if ncy < cy || (ncy == cy && ncx < cx) {
+                        return true;
+                    }
+                    ncy == cy && ncx == cx && uy < sy0
+                };
+                let pred_c = intra_predict_block_u16(
+                    plane_c,
+                    coded_cw,
+                    coded_cw,
+                    coded_ch,
+                    cx0,
+                    sy0,
+                    log2_c,
+                    chroma_mode,
+                    false,
+                    bd,
+                    &avail_c,
+                );
+                if cbf_arr[sub] {
+                    let res = hevc_decode_residual_block_bd(&mut cabac, log2_c, c_comp, qp_c_prime, bd)?;
+                    for dy in 0..nc {
+                        let row = (sy0 + dy) * coded_cw + cx0;
+                        for dx in 0..nc {
+                            plane_c[row + dx] = (i32::from(pred_c[dy * nc + dx]) + res[dy * nc + dx])
+                                .clamp(0, max_val) as u16;
+                        }
+                    }
+                } else {
+                    for dy in 0..nc {
+                        let row = (sy0 + dy) * coded_cw + cx0;
+                        plane_c[row..row + nc].copy_from_slice(&pred_c[dy * nc..dy * nc + nc]);
+                    }
+                }
+            }
+        }
+
+        let end_of_slice = cabac.decode_terminate();
+        if idx + 1 == total_ctus {
+            if end_of_slice == 0 {
+                return Err("HEVC precision CABAC slice missing end-of-slice flag".into());
+            }
+        } else if end_of_slice != 0 {
+            return Err("HEVC precision CABAC slice terminated prematurely".into());
+        }
+    }
+
+    let (disp_w, disp_h) = sequence.display_dims()?;
+    let disp_cw = disp_w / sub_w;
+    let disp_ch = disp_h / sub_h;
+    let off_x = sequence.crop_left * sub_w;
+    let off_y = sequence.crop_top * sub_h;
+    let mut y = Vec::with_capacity(disp_w * disp_h);
+    for row in 0..disp_h {
+        let start = (off_y + row) * coded_w + off_x;
+        y.extend_from_slice(&y_coded[start..start + disp_w]);
+    }
+    let mut cb = Vec::with_capacity(disp_cw * disp_ch);
+    let mut cr = Vec::with_capacity(disp_cw * disp_ch);
+    for row in 0..disp_ch {
+        let start = (sequence.crop_top + row) * coded_cw + sequence.crop_left;
+        cb.extend_from_slice(&cb_coded[start..start + disp_cw]);
+        cr.extend_from_slice(&cr_coded[start..start + disp_cw]);
+    }
+    Ok(HevcPrecisionFrame {
+        width: disp_w,
+        height: disp_h,
+        bit_depth: sequence.bit_depth,
+        chroma: sequence.chroma,
+        color: sequence.color,
+        y,
+        cb,
+        cr,
+    })
+}
+
 /// Decode hvcC-framed samples into native planar YCbCr preserving bit depth
 /// (8/10/12-bit), chroma subsampling (4:2:0 / 4:2:2 / 4:4:4), and VUI colourimetry.
 pub fn decode_hvcc_precision(
@@ -1858,36 +3663,46 @@ pub fn decode_hvcc_precision(
     if let (Some(sps_nal), Some(pps_nal), Some(vps_nal)) = (sps_nal, pps_nal, vps_nal) {
         if let (Ok(seq), Ok(pic)) = (parse_precision_sequence(sps_nal), parse_picture(pps_nal)) {
             let vps_id = vps_nal.get(2).map(|b| b >> 4).unwrap_or(0);
-            if seq.pcm_enabled
-                && seq.video_parameter_set_id == vps_id
-                && pic.sequence_id == seq.id
-                && matches!(seq.min_cb_log2, 3 | 4)
-            {
-                let mut frames = Vec::with_capacity(access_units.len());
-                let mut ok = true;
-                for access_unit in &access_units {
-                    let mut vcl = access_unit.iter().copied().filter(|nal| {
-                        parse_nal_header(nal).is_ok_and(|header| header.unit_type <= 31)
-                    });
-                    let Some(nal) = vcl.next() else {
-                        ok = false;
-                        break;
-                    };
-                    if vcl.next().is_some() {
-                        ok = false;
-                        break;
-                    }
-                    match decode_precision_pcm_idr(nal, &seq, &pic) {
-                        Ok(frame) => frames.push(frame),
-                        Err(_) => {
+            if seq.video_parameter_set_id == vps_id && pic.sequence_id == seq.id {
+                let try_pcm = seq.pcm_enabled && matches!(seq.min_cb_log2, 3 | 4);
+                let try_cabac = !seq.pcm_enabled
+                    && seq.min_cb_log2 == 4
+                    && seq.max_cb_log2 == 4
+                    && !seq.sao_enabled
+                    && !seq.separate_colour_plane
+                    && pic.deblocking_disabled;
+                if try_pcm || try_cabac {
+                    let mut frames = Vec::with_capacity(access_units.len());
+                    let mut ok = true;
+                    for access_unit in &access_units {
+                        let mut vcl = access_unit.iter().copied().filter(|nal| {
+                            parse_nal_header(nal).is_ok_and(|header| header.unit_type <= 31)
+                        });
+                        let Some(nal) = vcl.next() else {
+                            ok = false;
+                            break;
+                        };
+                        if vcl.next().is_some() {
                             ok = false;
                             break;
                         }
+                        let res = if try_pcm {
+                            decode_precision_pcm_idr(nal, &seq, &pic)
+                        } else {
+                            decode_precision_cabac_idr(nal, &seq, &pic)
+                        };
+                        match res {
+                            Ok(frame) => frames.push(frame),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
                     }
-                }
-                if ok && !frames.is_empty() {
-                    let (w, h) = seq.display_dims()?;
-                    return Ok((w, h, frames));
+                    if ok && !frames.is_empty() {
+                        let (w, h) = seq.display_dims()?;
+                        return Ok((w, h, frames));
+                    }
                 }
             }
         }
@@ -1954,7 +3769,17 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
+            .is_some_and(|sps| {
+                parse_sequence(sps).is_ok_and(|seq| {
+                    seq.pcm_enabled
+                        && !seq.conformance_window
+                        && !seq.sao_enabled
+                        && seq.min_cb_log2 == 3
+                        && seq.max_cb_log2 == 3
+                        && seq.min_pcm_log2 == 3
+                        && seq.max_pcm_log2 == 3
+                })
+            });
         if sps_is_legacy_pcm {
             return decode_nals(&parameter_sets, &access_units);
         }
@@ -2016,7 +3841,17 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
+        .is_some_and(|sps| {
+            parse_sequence(sps).is_ok_and(|seq| {
+                seq.pcm_enabled
+                    && !seq.conformance_window
+                    && !seq.sao_enabled
+                    && seq.min_cb_log2 == 3
+                    && seq.max_cb_log2 == 3
+                    && seq.min_pcm_log2 == 3
+                    && seq.max_pcm_log2 == 3
+            })
+        });
 
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();
@@ -2453,5 +4288,130 @@ mod tests {
             decode_annexb_timed(&elementary).expect("VUI-timed picture");
         assert_eq!((width, height, fps_num, fps_den), (16, 16, 30000, 1001));
         assert_eq!(pictures.len(), 1);
+    }
+
+    #[test]
+    fn cabac_intra_rate_control_and_lossless_ipcm_roundtrip_across_depths_and_chroma() {
+        use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+
+        let make_pattern = |w: usize, h: usize, bd: u8, ch: ChromaSubsampling| -> YuvPicture {
+            let max_v = (1u32 << bd) - 1;
+            let (sw, sh) = match ch {
+                ChromaSubsampling::Yuv420 => (2, 2),
+                ChromaSubsampling::Yuv422 => (2, 1),
+                ChromaSubsampling::Yuv444 => (1, 1),
+            };
+            let mut y = vec![0u16; w * h];
+            for r in 0..h {
+                for c in 0..w {
+                    let g = ((r * 7 + c * 11) % 32) as u32;
+                    let v = (g * max_v) / 31;
+                    y[r * w + c] = v as u16;
+                }
+            }
+            let cw = w / sw;
+            let ch_h = h / sh;
+            let mut cb = vec![0u16; cw * ch_h];
+            let mut cr = vec![0u16; cw * ch_h];
+            for r in 0..ch_h {
+                for c in 0..cw {
+                    cb[r * cw + c] = (((c * 3 + r * 5) % 16) as u32 * max_v / 15) as u16;
+                    cr[r * cw + c] = (((15 - (c * 2 + r * 3) % 16) as u32) * max_v / 15) as u16;
+                }
+            }
+            YuvPicture::new(w as u32, h as u32, bd, ch, ColorMetadata::bt709(), y, cb, cr, None)
+                .unwrap()
+        };
+
+        // 1. 8-bit 4:2:0 CABAC CQP 14 vs CQP 42: decodes through BOTH precision decoder AND Main decoder
+        let pic8 = make_pattern(32, 32, 8, ChromaSubsampling::Yuv420);
+        let mut enc_hi = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 32, (24, 1), 8, ChromaSubsampling::Yuv420, ColorMetadata::bt709(),
+            2000, None, RateControlMode::Cqp { qp: 14 },
+        ).unwrap();
+        let mut enc_lo = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 32, (24, 1), 8, ChromaSubsampling::Yuv420, ColorMetadata::bt709(),
+            2000, None, RateControlMode::Cqp { qp: 42 },
+        ).unwrap();
+        let (s_hi, qp_hi) = enc_hi.encode_idr_hvcc_rc(&pic8).unwrap();
+        let (s_lo, qp_lo) = enc_lo.encode_idr_hvcc_rc(&pic8).unwrap();
+        assert_eq!(qp_hi, 14);
+        assert_eq!(qp_lo, 42);
+        assert!(
+            s_hi.len() > s_lo.len(),
+            "HEVC CABAC CQP 14 ({}) must be larger than CQP 42 ({})",
+            s_hi.len(),
+            s_lo.len()
+        );
+        let (_, _, dec_prec_frames) = decode_hvcc_precision(&enc_hi.hvcc(), &[s_hi.clone()]).unwrap();
+        assert_eq!(dec_prec_frames.len(), 1);
+        let mse8: f64 = pic8.y().iter().zip(dec_prec_frames[0].y.iter())
+            .map(|(&a, &b)| { let d = f64::from(a) - f64::from(b); d * d })
+            .sum::<f64>() / pic8.y().len() as f64;
+        let psnr8 = 10.0f64 * (255.0f64 * 255.0 / mse8.max(1e-9)).log10();
+        assert!(psnr8 > 32.0, "8-bit HEVC CABAC QP 14 PSNR too low: {psnr8:.2} dB");
+        // Verify independent Main profile decoder (`dec.rs`) and `decode_hvcc_samples` also decode the 8-bit 4:2:0 CABAC bitstream cleanly
+        let (dw, dh, rgb_frames) = decode_hvcc_samples(&enc_hi.hvcc(), &[s_hi.clone()]).unwrap();
+        assert_eq!((dw, dh, rgb_frames.len()), (32, 32, 1));
+        let (mw, mh, main_frames) = decode_hvcc_samples_yuv420p(&enc_hi.hvcc(), &[s_hi]).unwrap();
+        assert_eq!((mw, mh, main_frames.len()), (32, 32, 1));
+        let main_y: Vec<u16> = main_frames[0].y.iter().map(|&b| u16::from(b)).collect();
+        assert_eq!(
+            main_y, dec_prec_frames[0].y,
+            "independent HevcMainDecoder must match precision CABAC decoder bit-for-bit on 8-bit 4:2:0"
+        );
+
+        // 2. 10-bit 4:2:2 Lossless I_PCM (0 error) + CABAC CQP monotonicity
+        let pic10 = make_pattern(32, 16, 10, ChromaSubsampling::Yuv422);
+        let mut enc10_ll = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 16, (24, 1), 10, ChromaSubsampling::Yuv422, ColorMetadata::bt2020_pq(),
+            4000, None, RateControlMode::Lossless,
+        ).unwrap();
+        let (s10_ll, _) = enc10_ll.encode_idr_hvcc_rc(&pic10).unwrap();
+        let (_, _, d10_ll) = decode_hvcc_precision(&enc10_ll.hvcc(), &[s10_ll]).unwrap();
+        assert_eq!(d10_ll[0].y.as_slice(), pic10.y(), "10-bit HEVC lossless Y mismatch");
+        assert_eq!(d10_ll[0].cb.as_slice(), pic10.cb(), "10-bit HEVC lossless Cb mismatch");
+        assert_eq!(d10_ll[0].cr.as_slice(), pic10.cr(), "10-bit HEVC lossless Cr mismatch");
+
+        let mut enc10_hi = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 16, (24, 1), 10, ChromaSubsampling::Yuv422, ColorMetadata::bt2020_pq(),
+            4000, None, RateControlMode::Cqp { qp: 12 },
+        ).unwrap();
+        let mut enc10_lo = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 16, (24, 1), 10, ChromaSubsampling::Yuv422, ColorMetadata::bt2020_pq(),
+            4000, None, RateControlMode::Cqp { qp: 40 },
+        ).unwrap();
+        let (s10_hi, _) = enc10_hi.encode_idr_hvcc_rc(&pic10).unwrap();
+        let (s10_lo, _) = enc10_lo.encode_idr_hvcc_rc(&pic10).unwrap();
+        assert!(s10_hi.len() > s10_lo.len(), "10-bit HEVC CQP 12 must exceed CQP 40");
+        let (_, _, d10_hi) = decode_hvcc_precision(&enc10_hi.hvcc(), &[s10_hi]).unwrap();
+        assert_eq!(d10_hi[0].bit_depth, 10);
+        assert_eq!(d10_hi[0].chroma, ChromaSubsampling::Yuv422);
+
+        // 3. 12-bit 4:4:4 Lossless I_PCM (0 error) + VBR peak bitrate enforcement
+        let pic12 = make_pattern(32, 16, 12, ChromaSubsampling::Yuv444);
+        let mut enc12_ll = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 16, (24, 1), 12, ChromaSubsampling::Yuv444, ColorMetadata::bt2020_hlg(),
+            4000, None, RateControlMode::Lossless,
+        ).unwrap();
+        let (s12_ll, _) = enc12_ll.encode_idr_hvcc_rc(&pic12).unwrap();
+        let (_, _, d12_ll) = decode_hvcc_precision(&enc12_ll.hvcc(), &[s12_ll]).unwrap();
+        assert_eq!(d12_ll[0].y.as_slice(), pic12.y(), "12-bit HEVC lossless Y mismatch");
+        assert_eq!(d12_ll[0].cb.as_slice(), pic12.cb(), "12-bit HEVC lossless Cb mismatch");
+        assert_eq!(d12_ll[0].cr.as_slice(), pic12.cr(), "12-bit HEVC lossless Cr mismatch");
+
+        let mut enc12_vbr = HevcPrecisionIntraEncoder::with_rate_control(
+            32, 16, (24, 1), 12, ChromaSubsampling::Yuv444, ColorMetadata::bt2020_hlg(),
+            200, Some(300), RateControlMode::Vbr,
+        ).unwrap();
+        let mut vbr_samples = Vec::new();
+        for _ in 0..8 {
+            let (s, _) = enc12_vbr.encode_idr_hvcc_rc(&pic12).unwrap();
+            vbr_samples.push(s);
+        }
+        let (_, _, d12_vbr) = decode_hvcc_precision(&enc12_vbr.hvcc(), &vbr_samples).unwrap();
+        assert_eq!(d12_vbr.len(), 8);
+        assert_eq!(d12_vbr[0].bit_depth, 12);
+        assert_eq!(d12_vbr[0].chroma, ChromaSubsampling::Yuv444);
     }
 }

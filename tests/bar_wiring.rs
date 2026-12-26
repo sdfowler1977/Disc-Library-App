@@ -457,13 +457,35 @@ fn commands_and_served_operations_share_settings_and_results() {
             name != "hotkey_macros",
         );
         let mut expected = output.clone();
+        let mut actual = served_output.clone();
         assert_eq!(
             fs::read(path).unwrap(),
             fs::read(&served_path).unwrap(),
             "{name}"
         );
         expected["output"] = json!(served_path);
-        assert_eq!(served_output, &expected, "{name}: {served}");
+        if let (Some(e_exec), Some(a_exec)) = (
+            expected
+                .pointer_mut("/detail/execution")
+                .and_then(Value::as_object_mut),
+            actual
+                .pointer_mut("/detail/execution")
+                .and_then(Value::as_object_mut),
+        ) {
+            if e_exec.contains_key("elapsed_us") || a_exec.contains_key("elapsed_us") {
+                assert!(
+                    e_exec.get("elapsed_us").and_then(Value::as_u64).is_some(),
+                    "{name}: missing numeric elapsed_us in CLI receipt: {expected}"
+                );
+                assert!(
+                    a_exec.get("elapsed_us").and_then(Value::as_u64).is_some(),
+                    "{name}: missing numeric elapsed_us in served receipt: {actual}"
+                );
+                e_exec.insert("elapsed_us".into(), json!(0));
+                a_exec.insert("elapsed_us".into(), json!(0));
+            }
+        }
+        assert_eq!(actual, expected, "{name}: {served}");
     }
     for track in [9, 10, 12, i64::MAX] {
         assert_eq!(call("audio_mute", json!({"track":track}))["isError"], false);
