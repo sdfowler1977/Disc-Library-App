@@ -2650,6 +2650,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
+            crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2966,6 +2974,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                if let Err(reason) =
+                    crate::audials_autotag::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3011,6 +3029,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                            if let Err(reason) = crate::audials_autotag::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {

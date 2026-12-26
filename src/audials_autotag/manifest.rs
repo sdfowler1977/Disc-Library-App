@@ -109,10 +109,30 @@ impl CaptureManifest {
             segment
                 .path
                 .as_deref()
-                .and_then(|path| path.rsplit('/').next())
+                .and_then(|path| path.rsplit(['/', '\\']).next())
                 .map(|name| name.eq_ignore_ascii_case(file_name))
                 .unwrap_or(false)
         })
+    }
+
+    /// The effective end timestamp of a timed segment in seconds.
+    ///
+    /// When `duration_seconds` is positive and finite, the segment ends at
+    /// `start + duration_seconds`. When `duration_seconds` is omitted (as in
+    /// live stream metadata logs that record only song start times), the
+    /// segment runs until the start of the next timed segment, or infinity
+    /// for the final segment.
+    fn effective_segment_end(&self, segment: &ManifestSegment, start: f64) -> f64 {
+        if let Some(duration) = segment.duration_seconds {
+            if duration.is_finite() && duration > 0.0 {
+                return start + duration;
+            }
+        }
+        self.segments
+            .iter()
+            .filter_map(|other| other.start_seconds)
+            .filter(|&other_start| other_start.is_finite() && other_start > start)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// The manifest segment that covers a moment in the capture.
@@ -121,32 +141,25 @@ impl CaptureManifest {
     /// the one that started last before it does, so a segment that runs long
     /// still names the song that was playing.
     pub fn segment_at(&self, seconds: f64) -> Option<&ManifestSegment> {
-        let mut best: Option<&ManifestSegment> = None;
+        let mut best_covering: Option<(&ManifestSegment, f64)> = None;
+        let mut best_prior: Option<(&ManifestSegment, f64)> = None;
         for segment in &self.segments {
             let Some(start) = segment.start_seconds else {
                 continue;
             };
-            if start > seconds {
+            if !start.is_finite() || start > seconds {
                 continue;
             }
-            let ends = segment
-                .duration_seconds
-                .map(|duration| start + duration)
-                .unwrap_or(f64::INFINITY);
-            if seconds <= ends {
-                return Some(segment);
-            }
-            match best {
-                Some(current) => {
-                    let current_start = current.start_seconds.unwrap_or(f64::NEG_INFINITY);
-                    if start >= current_start {
-                        best = Some(segment);
-                    }
+            let ends = self.effective_segment_end(segment, start);
+            if seconds < ends || (ends.is_infinite() && seconds >= start) {
+                if best_covering.is_none_or(|(_, best_start)| start >= best_start) {
+                    best_covering = Some((segment, start));
                 }
-                None => best = Some(segment),
+            } else if best_prior.is_none_or(|(_, best_start)| start >= best_start) {
+                best_prior = Some((segment, start));
             }
         }
-        best
+        best_covering.or(best_prior).map(|(segment, _)| segment)
     }
 
     /// The manifest segment that shares the most time with a span of the
@@ -161,10 +174,10 @@ impl CaptureManifest {
             let Some(segment_start) = segment.start_seconds else {
                 continue;
             };
-            let segment_end = segment
-                .duration_seconds
-                .map(|duration| segment_start + duration)
-                .unwrap_or(f64::INFINITY);
+            if !segment_start.is_finite() {
+                continue;
+            }
+            let segment_end = self.effective_segment_end(segment, segment_start);
             let overlap = end.min(segment_end) - start.max(segment_start);
             if overlap <= 0.0 {
                 continue;
@@ -247,6 +260,65 @@ mod tests {
                 .segment_at(12.0)
                 .and_then(|segment| segment.title.clone()),
             Some("Second".to_owned())
+        );
+        assert_eq!(
+            manifest
+                .segment_at(10.0)
+                .and_then(|segment| segment.title.clone()),
+            Some("Second".to_owned())
+        );
+    }
+
+    #[test]
+    fn timed_segments_without_durations_partition_by_next_start() {
+        let manifest = CaptureManifest {
+            segments: vec![
+                ManifestSegment {
+                    title: Some("Opening".into()),
+                    start_seconds: Some(0.0),
+                    duration_seconds: None,
+                    ..Default::default()
+                },
+                ManifestSegment {
+                    title: Some("Middle".into()),
+                    start_seconds: Some(10.0),
+                    duration_seconds: None,
+                    ..Default::default()
+                },
+                ManifestSegment {
+                    title: Some("Finale".into()),
+                    start_seconds: Some(25.0),
+                    duration_seconds: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            manifest
+                .segment_over_span(0.0, 9.5)
+                .and_then(|s| s.title.as_deref()),
+            Some("Opening")
+        );
+        assert_eq!(
+            manifest
+                .segment_over_span(10.0, 24.0)
+                .and_then(|s| s.title.as_deref()),
+            Some("Middle")
+        );
+        assert_eq!(
+            manifest
+                .segment_over_span(25.0, 40.0)
+                .and_then(|s| s.title.as_deref()),
+            Some("Finale")
+        );
+        assert_eq!(
+            manifest.segment_at(15.0).and_then(|s| s.title.as_deref()),
+            Some("Middle")
+        );
+        assert_eq!(
+            manifest.segment_at(30.0).and_then(|s| s.title.as_deref()),
+            Some("Finale")
         );
     }
 }

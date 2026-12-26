@@ -6549,6 +6549,7 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "audials_autotag"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

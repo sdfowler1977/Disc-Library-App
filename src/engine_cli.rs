@@ -5750,7 +5750,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "photo_slideshow"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "photo_slideshow" | "audials_autotag"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5841,7 +5841,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if matches!(
+            name,
+            "scene_collections" | "audio_track_splitter" | "audials_autotag"
+        ) {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);

@@ -136,17 +136,26 @@ fn read_synchsafe(bytes: &[u8]) -> u32 {
         | ((bytes[3] as u32) & 0x7f)
 }
 
-/// Apply the unsynchronisation scheme: every null after a full byte gains an
-/// extra null so the pair cannot be mistaken for an MPEG sync pattern.
+/// Apply the ID3v2 unsynchronisation scheme: every `0xFF` followed by `0x00`
+/// or `0xE0..=0xFF`, or at the very end of the buffer, gains an inserted
+/// `0x00` byte so the payload cannot be mistaken for an MPEG sync pattern.
 fn unsynchronise_encode(frames: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(frames.len() + 1);
     let mut changed = false;
     let mut index = 0usize;
     while index < frames.len() {
-        out.push(frames[index]);
-        if frames[index] == 0xff && index + 1 < frames.len() && frames[index + 1] == 0x00 {
-            out.push(0x00);
-            changed = true;
+        let byte = frames[index];
+        out.push(byte);
+        if byte == 0xff {
+            let next = frames.get(index + 1).copied();
+            let needs_escape = match next {
+                None => true,
+                Some(b) => b == 0x00 || (b & 0xe0) == 0xe0,
+            };
+            if needs_escape {
+                out.push(0x00);
+                changed = true;
+            }
         }
         index += 1;
     }
@@ -170,13 +179,12 @@ fn unsynchronise_decode(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Append one frame: the identifier, the synchsafe payload size, the flags and
-/// the payload.
-fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+/// Append one ID3v2.4 frame: the identifier, the synchsafe payload size, the
+/// two-byte flags and the payload.
+fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], flags: [u8; 2], payload: &[u8]) {
     out.extend_from_slice(id);
     out.extend_from_slice(&synchsafe(payload.len() as u32));
-    out.push(0x00);
-    out.push(0x00);
+    out.extend_from_slice(&flags);
     out.extend_from_slice(payload);
 }
 
@@ -248,12 +256,21 @@ pub fn build_id3v2_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Opt
     if frames.is_empty() {
         return None;
     }
-    let mut body = Vec::new();
+    let mut encoded_frames: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(frames.len());
     let mut unsynchronised = false;
     for (id, payload) in frames {
         let (escaped, changed) = unsynchronise_encode(&payload);
         unsynchronised |= changed;
-        push_frame(&mut body, &id, &escaped);
+        encoded_frames.push((id, escaped));
+    }
+    let frame_flags = if unsynchronised {
+        [0x00, 0x02]
+    } else {
+        [0x00, 0x00]
+    };
+    let mut body = Vec::new();
+    for (id, escaped) in encoded_frames {
+        push_frame(&mut body, &id, frame_flags, &escaped);
     }
     let mut out = Vec::with_capacity(10 + body.len());
     out.extend_from_slice(b"ID3");
@@ -337,7 +354,7 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         }
     }
     let unsynchronised;
-    let body = if flags & 0x80 != 0 {
+    let body = if major < 4 && (flags & 0x80 != 0) {
         unsynchronised = unsynchronise_decode(body);
         &unsynchronised[..]
     } else {
@@ -352,7 +369,10 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         if id.bytes().all(|b| b == 0) {
             break;
         }
-        let frame_size = if major == 4 {
+        let frame_size = if major >= 4 {
+            if (body[pos + 4] | body[pos + 5] | body[pos + 6] | body[pos + 7]) & 0x80 != 0 {
+                break;
+            }
             read_synchsafe(&body[pos + 4..pos + 8]) as usize
         } else {
             let mut value = 0usize;
@@ -361,6 +381,7 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
             }
             value
         };
+        let frame_flags_b = if major >= 4 { body[pos + 9] } else { 0 };
         let payload_start = pos + header_len;
         let Some(payload_end) = payload_start.checked_add(frame_size) else {
             break;
@@ -368,7 +389,21 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         if payload_end > body.len() {
             break;
         }
-        let payload = &body[payload_start..payload_end];
+        let raw_payload = &body[payload_start..payload_end];
+        let decoded_payload;
+        let mut payload = if major >= 4 && ((flags & 0x80 != 0) || (frame_flags_b & 0x02 != 0)) {
+            decoded_payload = unsynchronise_decode(raw_payload);
+            &decoded_payload[..]
+        } else {
+            raw_payload
+        };
+        if major >= 4 && (frame_flags_b & 0x01 != 0) {
+            if payload.len() < 4 {
+                pos = payload_end;
+                continue;
+            }
+            payload = &payload[4..];
+        }
         let mapped = map_text_id(major, &id);
         if let Some(key) = mapped {
             if let Some(text) = decode_text_frame(&key, payload) {

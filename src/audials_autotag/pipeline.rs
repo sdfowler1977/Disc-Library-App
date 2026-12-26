@@ -5,21 +5,23 @@
 //! named.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::{json, Value};
 
-use crate::audio_track_splitter::audio_codecs::{aiff, flac, ogg, PcmTrack};
-use crate::audio_track_splitter::mp4_audio;
+use crate::audio_track_splitter::audio_codecs::{aiff, flac, mpeg_audio, ogg, PcmTrack};
 use crate::audio_track_splitter::stream::{
-    decode_input, detect_format, render_output_with_cover, InputFormat, OutputFormat, R,
+    decode_input, detect_format, detect_ogg_codec, render_output_with_cover,
+    resolve_output_format as resolve_stream_output_format, InputFormat, OutputFormat, R,
 };
 use crate::audio_track_splitter::tags::{build_id3v2_with_cover, read_input_tags, TrackTags};
 use crate::audio_track_splitter::{
-    detect_boundaries, render_name, sanitize_name, track_spans, Boundary, BoundaryKind, SplitPolicy,
+    detect_boundaries, mkv_audio, mp4_audio, render_name, sanitize_name, track_spans, Boundary,
+    BoundaryKind, SplitPolicy,
 };
 use crate::cover_art::CoverArt;
-use crate::media_hub::RadioWishlist;
+use crate::media_hub::{RadioWishlist, RadioWishlistEntry};
 
 use super::manifest::CaptureManifest;
 use super::picture::read_cover;
@@ -51,6 +53,8 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "wave", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "aiff",
     "aifc",
 ];
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One track inside a capture.
 #[derive(Clone, Debug)]
@@ -109,16 +113,178 @@ enum Capture {
     Folder(PathBuf),
 }
 
-/// Report what the operation can do.
+/// A set of staged temporary files committed atomically, or cleaned up on Drop
+/// if an error occurs before commit.
+struct StagedFiles {
+    entries: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl StagedFiles {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            committed: false,
+        }
+    }
+
+    fn push(&mut self, tmp: PathBuf, target: PathBuf) {
+        self.entries.push((tmp, target));
+    }
+
+    fn commit(&mut self) -> R<()> {
+        for (tmp, target) in &self.entries {
+            std::fs::rename(tmp, target).map_err(|error| {
+                format!(
+                    "Cannot move {} into {}: {error}",
+                    tmp.display(),
+                    target.display()
+                )
+            })?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        if !self.committed {
+            for (tmp, _) in &self.entries {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+}
+
+/// Stage bytes into a sibling temporary file beside `target`.
+fn stage_sibling_temp(target: &Path, bytes: &[u8]) -> R<PathBuf> {
+    refuse_symlink(target)?;
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        refuse_symlink(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
+    }
+    let stem = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "track".to_owned());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{stem}.autotag-{}-{seq}.tmp", std::process::id());
+    let tmp = target.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes)
+        .map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
+    Ok(tmp)
+}
+
+/// Atomically write bytes to `target` via a sibling temporary file.
+fn write_atomic(target: &Path, bytes: &[u8]) -> R<()> {
+    let tmp = stage_sibling_temp(target, bytes)?;
+    if let Err(error) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot write {}: {error}", target.display()));
+    }
+    Ok(())
+}
+
+/// Refuse any destination path that is a symbolic link.
+fn refuse_symlink(path: &Path) -> R<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{CONTEXT}: refusing to write through the symlink {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot inspect {}: {error}", path.display())),
+    }
+}
+
+/// Canonical comparison path without requiring the leaf to exist.
+fn canonical_compare_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut existing = cleaned.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for name in tail.iter().rev() {
+        resolved.push(name);
+    }
+    resolved
+}
+
+/// Whether two paths resolve to the same file on disk.
+fn resolves_to_same_file(first: &Path, second: &Path) -> bool {
+    canonical_compare_path(first) == canonical_compare_path(second)
+}
+
+/// Read `radio-wishlist.json` explicitly: a missing file yields an empty
+/// wishlist, whereas an existing corrupt file fails with a clear diagnostic.
+fn load_wishlist_checked(dir: &Path) -> R<RadioWishlist> {
+    let path = dir.join("radio-wishlist.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "{CONTEXT}: the wishlist {} is not valid JSON: {error}",
+                path.display()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RadioWishlist::default()),
+        Err(error) => Err(format!("Cannot read {}: {error}", path.display())),
+    }
+}
+
+/// Report what the operation can do and its resolved runtime defaults.
 pub fn status(request: &AutotagRequest) -> R<Value> {
     let mut report = status_report();
-    if let Some(dir) = request.wishlist_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        let path = resolved_path(Path::new(dir))?;
-        reject_parent_dir(&path)?;
-        let wishlist = RadioWishlist::load(&path);
-        report["wishlist_dir"] = json!(path.display().to_string());
-        report["wishlist_entries"] = json!(wishlist.entries.len());
-    }
+    report["defaults"] = json!({
+        "silence_threshold_db": request
+            .silence_threshold_db
+            .unwrap_or(DEFAULT_SILENCE_THRESHOLD_DB),
+        "min_silence_seconds": request
+            .min_silence_seconds
+            .unwrap_or(DEFAULT_MIN_SILENCE_SECONDS),
+        "detect_fades": request.detect_fades.unwrap_or(true),
+        "padding_ms": request.padding_ms.unwrap_or(DEFAULT_PADDING_MS),
+        "output_format": request.output_format.as_deref().unwrap_or("source"),
+        "name_template": request
+            .name_template
+            .as_deref()
+            .unwrap_or(DEFAULT_NAME_TEMPLATE),
+        "write_tags": request.write_tags.unwrap_or(true),
+        "embed_cover": request.embed_cover.unwrap_or(true),
+        "match_genre": request.match_genre.unwrap_or(true),
+        "min_track_seconds": request.min_track_seconds.unwrap_or(0.0),
+    });
+    let wishlist_dir = resolve_wishlist_dir(request)?;
+    let wishlist = load_wishlist_checked(&wishlist_dir)?;
+    report["wishlist_dir"] = json!(wishlist_dir.display().to_string());
+    report["wishlist_entries"] = json!(wishlist.entries.len());
     Ok(report)
 }
 
@@ -138,6 +304,13 @@ pub fn analyze(request: &AutotagRequest) -> R<Value> {
     }))
 }
 
+/// Planned track output for parallel encoding in `split`.
+struct SplitPlan {
+    segment: Segment,
+    tags: TrackTags,
+    file_path: PathBuf,
+}
+
 /// Cut one captured stream into individual tracks.
 pub fn split(request: &AutotagRequest) -> R<Value> {
     let capture = resolve_capture(request)?;
@@ -148,9 +321,13 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
     };
     let manifest = load_manifest(request)?;
     let cover = load_cover(request)?;
-    let out_dir = resolve_output_dir(request, path)?;
-    let (segments, pcm, format) = split_source(path, request, manifest.as_ref())?;
-    let out_format = resolve_tagged_output_format(request.output_format.as_deref(), format)?;
+    let out_dir = plan_output_dir(request, path)?;
+    let (segments, pcm, format, source_codec) = split_source(path, request, manifest.as_ref())?;
+    let out_format = resolve_tagged_output_format(
+        request.output_format.as_deref(),
+        format,
+        source_codec.as_deref(),
+    )?;
     let template = request
         .name_template
         .as_deref()
@@ -158,30 +335,38 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let write_tags = request.write_tags.unwrap_or(true);
-    let embed_cover = request.embed_cover.unwrap_or(true) && cover.is_some();
+    let picture = if request.embed_cover.unwrap_or(true) && supports_cover(out_format) {
+        cover.as_ref()
+    } else {
+        None
+    };
+    let cover_embedded = picture.is_some();
     let min_track = request.min_track_seconds.unwrap_or(0.0);
 
-    let mut tracks: Vec<Value> = Vec::new();
+    // Plan and validate every output path before creating directories or
+    // writing any file, so a name collision or unsafe destination writes nothing.
+    let mut plans: Vec<SplitPlan> = Vec::new();
     let mut names: BTreeMap<String, usize> = BTreeMap::new();
     for segment in &segments {
         if segment.duration_seconds < min_track {
             continue;
         }
         let tags = track_tags(segment, request, write_tags);
-        let artist = segment.artist.clone().unwrap_or_default();
-        let title = segment.title.clone().unwrap_or_default();
-        let album = segment.album.clone().unwrap_or_default();
-        let template = template
-            .clone()
-            .unwrap_or_else(|| default_name_template(&artist).to_owned());
-        let name = render_name(
-            CONTEXT,
-            &template,
-            segment.index,
-            &title,
-            &artist,
-            &album,
-        )?;
+        let artist = segment
+            .artist
+            .as_deref()
+            .or(request.artist.as_deref())
+            .unwrap_or_default();
+        let title = segment.title.as_deref().unwrap_or_default();
+        let album = segment
+            .album
+            .as_deref()
+            .or(request.album.as_deref())
+            .unwrap_or_default();
+        let active_template = template
+            .as_deref()
+            .unwrap_or_else(|| default_name_template(artist));
+        let name = render_name(CONTEXT, active_template, segment.index, title, artist, album)?;
         let file_name = sanitize_name(&name);
         if names.insert(file_name.clone(), segment.index).is_some() {
             return Err(format!(
@@ -189,23 +374,127 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
             ));
         }
         let file_path = out_dir.join(format!("{file_name}.{}", out_format.extension()));
-        let bytes = render_segment(&pcm, segment, out_format, &tags, cover.as_ref())?;
-        std::fs::write(&file_path, &bytes)
-            .map_err(|error| format!("Cannot write {}: {error}", file_path.display()))?;
-        tracks.push(json!({
-            "index": segment.index,
-            "path": file_path.display().to_string(),
-            "title": tags.title,
-            "artist": tags.artist,
-            "album": tags.album,
-            "track_number": tags.track_number,
-            "start_seconds": round_seconds(segment.start_seconds),
-            "duration_seconds": round_seconds(segment.duration_seconds),
-            "boundary": segment.boundary,
-            "bytes": bytes.len(),
-            "cover_embedded": embed_cover,
-        }));
+        refuse_symlink(&file_path)?;
+        if resolves_to_same_file(&file_path, path) {
+            return Err(format!(
+                "{CONTEXT}: refusing to overwrite the source file {}",
+                path.display()
+            ));
+        }
+        plans.push(SplitPlan {
+            segment: segment.clone(),
+            tags,
+            file_path,
+        });
     }
+
+    ensure_output_dir(&out_dir)?;
+
+    let workers = parallel_worker_count(plans.len());
+    let encoded: Vec<(PathBuf, usize)> = if workers <= 1 {
+        let mut results = Vec::with_capacity(plans.len());
+        let mut staged = StagedFiles::new(plans.len());
+        for plan in &plans {
+            let bytes = render_segment(&pcm, &plan.segment, out_format, &plan.tags, picture)?;
+            let len = bytes.len();
+            let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
+            staged.push(tmp, plan.file_path.clone());
+            results.push((plan.file_path.clone(), len));
+        }
+        staged.commit()?;
+        results
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let plans_ref = &plans;
+        let pcm_ref = &pcm;
+        let worker_outputs: Vec<Vec<(usize, R<(PathBuf, usize)>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            if idx >= plans_ref.len() {
+                                break;
+                            }
+                            let plan = &plans_ref[idx];
+                            let outcome = render_segment(
+                                pcm_ref,
+                                &plan.segment,
+                                out_format,
+                                &plan.tags,
+                                picture,
+                            )
+                            .and_then(|bytes| {
+                                let len = bytes.len();
+                                let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
+                                Ok((tmp, len))
+                            });
+                            local.push((idx, outcome));
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| vec![(0, Err(format!("{CONTEXT}: worker thread panicked")))])
+                    })
+                    .collect()
+            });
+        let mut ordered: Vec<Option<(PathBuf, usize)>> = vec![None; plans.len()];
+        let mut staged = StagedFiles::new(plans.len());
+        let mut first_error: Option<String> = None;
+        for batch in worker_outputs {
+            for (idx, outcome) in batch {
+                match outcome {
+                    Ok((tmp, len)) => {
+                        staged.push(tmp, plans[idx].file_path.clone());
+                        ordered[idx] = Some((plans[idx].file_path.clone(), len));
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        staged.commit()?;
+        ordered
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                entry.ok_or_else(|| format!("{CONTEXT}: missing encoded track {}", idx + 1))
+            })
+            .collect::<R<Vec<_>>>()?
+    };
+
+    let tracks: Vec<Value> = plans
+        .iter()
+        .zip(encoded.iter())
+        .map(|(plan, (file_path, byte_len))| {
+            json!({
+                "index": plan.segment.index,
+                "path": file_path.display().to_string(),
+                "title": plan.tags.title,
+                "artist": plan.tags.artist,
+                "album": plan.tags.album,
+                "track_number": plan.tags.track_number,
+                "start_seconds": round_seconds(plan.segment.start_seconds),
+                "duration_seconds": round_seconds(plan.segment.duration_seconds),
+                "boundary": plan.segment.boundary,
+                "bytes": byte_len,
+                "cover_embedded": cover_embedded,
+            })
+        })
+        .collect();
     Ok(json!({
         "source": path.display().to_string(),
         "output_dir": out_dir.display().to_string(),
@@ -215,6 +504,54 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
     }))
 }
 
+/// Match one song against one wishlist rule, honoring `match_genre`.
+fn wishlist_rule_matches(
+    rule: &RadioWishlistEntry,
+    artist: &str,
+    title: &str,
+    genre: &str,
+    match_genre: bool,
+) -> bool {
+    if match_genre {
+        return rule.matches(Some(artist), title, genre);
+    }
+    if rule.fulfilled_count >= rule.max_matches {
+        return false;
+    }
+    let has_artist = !rule.artist.trim().is_empty();
+    let has_title = !rule.title.trim().is_empty();
+    if !has_artist && !has_title {
+        return false;
+    }
+    if has_artist
+        && !artist
+            .to_ascii_lowercase()
+            .contains(&rule.artist.trim().to_ascii_lowercase())
+    {
+        return false;
+    }
+    if has_title
+        && !title
+            .to_ascii_lowercase()
+            .contains(&rule.title.trim().to_ascii_lowercase())
+    {
+        return false;
+    }
+    true
+}
+
+/// Planned matched track for `wishlist`, checked for collisions before writing.
+struct MatchedPlan {
+    segment: Segment,
+    rule_id: String,
+    artist: String,
+    title: String,
+    file_path: PathBuf,
+    out_format: OutputFormat,
+    source_format: InputFormat,
+    source_codec: Option<String>,
+}
+
 /// Match the songs of a capture against the wishlist and save the ones that
 /// match as separate tagged tracks.
 pub fn wishlist(request: &AutotagRequest) -> R<Value> {
@@ -222,28 +559,29 @@ pub fn wishlist(request: &AutotagRequest) -> R<Value> {
     let manifest = load_manifest(request)?;
     let cover = load_cover(request)?;
     let wishlist_dir = resolve_wishlist_dir(request)?;
-    let out_dir = resolve_output_dir(request, match &capture {
-        Capture::File(path) => path.as_path(),
-        Capture::Folder(path) => path.as_path(),
-    })?;
+    let out_dir = plan_output_dir(
+        request,
+        match &capture {
+            Capture::File(path) => path.as_path(),
+            Capture::Folder(path) => path.as_path(),
+        },
+    )?;
     // A capture that is one long stream is cut on the spot; a capture that
     // is a folder of song files is saved by copying and tagging the file it
-    // already holds.
+    // already holds (or transcoding when the requested container differs or
+    // cannot carry tags).
     let (segments, source_audio) = match &capture {
         Capture::File(path) => {
-            let (segments, pcm, format) = split_source(path, request, manifest.as_ref())?;
-            (segments, Some((pcm, format)))
+            let (segments, pcm, format, codec) = split_source(path, request, manifest.as_ref())?;
+            (segments, Some((pcm, format, codec)))
         }
-        Capture::Folder(path) => (
-            segments_of_folder(path, manifest.as_ref())?,
-            None,
-        ),
+        Capture::Folder(path) => (segments_of_folder(path, manifest.as_ref())?, None),
     };
 
-    let mut wishlist = RadioWishlist::load(&wishlist_dir);
+    let mut wishlist = load_wishlist_checked(&wishlist_dir)?;
     let match_genre = request.match_genre.unwrap_or(true);
     let write_tags = request.write_tags.unwrap_or(true);
-    let embed_cover = request.embed_cover.unwrap_or(true) && cover.is_some();
+    let embed_cover_setting = request.embed_cover.unwrap_or(true);
     let template = request
         .name_template
         .as_deref()
@@ -251,84 +589,155 @@ pub fn wishlist(request: &AutotagRequest) -> R<Value> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
 
-    let mut matched: Vec<Value> = Vec::new();
+    let mut plans: Vec<MatchedPlan> = Vec::new();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut dirty = false;
+
     for segment in &segments {
-        let artist = segment.artist.clone().unwrap_or_default();
+        let artist = segment
+            .artist
+            .clone()
+            .or_else(|| request.artist.clone())
+            .unwrap_or_default();
         let title = segment.title.clone().unwrap_or_default();
-        if title.trim().is_empty() {
+        let genre = segment
+            .genre
+            .clone()
+            .or_else(|| request.genre.clone())
+            .unwrap_or_default();
+        if title.trim().is_empty() && artist.trim().is_empty() && genre.trim().is_empty() {
             continue;
         }
-        let genre = segment.genre.clone().unwrap_or_default();
-        let dedup_key = format!(
-            "{}::{}",
-            artist.to_ascii_lowercase(),
-            title.to_ascii_lowercase()
-        );
+        let dedup_key = if !title.trim().is_empty() {
+            format!(
+                "{}::{}",
+                artist.to_ascii_lowercase(),
+                title.to_ascii_lowercase()
+            )
+        } else {
+            format!("{}::track-{}", artist.to_ascii_lowercase(), segment.index)
+        };
         let rule = wishlist.entries.iter_mut().find(|rule| {
             !rule.captured_keys.contains(&dedup_key)
-                && rule.matches(
-                    Some(artist.as_str()),
-                    &title,
-                    if match_genre { genre.as_str() } else { "" },
-                )
+                && wishlist_rule_matches(rule, &artist, &title, &genre, match_genre)
         });
         let Some(rule) = rule else {
             continue;
         };
         let rule_id = rule.id.clone();
-        rule.fulfilled_count = rule.fulfilled_count.saturating_add(1);
-        rule.captured_keys.push(dedup_key.clone());
-        dirty = true;
 
-        let saved = save_matched_track(
-            segment,
-            request,
-            &out_dir,
-            template
-                .clone()
-                .unwrap_or_else(|| default_name_template(&artist).to_owned())
-                .as_str(),
-            write_tags,
-            cover.as_ref(),
-            embed_cover,
-            source_audio.as_ref(),
-        )?;
-        let file_name = saved
-            .as_ref()
-            .and_then(|value| value.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if !file_name.is_empty() {
-            let name = Path::new(&file_name)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if seen.insert(name.clone(), segment.index).is_some() {
+        let (source_format, source_codec, out_format) = if let Some((_, format, codec)) =
+            source_audio.as_ref()
+        {
+            let out_format = if write_tags || (embed_cover_setting && cover.is_some()) {
+                resolve_tagged_output_format(
+                    request.output_format.as_deref(),
+                    *format,
+                    codec.as_deref(),
+                )?
+            } else {
+                resolve_output_format(request.output_format.as_deref(), *format, codec.as_deref())?
+            };
+            (*format, codec.clone(), out_format)
+        } else {
+            let Some(source_path) = segment.path.as_deref() else {
+                continue;
+            };
+            let bytes = std::fs::read(source_path)
+                .map_err(|error| format!("Cannot read {}: {error}", source_path.display()))?;
+            let format = detect_format(&bytes).ok_or_else(|| {
+                format!(
+                    "{CONTEXT}: {} is not an audio file this build reads",
+                    source_path.display()
+                )
+            })?;
+            let codec = detect_source_codec(format, &bytes);
+            let out_format = if write_tags || (embed_cover_setting && cover.is_some()) {
+                resolve_tagged_output_format(
+                    request.output_format.as_deref(),
+                    format,
+                    codec.as_deref(),
+                )?
+            } else {
+                resolve_output_format(request.output_format.as_deref(), format, codec.as_deref())?
+            };
+            (format, codec, out_format)
+        };
+
+        let album = segment
+            .album
+            .as_deref()
+            .or(request.album.as_deref())
+            .unwrap_or_default();
+        let active_template = template
+            .as_deref()
+            .unwrap_or_else(|| default_name_template(&artist));
+        let rendered_name = render_name(CONTEXT, active_template, segment.index, &title, &artist, album)?;
+        let file_stem = sanitize_name(&rendered_name);
+        let full_name = format!("{file_stem}.{}", out_format.extension());
+        if seen.insert(full_name.clone(), segment.index).is_some() {
+            return Err(format!(
+                "{CONTEXT}: the name template gives two matched tracks the file name {full_name}; include {{index}} to tell them apart"
+            ));
+        }
+        let file_path = out_dir.join(&full_name);
+        refuse_symlink(&file_path)?;
+        if let Some(source_path) = segment.path.as_deref() {
+            if resolves_to_same_file(&file_path, source_path) {
                 return Err(format!(
-                    "{CONTEXT}: the name template gives two matched tracks the file name {name}; include {{index}} to tell them apart"
+                    "{CONTEXT}: refusing to overwrite the source file {}",
+                    source_path.display()
                 ));
             }
         }
-        let mut report = json!({
-            "index": segment.index,
-            "rule_id": rule_id,
-            "artist": artist,
-            "title": title,
-            "source": segment.path.as_ref().map(|path| path.display().to_string()),
-            "source_start_seconds": round_seconds(segment.start_seconds),
-            "duration_seconds": round_seconds(segment.duration_seconds),
+
+        rule.fulfilled_count = rule.fulfilled_count.saturating_add(1);
+        rule.captured_keys.push(dedup_key);
+        dirty = true;
+
+        plans.push(MatchedPlan {
+            segment: segment.clone(),
+            rule_id,
+            artist,
+            title,
+            file_path,
+            out_format,
+            source_format,
+            source_codec,
         });
-        if let Some(saved) = &saved {
-            report["path"] = saved.get("path").cloned().unwrap_or(Value::Null);
-            report["format"] = saved.get("format").cloned().unwrap_or(Value::Null);
-            report["bytes"] = saved.get("bytes").cloned().unwrap_or(Value::Null);
-            report["cover_embedded"] = saved.get("cover_embedded").cloned().unwrap_or(Value::Null);
-        }
-        matched.push(report);
     }
+
+    ensure_output_dir(&out_dir)?;
+
+    let mut staged = StagedFiles::new(plans.len());
+    let mut matched: Vec<Value> = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let (bytes, cover_embedded) = render_matched_track(
+            plan,
+            request,
+            write_tags,
+            cover.as_ref(),
+            embed_cover_setting,
+            source_audio.as_ref().map(|(pcm, _, _)| pcm),
+        )?;
+        let byte_len = bytes.len();
+        let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
+        staged.push(tmp, plan.file_path.clone());
+        matched.push(json!({
+            "index": plan.segment.index,
+            "rule_id": plan.rule_id,
+            "artist": plan.artist,
+            "title": plan.title,
+            "source": plan.segment.path.as_ref().map(|path| path.display().to_string()),
+            "source_start_seconds": round_seconds(plan.segment.start_seconds),
+            "duration_seconds": round_seconds(plan.segment.duration_seconds),
+            "path": plan.file_path.display().to_string(),
+            "format": plan.out_format.name(),
+            "bytes": byte_len,
+            "cover_embedded": cover_embedded,
+        }));
+    }
+    staged.commit()?;
     if dirty {
         wishlist.save(&wishlist_dir)?;
     }
@@ -342,12 +751,14 @@ pub fn wishlist(request: &AutotagRequest) -> R<Value> {
     }))
 }
 
-/// Fill the tags a capture is missing from the metadata the capture recorded.
+/// Fill the tags a capture is missing from the metadata the capture recorded,
+/// and optionally embed cover art.
 pub fn enrich(request: &AutotagRequest) -> R<Value> {
     let capture = resolve_capture(request)?;
     let manifest = load_manifest(request)?;
     let cover = load_cover(request)?;
     let files = capture_files(&capture)?;
+    let explicit_output = resolve_single_output(request, files.len())?;
     let mut updated: Vec<Value> = Vec::new();
     for (index, path) in files.iter().enumerate() {
         let bytes = std::fs::read(path)
@@ -361,29 +772,22 @@ pub fn enrich(request: &AutotagRequest) -> R<Value> {
         let existing = read_input_tags(format, &bytes);
         let segment = segment_for_file(path, index + 1, manifest.as_ref());
         let filled = filled_tags(&existing, segment.as_ref(), request, manifest.as_ref());
-        if filled == existing {
+        if filled == existing && cover.is_none() {
             continue;
         }
-        // The picture the file already carries is carried forward, so an
-        // enrichment never drops the artwork.
+        // The picture the file already carries is carried forward when no new
+        // cover is supplied, so an enrichment never drops existing artwork.
         let keep = read_cover(format, &bytes);
         let picture = cover.as_ref().or(keep.as_ref());
         let updated_bytes = write_tags_into(format, &bytes, &filled, picture)?;
-        let target = match request.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
-            Some(output) if files.len() == 1 => {
-                let path = resolved_path(Path::new(output))?;
-                reject_parent_dir(&path)?;
-                path
-            }
-            _ => path.clone(),
-        };
-        std::fs::write(&target, &updated_bytes)
-            .map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
+        let target = explicit_output.clone().unwrap_or_else(|| path.clone());
+        write_atomic(&target, &updated_bytes)?;
         updated.push(json!({
             "index": index + 1,
             "path": target.display().to_string(),
             "before": tags_report(&existing),
             "after": tags_report(&filled),
+            "cover_embedded": picture.is_some(),
         }));
     }
     Ok(json!({
@@ -401,6 +805,7 @@ pub fn embed_cover(request: &AutotagRequest) -> R<Value> {
         return Err(format!("{CONTEXT}: cover is required to embed a picture"));
     };
     let files = capture_files(&capture)?;
+    let explicit_output = resolve_single_output(request, files.len())?;
     let mut embedded: Vec<Value> = Vec::new();
     for path in files.iter() {
         let bytes = std::fs::read(path)
@@ -413,16 +818,8 @@ pub fn embed_cover(request: &AutotagRequest) -> R<Value> {
         };
         let tags = read_input_tags(format, &bytes);
         let updated = write_tags_into(format, &bytes, &tags, Some(&cover))?;
-        let target = match request.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
-            Some(output) if files.len() == 1 => {
-                let path = resolved_path(Path::new(output))?;
-                reject_parent_dir(&path)?;
-                path
-            }
-            _ => path.clone(),
-        };
-        std::fs::write(&target, &updated)
-            .map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
+        let target = explicit_output.clone().unwrap_or_else(|| path.clone());
+        write_atomic(&target, &updated)?;
         embedded.push(json!({
             "path": target.display().to_string(),
             "format": format.name(),
@@ -438,6 +835,29 @@ pub fn embed_cover(request: &AutotagRequest) -> R<Value> {
     }))
 }
 
+/// Resolve an optional explicit single-file `output` path, refusing it when
+/// operating on a multi-file capture folder.
+fn resolve_single_output(request: &AutotagRequest, file_count: usize) -> R<Option<PathBuf>> {
+    let Some(output) = request
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if file_count > 1 {
+        return Err(format!(
+            "{CONTEXT}: output can only be named for a single source file, not a folder with {file_count} files"
+        ));
+    }
+    reject_parent_dir(Path::new(output))?;
+    let path = resolved_path(Path::new(output))?;
+    reject_parent_dir(&path)?;
+    refuse_symlink(&path)?;
+    Ok(Some(path))
+}
+
 /// Resolve the capture the request names.
 fn resolve_capture(request: &AutotagRequest) -> R<Capture> {
     let Some(raw) = request
@@ -448,6 +868,7 @@ fn resolve_capture(request: &AutotagRequest) -> R<Capture> {
     else {
         return Err(format!("{CONTEXT}: source is required"));
     };
+    reject_parent_dir(Path::new(raw))?;
     let path = resolved_path(Path::new(raw))?;
     reject_parent_dir(&path)?;
     let metadata = std::fs::metadata(&path)
@@ -476,6 +897,7 @@ fn load_manifest(request: &AutotagRequest) -> R<Option<CaptureManifest>> {
     else {
         return Ok(None);
     };
+    reject_parent_dir(Path::new(raw))?;
     let path = resolved_path(Path::new(raw))?;
     reject_parent_dir(&path)?;
     Ok(Some(CaptureManifest::read(&path)?))
@@ -491,6 +913,7 @@ fn load_cover(request: &AutotagRequest) -> R<Option<CoverArt>> {
     else {
         return Ok(None);
     };
+    reject_parent_dir(Path::new(raw))?;
     let path = resolved_path(Path::new(raw))?;
     reject_parent_dir(&path)?;
     Ok(Some(CoverArt::from_file(&path)?))
@@ -504,22 +927,28 @@ fn resolve_wishlist_dir(request: &AutotagRequest) -> R<PathBuf> {
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let path = match raw {
-        Some(value) => resolved_path(Path::new(value))?,
+        Some(value) => {
+            reject_parent_dir(Path::new(value))?;
+            resolved_path(Path::new(value))?
+        }
         None => crate::media_hub::default_data_dir(),
     };
     reject_parent_dir(&path)?;
     Ok(path)
 }
 
-/// The folder the written tracks go to.
-fn resolve_output_dir(request: &AutotagRequest, source: &Path) -> R<PathBuf> {
+/// Plan the output folder path and validate it without creating it yet.
+fn plan_output_dir(request: &AutotagRequest, source: &Path) -> R<PathBuf> {
     let path = match request
         .output_dir
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => resolved_path(Path::new(value))?,
+        Some(value) => {
+            reject_parent_dir(Path::new(value))?;
+            resolved_path(Path::new(value))?
+        }
         None => source
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -527,9 +956,42 @@ fn resolve_output_dir(request: &AutotagRequest, source: &Path) -> R<PathBuf> {
             .unwrap_or_else(|| PathBuf::from(".")),
     };
     reject_parent_dir(&path)?;
-    std::fs::create_dir_all(&path)
-        .map_err(|error| format!("Cannot create {}: {error}", path.display()))?;
+    refuse_symlink(&path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.is_dir() {
+            return Err(format!(
+                "Cannot create {}: the path is not a directory",
+                path.display()
+            ));
+        }
+    }
     Ok(path)
+}
+
+/// Create the validated output directory on disk.
+fn ensure_output_dir(path: &Path) -> R<()> {
+    refuse_symlink(path)?;
+    std::fs::create_dir_all(path)
+        .map_err(|error| format!("Cannot create {}: {error}", path.display()))
+}
+
+/// Bounded multicore CPU worker count honoring the active R16 resource mode:
+/// Standard obeys `parallel_encodes`, Performance scales within half-core
+/// headroom, and YOLO uses all available CPU cores.
+fn parallel_worker_count(task_count: usize) -> usize {
+    if task_count <= 1 {
+        return 1;
+    }
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = policy.runtime_limits();
+    let max_workers = match policy.mode {
+        crate::memory_budget::ResourceMode::Standard => limits.parallel_encodes,
+        crate::memory_budget::ResourceMode::Performance => {
+            (limits.cpu_cores / 2).max(limits.parallel_encodes)
+        }
+        crate::memory_budget::ResourceMode::Yolo => limits.cpu_cores,
+    };
+    max_workers.min(task_count).max(1)
 }
 
 /// The audio files a capture holds.
@@ -567,7 +1029,7 @@ fn segments_of_file(
     request: &AutotagRequest,
     manifest: Option<&CaptureManifest>,
 ) -> R<Vec<Segment>> {
-    let (segments, _, _) = split_source(path, request, manifest)?;
+    let (segments, _, _, _) = split_source(path, request, manifest)?;
     Ok(segments)
 }
 
@@ -588,12 +1050,14 @@ fn segments_of_folder(
             ));
         };
         let tags = read_input_tags(format, &bytes);
-        let manifest_segment = manifest.and_then(|manifest| manifest.segment_for_file(
-            &file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ));
+        let manifest_segment = manifest.and_then(|manifest| {
+            manifest.segment_for_file(
+                &file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        });
         let mut segment = Segment {
             index: index + 1,
             path: Some(file.clone()),
@@ -632,21 +1096,37 @@ fn segments_of_folder(
                     .clone()
                     .or_else(|| manifest.and_then(|manifest| manifest.genre.clone()));
             }
+        } else if let Some(manifest) = manifest {
+            if segment.album.is_none() {
+                segment.album = manifest.album.clone();
+            }
+            if segment.genre.is_none() {
+                segment.genre = manifest.genre.clone();
+            }
         }
         if segment.duration_seconds <= 0.0 {
-            segment.duration_seconds = measure_duration(file, format)?;
+            let track = decode_input(format, &bytes, file)?;
+            segment.duration_seconds = track.frames() as f64 / f64::from(track.sample_rate.max(1));
         }
         segments.push(segment);
     }
     Ok(segments)
 }
 
-/// How long one audio file runs, in seconds.
-fn measure_duration(path: &Path, format: InputFormat) -> R<f64> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    let track = decode_input(format, &bytes, path)?;
-    Ok(track.frames() as f64 / f64::from(track.sample_rate.max(1)))
+/// Detect the codec inside a container so `output_format: "source"` keeps the
+/// exact source format (MP2, Opus, FLAC-in-Ogg, ALAC, MKV codec).
+fn detect_source_codec(format: InputFormat, bytes: &[u8]) -> Option<String> {
+    match format {
+        InputFormat::Mp3 => match mpeg_audio::detect_mpeg_layer(bytes) {
+            Some(2) => Some("mp2".to_owned()),
+            Some(3) => Some("mp3".to_owned()),
+            _ => None,
+        },
+        InputFormat::Ogg => detect_ogg_codec(bytes).map(str::to_owned),
+        InputFormat::Mp4 => mp4_audio::read_mp4_audio(bytes).ok().map(|a| a.codec),
+        InputFormat::Mkv => mkv_audio::read_mkv_audio(bytes).ok().map(|a| a.codec),
+        _ => None,
+    }
 }
 
 /// The segments of one captured stream, and the audio they were cut from.
@@ -654,7 +1134,7 @@ fn split_source(
     path: &Path,
     request: &AutotagRequest,
     manifest: Option<&CaptureManifest>,
-) -> R<(Vec<Segment>, PcmTrack, InputFormat)> {
+) -> R<(Vec<Segment>, PcmTrack, InputFormat, Option<String>)> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let format = detect_format(&bytes).ok_or_else(|| {
@@ -663,7 +1143,31 @@ fn split_source(
             path.display()
         )
     })?;
-    let pcm = decode_input(format, &bytes, path)?;
+    let (source_codec, pcm) = match format {
+        InputFormat::Mp4 => {
+            let audio = mp4_audio::read_mp4_audio(&bytes)?;
+            let codec = audio.codec.clone();
+            let track = mp4_audio::decode_mp4_audio(&audio)?;
+            (Some(codec), track)
+        }
+        InputFormat::Mkv => {
+            let audio = mkv_audio::read_mkv_audio(&bytes)?;
+            (Some(audio.codec), audio.track)
+        }
+        InputFormat::Ogg => (
+            detect_ogg_codec(&bytes).map(str::to_owned),
+            decode_input(InputFormat::Ogg, &bytes, path)?,
+        ),
+        InputFormat::Mp3 => {
+            let codec = match mpeg_audio::detect_mpeg_layer(&bytes) {
+                Some(2) => Some("mp2".to_owned()),
+                Some(3) => Some("mp3".to_owned()),
+                _ => None,
+            };
+            (codec, decode_input(InputFormat::Mp3, &bytes, path)?)
+        }
+        other => (None, decode_input(other, &bytes, path)?),
+    };
     let rate = pcm.sample_rate;
     let policy = split_policy(request);
     let mut boundaries = detect_boundaries(&pcm, &policy)?;
@@ -686,10 +1190,19 @@ fn split_source(
     for (index, &(start, end)) in spans.iter().enumerate() {
         let start_seconds = start as f64 / f64::from(rate.max(1));
         let duration_seconds = (end - start) as f64 / f64::from(rate.max(1));
+        // For multi-song streams, timed span overlap takes precedence so a
+        // manifest that repeats the capture filename on every segment does not
+        // stamp segment 1 onto every song.
         let manifest_segment = manifest.and_then(|manifest| {
             manifest
-                .segment_for_file(&file_name)
-                .or_else(|| manifest.segment_over_span(start_seconds, start_seconds + duration_seconds))
+                .segment_over_span(start_seconds, start_seconds + duration_seconds)
+                .or_else(|| {
+                    if spans.len() == 1 {
+                        manifest.segment_for_file(&file_name)
+                    } else {
+                        None
+                    }
+                })
         });
         let mut segment = Segment {
             index: index + 1,
@@ -721,7 +1234,7 @@ fn split_source(
         }
         segments.push(segment);
     }
-    Ok((segments, pcm, format))
+    Ok((segments, pcm, format, source_codec))
 }
 
 /// The detector settings one run uses.
@@ -777,6 +1290,7 @@ fn merge_manifest_boundaries(
         });
     }
     boundaries.sort_by_key(|boundary| boundary.frame);
+    boundaries.dedup_by_key(|boundary| boundary.frame);
 }
 
 /// The label of the boundary one track starts at.
@@ -807,27 +1321,17 @@ fn track_tags(segment: &Segment, request: &AutotagRequest, write_tags: bool) -> 
     if !write_tags {
         return TrackTags::default();
     }
-    let mut tags = TrackTags {
+    TrackTags {
         title: segment.title.clone(),
-        artist: segment.artist.clone(),
-        album: segment
-            .album
+        artist: segment
+            .artist
             .clone()
-            .or_else(|| request.album.clone()),
-        track_number: Some(segment.index as u16),
+            .or_else(|| request.artist.clone()),
+        album: segment.album.clone().or_else(|| request.album.clone()),
+        track_number: segment.track_number.or(Some(segment.index as u16)),
         genre: segment.genre.clone().or_else(|| request.genre.clone()),
         ..Default::default()
-    };
-    if tags.artist.is_none() {
-        tags.artist = request.artist.clone();
     }
-    if tags.album.is_none() {
-        tags.album = request.album.clone();
-    }
-    if tags.genre.is_none() {
-        tags.genre = request.genre.clone();
-    }
-    tags
 }
 
 /// The tags a file carries after the metadata the capture recorded is folded
@@ -871,9 +1375,7 @@ fn segment_for_file(
     index: usize,
     manifest: Option<&CaptureManifest>,
 ) -> Option<super::manifest::ManifestSegment> {
-    let Some(manifest) = manifest else {
-        return None;
-    };
+    let manifest = manifest?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -933,86 +1435,130 @@ fn render_segment(
     render_output_with_cover(format, &track, tags, 0, cover)
 }
 
-/// Save one track that the wishlist matched.
+/// Whether a source container + codec matches the target `OutputFormat` so
+/// tags and cover art can be patched losslessly without re-encoding.
+fn can_patch_losslessly(
+    input: InputFormat,
+    source_codec: Option<&str>,
+    target: OutputFormat,
+) -> bool {
+    match (input, source_codec, target) {
+        (InputFormat::Wav, _, OutputFormat::Wav) => true,
+        (InputFormat::Flac, _, OutputFormat::Flac) => true,
+        (InputFormat::Mp3, Some("mp2"), OutputFormat::Mp2) => true,
+        (InputFormat::Mp3, Some("mp3") | None, OutputFormat::Mp3) => true,
+        (InputFormat::Ogg, Some("opus"), OutputFormat::Opus) => true,
+        (InputFormat::Ogg, Some("vorbis") | None, OutputFormat::Ogg) => true,
+        (InputFormat::Mp4, Some("alac"), OutputFormat::Alac) => true,
+        (InputFormat::Mp4, Some("mp4a") | None, OutputFormat::M4a) => true,
+        (InputFormat::Aiff, _, OutputFormat::Aiff) => true,
+        _ => false,
+    }
+}
+
+/// Render or losslessly copy-and-tag one matched wishlist track.
 ///
-/// A track that was cut out of one long capture is rendered from the audio
-/// it was cut from. A track that already had a file of its own is copied
-/// and tagged, so the audio is never re-encoded.
-fn save_matched_track(
-    segment: &Segment,
+/// Returns `(file_bytes, cover_embedded)`.
+fn render_matched_track(
+    plan: &MatchedPlan,
     request: &AutotagRequest,
-    out_dir: &Path,
-    template: &str,
     write_tags: bool,
     cover: Option<&CoverArt>,
-    embed_cover: bool,
-    source_audio: Option<&(PcmTrack, InputFormat)>,
-) -> R<Option<Value>> {
-    let title = segment.title.clone().unwrap_or_default();
-    let artist = segment.artist.clone().unwrap_or_default();
-    let album = segment
-        .album
-        .clone()
-        .or_else(|| request.album.clone())
-        .unwrap_or_default();
-    let name = render_name(CONTEXT, template, segment.index, &title, &artist, &album)?;
-    let file_name = sanitize_name(&name);
-    let picture = if embed_cover { cover } else { None };
+    embed_cover_setting: bool,
+    source_pcm: Option<&PcmTrack>,
+) -> R<(Vec<u8>, bool)> {
+    let target_supports_cover = supports_cover(plan.out_format);
 
-    if let Some((pcm, format)) = source_audio {
-        let out_format = resolve_tagged_output_format(request.output_format.as_deref(), *format)?;
-        let tags = track_tags(segment, request, write_tags);
-        let bytes = render_segment(pcm, segment, out_format, &tags, picture)?;
-        let file_path = out_dir.join(format!("{file_name}.{}", out_format.extension()));
-        std::fs::write(&file_path, &bytes)
-            .map_err(|error| format!("Cannot write {}: {error}", file_path.display()))?;
-        return Ok(Some(json!({
-            "path": file_path.display().to_string(),
-            "format": out_format.name(),
-            "bytes": bytes.len(),
-            "cover_embedded": picture.is_some(),
-        })));
+    if let Some(pcm) = source_pcm {
+        let picture = if embed_cover_setting && target_supports_cover {
+            cover
+        } else {
+            None
+        };
+        let tags = track_tags(&plan.segment, request, write_tags);
+        let bytes = render_segment(pcm, &plan.segment, plan.out_format, &tags, picture)?;
+        return Ok((bytes, picture.is_some()));
     }
 
-    let Some(source_path) = segment.path.clone() else {
-        return Ok(None);
-    };
-    let extension = source_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("mp3")
-        .to_owned();
-    let file_path = out_dir.join(format!("{file_name}.{extension}"));
-    let bytes = std::fs::read(&source_path)
+    let source_path = plan
+        .segment
+        .path
+        .as_deref()
+        .ok_or_else(|| format!("{CONTEXT}: matched track {} has no source file", plan.segment.index))?;
+    let bytes = std::fs::read(source_path)
         .map_err(|error| format!("Cannot read {}: {error}", source_path.display()))?;
-    let Some(format) = detect_format(&bytes) else {
-        return Err(format!(
-            "{CONTEXT}: {} is not an audio file this build reads",
-            source_path.display()
-        ));
-    };
-    let existing = read_input_tags(format, &bytes);
-    let mut tags = if write_tags {
-        track_tags(segment, request, true)
+    let existing = read_input_tags(plan.source_format, &bytes);
+    let existing_cover = read_cover(plan.source_format, &bytes);
+
+    let tags = if write_tags {
+        let mut merged = existing.clone();
+        merged.title = plan.segment.title.clone().or(merged.title);
+        merged.artist = plan
+            .segment
+            .artist
+            .clone()
+            .or(merged.artist)
+            .or_else(|| request.artist.clone());
+        merged.album = plan
+            .segment
+            .album
+            .clone()
+            .or(merged.album)
+            .or_else(|| request.album.clone());
+        merged.genre = plan
+            .segment
+            .genre
+            .clone()
+            .or(merged.genre)
+            .or_else(|| request.genre.clone());
+        merged.track_number = plan
+            .segment
+            .track_number
+            .or(merged.track_number)
+            .or(Some(plan.segment.index as u16));
+        merged
     } else {
-        existing.clone()
+        existing
     };
-    if write_tags {
-        tags.title = segment.title.clone().or_else(|| existing.title.clone());
-        tags.artist = segment.artist.clone().or_else(|| existing.artist.clone());
-        tags.album = segment.album.clone().or_else(|| existing.album.clone());
-        tags.genre = segment.genre.clone().or_else(|| existing.genre.clone());
-        tags.track_number = Some(segment.index as u16);
+
+    let had_existing_cover = existing_cover.is_some();
+    let effective_cover: Option<CoverArt> = if !embed_cover_setting || !target_supports_cover {
+        None
+    } else if let Some(art) = cover {
+        Some(art.clone())
+    } else {
+        existing_cover
+    };
+
+    if can_patch_losslessly(
+        plan.source_format,
+        plan.source_codec.as_deref(),
+        plan.out_format,
+    ) {
+        if plan.out_format == OutputFormat::Wav {
+            return Ok((bytes, false));
+        }
+        let written = write_tags_into(
+            plan.source_format,
+            &bytes,
+            &tags,
+            effective_cover.as_ref(),
+        )?;
+        let carried_cover = effective_cover.is_some()
+            || (matches!(plan.source_format, InputFormat::Flac | InputFormat::Mp4)
+                && had_existing_cover);
+        return Ok((written, carried_cover));
     }
-    let written = write_tags_into(format, &bytes, &tags, picture)?;
-    std::fs::write(&file_path, &written)
-        .map_err(|error| format!("Cannot write {}: {error}", file_path.display()))?;
-    Ok(Some(json!({
-        "path": file_path.display().to_string(),
-        "format": format.name(),
-        "bytes": written.len(),
-        "cover_embedded": picture.is_some(),
-    })))
+
+    let pcm = decode_input(plan.source_format, &bytes, source_path)?;
+    let written = render_output_with_cover(
+        plan.out_format,
+        &pcm,
+        &tags,
+        0,
+        effective_cover.as_ref(),
+    )?;
+    Ok((written, effective_cover.is_some()))
 }
 
 /// Write the tags and the picture into one file, in the container's own tag
@@ -1026,15 +1572,19 @@ fn write_tags_into(
     match format {
         InputFormat::Mp3 => {
             let tag = build_id3v2_with_cover(tags, cover).unwrap_or_default();
-            let strip = id3_tag_length(bytes);
-            let mut out = Vec::with_capacity(tag.len() + bytes.len() - strip);
+            let audio = strip_id3v2_prefix(bytes)?;
+            let mut out = Vec::with_capacity(tag.len() + audio.len());
             out.extend_from_slice(&tag);
-            out.extend_from_slice(&bytes[strip..]);
+            out.extend_from_slice(audio);
             Ok(out)
         }
         InputFormat::Flac => {
             let picture = cover.map(crate::cover_art::flac_picture_block);
-            flac::patch_flac_comments_and_picture(bytes, &tags.vorbis_comments(), picture.as_deref())
+            flac::patch_flac_comments_and_picture(
+                bytes,
+                &tags.vorbis_comments(),
+                picture.as_deref(),
+            )
         }
         InputFormat::Ogg => {
             let mut comments = tags.vorbis_comments();
@@ -1045,8 +1595,8 @@ fn write_tags_into(
         }
         InputFormat::Mp4 => mp4_audio::patch_mp4_tags_with_cover(bytes, tags, cover),
         InputFormat::Aiff => {
-            let tag = build_id3v2_with_cover(tags, cover).unwrap_or_default();
-            aiff::patch_id3_chunk(bytes, Some(&tag))
+            let tag = build_id3v2_with_cover(tags, cover);
+            aiff::patch_id3_chunk(bytes, tag.as_deref())
         }
         other => Err(format!(
             "{CONTEXT}: {} carries no tag block this build can write",
@@ -1055,34 +1605,48 @@ fn write_tags_into(
     }
 }
 
-/// The length of the ID3 tag at the head of one file.
-fn id3_tag_length(bytes: &[u8]) -> usize {
-    if bytes.len() < 10 || &bytes[..3] != b"ID3" {
-        return 0;
+/// Strip one or more leading ID3v2 tags from an MPEG file, handling the
+/// optional ID3v2.4 footer flag and validating synchsafe header sizes.
+fn strip_id3v2_prefix(bytes: &[u8]) -> R<&[u8]> {
+    let mut pos = 0usize;
+    while bytes.len().saturating_sub(pos) >= 10 && &bytes[pos..pos + 3] == b"ID3" {
+        if (bytes[pos + 6] | bytes[pos + 7] | bytes[pos + 8] | bytes[pos + 9]) & 0x80 != 0 {
+            return Err(format!(
+                "{CONTEXT}: the MPEG file carries an invalid ID3v2 synchsafe size"
+            ));
+        }
+        let size = ((bytes[pos + 6] as u32) << 21)
+            | ((bytes[pos + 7] as u32) << 14)
+            | ((bytes[pos + 8] as u32) << 7)
+            | (bytes[pos + 9] as u32);
+        let footer = if bytes[pos + 3] >= 4 && (bytes[pos + 5] & 0x10) != 0 {
+            10usize
+        } else {
+            0usize
+        };
+        let end = pos
+            .checked_add(10)
+            .and_then(|v| v.checked_add(size as usize))
+            .and_then(|v| v.checked_add(footer))
+            .ok_or_else(|| format!("{CONTEXT}: the MPEG file carries an overflowing ID3v2 size"))?;
+        if end > bytes.len() {
+            return Err(format!(
+                "{CONTEXT}: the MPEG file carries a truncated ID3v2 tag"
+            ));
+        }
+        pos = end;
     }
-    let size = ((u32::from(bytes[6]) & 0x7F) << 21)
-        | ((u32::from(bytes[7]) & 0x7F) << 14)
-        | ((u32::from(bytes[8]) & 0x7F) << 7)
-        | (u32::from(bytes[9]) & 0x7F);
-    let footer = if bytes[5] & 0x10 != 0 { 10 } else { 0 };
-    (10 + size as usize + footer).min(bytes.len())
+    Ok(&bytes[pos..])
 }
 
 /// The container one track is written in.
-fn resolve_output_format(requested: Option<&str>, input: InputFormat) -> R<OutputFormat> {
+fn resolve_output_format(
+    requested: Option<&str>,
+    input: InputFormat,
+    source_codec: Option<&str>,
+) -> R<OutputFormat> {
     let format = OutputFormat::from_option(requested.unwrap_or("source"))?;
-    Ok(match format {
-        OutputFormat::Source => match input {
-            InputFormat::Wav => OutputFormat::Wav,
-            InputFormat::Flac => OutputFormat::Flac,
-            InputFormat::Mp3 => OutputFormat::Mp3,
-            InputFormat::Ogg => OutputFormat::Ogg,
-            InputFormat::Mp4 => OutputFormat::M4a,
-            InputFormat::Aiff => OutputFormat::Aiff,
-            InputFormat::Mkv => OutputFormat::Wav,
-        },
-        other => other,
-    })
+    resolve_stream_output_format(format, input, source_codec)
 }
 
 /// The container a written track carries when it has to carry tags.
@@ -1091,12 +1655,18 @@ fn resolve_output_format(requested: Option<&str>, input: InputFormat) -> R<Outpu
 /// write tracks that carry none, so the metadata the capture recorded would
 /// never reach the disk. Such a capture is written in a container that does
 /// carry tags, unless the caller named the container itself.
-fn resolve_tagged_output_format(requested: Option<&str>, input: InputFormat) -> R<OutputFormat> {
-    let format = resolve_output_format(requested, input)?;
+fn resolve_tagged_output_format(
+    requested: Option<&str>,
+    input: InputFormat,
+    source_codec: Option<&str>,
+) -> R<OutputFormat> {
+    let format = resolve_output_format(requested, input, source_codec)?;
     let named = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .is_some_and(|value| !value.eq_ignore_ascii_case("source") && !value.eq_ignore_ascii_case("auto"));
+        .is_some_and(|value| {
+            !value.eq_ignore_ascii_case("source") && !value.eq_ignore_ascii_case("auto")
+        });
     if named || carries_tags(format) {
         return Ok(format);
     }
@@ -1108,12 +1678,19 @@ fn carries_tags(format: OutputFormat) -> bool {
     matches!(
         format,
         OutputFormat::Mp3
+            | OutputFormat::Mp2
             | OutputFormat::Flac
             | OutputFormat::M4a
             | OutputFormat::Alac
             | OutputFormat::Ogg
             | OutputFormat::Opus
+            | OutputFormat::Aiff
     )
+}
+
+/// Whether one container carries embedded cover artwork.
+fn supports_cover(format: OutputFormat) -> bool {
+    carries_tags(format)
 }
 
 /// The file name template a written track carries when the caller named

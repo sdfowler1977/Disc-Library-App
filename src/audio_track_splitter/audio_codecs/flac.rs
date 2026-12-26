@@ -842,6 +842,14 @@ pub fn encode_flac_with_comments_and_picture(
 ) -> Result<Vec<u8>, String> {
     let (streaminfo_header, packets) = encode_flac_packets(track)?;
     let comment = build_vorbis_comment(track.language, &track.name, comments);
+    if comment.len() > 0xFF_FFFF {
+        return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
+    }
+    if let Some(picture) = picture {
+        if picture.len() > 0xFF_FFFF {
+            return Err("FLAC PICTURE block exceeds 24-bit metadata length limit".into());
+        }
+    }
     let payload_size: usize = packets.iter().map(|(p, _)| p.len()).sum();
     let mut out = Vec::with_capacity(streaminfo_header.len() + 4 + comment.len() + payload_size);
     // fLaC + STREAMINFO (not last because VORBIS_COMMENT follows)
@@ -960,6 +968,11 @@ pub fn patch_flac_comments_and_picture(
     }
     if comment_body.len() > 0xFF_FFFF {
         return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
+    }
+    if let Some(picture) = picture {
+        if picture.len() > 0xFF_FFFF {
+            return Err("FLAC PICTURE block exceeds 24-bit metadata length limit".into());
+        }
     }
 
     let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(3 + other_blocks.len());

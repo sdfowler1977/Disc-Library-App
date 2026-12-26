@@ -128,6 +128,10 @@ fn jpeg_dimensions(data: &[u8]) -> (u32, u32, u32) {
             pos -= 1;
             continue;
         }
+        // Start of Scan marks the beginning of entropy-coded image data.
+        if marker == 0xDA {
+            break;
+        }
         if pos + 2 > data.len() {
             break;
         }
@@ -255,22 +259,27 @@ pub fn parse_flac_picture_block(body: &[u8]) -> Result<(String, Vec<u8>), String
     };
     read_u32(&mut pos)?; // the kind of picture
     let mime_len = read_u32(&mut pos)? as usize;
-    if pos + mime_len > body.len() {
-        return Err("The FLAC picture block is truncated".into());
-    }
-    let mime = String::from_utf8_lossy(&body[pos..pos + mime_len]).into_owned();
-    pos += mime_len;
+    let mime_end = pos
+        .checked_add(mime_len)
+        .filter(|&end| end <= body.len())
+        .ok_or_else(|| "The FLAC picture block is truncated".to_owned())?;
+    let mime = String::from_utf8_lossy(&body[pos..mime_end]).into_owned();
+    pos = mime_end;
     let description_len = read_u32(&mut pos)? as usize;
-    if pos + description_len > body.len() {
-        return Err("The FLAC picture block is truncated".into());
-    }
-    pos += description_len;
-    pos += 16; // the width, the height, the depth and the colour count
+    pos = pos
+        .checked_add(description_len)
+        .filter(|&end| end <= body.len())
+        .ok_or_else(|| "The FLAC picture block is truncated".to_owned())?;
+    pos = pos
+        .checked_add(16)
+        .filter(|&end| end <= body.len())
+        .ok_or_else(|| "The FLAC picture block is truncated".to_owned())?; // width, height, depth, colour count
     let data_len = read_u32(&mut pos)? as usize;
-    if pos + data_len > body.len() {
-        return Err("The FLAC picture block is truncated".into());
-    }
-    Ok((mime, body[pos..pos + data_len].to_vec()))
+    let data_end = pos
+        .checked_add(data_len)
+        .filter(|&end| end <= body.len())
+        .ok_or_else(|| "The FLAC picture block is truncated".to_owned())?;
+    Ok((mime, body[pos..data_end].to_vec()))
 }
 
 #[cfg(test)]

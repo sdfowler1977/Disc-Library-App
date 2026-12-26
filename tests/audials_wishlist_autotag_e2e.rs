@@ -933,3 +933,441 @@ fn the_input_formats_the_operation_reads_are_the_ones_the_product_reads() {
     assert_eq!(answer["kind"], json!("file"));
     assert_eq!(answer["count"], json!(1));
 }
+
+/// Real JPEG bytes containing both `0xFF 0xE0` (APP0 / MPEG sync pattern) and
+/// `0xFF 0x00` (entropy byte stuffing), exercising ID3v2.4 per-frame
+/// unsynchronisation and MP4 `covr` well-known type 13.
+fn jpeg_cover_bytes() -> Vec<u8> {
+    vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x04, 0x01,
+        0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0x00,
+        0x55, 0xFF, 0x00, 0xAA, 0xFF, 0xD9,
+    ]
+}
+
+#[test]
+fn jpeg_cover_with_unsync_bytes_round_trips_across_all_supported_containers() {
+    let scratch = Scratch::new("jpeg-all-containers");
+    let root = scratch.path();
+    let jpeg = jpeg_cover_bytes();
+    let cover_path = root.join("cover.jpg");
+    fs::write(&cover_path, &jpeg).expect("write JPEG cover");
+
+    for (format, name) in [
+        (OutputFormat::Mp3, "track.mp3"),
+        (OutputFormat::Mp2, "track.mp2"),
+        (OutputFormat::Flac, "track.flac"),
+        (OutputFormat::M4a, "track.m4a"),
+        (OutputFormat::Alac, "track-alac.m4a"),
+        (OutputFormat::Ogg, "track.ogg"),
+        (OutputFormat::Opus, "track.opus"),
+        (OutputFormat::Aiff, "track.aiff"),
+    ] {
+        let path = root.join(name);
+        let tags = TrackTags {
+            title: Some("Sync Test".into()),
+            artist: Some("Codec Artist".into()),
+            ..Default::default()
+        };
+        render_track(&path, format, &tags);
+
+        let answer = cli_ok(
+            &scratch.data(),
+            &[
+                "--audials-autotag",
+                "embed_cover",
+                &format!(
+                    r#"{{"source":"{}","cover":"{}"}}"#,
+                    path.display(),
+                    cover_path.display()
+                ),
+            ],
+        );
+        assert_eq!(answer["count"], json!(1), "{name}");
+        assert_eq!(answer["embedded"][0]["mime"], json!("image/jpeg"), "{name}");
+
+        let art = embedded_cover(&path)
+            .unwrap_or_else(|| panic!("JPEG cover must read back out of {name}"));
+        assert_eq!(art.mime, "image/jpeg", "{name}");
+        assert_eq!(art.data, jpeg, "{name}");
+
+        let bytes = fs::read(&path).unwrap();
+        let round_tripped = read_input_tags(detect_format(&bytes).unwrap(), &bytes);
+        assert_eq!(round_tripped.title.as_deref(), Some("Sync Test"), "{name}");
+        assert_eq!(
+            round_tripped.artist.as_deref(),
+            Some("Codec Artist"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn split_honors_embed_cover_false_and_wav_reports_cover_embedded_false() {
+    let scratch = Scratch::new("embed-cover-flag");
+    let root = scratch.path();
+    let capture = capture_wav(root);
+    let manifest = write_manifest(&root.join("capture-manifest.json"));
+    let cover = write_cover(root);
+
+    let no_cover_dir = root.join("no-cover");
+    let answer = cli_ok(
+        &scratch.data(),
+        &[
+            "--audials-autotag",
+            "split",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}","output_dir":"{}","output_format":"mp3","cover":"{}","embed_cover":false}}"#,
+                capture.display(),
+                manifest.display(),
+                no_cover_dir.display(),
+                cover.display()
+            ),
+        ],
+    );
+    let tracks = answer["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 3);
+    for track in tracks {
+        assert_eq!(track["cover_embedded"], json!(false));
+        let path = PathBuf::from(track["path"].as_str().unwrap());
+        assert!(
+            embedded_cover(&path).is_none(),
+            "embed_cover=false must not embed cover art into {}",
+            path.display()
+        );
+    }
+
+    let wav_dir = root.join("wav-out");
+    let wav_answer = cli_ok(
+        &scratch.data(),
+        &[
+            "--audials-autotag",
+            "split",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}","output_dir":"{}","output_format":"wav","cover":"{}","embed_cover":true}}"#,
+                capture.display(),
+                manifest.display(),
+                wav_dir.display(),
+                cover.display()
+            ),
+        ],
+    );
+    for track in wav_answer["tracks"].as_array().unwrap() {
+        assert_eq!(
+            track["cover_embedded"],
+            json!(false),
+            "WAV output cannot embed cover art and must report cover_embedded=false"
+        );
+    }
+}
+
+#[test]
+fn wishlist_match_genre_false_and_folder_conversion_work_end_to_end() {
+    let scratch = Scratch::new("wishlist-genre-folder");
+    let root = scratch.path();
+    let data = scratch.data();
+    let capture = capture_wav(root);
+    let manifest = write_manifest(&root.join("capture-manifest.json"));
+    let cover = write_cover(root);
+
+    // Rule specifies genre "Classical", whereas the manifest specifies "Eclectic".
+    let wishlist = json!({
+        "entries": [
+            {
+                "id": "rule-genre-mismatch",
+                "artist": "Second Artist",
+                "title": "Second Song",
+                "genre": "Classical",
+                "max_matches": 2,
+                "fulfilled_count": 0,
+                "captured_keys": []
+            }
+        ]
+    });
+    fs::write(
+        data.join("radio-wishlist.json"),
+        serde_json::to_vec_pretty(&wishlist).unwrap(),
+    )
+    .unwrap();
+
+    // With match_genre=true, genre mismatch prevents match.
+    let out_strict = root.join("strict");
+    let strict_res = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "wishlist",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}","output_dir":"{}","wishlist_dir":"{}","match_genre":true}}"#,
+                capture.display(),
+                manifest.display(),
+                out_strict.display(),
+                data.display()
+            ),
+        ],
+    );
+    assert_eq!(strict_res["count"], json!(0));
+
+    // With match_genre=false, genre constraint is skipped and artist+title matches!
+    let out_relaxed = root.join("relaxed");
+    let relaxed_res = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "wishlist",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}","output_dir":"{}","wishlist_dir":"{}","match_genre":false,"output_format":"flac","cover":"{}"}}"#,
+                capture.display(),
+                manifest.display(),
+                out_relaxed.display(),
+                data.display(),
+                cover.display()
+            ),
+        ],
+    );
+    assert_eq!(relaxed_res["count"], json!(1));
+    assert_eq!(relaxed_res["matched"][0]["format"], json!("flac"));
+
+    // Folder capture of untagged WAV files with manifest + explicit output_format=flac + album fallback.
+    let folder = root.join("wav-folder");
+    fs::create_dir_all(&folder).unwrap();
+    write_wav(&folder.join("song_one.wav"), &sine_frames(0.5, 0.4, 260.0));
+    let folder_manifest = root.join("folder-manifest.json");
+    fs::write(
+        &folder_manifest,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "segments": [
+                {
+                    "path": "song_one.wav",
+                    "artist": "Second Artist",
+                    "title": "Folder Hit"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let folder_wl = root.join("folder-wl");
+    fs::create_dir_all(&folder_wl).unwrap();
+    fs::write(
+        folder_wl.join("radio-wishlist.json"),
+        serde_json::to_vec_pretty(&json!({
+            "entries": [{
+                "id": "rule-folder",
+                "artist": "Second Artist",
+                "title": "Folder Hit",
+                "max_matches": 1,
+                "fulfilled_count": 0,
+                "captured_keys": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let out_folder = root.join("folder-matched");
+    let folder_res = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "wishlist",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}","output_dir":"{}","wishlist_dir":"{}","output_format":"flac","album":"Fallback Album","cover":"{}"}}"#,
+                folder.display(),
+                folder_manifest.display(),
+                out_folder.display(),
+                folder_wl.display(),
+                cover.display()
+            ),
+        ],
+    );
+    assert_eq!(folder_res["count"], json!(1));
+    assert_eq!(folder_res["matched"][0]["format"], json!("flac"));
+    assert_eq!(folder_res["matched"][0]["cover_embedded"], json!(true));
+    let saved_path = PathBuf::from(folder_res["matched"][0]["path"].as_str().unwrap());
+    let saved_bytes = fs::read(&saved_path).unwrap();
+    let saved_tags = read_input_tags(detect_format(&saved_bytes).unwrap(), &saved_bytes);
+    assert_eq!(saved_tags.title.as_deref(), Some("Folder Hit"));
+    assert_eq!(saved_tags.artist.as_deref(), Some("Second Artist"));
+    assert_eq!(saved_tags.album.as_deref(), Some("Fallback Album"));
+    assert_eq!(embedded_cover(&saved_path).unwrap().data, PNG_COVER);
+}
+
+#[test]
+fn enrich_embeds_cover_even_when_tags_complete_and_preserves_aiff_cover() {
+    let scratch = Scratch::new("enrich-cover-aiff");
+    let root = scratch.path();
+    let data = scratch.data();
+    let cover = write_cover(root);
+    let jpeg = jpeg_cover_bytes();
+    let jpeg_path = root.join("cover.jpg");
+    fs::write(&jpeg_path, &jpeg).unwrap();
+
+    // 1. FLAC with complete tags + enrich with cover must still embed cover.
+    let flac_path = root.join("complete.flac");
+    render_track(
+        &flac_path,
+        OutputFormat::Flac,
+        &TrackTags {
+            title: Some("Already Tagged".into()),
+            artist: Some("Known Artist".into()),
+            album: Some("Known Album".into()),
+            genre: Some("Jazz".into()),
+            track_number: Some(1),
+            ..Default::default()
+        },
+    );
+    let enriched = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "enrich",
+            &format!(
+                r#"{{"source":"{}","cover":"{}"}}"#,
+                flac_path.display(),
+                cover.display()
+            ),
+        ],
+    );
+    assert_eq!(enriched["count"], json!(1));
+    assert_eq!(enriched["updated"][0]["cover_embedded"], json!(true));
+    assert_eq!(embedded_cover(&flac_path).unwrap().data, PNG_COVER);
+
+    // 2. AIFF with existing JPEG cover enriched with missing album preserves the JPEG cover!
+    let aiff_path = root.join("covered.aiff");
+    render_track(
+        &aiff_path,
+        OutputFormat::Aiff,
+        &TrackTags {
+            title: Some("Aiff Song".into()),
+            ..Default::default()
+        },
+    );
+    cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "embed_cover",
+            &format!(
+                r#"{{"source":"{}","cover":"{}"}}"#,
+                aiff_path.display(),
+                jpeg_path.display()
+            ),
+        ],
+    );
+    let aiff_enriched = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "enrich",
+            &format!(
+                r#"{{"source":"{}","album":"Preserved Album"}}"#,
+                aiff_path.display()
+            ),
+        ],
+    );
+    assert_eq!(aiff_enriched["count"], json!(1));
+    assert_eq!(aiff_enriched["updated"][0]["cover_embedded"], json!(true));
+    let after_aiff = fs::read(&aiff_path).unwrap();
+    let after_tags = read_input_tags(detect_format(&after_aiff).unwrap(), &after_aiff);
+    assert_eq!(after_tags.album.as_deref(), Some("Preserved Album"));
+    assert_eq!(embedded_cover(&aiff_path).unwrap().data, jpeg);
+}
+
+#[test]
+fn manifest_without_durations_and_repeated_path_splits_continuous_stream() {
+    let scratch = Scratch::new("manifest-no-durations");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Continuous 3-second tone with NO silence gaps at all.
+    let stream = root.join("continuous.wav");
+    write_wav(&stream, &sine_frames(3.0, 0.4, 300.0));
+    let manifest = root.join("capture-manifest.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "album": "Continuous Mix",
+            "segments": [
+                {"path": "continuous.wav", "artist": "Art One", "title": "Opening", "start_seconds": 0.0},
+                {"path": "continuous.wav", "artist": "Art Two", "title": "Middle", "start_seconds": 1.0},
+                {"path": "continuous.wav", "artist": "Art Three", "title": "Finale", "start_seconds": 2.0}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let analyzed = cli_ok(
+        &data,
+        &[
+            "--audials-autotag",
+            "analyze",
+            &format!(
+                r#"{{"source":"{}","metadata":"{}"}}"#,
+                stream.display(),
+                manifest.display()
+            ),
+        ],
+    );
+    assert_eq!(analyzed["count"], json!(3));
+    let segments = analyzed["segments"].as_array().unwrap();
+    assert_eq!(segments[0]["title"], json!("Opening"));
+    assert_eq!(segments[1]["title"], json!("Middle"));
+    assert_eq!(segments[1]["boundary"], json!("metadata"));
+    assert_eq!(segments[2]["title"], json!("Finale"));
+    assert_eq!(segments[2]["boundary"], json!("metadata"));
+}
+
+#[test]
+fn settings_bounds_status_defaults_corrupt_wishlist_and_widget_digest() {
+    use sha2::{Digest, Sha256};
+
+    let scratch = Scratch::new("settings-and-digest");
+    let data = scratch.data();
+
+    // Out-of-bounds dotted settings are refused at write time.
+    for invalid in [
+        "audials_autotag.padding_ms=25000",
+        "audials_autotag.min_silence_seconds=50",
+        "audials_autotag.min_track_seconds=900",
+        "audials_autotag.name_template={unknown}",
+    ] {
+        let err = cli_err(&data, &["--settings-set", invalid]);
+        assert!(!err.is_empty(), "{invalid} must fail");
+    }
+
+    // Valid dotted settings persist and appear in status defaults.
+    cli_ok(&data, &["--settings-set", "audials_autotag.padding_ms=250"]);
+    cli_ok(&data, &["--settings-set", "audials_autotag.output_format=flac"]);
+    cli_ok(&data, &["--settings-set", "audials_autotag.match_genre=false"]);
+    let status = cli_ok(&data, &["--audials-autotag", "status"]);
+    assert_eq!(status["defaults"]["padding_ms"], json!(250));
+    assert_eq!(status["defaults"]["output_format"], json!("flac"));
+    assert_eq!(status["defaults"]["match_genre"], json!(false));
+
+    // Corrupt radio-wishlist.json fails explicitly rather than silently disappearing.
+    fs::write(data.join("radio-wishlist.json"), "{corrupt").unwrap();
+    let corrupt_err = cli_err(&data, &["--audials-autotag", "status"]);
+    assert!(
+        corrupt_err.contains("radio-wishlist.json"),
+        "corrupt wishlist must fail with diagnostic: {corrupt_err}"
+    );
+
+    // Operations widget digest matches canonical sorted-key JSON and includes audials_autotag.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let control = &ops["controls"]["audials_autotag"];
+    assert_eq!(control["label"], json!("Wishlist and autotag"));
+    assert_eq!(control["actions"].as_array().unwrap().len(), 6);
+    let declared = ops["content_digest"].as_str().unwrap().to_owned();
+    let mut body = ops.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+}
