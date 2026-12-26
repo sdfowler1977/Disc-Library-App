@@ -299,7 +299,7 @@ fn probe_platform_encoders(quick: bool) -> Value {
 /// verify pixel parity against the software H.264 decoder.
 fn probe_video_decoders() -> Value {
     use crate::media_pipeline::hw_decode::{self, DecoderChoice};
-    use disc_os_ffi::d3d11va::{BitDepth, VideoCodec};
+    use disc_os_ffi::video_decode::{self, BitDepth, VideoCodec};
 
     let policy = hw_decode::active_accelerator_policy();
     if let Some(disabled_reason) = hw_decode::disabled_reason_for(&policy) {
@@ -311,15 +311,22 @@ fn probe_video_decoders() -> Value {
             "adapter_luid": "",
             "feature_level": 0,
             "unified_memory": false,
+            "adapters": [],
             "profiles": [],
             "h264_decoder": "software",
             "h264_decoder_reason": disabled_reason,
+            "hevc_decoder": "software",
+            "av1_decoder": "software",
             "live_hw_decode": {"ok": false, "skipped": true, "reason": disabled_reason},
         });
     }
 
     let pinned_luid = hw_decode::pinned_gpu_luid_for(&policy);
     let caps = hw_decode::capabilities_for(pinned_luid.as_deref());
+    let live_mem = {
+        let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+        video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory)
+    };
     let profiles: Vec<Value> = caps
         .profiles
         .iter()
@@ -336,13 +343,15 @@ fn probe_video_decoders() -> Value {
         })
         .collect();
     let plan = hw_decode::plan_for_policy(VideoCodec::H264, BitDepth::Eight, &policy);
+    let hevc_plan = hw_decode::plan_for_policy(VideoCodec::Hevc, BitDepth::Eight, &policy);
+    let av1_plan = hw_decode::plan_for_policy(VideoCodec::Av1, BitDepth::Eight, &policy);
     let live = if plan.choice != DecoderChoice::Hardware {
         json!({"ok": false, "skipped": true, "reason": plan.reason})
     } else {
         smoke_verify_hardware_video_decode()
     };
     json!({
-        "available": caps.available,
+        "available": caps.available || hw_decode::all_capabilities().iter().any(|a| a.available),
         "disabled": false,
         "reason": caps.reason,
         "adapter": caps.adapter,
@@ -350,10 +359,19 @@ fn probe_video_decoders() -> Value {
         "feature_level": caps.feature_level,
         "dedicated_video_memory": caps.dedicated_video_memory,
         "shared_system_memory": caps.shared_system_memory,
+        "os_video_memory_budget_bytes": live_mem.os_budget_bytes,
+        "process_video_memory_usage_bytes": live_mem.current_usage_bytes,
+        "video_memory_available_bytes": live_mem.available_bytes,
+        "live_os_budget": live_mem.live_os_budget,
         "unified_memory": caps.unified_memory,
+        "adapter_count": hw_decode::all_capabilities().len(),
         "profiles": profiles,
         "h264_decoder": if plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
         "h264_decoder_reason": plan.reason,
+        "hevc_decoder": if hevc_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "hevc_decoder_reason": hevc_plan.reason,
+        "av1_decoder": if av1_plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "av1_decoder_reason": av1_plan.reason,
         "live_hw_decode": live,
     })
 }

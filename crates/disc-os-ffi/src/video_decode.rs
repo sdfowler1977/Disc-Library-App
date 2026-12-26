@@ -1,19 +1,23 @@
-//! Hardware video decoding through the Direct3D 11 video decoder interface.
+//! Hardware video decoding through the operating system's graphics video
+//! decoder interface.
 //!
-//! The decoder is driven in process: `d3d11.dll` (and `dxgi.dll` when opening
-//! a specific adapter) are loaded at run time and every call is made through
-//! the documented Direct3D 11 video decoder COM interfaces. No external
-//! program is started and no third-party decoder is linked into the product.
+//! The decoder is driven in process: platform graphics libraries are loaded at
+//! run time and every call goes through the documented operating-system video
+//! decoder COM interfaces. No external program is started and no third-party
+//! decoder is linked into the product.
 //!
-//! The module answers three questions truthfully on every platform:
+//! The module answers four questions truthfully on every platform:
 //!
-//! * which decoder profiles the installed adapter offers,
+//! * which compatible hardware graphics adapters exist and what decoder
+//!   profiles each adapter offers,
+//! * what current operating-system video-memory budget and process residency
+//!   each adapter holds (`QueryVideoMemoryInfo`),
 //! * whether a picture can be decoded into an NV12 or P010 surface,
 //! * and, when the operating system cannot help, why it cannot.
 //!
-//! On a platform without the Direct3D 11 video decoder every entry point
-//! stays available and reports the decoder as unavailable instead of
-//! pretending that a picture was decoded.
+//! On a platform without a supported OS video decoder every entry point stays
+//! available and reports the decoder as unavailable instead of pretending that
+//! a picture was decoded.
 
 /// A COM GUID laid out in the exact binary ABI expected by the operating system.
 #[repr(C)]
@@ -435,11 +439,147 @@ impl DecodeRequest {
         }
     }
 
-    /// Estimated total GPU memory occupied by the decode surface array plus
-    /// the staging readback texture.
+    /// Nominal byte footprint of the decode surface array plus the staging
+    /// readback texture (without driver pitch/tile alignment padding).
     pub fn surface_pool_bytes(&self) -> u64 {
         self.single_surface_bytes()
             .saturating_mul(u64::from(self.surface_count).saturating_add(1))
+    }
+
+    /// Driver-aligned byte footprint of the decode surface array plus the
+    /// staging readback texture.
+    ///
+    /// Uses `measured_row_pitch` once a live staging map has reported the
+    /// driver's exact row stride; before first map, applies conservative
+    /// 256-byte row-pitch, 32-row tile-height, and 64 KiB allocation
+    /// granularity matching graphics driver surface layouts.
+    pub fn aligned_surface_pool_bytes(&self, measured_row_pitch: Option<u32>) -> u64 {
+        let bpp = match self.pixel_format {
+            PixelFormat::Nv12 => 1u64,
+            PixelFormat::P010 => 2u64,
+        };
+        let min_row_bytes = u64::from(self.coded_width).saturating_mul(bpp);
+        let row_pitch = match measured_row_pitch {
+            Some(pitch) if u64::from(pitch) >= min_row_bytes => u64::from(pitch),
+            _ => align_up_u64(min_row_bytes, 256),
+        };
+        let aligned_height = align_up_u64(u64::from(self.coded_height), 32);
+        let one_surface = align_up_u64(
+            row_pitch.saturating_mul(aligned_height.saturating_mul(3) / 2),
+            64 * 1024,
+        );
+        one_surface.saturating_mul(u64::from(self.surface_count).saturating_add(1))
+    }
+}
+
+fn align_up_u64(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(align - rem)
+    }
+}
+
+/// Live operating-system video-memory budget and process residency reported by
+/// `IDXGIAdapter3::QueryVideoMemoryInfo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoMemoryBudget {
+    /// Current OS-assigned usable video-memory budget for this process in bytes.
+    pub os_budget_bytes: u64,
+    /// Current process video-memory usage in bytes.
+    pub current_usage_bytes: u64,
+    /// Remaining headroom within the current OS budget (`os_budget_bytes - current_usage_bytes`).
+    pub available_bytes: u64,
+    /// Video memory available for explicit OS reservation in bytes.
+    pub available_for_reservation_bytes: u64,
+    /// Video memory currently reserved by this process in bytes.
+    pub current_reservation_bytes: u64,
+    /// Non-local (shared) segment OS budget in bytes when reported.
+    pub non_local_budget_bytes: u64,
+    /// Non-local (shared) segment current process usage in bytes when reported.
+    pub non_local_current_usage_bytes: u64,
+    /// Whether `IDXGIAdapter3::QueryVideoMemoryInfo` returned a live OS budget.
+    pub live_os_budget: bool,
+}
+
+impl VideoMemoryBudget {
+    /// Current usable video-memory ceiling in bytes.
+    ///
+    /// Prefers the live OS-assigned `Budget` from `QueryVideoMemoryInfo`,
+    /// falling back to static adapter descriptor totals only when the host OS
+    /// or driver does not expose `IDXGIAdapter3`.
+    pub fn usable_budget_bytes(
+        &self,
+        fallback_dedicated: u64,
+        fallback_shared: u64,
+        unified: bool,
+    ) -> u64 {
+        if self.live_os_budget {
+            if self.os_budget_bytes > 0 {
+                return self.os_budget_bytes;
+            }
+            if self.non_local_budget_bytes > 0 {
+                return self.non_local_budget_bytes;
+            }
+        }
+        if unified {
+            fallback_shared.max(fallback_dedicated)
+        } else {
+            fallback_dedicated
+        }
+    }
+
+    /// Current available headroom within the usable OS video-memory budget.
+    pub fn usable_available_bytes(
+        &self,
+        fallback_dedicated: u64,
+        fallback_shared: u64,
+        unified: bool,
+    ) -> u64 {
+        if self.live_os_budget {
+            if self.os_budget_bytes > 0 {
+                return self.available_bytes;
+            }
+            if self.non_local_budget_bytes > 0 {
+                return self
+                    .non_local_budget_bytes
+                    .saturating_sub(self.non_local_current_usage_bytes);
+            }
+        }
+        self.usable_budget_bytes(fallback_dedicated, fallback_shared, unified)
+    }
+}
+
+/// Nominal, driver-aligned, and OS-measured residency footprint of an open
+/// hardware decoder session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceFootprint {
+    /// Nominal unaligned 4:2:0 surface array + staging byte count.
+    pub nominal_bytes: u64,
+    /// Driver pitch/tile/64 KiB aligned surface array + staging byte count.
+    pub aligned_bytes: u64,
+    /// Measured OS process video-memory usage delta (`CurrentUsage` after
+    /// open/decode minus `CurrentUsage` before open).
+    pub measured_os_residency_delta_bytes: u64,
+    /// Latest measured OS process total video-memory usage in bytes.
+    pub process_video_memory_usage_bytes: u64,
+    /// Latest measured OS usable video-memory budget in bytes.
+    pub os_video_memory_budget_bytes: u64,
+    /// Live staging `RowPitch` in bytes once observed (0 before first readback).
+    pub measured_row_pitch: u32,
+}
+
+impl SurfaceFootprint {
+    /// Conservative reserved byte count accounting for both driver allocation
+    /// granularity and live OS residency measurement.
+    pub fn effective_reserved_bytes(&self) -> u64 {
+        self.aligned_bytes
+            .max(self.measured_os_residency_delta_bytes)
+            .max(self.nominal_bytes)
     }
 }
 
@@ -452,16 +592,18 @@ pub struct Capabilities {
     pub reason: String,
     /// The name of the adapter the decoder runs on.
     pub adapter: String,
-    /// Lowercase 16-hex-character DXGI adapter LUID when available.
+    /// Lowercase 16-hex-character graphics adapter LUID when available.
     pub adapter_luid: String,
-    /// The Direct3D feature level of that adapter.
+    /// The graphics feature level of that adapter.
     pub feature_level: u32,
-    /// Dedicated video memory reported by DXGI in bytes.
+    /// Dedicated video memory reported by the adapter descriptor in bytes.
     pub dedicated_video_memory: u64,
-    /// Shared system memory reported by DXGI in bytes.
+    /// Shared system memory reported by the adapter descriptor in bytes.
     pub shared_system_memory: u64,
     /// Whether the adapter uses unified/coherent physical memory with the CPU.
     pub unified_memory: bool,
+    /// Live OS video-memory budget and current process usage captured at probe time.
+    pub video_memory: VideoMemoryBudget,
     /// The decoder profiles the adapter offers.
     pub profiles: Vec<ProfileSupport>,
 }
@@ -493,18 +635,34 @@ impl ProfileSupport {
 
 /// Ask the operating system what hardware video decoding the default adapter offers.
 ///
-/// The answer is cached because the installed adapter does not change while the
-/// product runs. Call [`probe_adapter`] to inspect a specific pinned adapter LUID.
+/// Call [`enumerate_adapters`] to inspect every compatible hardware adapter or
+/// [`probe_adapter`] to inspect a specific pinned adapter LUID.
 pub fn probe() -> Capabilities {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Capabilities> = OnceLock::new();
     CACHED.get_or_init(|| platform::probe_adapter(None)).clone()
 }
 
+/// Enumerate every compatible hardware adapter on the host and probe its
+/// supported video decoder profiles and live OS video-memory budget.
+///
+/// Software/WARP adapters are excluded so only genuine hardware video decode
+/// adapters are returned.
+pub fn enumerate_adapters() -> Vec<Capabilities> {
+    platform::enumerate_adapters()
+}
+
+/// Query the live operating-system video-memory budget and current process
+/// usage (`IDXGIAdapter3::QueryVideoMemoryInfo`) for `adapter_luid` (or the
+/// default hardware adapter when `None`).
+pub fn query_adapter_memory(adapter_luid: Option<&str>) -> Option<VideoMemoryBudget> {
+    platform::query_adapter_memory(adapter_luid)
+}
+
 /// Ask the operating system what hardware video decoding a specific adapter offers.
 ///
 /// Passing `None` queries the default hardware adapter. Passing `Some(luid)`
-/// selects the DXGI adapter whose 16-hex-character LUID matches `luid`.
+/// selects the adapter whose 16-hex-character LUID matches `luid`.
 pub fn probe_adapter(adapter_luid: Option<&str>) -> Capabilities {
     match adapter_luid {
         None => probe(),
@@ -576,6 +734,11 @@ impl Decoder {
         self.inner.adapter()
     }
 
+    /// Lowercase 16-hex-character LUID of the open adapter.
+    pub fn adapter_luid(&self) -> &str {
+        self.inner.adapter_luid()
+    }
+
     /// Whether the open device uses unified/coherent physical memory.
     pub fn unified_memory(&self) -> bool {
         self.inner.unified_memory()
@@ -589,6 +752,18 @@ impl Decoder {
     /// Shared system memory reported by the open adapter in bytes.
     pub fn shared_system_memory(&self) -> u64 {
         self.inner.shared_system_memory()
+    }
+
+    /// Query the live OS video-memory budget and current process usage for the
+    /// open session's adapter.
+    pub fn query_video_memory(&self) -> VideoMemoryBudget {
+        self.inner.query_video_memory()
+    }
+
+    /// Nominal, driver-aligned, and OS-measured residency footprint of this
+    /// open decoder session.
+    pub fn surface_footprint(&self) -> SurfaceFootprint {
+        self.inner.surface_footprint()
     }
 }
 
@@ -821,6 +996,9 @@ mod platform {
     const D3D11_FEATURE_D3D11_OPTIONS2: u32 = 14;
     const DXGI_FORMAT_NV12: u32 = 0x67;
     const DXGI_FORMAT_P010: u32 = 0x68;
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+    const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
     const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
     const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
     const E_PENDING: i32 = 0x8000_000Au32 as i32;
@@ -838,8 +1016,20 @@ mod platform {
         Guid::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
     const IID_IDXGIFACTORY1: Guid =
         Guid::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+    pub(super) const IID_IDXGIADAPTER3: Guid =
+        Guid::from_u128(0x645967a4_1392_4310_a798_8053ce3e93fd);
     const IID_ID3D10_MULTITHREAD: Guid =
         Guid::from_u128(0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
+
+    /// `DXGI_QUERY_VIDEO_MEMORY_INFO` populated by `IDXGIAdapter3::QueryVideoMemoryInfo`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct QueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
 
     /// A Direct3D 11 texture description (`D3D11_TEXTURE2D_DESC`).
     #[repr(C)]
@@ -1078,13 +1268,16 @@ mod platform {
         luid: String,
         dedicated_video_memory: u64,
         shared_system_memory: u64,
+        video_memory: VideoMemoryBudget,
+        adapter3: Option<Object>,
     }
 
     /// A Direct3D 11 device with its immediate context.
     ///
-    /// Field drop order is significant: COM objects (`context`, `device`) are
-    /// dropped before `_dxgi` and `_d3d11` call `FreeLibrary`.
+    /// Field drop order is significant: COM objects (`adapter3`, `context`,
+    /// `device`) are dropped before `_dxgi` and `_d3d11` call `FreeLibrary`.
     struct Device {
+        adapter3: Option<Object>,
         context: Object,
         device: Object,
         adapter: String,
@@ -1093,6 +1286,7 @@ mod platform {
         dedicated_video_memory: u64,
         shared_system_memory: u64,
         unified_memory: bool,
+        video_memory: VideoMemoryBudget,
         _dxgi: Option<Library>,
         _d3d11: Library,
     }
@@ -1167,10 +1361,12 @@ mod platform {
 
             enable_multithread_protection(&device);
             let meta = adapter_metadata_from_device(&device).unwrap_or(AdapterMetadata {
-                name: "Direct3D 11 device".to_owned(),
+                name: "graphics video device".to_owned(),
                 luid: String::new(),
                 dedicated_video_memory: 0,
                 shared_system_memory: 0,
+                video_memory: VideoMemoryBudget::default(),
+                adapter3: None,
             });
             let unified_memory = query_unified_memory(
                 &device,
@@ -1178,6 +1374,7 @@ mod platform {
                 meta.shared_system_memory,
             );
             Ok(Device {
+                adapter3: meta.adapter3,
                 context,
                 device,
                 adapter: meta.name,
@@ -1186,9 +1383,17 @@ mod platform {
                 dedicated_video_memory: meta.dedicated_video_memory,
                 shared_system_memory: meta.shared_system_memory,
                 unified_memory,
+                video_memory: meta.video_memory,
                 _dxgi: dxgi_lib,
                 _d3d11: d3d11,
             })
+        }
+
+        fn query_video_memory(&self) -> VideoMemoryBudget {
+            self.adapter3
+                .as_ref()
+                .and_then(query_video_memory_from_adapter3)
+                .unwrap_or(self.video_memory)
         }
     }
 
@@ -1232,8 +1437,60 @@ mod platform {
         String::from_utf16_lossy(&buf[..end]).trim().to_owned()
     }
 
-    /// Read adapter name, LUID, and memory capacities directly from the live
-    /// `ID3D11Device` via `IDXGIDevice::GetAdapter` -> `IDXGIAdapter::GetDesc`.
+    /// Query live OS video-memory budget and current process usage from an
+    /// `IDXGIAdapter3` interface (vtable slot 14: `QueryVideoMemoryInfo`).
+    fn query_video_memory_from_adapter3(adapter3: &Object) -> Option<VideoMemoryBudget> {
+        let mut local = QueryVideoMemoryInfo::default();
+        // IDXGIAdapter3::QueryVideoMemoryInfo is vtable slot 14:
+        // `(UINT NodeIndex, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO*)`.
+        let hr_local = call!(
+            adapter3,
+            14,
+            u32 => 0u32,
+            u32 => DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            *mut QueryVideoMemoryInfo => &mut local
+        );
+        let mut non_local = QueryVideoMemoryInfo::default();
+        let hr_non_local = call!(
+            adapter3,
+            14,
+            u32 => 0u32,
+            u32 => DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            *mut QueryVideoMemoryInfo => &mut non_local
+        );
+        if hr_local < 0 && hr_non_local < 0 {
+            return None;
+        }
+        let (budget, usage, avail_res, cur_res) = if hr_local >= 0 {
+            (
+                local.budget,
+                local.current_usage,
+                local.available_for_reservation,
+                local.current_reservation,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (nl_budget, nl_usage) = if hr_non_local >= 0 {
+            (non_local.budget, non_local.current_usage)
+        } else {
+            (0, 0)
+        };
+        Some(VideoMemoryBudget {
+            os_budget_bytes: budget,
+            current_usage_bytes: usage,
+            available_bytes: budget.saturating_sub(usage),
+            available_for_reservation_bytes: avail_res,
+            current_reservation_bytes: cur_res,
+            non_local_budget_bytes: nl_budget,
+            non_local_current_usage_bytes: nl_usage,
+            live_os_budget: true,
+        })
+    }
+
+    /// Read adapter name, LUID, static descriptor memory, and live OS video
+    /// memory budget directly from the live `ID3D11Device` via
+    /// `IDXGIDevice::GetAdapter` -> `IDXGIAdapter::GetDesc` + `IDXGIAdapter3::QueryVideoMemoryInfo`.
     fn adapter_metadata_from_device(device: &Object) -> Option<AdapterMetadata> {
         let dxgi_device = query(device, &IID_IDXGIDEVICE).ok()?;
         let mut adapter_ptr = std::ptr::null_mut();
@@ -1249,23 +1506,27 @@ mod platform {
         if hr < 0 {
             return None;
         }
+        let adapter3 = query(&adapter, &IID_IDXGIADAPTER3).ok();
+        let video_memory = adapter3
+            .as_ref()
+            .and_then(query_video_memory_from_adapter3)
+            .unwrap_or_default();
         let name = wide_to_string(&desc.description);
         Some(AdapterMetadata {
             name: if name.is_empty() {
-                "Direct3D 11 device".to_owned()
+                "graphics video device".to_owned()
             } else {
                 name
             },
             luid: format_luid(desc.luid),
             dedicated_video_memory: desc.dedicated_video_memory as u64,
             shared_system_memory: desc.shared_system_memory as u64,
+            video_memory,
+            adapter3,
         })
     }
 
-    /// Locate a specific DXGI adapter by its 16-hex-character LUID using
-    /// `IDXGIFactory1::EnumAdapters1(u32, *mut IDXGIAdapter1*)`.
-    fn find_adapter_by_luid(target_luid: &str) -> Result<(Object, Library), String> {
-        let target = target_luid.trim().to_ascii_lowercase();
+    fn create_dxgi_factory() -> Result<(Object, Library), String> {
         let dxgi = Library::open("dxgi.dll")
             .ok_or("DXGI library is not installed")?;
         let address = dxgi
@@ -1283,7 +1544,14 @@ mod platform {
                 hr as u32
             ));
         }
-        let factory = Object(factory_ptr);
+        Ok((Object(factory_ptr), dxgi))
+    }
+
+    /// Locate a specific DXGI adapter by its 16-hex-character LUID using
+    /// `IDXGIFactory1::EnumAdapters1(u32, *mut IDXGIAdapter1*)`.
+    fn find_adapter_by_luid(target_luid: &str) -> Result<(Object, Library), String> {
+        let target = target_luid.trim().to_ascii_lowercase();
+        let (factory, dxgi) = create_dxgi_factory()?;
         let mut index = 0u32;
         loop {
             let mut adapter_ptr = std::ptr::null_mut();
@@ -1310,12 +1578,84 @@ mod platform {
         Err(format!("requested GPU adapter {target_luid} was not found"))
     }
 
+    /// Query live OS video-memory budget and current usage for `adapter_luid`
+    /// (or the first non-software hardware adapter when `None`) without
+    /// allocating a full D3D11 device.
+    pub fn query_adapter_memory(adapter_luid: Option<&str>) -> Option<VideoMemoryBudget> {
+        let target = adapter_luid.map(|s| s.trim().to_ascii_lowercase());
+        let (factory, _dxgi) = create_dxgi_factory().ok()?;
+        let mut index = 0u32;
+        loop {
+            let mut adapter_ptr = std::ptr::null_mut();
+            let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+            if hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter_ptr.is_null() {
+                break;
+            }
+            let adapter = Object(adapter_ptr);
+            let mut desc = AdapterDesc1::default();
+            let dhr = call!(adapter, 10, *mut AdapterDesc1 => &mut desc);
+            if dhr >= 0 {
+                let is_sw = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                let matches = match &target {
+                    Some(luid) => format_luid(desc.luid) == *luid,
+                    None => !is_sw,
+                };
+                if matches {
+                    let adapter3 = query(&adapter, &IID_IDXGIADAPTER3).ok()?;
+                    return query_video_memory_from_adapter3(&adapter3);
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Enumerate every non-software hardware adapter via `IDXGIFactory1::EnumAdapters1`
+    /// and probe its video decoder profiles and live OS video-memory budget.
+    pub fn enumerate_adapters() -> Vec<Capabilities> {
+        let mut luids = Vec::new();
+        if let Ok((factory, _dxgi)) = create_dxgi_factory() {
+            let mut index = 0u32;
+            loop {
+                let mut adapter_ptr = std::ptr::null_mut();
+                let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+                if hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter_ptr.is_null() {
+                    break;
+                }
+                let adapter = Object(adapter_ptr);
+                let mut desc = AdapterDesc1::default();
+                let dhr = call!(adapter, 10, *mut AdapterDesc1 => &mut desc);
+                if dhr >= 0 && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 {
+                    let luid = format_luid(desc.luid);
+                    if !luids.contains(&luid) {
+                        luids.push(luid);
+                    }
+                }
+                index += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(luids.len());
+        for luid in luids {
+            out.push(probe_adapter(Some(&luid)));
+        }
+        if out.is_empty() {
+            let fallback = probe_adapter(None);
+            if fallback.available || !fallback.adapter.is_empty() {
+                out.push(fallback);
+            }
+        }
+        out
+    }
+
     /// An open decoder session.
     ///
     /// Field drop order releases child COM views, textures, decoder, and video
-    /// context before releasing `device` and unloading `d3d11.dll`.
+    /// context before releasing `device` and unloading platform libraries.
     pub struct Session {
         request: DecodeRequest,
+        pre_open_usage_bytes: u64,
+        measured_os_residency_delta_bytes: u64,
+        measured_row_pitch: u32,
         views: Vec<Object>,
         surface_array: Object,
         staging: Object,
@@ -1330,6 +1670,7 @@ mod platform {
             adapter_luid: Option<&str>,
         ) -> Result<Session, String> {
             let device = Device::open(adapter_luid)?;
+            let pre_open_usage_bytes = device.query_video_memory().current_usage_bytes;
             let video_device = query(&device.device, &IID_ID3D11_VIDEO_DEVICE)?;
             let video_context = query(&device.context, &IID_ID3D11_VIDEO_CONTEXT)?;
             let format = match request.pixel_format {
@@ -1444,8 +1785,15 @@ mod platform {
                 }
                 views.push(Object(view_ptr));
             }
+            let post_open = device.query_video_memory();
+            let measured_os_residency_delta_bytes = post_open
+                .current_usage_bytes
+                .saturating_sub(pre_open_usage_bytes);
             Ok(Session {
                 request: effective_request,
+                pre_open_usage_bytes,
+                measured_os_residency_delta_bytes,
+                measured_row_pitch: 0,
                 views,
                 surface_array,
                 staging,
@@ -1463,6 +1811,10 @@ mod platform {
             &self.device.adapter
         }
 
+        pub fn adapter_luid(&self) -> &str {
+            &self.device.adapter_luid
+        }
+
         pub fn unified_memory(&self) -> bool {
             self.device.unified_memory
         }
@@ -1473,6 +1825,27 @@ mod platform {
 
         pub fn shared_system_memory(&self) -> u64 {
             self.device.shared_system_memory
+        }
+
+        pub fn query_video_memory(&self) -> VideoMemoryBudget {
+            self.device.query_video_memory()
+        }
+
+        pub fn surface_footprint(&self) -> SurfaceFootprint {
+            let live = self.device.query_video_memory();
+            let delta = live
+                .current_usage_bytes
+                .saturating_sub(self.pre_open_usage_bytes)
+                .max(self.measured_os_residency_delta_bytes);
+            let measured_pitch = (self.measured_row_pitch > 0).then_some(self.measured_row_pitch);
+            SurfaceFootprint {
+                nominal_bytes: self.request.surface_pool_bytes(),
+                aligned_bytes: self.request.aligned_surface_pool_bytes(measured_pitch),
+                measured_os_residency_delta_bytes: delta,
+                process_video_memory_usage_bytes: live.current_usage_bytes,
+                os_video_memory_budget_bytes: live.os_budget_bytes,
+                measured_row_pitch: self.measured_row_pitch,
+            }
         }
 
         pub fn decode(
@@ -1667,6 +2040,9 @@ mod platform {
             };
 
             let stride = mapped.row_pitch as usize;
+            if mapped.row_pitch > 0 {
+                self.measured_row_pitch = mapped.row_pitch;
+            }
             let coded_height = self.request.coded_height;
             let height = coded_height as usize;
             let bytes = stride
@@ -1686,6 +2062,12 @@ mod platform {
                     planar_from_p010(surface_bytes, stride, coded_height, self.request.crop)?
                 }
             };
+            drop(_guard);
+            let post_decode_usage = self.device.query_video_memory().current_usage_bytes;
+            let delta = post_decode_usage.saturating_sub(self.pre_open_usage_bytes);
+            if delta > self.measured_os_residency_delta_bytes {
+                self.measured_os_residency_delta_bytes = delta;
+            }
             Ok(PlanarFrame {
                 width: self.request.crop.width,
                 height: self.request.crop.height,
@@ -1738,9 +2120,14 @@ mod platform {
                         continue;
                     }
                 }
-                VideoCodec::Hevc | VideoCodec::Av1 => match config.bitstream_raw {
+                VideoCodec::Hevc => match config.bitstream_raw {
                     2 => 2u32,
                     1 => 1u32,
+                    _ => continue,
+                },
+                VideoCodec::Av1 => match config.bitstream_raw {
+                    1 => 2u32,
+                    2 => 1u32,
                     _ => continue,
                 },
             };
@@ -1829,6 +2216,7 @@ mod platform {
                     dedicated_video_memory: 0,
                     shared_system_memory: 0,
                     unified_memory: false,
+                    video_memory: VideoMemoryBudget::default(),
                     profiles: Vec::new(),
                 }
             }
@@ -1845,6 +2233,7 @@ mod platform {
                     dedicated_video_memory: device.dedicated_video_memory,
                     shared_system_memory: device.shared_system_memory,
                     unified_memory: device.unified_memory,
+                    video_memory: device.video_memory,
                     profiles: Vec::new(),
                 }
             }
@@ -1908,17 +2297,18 @@ mod platform {
             dedicated_video_memory: device.dedicated_video_memory,
             shared_system_memory: device.shared_system_memory,
             unified_memory: device.unified_memory,
+            video_memory: device.video_memory,
             profiles: offered,
         }
     }
 }
 
-/// The operating system side of the decoder on platforms without Direct3D 11.
+/// The operating system side of the decoder on platforms without a Windows video decoder.
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::*;
 
-    /// A decoder session that non-Direct3D platforms do not offer.
+    /// A decoder session that platforms without a supported OS decoder do not offer.
     pub struct Session {
         request: DecodeRequest,
     }
@@ -1943,6 +2333,10 @@ mod platform {
             ""
         }
 
+        pub fn adapter_luid(&self) -> &str {
+            ""
+        }
+
         pub fn unified_memory(&self) -> bool {
             false
         }
@@ -1955,6 +2349,18 @@ mod platform {
             0
         }
 
+        pub fn query_video_memory(&self) -> VideoMemoryBudget {
+            VideoMemoryBudget::default()
+        }
+
+        pub fn surface_footprint(&self) -> SurfaceFootprint {
+            SurfaceFootprint {
+                nominal_bytes: self.request.surface_pool_bytes(),
+                aligned_bytes: self.request.aligned_surface_pool_bytes(None),
+                ..SurfaceFootprint::default()
+            }
+        }
+
         pub fn decode(
             &mut self,
             _surface: u32,
@@ -1964,7 +2370,7 @@ mod platform {
         }
     }
 
-    /// Report that this platform has no Direct3D 11 hardware video decoder.
+    /// Report that this platform has no hardware video decoder.
     pub fn probe_adapter(_adapter_luid: Option<&str>) -> Capabilities {
         Capabilities {
             available: false,
@@ -1978,8 +2384,17 @@ mod platform {
             dedicated_video_memory: 0,
             shared_system_memory: 0,
             unified_memory: false,
+            video_memory: VideoMemoryBudget::default(),
             profiles: Vec::new(),
         }
+    }
+
+    pub fn enumerate_adapters() -> Vec<Capabilities> {
+        Vec::new()
+    }
+
+    pub fn query_adapter_memory(_adapter_luid: Option<&str>) -> Option<VideoMemoryBudget> {
+        None
     }
 }
 
@@ -2330,8 +2745,20 @@ mod tests {
             assert_eq!(caps.available, !caps.profiles.is_empty());
             if caps.available {
                 assert!(!caps.adapter.is_empty());
-                assert_ne!(caps.adapter, "Direct3D 11 device");
+                assert_ne!(caps.adapter, "graphics video device");
                 assert!(!caps.adapter_luid.is_empty());
+                assert!(
+                    caps.video_memory.live_os_budget && caps.video_memory.os_budget_bytes > 0,
+                    "expected live OS video-memory budget from QueryVideoMemoryInfo, got {:?}",
+                    caps.video_memory
+                );
+                assert!(caps.video_memory.available_bytes <= caps.video_memory.os_budget_bytes);
+                let live_mem = query_adapter_memory(Some(&caps.adapter_luid))
+                    .expect("live adapter memory query");
+                assert!(live_mem.live_os_budget && live_mem.os_budget_bytes > 0);
+                let all = enumerate_adapters();
+                assert!(!all.is_empty());
+                assert!(all.iter().any(|a| a.adapter_luid == caps.adapter_luid));
             } else {
                 assert!(!caps.reason.is_empty());
             }
@@ -2341,5 +2768,41 @@ mod tests {
             assert!(caps.profiles.is_empty());
             assert!(caps.adapter.is_empty());
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dxgi_adapter3_iid_and_memory_info_layout_match_abi() {
+        assert_eq!(
+            std::mem::size_of::<platform::QueryVideoMemoryInfo>(),
+            32
+        );
+        let raw_iid: [u8; 16] = unsafe { std::mem::transmute(platform::IID_IDXGIADAPTER3) };
+        assert_eq!(
+            raw_iid,
+            [
+                0xa4, 0x67, 0x59, 0x64, 0x92, 0x13, 0x10, 0x43, 0xa7, 0x98, 0x80, 0x53, 0xce,
+                0x3e, 0x93, 0xfd
+            ]
+        );
+    }
+
+    #[test]
+    fn aligned_surface_pool_accounts_for_driver_pitch_and_granularity() {
+        let req = DecodeRequest {
+            codec: VideoCodec::H264,
+            bit_depth: BitDepth::Eight,
+            pixel_format: PixelFormat::Nv12,
+            coded_width: 1920,
+            coded_height: 1088,
+            crop: crop(1920, 1080),
+            surface_count: 6,
+        };
+        let nominal = req.surface_pool_bytes();
+        let aligned_est = req.aligned_surface_pool_bytes(None);
+        let aligned_wide = req.aligned_surface_pool_bytes(Some(2048));
+        assert!(aligned_est >= nominal);
+        assert!(aligned_wide >= aligned_est);
+        assert_eq!(aligned_est % (64 * 1024), 0);
     }
 }

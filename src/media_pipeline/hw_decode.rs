@@ -1,21 +1,32 @@
 //! Choosing and driving the operating system's hardware video decoder.
 //!
-//! The product asks the operating system what it can decode, checks the active
-//! accelerator policy (`--accelerator`, `JOB_DEVICE`, persisted settings),
-//! enforces the active R16 memory budget (Standard 50% / Performance / YOLO
-//! with unified-memory single-counting), and falls back truthfully to the
-//! product's own multicore CPU decoder whenever hardware is disabled, over
-//! budget, unsupported for a codec, or declines a stream.
+//! The product enumerates every compatible hardware adapter, queries live
+//! operating-system video-memory budgets (`QueryVideoMemoryInfo`), honors the
+//! active accelerator policy (`--accelerator`, `JOB_DEVICE`, persisted
+//! settings), enforces the active R16 memory budget (Standard 50% of current
+//! usable OS budget / Performance up to usable OS budget / YOLO uncapped with
+//! unified-memory single-counting), and falls back truthfully to the product's
+//! own multicore CPU decoder whenever hardware is disabled, over budget,
+//! unsupported for a codec, or declines a stream.
 //!
-//! Every decision and execution records measured telemetry distinguishing
-//! advertised hardware capability from actual execution.
+//! Supported hardware decode drivers: H.264 8-bit, HEVC 8-bit/10-bit, and
+//! AV1 8-bit/10-bit. Every decision and execution records measured telemetry
+//! distinguishing advertised hardware capability from actual execution.
+
+#[path = "hw_decode_av1.rs"]
+pub mod av1;
+#[path = "hw_decode_hevc.rs"]
+pub mod hevc;
+
+pub use av1::HardwareAv1;
+pub use hevc::HardwareHevc;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use disc_os_ffi::d3d11va::{
+use disc_os_ffi::video_decode::{
     self, BitDepth, BufferKind, DecodeRequest, DecoderBuffer, PixelFormat, PlanarFrame, Planes,
-    VideoCodec,
+    SurfaceFootprint, VideoCodec,
 };
 
 use crate::media_pipeline::h264::{
@@ -53,12 +64,24 @@ pub struct DecodeExecutionReceipt {
     pub actual_decoder: String,
     /// Adapter description when hardware executed, or empty for CPU software.
     pub adapter: String,
+    /// Adapter LUID when hardware executed, or empty for CPU software.
+    pub adapter_luid: String,
     /// Measured frames decoded in this execution.
     pub frames_decoded: u64,
     /// Measured planar frame bytes read back from hardware (0 for CPU software).
     pub bytes_read_back: u64,
-    /// Surface pool + staging memory footprint reserved in bytes (0 for CPU software).
+    /// Total host staging readback transfers executed (0 for CPU software).
+    pub host_transfers: u64,
+    /// Truthful host-transfer path (`"staging_readback"` or `"cpu_software"`).
+    pub transfer_mode: String,
+    /// Driver-aligned / reserved surface pool memory footprint in bytes (0 for CPU software).
     pub surface_pool_bytes: u64,
+    /// Measured OS process video-memory residency delta (`QueryVideoMemoryInfo`) in bytes.
+    pub measured_residency_bytes: u64,
+    /// Live OS process video-memory usage at completion in bytes.
+    pub process_video_memory_usage_bytes: u64,
+    /// Live OS usable video-memory budget at completion in bytes.
+    pub os_video_memory_budget_bytes: u64,
     /// Whether the hardware device used unified/coherent physical memory.
     pub unified_memory: bool,
     /// Measured wall-clock duration in milliseconds.
@@ -229,34 +252,65 @@ pub fn pinned_gpu_luid_for(policy: &str) -> Option<String> {
     }
 }
 
-/// Whether the product has an implemented hardware bitstream-to-DXVA decode
-/// driver for `(codec, bit_depth)`.
+/// Whether the product has an implemented hardware bitstream-to-accelerator
+/// decode driver for `(codec, bit_depth)`.
 ///
 /// Only codecs with a genuine live hardware decode path may be reported as
 /// `"hardware"` in `plan()` (R5 / R20 truthfulness).
 pub fn is_codec_implemented(codec: VideoCodec, bit_depth: BitDepth) -> bool {
-    matches!((codec, bit_depth), (VideoCodec::H264, BitDepth::Eight))
+    matches!(
+        (codec, bit_depth),
+        (VideoCodec::H264, BitDepth::Eight)
+            | (VideoCodec::Hevc, BitDepth::Eight)
+            | (VideoCodec::Hevc, BitDepth::Ten)
+            | (VideoCodec::Av1, BitDepth::Eight)
+            | (VideoCodec::Av1, BitDepth::Ten)
+    )
 }
 
 /// What the operating system offers for hardware video decoding on the default
 /// adapter.
-pub fn capabilities() -> &'static d3d11va::Capabilities {
-    static CACHED: OnceLock<d3d11va::Capabilities> = OnceLock::new();
-    CACHED.get_or_init(d3d11va::probe)
+pub fn capabilities() -> &'static video_decode::Capabilities {
+    static CACHED: OnceLock<video_decode::Capabilities> = OnceLock::new();
+    CACHED.get_or_init(video_decode::probe)
+}
+
+/// Every compatible hardware adapter discovered on the host and its video
+/// decoder profiles and initial OS video-memory budget.
+///
+/// Automatic policy schedules across every adapter in this list so supported
+/// codecs on secondary GPUs (e.g., an iGPU QuickSync or discrete media engine)
+/// are used by default without requiring manual opt-in (R20).
+pub fn all_capabilities() -> &'static [video_decode::Capabilities] {
+    static ALL: OnceLock<Vec<video_decode::Capabilities>> = OnceLock::new();
+    ALL.get_or_init(video_decode::enumerate_adapters)
 }
 
 /// What the operating system offers for hardware video decoding on the adapter
 /// selected by `pinned_luid` (or the default adapter when `None`).
 ///
 /// Results are cached per LUID because installed hardware adapters do not
-/// change while the process runs.
-pub fn capabilities_for(pinned_luid: Option<&str>) -> d3d11va::Capabilities {
+/// change while the process runs; live OS video-memory budgets are refreshed
+/// dynamically via `video_decode::query_adapter_memory` on each budget check.
+pub fn capabilities_for(pinned_luid: Option<&str>) -> video_decode::Capabilities {
     use std::collections::HashMap;
-    static BY_LUID: OnceLock<Mutex<HashMap<String, d3d11va::Capabilities>>> = OnceLock::new();
+    static BY_LUID: OnceLock<Mutex<HashMap<String, video_decode::Capabilities>>> = OnceLock::new();
     match pinned_luid {
-        None => capabilities().clone(),
+        None => {
+            if let Some(first) = all_capabilities().first() {
+                first.clone()
+            } else {
+                capabilities().clone()
+            }
+        }
         Some(luid) => {
             let key = luid.trim().to_ascii_lowercase();
+            if let Some(found) = all_capabilities()
+                .iter()
+                .find(|c| c.adapter_luid.eq_ignore_ascii_case(&key))
+            {
+                return found.clone();
+            }
             let cache = BY_LUID.get_or_init(|| Mutex::new(HashMap::new()));
             if let Some(existing) = cache
                 .lock()
@@ -266,7 +320,7 @@ pub fn capabilities_for(pinned_luid: Option<&str>) -> d3d11va::Capabilities {
             {
                 return existing;
             }
-            let caps = d3d11va::probe_adapter(Some(&key));
+            let caps = video_decode::probe_adapter(Some(&key));
             cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -276,12 +330,68 @@ pub fn capabilities_for(pinned_luid: Option<&str>) -> d3d11va::Capabilities {
     }
 }
 
+/// Select the best compatible hardware adapter for `(codec, bit_depth)` under
+/// `policy`.
+///
+/// When `policy` pins a specific GPU LUID (`gpu:<luid>`), only that adapter is
+/// considered. Under automatic policy (`auto` / `gpu`), every enumerated
+/// hardware adapter is examined and the compatible adapter with the largest
+/// live OS video-memory headroom is chosen without requiring user opt-in.
+pub fn select_adapter_for_policy(
+    codec: VideoCodec,
+    bit_depth: BitDepth,
+    policy: &str,
+) -> Option<video_decode::Capabilities> {
+    let pinned_luid = match evaluate_policy(policy) {
+        VideoDecodePolicy::Disabled(_) => return None,
+        VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
+    };
+    if let Some(luid) = pinned_luid {
+        let caps = capabilities_for(Some(&luid));
+        return (caps.available && caps.profiles.iter().any(|p| p.carries(codec, bit_depth)))
+            .then_some(caps);
+    }
+
+    let candidates: Vec<&video_decode::Capabilities> = all_capabilities()
+        .iter()
+        .filter(|caps| caps.available && caps.profiles.iter().any(|p| p.carries(codec, bit_depth)))
+        .collect();
+    if candidates.is_empty() {
+        let default_caps = capabilities();
+        return (default_caps.available
+            && default_caps
+                .profiles
+                .iter()
+                .any(|p| p.carries(codec, bit_depth)))
+        .then(|| default_caps.clone());
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+    // Prefer the compatible adapter with the largest live OS video-memory headroom.
+    let mut best: Option<(u64, &video_decode::Capabilities)> = None;
+    for caps in candidates {
+        let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+        let mem = video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory);
+        let headroom = mem.usable_available_bytes(
+            caps.dedicated_video_memory,
+            caps.shared_system_memory,
+            caps.unified_memory,
+        );
+        if best.as_ref().map_or(true, |(top, _)| headroom > *top) {
+            best = Some((headroom, caps));
+        }
+    }
+    best.map(|(_, caps)| caps.clone())
+}
+
 /// Pick the decoder for a stream under the active accelerator policy.
 ///
 /// Respects `--accelerator cpu` (and any non-GPU explicit disable) without
-/// probing Direct3D 11, checks whether the adapter offers a matching profile
-/// and pixel format, and only selects `DecoderChoice::Hardware` for codecs
-/// with an implemented hardware decode driver.
+/// probing graphics APIs, searches every compatible hardware adapter under
+/// automatic policy, checks whether an adapter offers a matching profile and
+/// pixel format, and selects `DecoderChoice::Hardware` for every implemented
+/// hardware decode driver.
 pub fn plan(codec: VideoCodec, bit_depth: BitDepth) -> DecoderPlan {
     plan_for_policy(codec, bit_depth, &active_accelerator_policy())
 }
@@ -298,46 +408,41 @@ pub fn plan_for_policy(codec: VideoCodec, bit_depth: BitDepth, policy: &str) -> 
         VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
     };
 
-    let caps = capabilities_for(pinned_luid.as_deref());
-    if !caps.available {
-        return DecoderPlan {
-            choice: DecoderChoice::Software,
-            reason: caps.reason,
-        };
-    }
-
-    let offered = caps
-        .profiles
-        .iter()
-        .find(|profile| profile.carries(codec, bit_depth));
-    let Some(offered) = offered else {
-        return DecoderPlan {
-            choice: DecoderChoice::Software,
-            reason: format!(
-                "the adapter offers no {} {} bit decoder profile",
-                codec.label(),
-                bit_depth.bits()
-            ),
-        };
-    };
-
     if !is_codec_implemented(codec, bit_depth) {
         return DecoderPlan {
             choice: DecoderChoice::Software,
             reason: format!(
-                "adapter exposes {} {} bit profile ({}), but the {} hardware decode driver is not yet implemented; using software decoder",
+                "{} {} bit hardware decode driver is not implemented; using software decoder",
                 codec.label(),
-                bit_depth.bits(),
-                offered.profile.label,
-                codec.label()
+                bit_depth.bits()
             ),
         };
     }
 
+    if let Some(selected) = select_adapter_for_policy(codec, bit_depth, policy) {
+        return DecoderPlan {
+            choice: DecoderChoice::Hardware,
+            reason: format!(
+                "{} decodes {} {} bit pictures",
+                selected.adapter,
+                codec.label(),
+                bit_depth.bits()
+            ),
+        };
+    }
+
+    let fallback_caps = capabilities_for(pinned_luid.as_deref());
+    if !fallback_caps.available && all_capabilities().iter().all(|c| !c.available) {
+        return DecoderPlan {
+            choice: DecoderChoice::Software,
+            reason: fallback_caps.reason,
+        };
+    }
+
     DecoderPlan {
-        choice: DecoderChoice::Hardware,
+        choice: DecoderChoice::Software,
         reason: format!(
-            "the adapter decodes {} {} bit pictures",
+            "no compatible adapter offers a {} {} bit decoder profile",
             codec.label(),
             bit_depth.bits()
         ),
@@ -345,9 +450,10 @@ pub fn plan_for_policy(codec: VideoCodec, bit_depth: BitDepth, policy: &str) -> 
 }
 
 /// RAII reservation of decoder surface pool memory in the process R16 ledger.
-struct BudgetReservation {
-    module_name: String,
-    surface_pool_bytes: u64,
+pub(crate) struct BudgetReservation {
+    pub(crate) module_name: String,
+    pub(crate) host_frame_bytes: u64,
+    pub(crate) surface_pool_bytes: u64,
 }
 
 impl Drop for BudgetReservation {
@@ -358,37 +464,98 @@ impl Drop for BudgetReservation {
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn reserve_surface_budget(
+/// Reserve surface pool memory against the live OS video-memory budget
+/// (`IDXGIAdapter3::QueryVideoMemoryInfo`) and the process R16 residency ledger.
+pub(crate) fn reserve_surface_budget(
     request: &DecodeRequest,
-    caps: &d3d11va::Capabilities,
+    caps: &video_decode::Capabilities,
 ) -> Result<BudgetReservation, String> {
-    let accel_total = if caps.unified_memory {
-        caps.shared_system_memory.max(caps.dedicated_video_memory)
-    } else {
-        caps.dedicated_video_memory
-    };
-    memory_budget::register_shared_accelerator_capacity(
-        accel_total,
-        accel_total,
+    let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+    let live_mem = video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory);
+    let usable_budget = live_mem.usable_budget_bytes(
+        caps.dedicated_video_memory,
+        caps.shared_system_memory,
+        caps.unified_memory,
+    );
+    let usable_available = live_mem.usable_available_bytes(
+        caps.dedicated_video_memory,
+        caps.shared_system_memory,
         caps.unified_memory,
     );
 
-    let pool_bytes = request.surface_pool_bytes();
+    // Register current OS usable video-memory budget and current available
+    // headroom (never duplicating static adapter total as available).
+    memory_budget::register_shared_accelerator_capacity(
+        usable_budget,
+        usable_available,
+        caps.unified_memory,
+    );
+
+    // Account for driver pitch/tile/64 KiB surface alignment granularity.
+    let pool_bytes = request.aligned_surface_pool_bytes(None);
     let host_frame_bytes = request.single_surface_bytes();
+
+    // Enforce live OS video-memory budget headroom in Standard and Performance
+    // modes (Microsoft QueryVideoMemoryInfo contract); YOLO lifts software caps.
+    let active_policy = memory_budget::shared_policy();
+    if !active_policy.mode.is_yolo() && live_mem.live_os_budget && usable_budget > 0 {
+        let os_limit = match active_policy.mode {
+            memory_budget::ResourceMode::Standard => usable_available.min(usable_budget / 2),
+            memory_budget::ResourceMode::Performance => usable_available,
+            memory_budget::ResourceMode::Yolo => u64::MAX,
+        };
+        if pool_bytes > os_limit {
+            let mode = active_policy.mode.label();
+            return Err(format!(
+                "hardware video decoder surface pool ({pool_bytes} aligned bytes) exceeds {mode} live OS video-memory budget headroom ({os_limit} bytes available of {usable_budget} bytes OS budget, {} bytes currently resident)",
+                live_mem.current_usage_bytes
+            ));
+        }
+    }
+
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let module_name = format!("hw_video_decode:{}:{seq}", request.codec.label());
     match memory_budget::load_shared(&module_name, host_frame_bytes, pool_bytes) {
         Ok(_) => Ok(BudgetReservation {
             module_name,
+            host_frame_bytes,
             surface_pool_bytes: pool_bytes,
         }),
         Err(failure) => {
-            let mode = memory_budget::shared_policy().mode.label();
+            let mode = active_policy.mode.label();
             let requested = failure
                 .system_bytes
                 .saturating_add(failure.accelerator_bytes);
             Err(format!(
                 "hardware video decoder surface pool ({requested} bytes) exceeds {mode} memory budget (ceiling {} bytes)",
+                failure.ceiling
+            ))
+        }
+    }
+}
+
+/// Update an active R16 ledger reservation when live driver row-pitch or OS
+/// `QueryVideoMemoryInfo` residency exceeds the pre-open aligned estimate.
+pub(crate) fn update_surface_budget(
+    reservation: &mut BudgetReservation,
+    measured_bytes: u64,
+) -> Result<(), String> {
+    if measured_bytes <= reservation.surface_pool_bytes {
+        return Ok(());
+    }
+    match memory_budget::load_shared(
+        &reservation.module_name,
+        reservation.host_frame_bytes,
+        measured_bytes,
+    ) {
+        Ok(_) => {
+            reservation.surface_pool_bytes = measured_bytes;
+            Ok(())
+        }
+        Err(failure) => {
+            let mode = memory_budget::shared_policy().mode.label();
+            Err(format!(
+                "measured hardware video decoder residency ({measured_bytes} bytes) exceeds {mode} memory budget (ceiling {} bytes)",
                 failure.ceiling
             ))
         }
@@ -435,7 +602,7 @@ struct Slice {
 /// the active R16 budget, honors `--accelerator cpu`, handles mid-stream SPS
 /// reconfiguration, and mutates decoder state only after a frame decode succeeds.
 pub struct HardwareH264 {
-    decoder: Option<d3d11va::Decoder>,
+    decoder: Option<video_decode::Decoder>,
     budget: Option<BudgetReservation>,
     surfaces: u32,
     next_surface_hint: u32,
@@ -450,6 +617,7 @@ pub struct HardwareH264 {
     height: usize,
     frames_decoded: u64,
     bytes_read_back: u64,
+    host_transfers: u64,
 }
 
 impl HardwareH264 {
@@ -471,6 +639,7 @@ impl HardwareH264 {
             height: 0,
             frames_decoded: 0,
             bytes_read_back: 0,
+            host_transfers: 0,
         }
     }
 
@@ -535,6 +704,11 @@ impl HardwareH264 {
         self.decoder.as_ref().map_or("", |dec| dec.adapter())
     }
 
+    /// Adapter LUID reported by the currently open hardware session.
+    pub fn adapter_luid(&self) -> &str {
+        self.decoder.as_ref().map_or("", |dec| dec.adapter_luid())
+    }
+
     /// Whether the currently open hardware session uses unified memory.
     pub fn unified_memory(&self) -> bool {
         self.decoder
@@ -550,6 +724,18 @@ impl HardwareH264 {
     /// Total planar bytes read back by this hardware session.
     pub fn bytes_read_back(&self) -> u64 {
         self.bytes_read_back
+    }
+
+    /// Total staging readback transfers performed by this hardware session.
+    pub fn host_transfers(&self) -> u64 {
+        self.host_transfers
+    }
+
+    /// Nominal, driver-aligned, and OS-measured residency footprint of this session.
+    pub fn surface_footprint(&self) -> SurfaceFootprint {
+        self.decoder
+            .as_ref()
+            .map_or_else(SurfaceFootprint::default, |dec| dec.surface_footprint())
     }
 
     /// Surface pool + staging memory footprint currently reserved by this session.
@@ -662,6 +848,10 @@ impl HardwareH264 {
             DecoderBuffer::with_mbs(BufferKind::SliceControl, &slice_control, total_mbs),
         ];
         let frame = decoder.decode(u32::from(place), &buffers)?;
+        let footprint = decoder.surface_footprint();
+        if let Some(ref mut reservation) = self.budget {
+            let _ = update_surface_budget(reservation, footprint.effective_reserved_bytes());
+        }
         let picture = to_yuv_frame(&frame)?;
 
         // Commit state strictly after hardware decode and planar conversion succeed.
@@ -675,6 +865,7 @@ impl HardwareH264 {
         self.height = picture.height;
         self.frames_decoded = self.frames_decoded.saturating_add(1);
         self.bytes_read_back = self.bytes_read_back.saturating_add(frame.byte_len() as u64);
+        self.host_transfers = self.host_transfers.saturating_add(1);
         Ok(Some(picture))
     }
 
@@ -729,7 +920,7 @@ impl HardwareH264 {
         let needed_surfaces = (sps.max_num_ref_frames.clamp(1, 16) as u32 + 2).min(32);
         let coded_width = (sps.mb_w * 16) as u32;
         let coded_height = (sps.frame_mb_h * 16) as u32;
-        let crop = d3d11va::CropRect {
+        let crop = video_decode::CropRect {
             left: sps.crop_x as u32,
             top: sps.crop_y as u32,
             width: sps.width as u32,
@@ -764,17 +955,22 @@ impl HardwareH264 {
         };
         request.validate()?;
 
-        let pinned_luid = pinned_gpu_luid_for(&policy);
-        let caps = capabilities_for(pinned_luid.as_deref());
-        let mut reservation = reserve_surface_budget(&request, &caps)?;
+        let selected_caps = select_adapter_for_policy(VideoCodec::H264, BitDepth::Eight, &policy)
+            .ok_or_else(|| "no compatible hardware adapter supports H.264 8-bit decode".to_owned())?;
+        let target_luid = (!selected_caps.adapter_luid.is_empty())
+            .then_some(selected_caps.adapter_luid.as_str());
+        let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = d3d11va::Decoder::open_on_adapter(&request, pinned_luid.as_deref())?;
+        let decoder = video_decode::Decoder::open_on_adapter(&request, target_luid)?;
         let actual_surfaces = decoder.surface_count();
-        if actual_surfaces > needed_surfaces {
-            // Re-reserve if the driver raised surface_count to min_render_target_buffers.
+        let footprint = decoder.surface_footprint();
+        let effective_bytes = footprint.effective_reserved_bytes();
+        if actual_surfaces > needed_surfaces || effective_bytes > reservation.surface_pool_bytes {
+            // Re-reserve if driver raised surface_count or OS residency exceeded estimate.
             let actual_req = *decoder.request();
             drop(reservation);
-            reservation = reserve_surface_budget(&actual_req, &caps)?;
+            reservation = reserve_surface_budget(&actual_req, &selected_caps)?;
+            update_surface_budget(&mut reservation, effective_bytes)?;
         }
 
         self.surfaces = actual_surfaces;
@@ -1247,36 +1443,36 @@ fn slice_control_entry(location: u32, length: u32) -> [u8; 10] {
 
 /// Sequential little-endian byte serializer for DXVA structures.
 #[derive(Default)]
-struct Writer {
+pub(crate) struct Writer {
     bytes: Vec<u8>,
 }
 
 impl Writer {
-    fn u8(&mut self, value: u8) {
+    pub(crate) fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
 
-    fn u16(&mut self, value: u16) {
+    pub(crate) fn u16(&mut self, value: u16) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn u32(&mut self, value: u32) {
+    pub(crate) fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn i8(&mut self, value: i8) {
+    pub(crate) fn i8(&mut self, value: i8) {
         self.bytes.push(value as u8);
     }
 
-    fn i32(&mut self, value: i32) {
+    pub(crate) fn i32(&mut self, value: i32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn bytes(&mut self, value: &[u8]) {
+    pub(crate) fn bytes(&mut self, value: &[u8]) {
         self.bytes.extend_from_slice(value);
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -1308,8 +1504,8 @@ fn split_sample(sample: &[u8], nal_length_size: usize) -> Vec<&[u8]> {
     nals
 }
 
-/// Turn a decoded picture into the product's picture form.
-fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, String> {
+/// Turn a decoded picture into the product's 8-bit picture form.
+pub(crate) fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, String> {
     match &frame.planes {
         Planes::Eight { y, u, v } => Ok(DecodedYuvFrame {
             width: frame.width as usize,
@@ -1423,22 +1619,23 @@ mod tests {
         assert_eq!(cpu_plan.choice, DecoderChoice::Software);
         assert_eq!(cpu_plan.reason, "CPU requested");
 
-        // HEVC and AV1 must truthfully report software until their hardware
-        // bitstream-to-DXVA drivers are implemented (R5 / R20).
-        let hevc_plan = plan_for_policy(VideoCodec::Hevc, BitDepth::Eight, "auto");
-        assert_eq!(hevc_plan.choice, DecoderChoice::Software);
-        assert!(!hevc_plan.reason.is_empty());
-
-        let av1_plan = plan_for_policy(VideoCodec::Av1, BitDepth::Eight, "auto");
-        assert_eq!(av1_plan.choice, DecoderChoice::Software);
-        assert!(!av1_plan.reason.is_empty());
-
-        let caps = capabilities();
-        let h264_plan = plan_for_policy(VideoCodec::H264, BitDepth::Eight, "auto");
-        if caps.available && caps.profiles.iter().any(|p| p.carries(VideoCodec::H264, BitDepth::Eight)) {
-            assert_eq!(h264_plan.choice, DecoderChoice::Hardware);
-        } else {
-            assert_eq!(h264_plan.choice, DecoderChoice::Software);
+        // All implemented codecs (H.264 8-bit, HEVC 8/10-bit, AV1 8/10-bit)
+        // must choose hardware iff a discovered adapter carries the profile.
+        for (codec, depth) in [
+            (VideoCodec::H264, BitDepth::Eight),
+            (VideoCodec::Hevc, BitDepth::Eight),
+            (VideoCodec::Hevc, BitDepth::Ten),
+            (VideoCodec::Av1, BitDepth::Eight),
+            (VideoCodec::Av1, BitDepth::Ten),
+        ] {
+            let plan = plan_for_policy(codec, depth, "auto");
+            assert!(!plan.reason.is_empty());
+            let has_hw = select_adapter_for_policy(codec, depth, "auto").is_some();
+            if has_hw {
+                assert_eq!(plan.choice, DecoderChoice::Hardware);
+            } else {
+                assert_eq!(plan.choice, DecoderChoice::Software);
+            }
         }
     }
 

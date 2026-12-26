@@ -174,6 +174,31 @@ pub fn stream_ordered_avc_frames_from(
     stream_ordered_avc_frames_from_software(file, video, start, on_frame)
 }
 
+/// Choose the sync-sample decode entry index for a reordered track when the
+/// caller requests output beginning at `requested_start`.
+///
+/// Reordered tracks no longer decode from sample 0 when `requested_start > 0`:
+/// decoding starts at the nearest sync sample at or before `requested_start`
+/// and frames prior to `requested_start` are suppressed during reorder drain.
+pub(crate) fn reordered_decode_start(video: &mp4::Mp4Track, requested_start: usize) -> usize {
+    let clamped = requested_start.min(video.sizes.len());
+    if clamped == 0 || clamped == video.sizes.len() {
+        return clamped;
+    }
+    if video.sync_samples.is_empty() {
+        return clamped;
+    }
+    video
+        .sync_samples
+        .iter()
+        .filter_map(|&s| {
+            let idx = s.saturating_sub(1) as usize;
+            (idx <= clamped).then_some(idx)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Pure-Rust software H.264 baseline path for streaming ordered AVC frames.
 pub fn stream_ordered_avc_frames_from_software(
     file: &mut std::fs::File,
@@ -206,9 +231,12 @@ pub fn stream_ordered_avc_frames_from_software(
         reordered
     };
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
-    let start = if has_reorder { 0 } else { start.min(video.sizes.len()) };
+    let requested_start = start.min(video.sizes.len());
+    if requested_start >= video.sizes.len() {
+        return Ok(());
+    }
     if !has_reorder {
-        for index in start..video.sizes.len() {
+        for index in requested_start..video.sizes.len() {
             let sample = mp4::read_sample(file, video, index)?;
             let frame = decoder.decode_avcc_sample(&sample)?;
             if !on_frame(index, frame)? {
@@ -219,11 +247,41 @@ pub fn stream_ordered_avc_frames_from_software(
     }
 
     const REORDER_WINDOW: usize = 32;
+    let decode_start = reordered_decode_start(video, requested_start);
     let mut window: Vec<(i128, usize, super::h264::DecodedYuvFrame)> =
         Vec::with_capacity(REORDER_WINDOW + 1);
     let mut decode_tick = 0i128;
+    for index in 0..decode_start {
+        let dur = video
+            .sample_durations
+            .get(index)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
+        decode_tick += i128::from(dur.max(1));
+    }
+    let min_display_tick = if requested_start > decode_start {
+        let mut req_tick = decode_tick;
+        for index in decode_start..requested_start {
+            let dur = video
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(video.sample_delta.max(1));
+            req_tick += i128::from(dur.max(1));
+        }
+        req_tick
+            + i128::from(
+                video
+                    .composition_offsets
+                    .get(requested_start)
+                    .copied()
+                    .unwrap_or(0),
+            )
+    } else {
+        i128::MIN
+    };
     let mut emitted = 0usize;
-    for index in 0..video.sizes.len() {
+    for index in decode_start..video.sizes.len() {
         let sample = mp4::read_sample(file, video, index)?;
         let frame = decoder.decode_avcc_sample(&sample)?;
         let display =
@@ -242,8 +300,11 @@ pub fn stream_ordered_avc_frames_from_software(
                 .min_by_key(|(_, (tick, idx, _))| (*tick, *idx))
                 .map(|(pos, _)| pos)
                 .unwrap_or(0);
-            let (_, _, next_frame) = window.swap_remove(min_pos);
-            let out_idx = emitted;
+            let (frame_display, _, next_frame) = window.swap_remove(min_pos);
+            if frame_display < min_display_tick {
+                continue;
+            }
+            let out_idx = requested_start + emitted;
             emitted += 1;
             if !on_frame(out_idx, next_frame)? {
                 return Ok(());
@@ -251,8 +312,11 @@ pub fn stream_ordered_avc_frames_from_software(
         }
     }
     window.sort_by_key(|(tick, idx, _)| (*tick, *idx));
-    for (_, _, next_frame) in window {
-        let out_idx = emitted;
+    for (frame_display, _, next_frame) in window {
+        if frame_display < min_display_tick {
+            continue;
+        }
+        let out_idx = requested_start + emitted;
         emitted += 1;
         if !on_frame(out_idx, next_frame)? {
             return Ok(());

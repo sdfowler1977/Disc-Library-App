@@ -8,7 +8,7 @@
 
 pub mod dec;
 mod dsp;
-mod syntax;
+pub(crate) mod syntax;
 mod tables;
 
 use crate::hevc_av1::{
