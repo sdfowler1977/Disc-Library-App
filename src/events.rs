@@ -44,7 +44,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));

@@ -849,6 +849,53 @@ fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
     assert_eq!(again["scan"]["added"], 0);
     assert_eq!(again["scan"]["digests_taken"], 0, "the command line scan honoured digest:false");
 
+    // Explicit null inherits the saved default (digest_content = true) on every surface.
+    let cli_null = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": null,
+    }));
+    assert_eq!(cli_null["scan"]["digests_taken"], 7, "CLI scan with digest:null inherits saved default");
+
+    // Non-boolean, non-null digest values must be rejected identically on CLI,
+    // direct MCP, MCP object envelope, and MCP JSON-string envelope (P1-4 parity).
+    for bad_digest in [
+        json!("false"),
+        json!("true"),
+        json!(0),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        let payload = json!({
+            "action": "scan",
+            "root": scratch.library.display().to_string(),
+            "digest": bad_digest,
+        });
+        let cli_err = scratch.operation_error(payload.clone());
+        assert!(
+            cli_err.to_ascii_lowercase().contains("digest"),
+            "CLI must reject non-boolean digest {bad_digest}: {cli_err}"
+        );
+        server.call_error(OPERATION, payload.clone());
+        server.call_error(OPERATION, json!({"input": payload.clone()}));
+        server.call_error(OPERATION, json!({"input": payload.to_string()}));
+    }
+
+    // `digest` is only allowed on `scan`, never on report/status/recover/save.
+    for non_scan in ["report", "status", "recover"] {
+        let payload = json!({"action": non_scan, "digest": false});
+        scratch.operation_error(payload.clone());
+        server.call_error(OPERATION, payload.clone());
+        server.call_error(OPERATION, json!({"input": payload}));
+    }
+
+    // Scoped-failure isolation: valid status and scan still succeed immediately after refusals.
+    let status = server.call_direct(OPERATION, json!({"action": "status"}));
+    assert_eq!(status["catalog"]["entries"], 7);
+    let cli_status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(cli_status["catalog"]["entries"], 7);
+
     server.stop();
     scratch.cleanup();
 }

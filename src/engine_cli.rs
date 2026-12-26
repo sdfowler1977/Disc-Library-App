@@ -1315,6 +1315,11 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
         }
         "audio_track_splitter" => {
             let action = match fields.get("action") {

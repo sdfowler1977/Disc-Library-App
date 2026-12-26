@@ -266,6 +266,24 @@ impl Endpoint {
     pub fn summary(&self) -> &'static str {
         spec(*self).summary
     }
+    /// HTTP route path for this endpoint.
+    pub fn path(&self) -> &'static str {
+        match self {
+            Endpoint::Mcp => "/mcp",
+            Endpoint::Acp => "/acp",
+            Endpoint::A2a => "/a2a",
+        }
+    }
+    /// Full endpoint URL derived from a live listener address.
+    pub fn url(&self, address: &str) -> String {
+        let trimmed = address.trim().trim_end_matches('/');
+        let base = trimmed
+            .strip_suffix("/mcp")
+            .or_else(|| trimmed.strip_suffix("/acp"))
+            .or_else(|| trimmed.strip_suffix("/a2a"))
+            .unwrap_or(trimmed);
+        format!("{base}{}", self.path())
+    }
 }
 
 /// The declaration entry for one endpoint.
@@ -539,7 +557,7 @@ impl ServeControls {
     pub fn status(&self, endpoint: Endpoint, address: &str) -> String {
         let slot = self.enabled[endpoint as usize];
         match (slot, address.is_empty()) {
-            (true, false) => format!("{}  {}", endpoint.label(), address),
+            (true, false) => format!("{}  {}", endpoint.label(), endpoint.url(address)),
             (true, true) => format!("{}  Starting", endpoint.label()),
             (false, _) => format!("{}  Off", endpoint.label()),
         }
@@ -550,7 +568,11 @@ impl ServeControls {
     /// The binding and the announcement come from the configuration the state
     /// holds, so store the controls into that configuration first.
     pub fn apply(&self, state: &mut bridge::State) -> String {
-        state.set(self.enabled.iter().any(|on| *on))
+        state.set_endpoints(
+            self.enabled[Endpoint::Mcp as usize],
+            self.enabled[Endpoint::Acp as usize],
+            self.enabled[Endpoint::A2a as usize],
+        )
     }
 
     /// Whether a peer is paired for task exchange.
@@ -1107,14 +1129,14 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_without_tailscale_loads_loopback() {
+    fn a_configuration_without_private_network_loads_loopback() {
         let mut cfg = config();
         cfg.share = true;
         cfg.advertise = true;
         cfg.mcp = true;
         let controls = ServeControls::load(&cfg);
         assert_eq!(controls.enabled, [true, false, false]);
-        // Without a tailnet address there is nothing to bind besides loopback.
+        // Without a private network address there is nothing to bind besides loopback.
         assert!(matches!(controls.binding, Binding::Loopback | Binding::Overlay(_)));
     }
 
@@ -1362,5 +1384,63 @@ mod tests {
             }
             Err(reason) => assert!(!reason.is_empty()),
         }
+    }
+
+    #[test]
+    fn panel_height_matches_drawn_layout() {
+        let h = panel_height();
+        let g = geometry();
+        let decl = design_widgets::serve();
+        let expected = g.heading_height
+            + decl.slot_children("content").len() as i32 * (g.row_height + g.row_gap)
+            + (decl
+                .slot_children("actions")
+                .iter()
+                .find(|n| n.text("command") == Some("scan"))
+                .and_then(|n| n.minimum_height)
+                .unwrap() as i32
+                + g.row_gap)
+            + Endpoint::ALL.len() as i32 * g.status_line;
+        assert_eq!(h, expected);
+
+        let mut canvas = Canvas::new(1200, 750);
+        let mut controls = ServeControls::load(&config());
+        let area = Rect::new(80, 60, 490, h);
+        let regions = controls.draw(&mut canvas, area, "http://127.0.0.1:18767/mcp");
+        assert!(!regions.is_empty());
+        let status_block = Endpoint::ALL.len() as i32 * g.status_line;
+        let max_control_bottom = regions.iter().map(|(_, r)| r.bottom()).max().unwrap();
+        // Every interactive control sits strictly inside the reserved area,
+        // leaving room for the status lines beneath the Scan button.
+        assert!(max_control_bottom <= area.y + h - status_block);
+        assert!(regions.iter().all(|(_, r)| r.y >= area.y && r.x >= area.x && r.right() <= area.right()));
+    }
+
+    #[test]
+    fn status_reports_per_endpoint_paths_truthfully() {
+        let mut controls = ServeControls::load(&config());
+        controls.enabled = [true, true, true];
+        assert_eq!(
+            controls.status(Endpoint::Mcp, "http://127.0.0.1:18767/mcp"),
+            "MCP  http://127.0.0.1:18767/mcp"
+        );
+        assert_eq!(
+            controls.status(Endpoint::Acp, "http://127.0.0.1:18767/mcp"),
+            "ACP  http://127.0.0.1:18767/acp"
+        );
+        assert_eq!(
+            controls.status(Endpoint::A2a, "http://127.0.0.1:18767/mcp"),
+            "A2A  http://127.0.0.1:18767/a2a"
+        );
+        // Deriving from an ACP-primary address still formats every endpoint cleanly.
+        assert_eq!(
+            controls.status(Endpoint::A2a, "http://127.0.0.1:19001/acp"),
+            "A2A  http://127.0.0.1:19001/a2a"
+        );
+        controls.enabled[Endpoint::Mcp as usize] = false;
+        assert_eq!(
+            controls.status(Endpoint::Mcp, "http://127.0.0.1:19001/acp"),
+            "MCP  Off"
+        );
     }
 }
