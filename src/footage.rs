@@ -943,14 +943,74 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
     })
 }
 
+/// Stream contiguous byte spans of an MP4/MOV track in bounded chunks (at most
+/// `max_chunk_bytes`, rounded down to a multiple of `align`) so raw PCM tracks
+/// can be converted sample-by-sample without duplicating the whole raw buffer.
+fn stream_mp4_track_chunks<F>(
+    file: &mut std::fs::File,
+    track: &mp4::Mp4Track,
+    max_chunk_bytes: usize,
+    align: usize,
+    mut on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    use std::io::{Read, Seek, SeekFrom};
+    let align = align.max(1);
+    let cap = (max_chunk_bytes / align).max(1) * align;
+    let mut buf = vec![0u8; cap];
+    let mut carry = Vec::with_capacity(align);
+    let mut bytes_read = 0u64;
+    let mut i = 0usize;
+    let n = track.sizes.len().min(track.offsets.len());
+    while i < n {
+        let start_off = track.offsets[i];
+        let mut span_len = track.sizes[i] as usize;
+        let mut j = i + 1;
+        while j < n && track.offsets[j] == start_off + span_len as u64 {
+            span_len += track.sizes[j] as usize;
+            j += 1;
+        }
+        file.seek(SeekFrom::Start(start_off))
+            .map_err(|e| format!("Cannot seek media track: {e}"))?;
+        let mut rem = span_len;
+        while rem > 0 {
+            let take = rem.min(cap - carry.len());
+            if !carry.is_empty() {
+                buf[..carry.len()].copy_from_slice(&carry);
+            }
+            let carry_len = carry.len();
+            file.read_exact(&mut buf[carry_len..carry_len + take])
+                .map_err(|e| format!("Cannot read media track: {e}"))?;
+            bytes_read = bytes_read.saturating_add(take as u64);
+            let total_avail = carry_len + take;
+            let usable = (total_avail / align) * align;
+            if usable > 0 {
+                on_chunk(&buf[..usable])?;
+            }
+            carry.clear();
+            if usable < total_avail {
+                carry.extend_from_slice(&buf[usable..total_avail]);
+            }
+            rem -= take;
+        }
+        i = j;
+    }
+    Ok(bytes_read)
+}
+
 /// Decode a single audio track of an MP4/MOV file without decoding video
-/// frames, checking estimated decoded PCM residency against `budget_bytes`
-/// before reading/decoding samples and returning `(Soundtrack, compressed_bytes_read)`.
+/// frames. Streaming codecs (`mp4a`, `alac`, PCM) decode packet/chunk-by-chunk
+/// without retaining the full compressed track alongside decoded PCM; codecs
+/// requiring a contiguous packet buffer (`ac-3`, `mp2`/`mp3`) verify
+/// `compressed_bytes + decoded_pcm_bytes <= budget_bytes` before allocation.
+/// Returns `(Soundtrack, compressed_bytes_read, peak_decode_resident_bytes)`.
 pub(crate) fn read_mp4_audio_track(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
-) -> Result<(Soundtrack, u64), String> {
+) -> Result<(Soundtrack, u64, u64), String> {
     let tracks = mp4::read_tracks(path)?;
     let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
     sound_tracks.sort_by_key(|track| {
@@ -974,98 +1034,197 @@ pub(crate) fn read_mp4_audio_track(
     let est_pcm_bytes = est_ticks
         .saturating_mul(u64::from(track.channels.max(1)))
         .saturating_mul(4);
+    let total_compressed_bytes: u64 = track.sizes.iter().map(|&s| u64::from(s)).sum();
+    let max_sample_bytes: u64 = track.sizes.iter().map(|&s| u64::from(s)).max().unwrap_or(0);
+    let needs_whole_buffer = track.is_ac3 || matches!(track.codec.as_str(), ".mp2" | ".mp3");
+    let preflight_peak = if needs_whole_buffer {
+        est_pcm_bytes.saturating_add(total_compressed_bytes)
+    } else {
+        est_pcm_bytes.saturating_add(max_sample_bytes.max(64 * 1024))
+    };
     if let Some(limit) = budget_bytes {
-        if est_pcm_bytes > limit {
+        if preflight_peak > limit {
             return Err(format!(
-                "MP4 audio track exceeds the current memory budget ({est_pcm_bytes} bytes estimated, ceiling {limit} bytes)"
+                "MP4 audio track exceeds the current memory budget ({preflight_peak} bytes estimated decode peak, ceiling {limit} bytes)"
             ));
         }
     }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes_read = 0u64;
+    let mut decode_peak_bytes = 0u64;
     let mut sound = if track.is_ac3 {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(total_compressed_bytes as usize);
         for index in 0..track.sizes.len() {
             let s = mp4::read_sample(&mut file, track, index)?;
             bytes_read = bytes_read.saturating_add(s.len() as u64);
             bytes.extend(s);
         }
-        pcm_from_ac3(&bytes)?
+        let sound = pcm_from_ac3(&bytes)?;
+        let pcm_bytes = (sound.samples.len() * std::mem::size_of::<f32>()) as u64;
+        decode_peak_bytes = bytes_read.saturating_add(pcm_bytes);
+        if let Some(limit) = budget_bytes {
+            if decode_peak_bytes > limit {
+                return Err(format!(
+                    "MP4 AC-3 audio track decode peak exceeds the current memory budget ({decode_peak_bytes} bytes, ceiling {limit} bytes)"
+                ));
+            }
+        }
+        sound
     } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(total_compressed_bytes as usize);
         for index in 0..track.sizes.len() {
             let s = mp4::read_sample(&mut file, track, index)?;
             bytes_read = bytes_read.saturating_add(s.len() as u64);
             bytes.extend(s);
         }
-        pcm_from_mp2(&bytes)?
+        let sound = pcm_from_mp2(&bytes)?;
+        let pcm_bytes = (sound.samples.len() * std::mem::size_of::<f32>()) as u64;
+        decode_peak_bytes = bytes_read.saturating_add(pcm_bytes);
+        if let Some(limit) = budget_bytes {
+            if decode_peak_bytes > limit {
+                return Err(format!(
+                    "MP4 MPEG audio track decode peak exceeds the current memory budget ({decode_peak_bytes} bytes, ceiling {limit} bytes)"
+                ));
+            }
+        }
+        sound
     } else if track.codec == "mp4a" {
         let (rate, channels) =
             crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
-        let mut samples = Vec::with_capacity(track.sizes.len());
+        if track.sizes.is_empty() {
+            return Err("Empty AAC track".into());
+        }
+        let ch = usize::from(channels);
+        let mut decoder = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(ch, rate)?;
+        let state_b = decoder.state_bytes();
+        let mut pcm = Vec::new();
+        let reserve_samples = track
+            .sizes
+            .len()
+            .checked_mul(1024 * ch)
+            .ok_or("AAC length overflow")?;
+        if let Some(limit) = budget_bytes {
+            let reserve_bytes = (reserve_samples as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(max_sample_bytes)
+                .saturating_add(state_b);
+            if reserve_bytes > limit {
+                return Err(format!(
+                    "MP4 AAC audio track exceeds the current memory budget ({reserve_bytes} bytes decode peak, ceiling {limit} bytes)"
+                ));
+            }
+        }
+        pcm.try_reserve_exact(reserve_samples)
+            .map_err(|_| "Unable to allocate AAC samples")?;
         for index in 0..track.sizes.len() {
             let s = mp4::read_sample(&mut file, track, index)?;
-            bytes_read = bytes_read.saturating_add(s.len() as u64);
-            samples.push(s);
+            let pkt_len = s.len() as u64;
+            bytes_read = bytes_read.saturating_add(pkt_len);
+            decoder.decode_frame(&s, &mut pcm)?;
+            let live = (pcm.len() as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(pkt_len)
+                .saturating_add(state_b);
+            decode_peak_bytes = decode_peak_bytes.max(live);
+            if let Some(limit) = budget_bytes {
+                if live > limit {
+                    return Err(format!(
+                        "MP4 AAC audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                    ));
+                }
+            }
         }
-        let pcm = if rate == 48_000 {
-            crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
-        } else {
-            crate::media_pipeline::aac_lc::decode_audio_with_rate(
-                &samples,
-                usize::from(channels),
-                rate,
-            )?
-        };
-        Soundtrack::new(rate, usize::from(channels), pcm)
+        Soundtrack::new(rate, ch, pcm)
     } else if track.codec == "alac" {
-        let mut samples = Vec::with_capacity(track.sizes.len());
+        let decoder = disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)?;
+        let mut pcm = Vec::new();
         for index in 0..track.sizes.len() {
             let s = mp4::read_sample(&mut file, track, index)?;
-            bytes_read = bytes_read.saturating_add(s.len() as u64);
-            samples.push(s);
+            let pkt_len = s.len() as u64;
+            bytes_read = bytes_read.saturating_add(pkt_len);
+            decoder.decode_packet(&s, &mut pcm)?;
+            let live = (pcm.len() as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(pkt_len);
+            decode_peak_bytes = decode_peak_bytes.max(live);
+            if let Some(limit) = budget_bytes {
+                if live > limit {
+                    return Err(format!(
+                        "MP4 ALAC audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                    ));
+                }
+            }
         }
-        let decoded = disc_library::audio_codecs::alac::decode_alac_packets(
-            &track.alac_cookie,
-            &samples,
-        )?;
-        Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+        if pcm.is_empty() {
+            return Err("ALAC track decoded zero frames".into());
+        }
+        Soundtrack::new(decoder.sample_rate(), decoder.channels(), pcm)
     } else if matches!(
         track.codec.as_str(),
         "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
     ) {
-        let raw = read_mp4_track_contiguous(&mut file, track)?;
-        bytes_read = bytes_read.saturating_add(raw.len() as u64);
         let ch = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
-        let pcm: Vec<f32> = match track.codec.as_str() {
-            "sowt" => raw
-                .chunks_exact(2)
-                .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
-                .collect(),
-            "twos" | "lpcm" => raw
-                .chunks_exact(2)
-                .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0)
-                .collect(),
-            "in24" => raw
-                .chunks_exact(3)
-                .map(|c| {
-                    let v = ((i32::from(c[0]) << 24)
-                        | (i32::from(c[1]) << 16)
-                        | (i32::from(c[2]) << 8))
-                        >> 8;
-                    (f64::from(v) / 8_388_608.0) as f32
-                })
-                .collect(),
-            "in32" => raw
-                .chunks_exact(4)
-                .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-                .collect(),
-            _ => raw
-                .chunks_exact(4)
-                .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
+        let sample_width = match track.codec.as_str() {
+            "sowt" | "twos" | "lpcm" => 2usize,
+            "in24" => 3usize,
+            _ => 4usize,
         };
+        let mut pcm: Vec<f32> = Vec::new();
+        let codec_name = track.codec.as_str();
+        let read_b = stream_mp4_track_chunks(&mut file, track, 64 * 1024, sample_width, |raw| {
+            match codec_name {
+                "sowt" => {
+                    pcm.reserve(raw.len() / 2);
+                    for c in raw.chunks_exact(2) {
+                        pcm.push(f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0);
+                    }
+                }
+                "twos" | "lpcm" => {
+                    pcm.reserve(raw.len() / 2);
+                    for c in raw.chunks_exact(2) {
+                        pcm.push(f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0);
+                    }
+                }
+                "in24" => {
+                    pcm.reserve(raw.len() / 3);
+                    for c in raw.chunks_exact(3) {
+                        let v = ((i32::from(c[0]) << 24)
+                            | (i32::from(c[1]) << 16)
+                            | (i32::from(c[2]) << 8))
+                            >> 8;
+                        pcm.push((f64::from(v) / 8_388_608.0) as f32);
+                    }
+                }
+                "in32" => {
+                    pcm.reserve(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        pcm.push(
+                            i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0,
+                        );
+                    }
+                }
+                _ => {
+                    pcm.reserve(raw.len() / 4);
+                    for c in raw.chunks_exact(4) {
+                        pcm.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            let live = (pcm.len() as u64)
+                .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(raw.len() as u64);
+            decode_peak_bytes = decode_peak_bytes.max(live);
+            if let Some(limit) = budget_bytes {
+                if live > limit {
+                    return Err(format!(
+                        "MP4 PCM audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        bytes_read = bytes_read.saturating_add(read_b);
         Soundtrack::new(rate, ch, pcm)
     } else {
         return Err(format!(
@@ -1075,7 +1234,7 @@ pub(crate) fn read_mp4_audio_track(
     };
     sound.language = track.language;
     sound.name = track.name.clone();
-    Ok((sound, bytes_read))
+    Ok((sound, bytes_read, decode_peak_bytes))
 }
 
 /// Decode only the audio tracks of an MP4/MOV file without decoding video frames.
@@ -1084,7 +1243,7 @@ pub(crate) fn read_mp4_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String
     let count = tracks.iter().filter(|t| &t.handler == b"soun").count();
     let mut audio = Vec::with_capacity(count);
     for idx in 0..count {
-        let (sound, _) = read_mp4_audio_track(path, idx, None)?;
+        let (sound, _, _) = read_mp4_audio_track(path, idx, None)?;
         audio.push(sound);
     }
     Ok(audio)
@@ -1105,6 +1264,8 @@ pub struct PrecisionHeader {
     pub is_native_yuv: bool,
     pub audio_tracks: usize,
     pub audio_track_estimated_bytes: Vec<u64>,
+    pub audio_track_compressed_bytes: Vec<u64>,
+    pub audio_track_decode_peak_bytes: Vec<u64>,
     pub estimated_audio_bytes: u64,
     pub supports_streaming: bool,
 }
@@ -1222,19 +1383,39 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             true,
         )
     };
-    let sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
-    let audio_track_estimated_bytes: Vec<u64> = sound_tracks
-        .iter()
-        .map(|t| {
-            let ticks: u64 = if !t.sample_durations.is_empty() {
-                t.sample_durations.iter().map(|&d| u64::from(d)).sum()
-            } else {
-                t.duration_ticks
-            };
-            let ch = u64::from(t.channels.max(1));
-            ticks.saturating_mul(ch * 4)
-        })
-        .collect();
+    let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    sound_tracks.sort_by_key(|track| {
+        let english = track.language.eq_ignore_ascii_case(b"eng");
+        match (english, track.enabled) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    });
+    let mut audio_track_estimated_bytes = Vec::with_capacity(sound_tracks.len());
+    let mut audio_track_compressed_bytes = Vec::with_capacity(sound_tracks.len());
+    let mut audio_track_decode_peak_bytes = Vec::with_capacity(sound_tracks.len());
+    for t in &sound_tracks {
+        let ticks: u64 = if !t.sample_durations.is_empty() {
+            t.sample_durations.iter().map(|&d| u64::from(d)).sum()
+        } else {
+            t.duration_ticks
+        };
+        let ch = u64::from(t.channels.max(1));
+        let est_pcm = ticks.saturating_mul(ch * 4);
+        let compressed: u64 = t.sizes.iter().map(|&s| u64::from(s)).sum();
+        let max_pkt: u64 = t.sizes.iter().map(|&s| u64::from(s)).max().unwrap_or(0);
+        let whole_buf = t.is_ac3 || matches!(t.codec.as_str(), ".mp2" | ".mp3");
+        let decode_peak = if whole_buf {
+            est_pcm.saturating_add(compressed)
+        } else {
+            est_pcm.saturating_add(max_pkt.max(64 * 1024))
+        };
+        audio_track_estimated_bytes.push(est_pcm);
+        audio_track_compressed_bytes.push(compressed);
+        audio_track_decode_peak_bytes.push(decode_peak);
+    }
     let est_audio: u64 = audio_track_estimated_bytes.iter().copied().sum();
     Ok(PrecisionHeader {
         width: video.width as usize,
@@ -1248,6 +1429,8 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         is_native_yuv,
         audio_tracks: sound_tracks.len(),
         audio_track_estimated_bytes,
+        audio_track_compressed_bytes,
+        audio_track_decode_peak_bytes,
         estimated_audio_bytes: est_audio,
         supports_streaming: true,
     })
@@ -1276,6 +1459,8 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                     is_native_yuv: !idx.has_alpha,
                     audio_tracks: idx.audio_tracks,
                     audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
+                    audio_track_compressed_bytes: idx.audio_track_compressed_bytes,
+                    audio_track_decode_peak_bytes: idx.audio_track_decode_peak_bytes,
                     estimated_audio_bytes: idx.estimated_audio_bytes,
                     supports_streaming: true,
                 });
@@ -1300,6 +1485,8 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                         is_native_yuv,
                         audio_tracks: idx.audio_tracks,
                         audio_track_estimated_bytes: idx.audio_track_estimated_bytes,
+                        audio_track_compressed_bytes: idx.audio_track_compressed_bytes,
+                        audio_track_decode_peak_bytes: idx.audio_track_decode_peak_bytes,
                         estimated_audio_bytes: idx.estimated_audio_bytes,
                         supports_streaming: true,
                     });
@@ -1343,6 +1530,12 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         is_native_yuv: false,
         audio_tracks,
         audio_track_estimated_bytes: if audio_tracks > 0 { vec![est_audio] } else { Vec::new() },
+        audio_track_compressed_bytes: if audio_tracks > 0 { vec![est_audio / 4] } else { Vec::new() },
+        audio_track_decode_peak_bytes: if audio_tracks > 0 {
+            vec![est_audio.saturating_add(est_audio / 4)]
+        } else {
+            Vec::new()
+        },
         estimated_audio_bytes: est_audio,
         supports_streaming: false,
     })
@@ -1477,6 +1670,8 @@ impl PrecisionVideoReader {
                 is_native_yuv: !index.has_alpha,
                 audio_tracks: index.audio_tracks,
                 audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
+                audio_track_compressed_bytes: index.audio_track_compressed_bytes.clone(),
+                audio_track_decode_peak_bytes: index.audio_track_decode_peak_bytes.clone(),
                 estimated_audio_bytes: index.estimated_audio_bytes,
                 supports_streaming: true,
             };
@@ -1516,6 +1711,8 @@ impl PrecisionVideoReader {
                     is_native_yuv,
                     audio_tracks: index.audio_tracks,
                     audio_track_estimated_bytes: index.audio_track_estimated_bytes.clone(),
+                    audio_track_compressed_bytes: index.audio_track_compressed_bytes.clone(),
+                    audio_track_decode_peak_bytes: index.audio_track_decode_peak_bytes.clone(),
                     estimated_audio_bytes: index.estimated_audio_bytes,
                     supports_streaming: true,
                 };
@@ -1560,7 +1757,9 @@ impl PrecisionVideoReader {
             color: clip.color,
             is_native_yuv,
             audio_tracks: clip.audio.len(),
-            audio_track_estimated_bytes,
+            audio_track_estimated_bytes: audio_track_estimated_bytes.clone(),
+            audio_track_compressed_bytes: vec![0; clip.audio.len()],
+            audio_track_decode_peak_bytes: audio_track_estimated_bytes,
             estimated_audio_bytes: est_audio,
             supports_streaming: false,
         };
@@ -2046,7 +2245,7 @@ impl PrecisionVideoReader {
         &mut self,
         index: usize,
         budget_bytes: Option<u64>,
-    ) -> Result<Soundtrack, String> {
+    ) -> Result<(Soundtrack, u64), String> {
         if index >= self.header.audio_tracks {
             return Err(format!(
                 "Audio track {index} exceeds available track count {}",
@@ -2055,25 +2254,27 @@ impl PrecisionVideoReader {
         }
         match &mut self.backend {
             PrecisionReaderBackend::Mp4 { path, .. } => {
-                let (sound, read) = read_mp4_audio_track(path, index, budget_bytes)?;
+                let (sound, read, peak) = read_mp4_audio_track(path, index, budget_bytes)?;
                 self.bytes_read = self.bytes_read.saturating_add(read);
-                Ok(sound)
+                Ok((sound, peak))
             }
             PrecisionReaderBackend::Matroska { path, .. } => {
-                let (sound, read) =
+                let (sound, read, peak) =
                     crate::legacy_footage::read_matroska_audio_track(path, index, budget_bytes)?;
                 self.bytes_read = self.bytes_read.saturating_add(read);
-                Ok(sound)
+                Ok((sound, peak))
             }
             PrecisionReaderBackend::Avi { path, .. } => {
-                let (sound, read) =
+                let (sound, read, peak) =
                     crate::legacy_footage::read_avi_audio_track(path, index, budget_bytes)?;
                 self.bytes_read = self.bytes_read.saturating_add(read);
-                Ok(sound)
+                Ok((sound, peak))
             }
             PrecisionReaderBackend::Loaded { audio, .. } => {
                 if index < audio.len() {
-                    Ok(audio[index].clone())
+                    let s = audio[index].clone();
+                    let peak = (s.samples.len() * std::mem::size_of::<f32>()) as u64;
+                    Ok((s, peak))
                 } else {
                     Err(format!("Loaded audio track {index} missing"))
                 }
@@ -2087,7 +2288,8 @@ impl PrecisionVideoReader {
         }
         let mut out = Vec::with_capacity(self.header.audio_tracks);
         for idx in 0..self.header.audio_tracks {
-            out.push(self.read_audio_track(idx, None)?);
+            let (sound, _) = self.read_audio_track(idx, None)?;
+            out.push(sound);
         }
         Ok(out)
     }

@@ -1536,11 +1536,32 @@ pub struct WhipStreamSink {
 }
 
 fn configured_whip_audio_bitrate_kbps() -> u32 {
-    crate::engine_cli::runtime_settings()
-        .ok()
-        .and_then(|reg| reg.get_int("audio.track1_bitrate_kbps").ok())
+    use disc_library::settings_registry::Origin;
+    let Ok(reg) = crate::engine_cli::runtime_settings() else {
+        return 160;
+    };
+    let is_explicit = |key: &str| {
+        reg.get_with_origin(key).is_ok_and(|(_, o)| {
+            matches!(
+                o,
+                Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+            )
+        })
+    };
+    if is_explicit("stream.audio_bitrate_kbps") {
+        if let Ok(v) = reg.get_int("stream.audio_bitrate_kbps") {
+            return (v as u32).clamp(32, 256);
+        }
+    }
+    if is_explicit("audio.track1_bitrate_kbps") {
+        if let Ok(v) = reg.get_int("audio.track1_bitrate_kbps") {
+            return (v as u32).clamp(32, 256);
+        }
+    }
+    reg.get_int("stream.audio_bitrate_kbps")
+        .or_else(|_| reg.get_int("audio.track1_bitrate_kbps"))
         .map(|v| (v as u32).clamp(32, 256))
-        .unwrap_or(128)
+        .unwrap_or(160)
 }
 
 impl WhipStreamSink {

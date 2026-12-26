@@ -30,12 +30,13 @@ use crate::media_pipeline::{
     types::{MediaTags, MemoryPolicy},
     vp8::Vp8Encoder,
 };
-use disc_library::audio_codecs::{alac, AudioFormat, PcmTrack};
+use disc_library::audio_codecs::{alac, AudioFormat};
 use disc_library::time_remap::{
-    render_samples_with_smoother, render_yuv_samples_with_smoother, sample_frames,
-    stretch_audio_layout, AudioStretchMode, ChromaSubsampling, ColorMetadata, Direction,
-    FrameSample, Interpolation, MotionSettings, Picture, PyramidSmoother, RampLayout, RampSegment,
-    RampShape, SpeedProfile, SpeedRamp, YuvPicture,
+    blend, blend_yuv, estimate_motion_with_conv, estimate_motion_yuv_with_conv,
+    occlusion_from_flows, sample_frames, stretch_audio_layout, synthesize, synthesize_yuv,
+    AudioStretchMode, ChromaSubsampling, ColorMetadata, Conv3x3Op, Direction, FrameSample,
+    Interpolation, MotionPair, MotionSettings, Picture, RampLayout, RampSegment, RampShape,
+    SpeedProfile, SpeedRamp, YuvPicture,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -1250,6 +1251,52 @@ fn detect_simd_tier() -> &'static str {
     }
 }
 
+fn detect_isa_extensions() -> Vec<&'static str> {
+    let mut exts = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        exts.push("sse2");
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            exts.push("sse4.1");
+        }
+        if std::arch::is_x86_feature_detected!("avx") {
+            exts.push("avx");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            exts.push("avx2");
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            exts.push("fma");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            exts.push("avx512f");
+        }
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            exts.push("avx512bw");
+        }
+        if std::arch::is_x86_feature_detected!("avx512vl") {
+            exts.push("avx512vl");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        exts.push("neon");
+        #[cfg(target_os = "linux")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sve") {
+                exts.push("sve");
+            }
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                exts.push("sve2");
+            }
+        }
+    }
+    if exts.is_empty() {
+        exts.push("scalar");
+    }
+    exts
+}
+
 fn memory_policy_key(policy: MemoryPolicy) -> &'static str {
     match policy {
         MemoryPolicy::Standard => "standard",
@@ -1273,9 +1320,20 @@ struct DiscoveredComputeDevice {
     route_id: String,
     name: String,
     backend: String,
+    vendor_id: u32,
+    device_id: u32,
     dedicated_bytes: Option<u64>,
     shared_bytes: Option<u64>,
     unified_memory: bool,
+    numa_node: Option<u32>,
+    media_engines: Vec<String>,
+    compute_preference: &'static str,
+    supported_numeric_formats: Vec<&'static str>,
+    interconnect: &'static str,
+    cache_coherency_domain: &'static str,
+    fabric: String,
+    peer_paths: Vec<Value>,
+    self_owned_execution_verified: bool,
 }
 
 impl DiscoveredComputeDevice {
@@ -1285,105 +1343,307 @@ impl DiscoveredComputeDevice {
             "raw_id": self.id,
             "name": self.name,
             "backend": self.backend,
+            "vendor_id": self.vendor_id,
+            "device_id": self.device_id,
             "dedicated_bytes": self.dedicated_bytes,
             "shared_bytes": self.shared_bytes,
             "unified_memory": self.unified_memory,
+            "numa_node": self.numa_node,
+            "media_engines": self.media_engines,
+            "compute_preference": self.compute_preference,
+            "supported_numeric_formats": self.supported_numeric_formats,
+            "interconnect": self.interconnect,
+            "cache_coherency_domain": self.cache_coherency_domain,
+            "fabric": self.fabric,
+            "peer_paths": self.peer_paths,
+            "self_owned_execution_verified": self.self_owned_execution_verified,
         })
     }
 }
 
 #[derive(Clone)]
 struct CachedAccelProbe {
+    host: disc_os_ffi::fs::HostComputeTopology,
     devices: Vec<DiscoveredComputeDevice>,
     gpu_devices: Vec<DiscoveredComputeDevice>,
     npu_devices: Vec<DiscoveredComputeDevice>,
     discovered_ids: Vec<String>,
+    media_engines: Vec<String>,
 }
 
+fn discover_os_media_engines() -> Vec<String> {
+    let mut engines = Vec::new();
+    #[cfg(windows)]
+    {
+        for fam in disc_os_ffi::media_mf::encoder_families() {
+            if fam.hardware {
+                let label = format!("mf-hw-{:?}-{:?}", fam.codec, fam.pixel_format)
+                    .to_ascii_lowercase();
+                if !engines.contains(&label) {
+                    engines.push(label);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/dev/dri").is_dir() {
+            engines.push("linux-drm-render".to_owned());
+        }
+    }
+    engines
+}
+
+fn preference_label(pref: disc_os_ffi::accel::ComputePreference) -> &'static str {
+    match pref {
+        disc_os_ffi::accel::ComputePreference::HighPerformance => "high_performance",
+        disc_os_ffi::accel::ComputePreference::MinimumPower => "minimum_power",
+        disc_os_ffi::accel::ComputePreference::Unspecified => "unspecified",
+    }
+}
+
+/// Discover compute topology strictly via OS-native interfaces and self-owned
+/// kernels (`disc_os_ffi::accel::accelerators`, `disc_os_ffi::compute::probe_gpu_only`,
+/// `disc_os_ffi::signal::probe`, `disc_os_ffi::fs::host_compute_topology`).
+/// Never loads external vendor SDK packages.
 fn discover_accelerators_cached() -> &'static CachedAccelProbe {
     static PROBE: OnceLock<CachedAccelProbe> = OnceLock::new();
     PROBE.get_or_init(|| {
-        let report = disc_os_ffi::compute::probe();
-        let mut devices = Vec::new();
-        let mut gpu_devices = Vec::new();
-        let mut npu_devices = Vec::new();
-        for dev in &report.devices {
-            let backend = dev.backend.as_str();
-            let verified = match backend {
-                "gpu" => report.gpu.is_ok(),
-                "npu" => report.npu.is_ok(),
-                _ => false,
-            };
-            if !verified {
+        let host = disc_os_ffi::fs::host_compute_topology();
+        let os_accels = disc_os_ffi::accel::accelerators();
+        let gpu_report = disc_os_ffi::compute::probe_gpu_only();
+        let signal_report = disc_os_ffi::signal::probe();
+        let host_media_engines = discover_os_media_engines();
+        let default_numa = (host.numa_node_count <= 1).then_some(0u32);
+        let cdsp_self_owned_ok = signal_report.transport.is_ok() && signal_report.unsigned.is_ok();
+
+        let mut devices: Vec<DiscoveredComputeDevice> = Vec::new();
+        let mut gpu_devices: Vec<DiscoveredComputeDevice> = Vec::new();
+        let mut npu_devices: Vec<DiscoveredComputeDevice> = Vec::new();
+
+        // 1. OS-native verified GPUs (System32 DXCore/D3D12/DirectML on Windows; native driver on Linux).
+        for dev in &gpu_report.devices {
+            if dev.backend != "gpu" || gpu_report.gpu.is_err() {
                 continue;
             }
-            let ded = dev.dedicated_bytes.unwrap_or(0);
-            let shr = dev.shared_bytes.unwrap_or(0);
-            let unified_memory = ded == 0 && shr > 0;
-            let route_id = format!("{}:{}", dev.backend, dev.id);
+            let matched = os_accels.iter().find(|a| {
+                a.device.kind == disc_os_ffi::accel::Kind::Gpu
+                    && (a.device.name == dev.name || a.device.path == dev.id)
+            });
+            let ded = dev.dedicated_bytes.or_else(|| {
+                matched.and_then(|a| (a.device_bytes > 0).then_some(a.device_bytes))
+            });
+            let shr = dev.shared_bytes.or_else(|| {
+                matched.and_then(|a| (a.shared_bytes > 0).then_some(a.shared_bytes))
+            });
+            let unified_memory = matched.map_or(
+                ded.unwrap_or(0) == 0 && shr.unwrap_or(0) > 0,
+                |a| a.unified || (ded.unwrap_or(0) == 0 && shr.unwrap_or(0) > 0),
+            );
+            let mut dev_engines: Vec<String> = matched
+                .and_then(|a| a.ml.as_ref())
+                .map(|ml| ml.engines.iter().map(|e| e.name.clone()).collect())
+                .unwrap_or_default();
+            for me in &host_media_engines {
+                if !dev_engines.contains(me) {
+                    dev_engines.push(me.clone());
+                }
+            }
+            let route_id = format!("gpu:{}", dev.id);
             let entry = DiscoveredComputeDevice {
                 id: dev.id.clone(),
                 route_id,
                 name: dev.name.clone(),
-                backend: dev.backend.clone(),
-                dedicated_bytes: dev.dedicated_bytes,
-                shared_bytes: dev.shared_bytes,
+                backend: "gpu".into(),
+                vendor_id: matched.map_or(0, |a| a.vendor_id),
+                device_id: matched.map_or(0, |a| a.device_id),
+                dedicated_bytes: ded,
+                shared_bytes: shr,
                 unified_memory,
+                numa_node: default_numa,
+                media_engines: dev_engines,
+                compute_preference: matched
+                    .map_or("unspecified", |a| preference_label(a.preference)),
+                supported_numeric_formats: vec!["fp32", "fp16", "u16", "u8"],
+                interconnect: if unified_memory {
+                    "integrated-coherent-soc"
+                } else {
+                    "pcie-host-staged"
+                },
+                cache_coherency_domain: if unified_memory {
+                    "coherent-unified"
+                } else {
+                    "explicit-transfer-noncoherent"
+                },
+                fabric: host.fabric.clone(),
+                peer_paths: Vec::new(),
+                self_owned_execution_verified: true,
             };
-            if backend == "gpu" {
-                gpu_devices.push(entry.clone());
-            } else if backend == "npu" {
-                npu_devices.push(entry.clone());
-            }
+            gpu_devices.push(entry.clone());
             devices.push(entry);
         }
-        // Fallback metadata entry if probe verified a backend without populating DeviceInfo rows.
-        if report.gpu.is_ok() && gpu_devices.is_empty() {
-            let name = report.gpu.clone().unwrap_or_else(|_| "GPU".into());
+        if gpu_report.gpu.is_ok() && gpu_devices.is_empty() {
+            let name = gpu_report.gpu.clone().unwrap_or_else(|_| "GPU".into());
             let entry = DiscoveredComputeDevice {
                 id: "0".into(),
                 route_id: "gpu:0".into(),
                 name,
                 backend: "gpu".into(),
+                vendor_id: 0,
+                device_id: 0,
                 dedicated_bytes: None,
                 shared_bytes: None,
                 unified_memory: false,
+                numa_node: default_numa,
+                media_engines: host_media_engines.clone(),
+                compute_preference: "unspecified",
+                supported_numeric_formats: vec!["fp32", "fp16", "u16", "u8"],
+                interconnect: "pcie-host-staged",
+                cache_coherency_domain: "explicit-transfer-noncoherent",
+                fabric: host.fabric.clone(),
+                peer_paths: Vec::new(),
+                self_owned_execution_verified: true,
             };
             gpu_devices.push(entry.clone());
             devices.push(entry);
         }
-        if report.npu.is_ok() && npu_devices.is_empty() {
-            let name = report.npu.clone().unwrap_or_else(|_| "NPU".into());
+
+        // 2. OS-native NPU discovery via DXCore/sysfs + self-owned Rust Hexagon
+        //    kernel verification over CDSP FastRPC (never loads external vendor SDKs).
+        for (idx, a) in os_accels
+            .iter()
+            .filter(|a| a.device.kind == disc_os_ffi::accel::Kind::Npu)
+            .enumerate()
+        {
+            let raw_id = if a.device.path.is_empty() {
+                idx.to_string()
+            } else {
+                a.device.path.clone()
+            };
+            let route_id = format!("npu:{raw_id}");
+            let unified_memory = a.unified || a.device_bytes == 0;
+            let mut dev_engines: Vec<String> = a
+                .ml
+                .as_ref()
+                .map(|ml| ml.engines.iter().map(|e| e.name.clone()).collect())
+                .unwrap_or_default();
+            if cdsp_self_owned_ok {
+                dev_engines.push("owned-cdsp-rust-kernel".to_owned());
+            }
             let entry = DiscoveredComputeDevice {
-                id: "0".into(),
-                route_id: "npu:0".into(),
-                name,
+                id: raw_id,
+                route_id,
+                name: a.device.name.clone(),
                 backend: "npu".into(),
+                vendor_id: a.vendor_id,
+                device_id: a.device_id,
+                dedicated_bytes: (a.device_bytes > 0).then_some(a.device_bytes),
+                shared_bytes: (a.shared_bytes > 0).then_some(a.shared_bytes),
+                unified_memory,
+                numa_node: default_numa,
+                media_engines: dev_engines,
+                compute_preference: preference_label(a.preference),
+                supported_numeric_formats: vec!["fp32", "fp16", "int8"],
+                interconnect: if cdsp_self_owned_ok {
+                    "cdsp-fastrpc-shared"
+                } else if unified_memory {
+                    "integrated-coherent-soc"
+                } else {
+                    "pcie-host-staged"
+                },
+                cache_coherency_domain: if unified_memory {
+                    "coherent-unified"
+                } else {
+                    "explicit-transfer-noncoherent"
+                },
+                fabric: host.fabric.clone(),
+                peer_paths: Vec::new(),
+                self_owned_execution_verified: cdsp_self_owned_ok,
+            };
+            if cdsp_self_owned_ok {
+                npu_devices.push(entry.clone());
+            }
+            devices.push(entry);
+        }
+        if cdsp_self_owned_ok && npu_devices.is_empty() {
+            let entry = DiscoveredComputeDevice {
+                id: "cdsp0".into(),
+                route_id: "npu:cdsp0".into(),
+                name: "Owned CDSP Vector Accelerator".into(),
+                backend: "npu".into(),
+                vendor_id: 0,
+                device_id: 0,
                 dedicated_bytes: None,
-                shared_bytes: None,
+                shared_bytes: host.total_system_memory_bytes,
                 unified_memory: true,
+                numa_node: default_numa,
+                media_engines: vec!["owned-cdsp-rust-kernel".to_owned()],
+                compute_preference: "unspecified",
+                supported_numeric_formats: vec!["fp32", "fp16", "int8"],
+                interconnect: "cdsp-fastrpc-shared",
+                cache_coherency_domain: "coherent-unified",
+                fabric: host.fabric.clone(),
+                peer_paths: Vec::new(),
+                self_owned_execution_verified: true,
             };
             npu_devices.push(entry.clone());
             devices.push(entry);
         }
+
+        // 3. Populate peer-path topology edges truthfully across discovered devices.
+        let snapshot: Vec<(String, bool, Option<u32>)> = devices
+            .iter()
+            .map(|d| (d.route_id.clone(), d.unified_memory, d.numa_node))
+            .collect();
+        for dev in &mut devices {
+            let mut peers = Vec::new();
+            for (peer_id, peer_unified, peer_numa) in &snapshot {
+                if *peer_id == dev.route_id {
+                    continue;
+                }
+                let access = if dev.unified_memory && *peer_unified && dev.numa_node == *peer_numa {
+                    "coherent-shared-memory"
+                } else {
+                    "host-staged"
+                };
+                peers.push(json!({
+                    "peer_id": peer_id,
+                    "access": access,
+                    "same_numa_node": dev.numa_node.is_some() && dev.numa_node == *peer_numa,
+                }));
+            }
+            dev.peer_paths = peers;
+        }
+        for dev in &mut gpu_devices {
+            if let Some(full) = devices.iter().find(|d| d.route_id == dev.route_id) {
+                dev.peer_paths = full.peer_paths.clone();
+            }
+        }
+        for dev in &mut npu_devices {
+            if let Some(full) = devices.iter().find(|d| d.route_id == dev.route_id) {
+                dev.peer_paths = full.peer_paths.clone();
+            }
+        }
+
         let discovered_ids: Vec<String> = devices.iter().map(|d| d.route_id.clone()).collect();
         CachedAccelProbe {
+            host,
             devices,
             gpu_devices,
             npu_devices,
             discovered_ids,
+            media_engines: host_media_engines,
         }
     })
 }
 
-/// Topology-aware concurrent multi-device schedule across all eligible
-/// discovered GPUs and NPUs with deterministic per-dispatch fallback.
+/// Topology-aware concurrent multi-device schedule across all verified
+/// OS-native GPUs and self-owned CDSP NPUs with deterministic CPU fallback.
 struct AccelRoutePlan {
     scheduled_devices: Vec<DiscoveredComputeDevice>,
     discovered_devices: Vec<DiscoveredComputeDevice>,
     discovered_ids: Vec<String>,
     min_pixels: usize,
-    uses_npu: bool,
     fallback_used: bool,
     fallback_reason: Option<String>,
     rr_cursor: AtomicUsize,
@@ -1397,11 +1657,15 @@ fn cpu_device_name() -> String {
     )
 }
 
-fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
+fn resolve_hw_compute(choice: AcceleratorChoice) -> AccelRoutePlan {
     let probe = discover_accelerators_cached();
     let discovered_devices = probe.devices.clone();
     let discovered_ids = probe.discovered_ids.clone();
     const MIN_PIXELS: usize = 256;
+    // In Auto mode, offload 3x3 optical-flow convolutions once frames reach
+    // SD-scale (>= 256x256) where GPU/NPU throughput exceeds host-staged D3D12
+    // submission latency; explicit `gpu`/`npu` requests honor `MIN_PIXELS`.
+    const AUTO_MIN_PIXELS: usize = 65_536;
 
     match choice {
         AcceleratorChoice::Cpu => AccelRoutePlan {
@@ -1409,7 +1673,6 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
             discovered_devices,
             discovered_ids,
             min_pixels: MIN_PIXELS,
-            uses_npu: false,
             fallback_used: false,
             fallback_reason: None,
             rr_cursor: AtomicUsize::new(0),
@@ -1421,7 +1684,6 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_devices,
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
-                    uses_npu: false,
                     fallback_used: false,
                     fallback_reason: None,
                     rr_cursor: AtomicUsize::new(0),
@@ -1432,7 +1694,6 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_devices,
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
-                    uses_npu: false,
                     fallback_used: true,
                     fallback_reason: Some("requested GPU unavailable; executed on multicore CPU".into()),
                     rr_cursor: AtomicUsize::new(0),
@@ -1446,7 +1707,6 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_devices,
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
-                    uses_npu: true,
                     fallback_used: false,
                     fallback_reason: None,
                     rr_cursor: AtomicUsize::new(0),
@@ -1457,9 +1717,11 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_devices,
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
-                    uses_npu: false,
                     fallback_used: true,
-                    fallback_reason: Some("requested NPU unavailable; executed on multicore CPU".into()),
+                    fallback_reason: Some(
+                        "self-owned NPU execution transport unavailable on this host; executed on multicore CPU"
+                            .into(),
+                    ),
                     rr_cursor: AtomicUsize::new(0),
                 }
             }
@@ -1471,15 +1733,14 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_devices,
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
-                    uses_npu: false,
                     fallback_used: false,
                     fallback_reason: None,
                     rr_cursor: AtomicUsize::new(0),
                 };
             }
-            // Schedule ALL eligible discovered GPUs and NPUs concurrently in
-            // topology order rather than holding secondary accelerators idle.
-            let mut scheduled = Vec::with_capacity(probe.devices.len());
+            // Schedule ALL verified OS-native GPUs and self-owned NPUs concurrently
+            // in topology order rather than holding secondary accelerators idle.
+            let mut scheduled = Vec::with_capacity(probe.gpu_devices.len() + probe.npu_devices.len());
             let max_len = probe.gpu_devices.len().max(probe.npu_devices.len());
             for i in 0..max_len {
                 if let Some(g) = probe.gpu_devices.get(i) {
@@ -1489,13 +1750,11 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
                     scheduled.push(n.clone());
                 }
             }
-            let uses_npu = scheduled.iter().any(|d| d.backend == "npu");
             AccelRoutePlan {
                 scheduled_devices: scheduled,
                 discovered_devices,
                 discovered_ids,
-                min_pixels: MIN_PIXELS,
-                uses_npu,
+                min_pixels: AUTO_MIN_PIXELS,
                 fallback_used: false,
                 fallback_reason: None,
                 rr_cursor: AtomicUsize::new(0),
@@ -1508,8 +1767,12 @@ fn resolve_hw_smoother(choice: AcceleratorChoice) -> AccelRoutePlan {
 struct DeviceExecStats {
     name: String,
     backend: String,
+    engine: String,
     unified_memory: bool,
     dispatches: u64,
+    bytes_computed: u64,
+    elapsed_us: u64,
+    peak_residency_bytes: u64,
     host_device_transfers: u64,
     transfer_bytes: u64,
 }
@@ -1648,8 +1911,21 @@ struct RemapExecTelemetry {
     host_device_transfer_bytes: AtomicU64,
     runtime_fallbacks: AtomicU64,
     bytes_read: AtomicU64,
-    bytes_computed: AtomicU64,
+    video_render_bytes: AtomicU64,
+    motion_compute_bytes: AtomicU64,
+    audio_compute_bytes: AtomicU64,
+    codec_encode_input_bytes: AtomicU64,
+    codec_encode_output_bytes: AtomicU64,
+    accelerator_compute_bytes: AtomicU64,
     bytes_written: AtomicU64,
+    decode_us: AtomicU64,
+    motion_us: AtomicU64,
+    synthesis_us: AtomicU64,
+    audio_us: AtomicU64,
+    encode_us: AtomicU64,
+    render_dispatches: AtomicU64,
+    motion_dispatches: AtomicU64,
+    codec_dispatches: AtomicU64,
     per_device: Mutex<BTreeMap<String, DeviceExecStats>>,
     working_set: WorkingSetTracker,
 }
@@ -1662,28 +1938,70 @@ impl RemapExecTelemetry {
             host_device_transfer_bytes: AtomicU64::new(0),
             runtime_fallbacks: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
-            bytes_computed: AtomicU64::new(0),
+            video_render_bytes: AtomicU64::new(0),
+            motion_compute_bytes: AtomicU64::new(0),
+            audio_compute_bytes: AtomicU64::new(0),
+            codec_encode_input_bytes: AtomicU64::new(0),
+            codec_encode_output_bytes: AtomicU64::new(0),
+            accelerator_compute_bytes: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
+            decode_us: AtomicU64::new(0),
+            motion_us: AtomicU64::new(0),
+            synthesis_us: AtomicU64::new(0),
+            audio_us: AtomicU64::new(0),
+            encode_us: AtomicU64::new(0),
+            render_dispatches: AtomicU64::new(0),
+            motion_dispatches: AtomicU64::new(0),
+            codec_dispatches: AtomicU64::new(0),
             per_device: Mutex::new(BTreeMap::new()),
             working_set: WorkingSetTracker::new(),
         }
     }
 
+    fn record_codec_work(&self, input_bytes: u64, output_bytes: u64, elapsed_us: u64) {
+        self.codec_dispatches.fetch_add(1, Ordering::Relaxed);
+        self.codec_encode_input_bytes
+            .fetch_add(input_bytes, Ordering::Relaxed);
+        self.codec_encode_output_bytes
+            .fetch_add(output_bytes, Ordering::Relaxed);
+        self.encode_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
     fn record_device_dispatch(
         &self,
         dev: &DiscoveredComputeDevice,
-        upload_bytes: u64,
-        download_bytes: u64,
+        input_bytes: u64,
+        kernel_bytes: u64,
+        output_bytes: u64,
+        elapsed_us: u64,
     ) {
-        let transfers = u64::from(upload_bytes > 0) + u64::from(download_bytes > 0);
-        let xfer_bytes = upload_bytes.saturating_add(download_bytes);
+        // Compute bytes = actual tensor operands processed by the accelerator.
+        let compute_bytes = input_bytes
+            .saturating_add(kernel_bytes)
+            .saturating_add(output_bytes);
+        // Discrete non-coherent devices pay explicit upload+download transfers;
+        // coherent unified-memory devices operate over shared physical memory.
+        let (transfers, xfer_bytes) = if dev.unified_memory {
+            (0u64, 0u64)
+        } else {
+            (
+                u64::from(input_bytes > 0) + u64::from(output_bytes > 0),
+                input_bytes.saturating_add(output_bytes),
+            )
+        };
+        let residency_bytes = input_bytes.saturating_add(output_bytes);
+        let engine = if dev.backend == "npu" {
+            "owned-cdsp-rust-kernel"
+        } else {
+            "os-gpu-compute"
+        };
         self.accelerator_dispatches.fetch_add(1, Ordering::Relaxed);
         self.host_device_transfers
             .fetch_add(transfers, Ordering::Relaxed);
         self.host_device_transfer_bytes
             .fetch_add(xfer_bytes, Ordering::Relaxed);
-        self.bytes_computed
-            .fetch_add(xfer_bytes, Ordering::Relaxed);
+        self.accelerator_compute_bytes
+            .fetch_add(compute_bytes, Ordering::Relaxed);
         let mut map = self
             .per_device
             .lock()
@@ -1693,20 +2011,37 @@ impl RemapExecTelemetry {
             .or_insert_with(|| DeviceExecStats {
                 name: dev.name.clone(),
                 backend: dev.backend.clone(),
+                engine: engine.to_owned(),
                 unified_memory: dev.unified_memory,
                 dispatches: 0,
+                bytes_computed: 0,
+                elapsed_us: 0,
+                peak_residency_bytes: 0,
                 host_device_transfers: 0,
                 transfer_bytes: 0,
             });
         entry.dispatches = entry.dispatches.saturating_add(1);
+        entry.bytes_computed = entry.bytes_computed.saturating_add(compute_bytes);
+        entry.elapsed_us = entry.elapsed_us.saturating_add(elapsed_us);
+        entry.peak_residency_bytes = entry.peak_residency_bytes.max(residency_bytes);
         entry.host_device_transfers = entry.host_device_transfers.saturating_add(transfers);
         entry.transfer_bytes = entry.transfer_bytes.saturating_add(xfer_bytes);
+    }
+
+    fn total_bytes_computed(&self) -> u64 {
+        self.video_render_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.motion_compute_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.audio_compute_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.codec_encode_input_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.codec_encode_output_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.accelerator_compute_bytes.load(Ordering::Relaxed))
     }
 
     fn total_bytes_processed(&self) -> u64 {
         self.bytes_read
             .load(Ordering::Relaxed)
-            .saturating_add(self.bytes_computed.load(Ordering::Relaxed))
+            .saturating_add(self.total_bytes_computed())
             .saturating_add(self.bytes_written.load(Ordering::Relaxed))
     }
 
@@ -1730,10 +2065,15 @@ impl RemapExecTelemetry {
                 "id": id,
                 "name": st.name,
                 "backend": st.backend,
+                "engine": st.engine,
                 "unified_memory": st.unified_memory,
                 "dispatches": st.dispatches,
+                "bytes_computed": st.bytes_computed,
+                "elapsed_us": st.elapsed_us,
+                "residency_bytes": st.peak_residency_bytes,
                 "host_device_transfers": st.host_device_transfers,
                 "transfer_bytes": st.transfer_bytes,
+                "precision": "fp32",
             }));
         }
         (
@@ -1743,14 +2083,14 @@ impl RemapExecTelemetry {
     }
 }
 
-fn hw_smooth_1d(
+fn hw_conv3x3(
     plan: &AccelRoutePlan,
     telemetry: &RemapExecTelemetry,
     src: &[f64],
     width: u32,
     height: u32,
+    kernel: &[f32; 9],
 ) -> Option<Vec<f64>> {
-    const HORIZ_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0];
     if plan.scheduled_devices.is_empty() {
         return None;
     }
@@ -1761,20 +2101,31 @@ fn hw_smooth_1d(
         return None;
     }
     let input_f32: Vec<f32> = src.iter().map(|&v| v as f32).collect();
-    let upload_bytes = (input_f32.len() * size_of::<f32>()) as u64;
-    let _scratch_lease = telemetry.working_set.lease(upload_bytes.saturating_mul(2));
+    let input_bytes = (input_f32.len() * size_of::<f32>()) as u64;
+    let kernel_bytes = (kernel.len() * size_of::<f32>()) as u64;
+    let _scratch_lease = telemetry.working_set.lease(input_bytes.saturating_mul(2));
 
     let n = plan.scheduled_devices.len();
     let start_idx = plan.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
     for offset in 0..n {
         let dev = &plan.scheduled_devices[(start_idx + offset) % n];
-        let _job_guard = JobDeviceGuard::set(dev.route_id.clone());
-        let use_npu = dev.backend == "npu";
-        if let Ok(out) =
-            disc_os_ffi::compute::convolve(use_npu, &input_f32, w, h, 1, 1, &HORIZ_KERNEL)
-        {
-            let download_bytes = (out.len() * size_of::<f32>()) as u64;
-            telemetry.record_device_dispatch(dev, upload_bytes, download_bytes);
+        let t0 = Instant::now();
+        let res = if dev.backend == "npu" {
+            // Self-owned freestanding Rust Hexagon kernel over OS CDSP FastRPC.
+            disc_os_ffi::signal::convolve(&input_f32, w, h, 1, 1, kernel)
+        } else {
+            let _job_guard = JobDeviceGuard::set(dev.route_id.clone());
+            disc_os_ffi::compute::convolve(false, &input_f32, w, h, 1, 1, kernel)
+        };
+        if let Ok(out) = res {
+            let output_bytes = (out.len() * size_of::<f32>()) as u64;
+            telemetry.record_device_dispatch(
+                dev,
+                input_bytes,
+                kernel_bytes,
+                output_bytes,
+                t0.elapsed().as_micros() as u64,
+            );
             return Some(out.into_iter().map(f64::from).collect());
         }
     }
@@ -2093,24 +2444,6 @@ impl RetimedAudioStore {
             }
         }
     }
-
-    fn load_track_full(&self, track_idx: usize) -> Result<Soundtrack, String> {
-        match self {
-            Self::Memory(v) => Ok(v[track_idx].clone()),
-            Self::DiskSpool(v) => {
-                let meta = &v[track_idx].meta;
-                let mut samples = Vec::with_capacity(meta.frames * meta.channels);
-                self.stream_track(track_idx, 4096, |chunk| {
-                    samples.extend_from_slice(chunk);
-                    Ok(())
-                })?;
-                let mut s = Soundtrack::new(meta.sample_rate, meta.channels, samples);
-                s.language = meta.language;
-                s.name = meta.name.clone();
-                Ok(s)
-            }
-        }
-    }
 }
 
 fn frame_count(layout: &RampLayout, rate: f64) -> Result<usize, String> {
@@ -2339,24 +2672,69 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
     let measured_peak = in_bytes
         .saturating_add(out_bytes)
         .saturating_add(single_ch_scratch);
-    let (proc_ws, proc_peak_ws) = disc_os_ffi::fs::process_memory_usage().unwrap_or((0, 0));
+    let proc_mem = disc_os_ffi::fs::process_memory_usage();
+    let proc_ws = proc_mem.map(|(w, _)| w);
+    let proc_peak_ws = proc_mem.map(|(_, p)| p);
+    let probe = discover_accelerators_cached();
+    let cache_domains_json: Vec<Value> = probe
+        .host
+        .cache_domains
+        .iter()
+        .map(|c| {
+            json!({
+                "level": c.level,
+                "kind": c.kind,
+                "size_bytes": c.size_bytes,
+                "line_size_bytes": c.line_size_bytes,
+                "count": c.count,
+            })
+        })
+        .collect();
     let cpu_name = cpu_device_name();
+    let elapsed_us = start.elapsed().as_micros() as u64;
+    let computed_bytes = in_bytes.saturating_add(out_bytes);
     let mut exec = json!({
         "device_id": "cpu:0",
         "device_name": cpu_name,
         "engine": "owned-time-remap-audio-cpu",
         "accelerator_requested": options.accelerator.key(),
-        "discovered_accelerators": [],
-        "discovered_devices": [],
+        "discovered_accelerators": probe.discovered_ids,
+        "discovered_devices": probe.devices.iter().map(DiscoveredComputeDevice::to_json).collect::<Vec<_>>(),
         "executed_devices": [{
             "id": "cpu:0",
             "name": cpu_name,
             "backend": "cpu",
+            "engine": "owned-multicore-cpu-dsp",
             "unified_memory": true,
-            "dispatches": 1,
+            "dispatches": retimed.channels.max(1),
+            "bytes_computed": computed_bytes,
+            "elapsed_us": elapsed_us,
+            "residency_bytes": measured_peak,
             "host_device_transfers": 0,
-            "transfer_bytes": 0
+            "transfer_bytes": 0,
+            "precision": "f32/f64"
         }],
+        "topology": {
+            "cpu": {
+                "arch": std::env::consts::ARCH,
+                "logical_cores": probe.host.logical_processors,
+                "scheduled_workers": topology.default_workers.min(retimed.channels.max(1)),
+                "numa_nodes": probe.host.numa_node_count,
+                "cache_domains": cache_domains_json,
+                "isa_extensions": detect_isa_extensions(),
+            },
+            "memory": {
+                "total_system_bytes": probe.host.total_system_memory_bytes,
+                "available_system_bytes": probe.host.available_system_memory_bytes,
+                "policy": memory_policy_key(topology.memory.policy),
+                "ceiling_bytes": topology.memory.resident_ceiling_bytes,
+                "unified_memory_single_counted": true,
+            },
+            "media_engines": probe.media_engines,
+            "peer_paths": [],
+            "fabric": probe.host.fabric,
+            "external_sdk_dependencies": [],
+        },
         "workers": topology.default_workers.min(retimed.channels.max(1)),
         "simd_tier": detect_simd_tier(),
         "residency": "chunked-channel-streaming",
@@ -2367,18 +2745,22 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
         map.insert("memory_ceiling_bytes".into(), json!(topology.memory.resident_ceiling_bytes));
         map.insert("planned_working_set_bytes".into(), json!(measured_peak));
         map.insert("peak_working_set_bytes".into(), json!(measured_peak));
+        map.insert("process_memory_measured".into(), json!(proc_mem.is_some()));
         map.insert("process_working_set_bytes".into(), json!(proc_ws));
         map.insert("process_peak_working_set_bytes".into(), json!(proc_peak_ws));
         map.insert("bytes_read".into(), json!(in_bytes));
-        map.insert("bytes_computed".into(), json!(in_bytes.saturating_add(out_bytes)));
+        map.insert("bytes_computed".into(), json!(computed_bytes));
         map.insert("bytes_written".into(), json!(out_bytes));
-        map.insert("bytes_processed".into(), json!(in_bytes.saturating_add(out_bytes)));
+        map.insert(
+            "bytes_processed".into(),
+            json!(in_bytes.saturating_add(computed_bytes).saturating_add(out_bytes)),
+        );
         map.insert("host_device_transfers".into(), json!(0));
         map.insert("host_device_transfer_bytes".into(), json!(0));
         map.insert("accelerator_dispatches".into(), json!(0));
         map.insert("fallback_used".into(), json!(false));
         map.insert("fallback_reason".into(), Value::Null);
-        map.insert("elapsed_us".into(), json!(start.elapsed().as_micros() as u64));
+        map.insert("elapsed_us".into(), json!(elapsed_us));
     }
     let detail = if !options.segments.is_empty() {
         json!({"segments": x["segments"], "audio_mode": options.audio_mode.key(), "execution": exec})
@@ -2926,6 +3308,9 @@ fn write_mp4_audio_tracks(
                     .working_set
                     .lease((4096 * channels * size_of::<f32>()) as u64);
                 audio_store.stream_track(t_idx, 4096, |chunk| {
+                    let t0 = Instant::now();
+                    let in_b = (chunk.len() * size_of::<f32>()) as u64;
+                    let mut out_b = 0u64;
                     let mut pcm: Vec<i16> = chunk
                         .iter()
                         .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
@@ -2939,14 +3324,22 @@ fn write_mp4_audio_tracks(
                         );
                     }
                     for sample in stream.push(&pcm) {
+                        out_b = out_b.saturating_add(sample.data.len() as u64);
                         writer.set_audio_frame_samples(idx, sample.samples_per_channel as u32);
                         writer.write_audio_sample(idx, &sample.data)?;
                     }
+                    telemetry.record_codec_work(in_b, out_b, t0.elapsed().as_micros() as u64);
                     Ok(())
                 })?;
+                let t_flush = Instant::now();
+                let mut flush_out = 0u64;
                 for sample in stream.finish() {
+                    flush_out = flush_out.saturating_add(sample.data.len() as u64);
                     writer.set_audio_frame_samples(idx, sample.samples_per_channel as u32);
                     writer.write_audio_sample(idx, &sample.data)?;
+                }
+                if flush_out > 0 {
+                    telemetry.record_codec_work(0, flush_out, t_flush.elapsed().as_micros() as u64);
                 }
             }
         }
@@ -2968,6 +3361,8 @@ fn write_mp4_audio_tracks(
                     .working_set
                     .lease((1024 * ch * size_of::<f32>()) as u64);
                 audio_store.stream_track(t_idx, 1024, |chunk| {
+                    let t0 = Instant::now();
+                    let in_b = (chunk.len() * size_of::<f32>()) as u64;
                     let spc = (chunk.len() / ch) as u32;
                     let mut raw = Vec::with_capacity(chunk.len() * usize::from(bits / 8));
                     if bits == 24 {
@@ -2982,35 +3377,49 @@ fn write_mp4_audio_tracks(
                             raw.extend_from_slice(&v.to_le_bytes());
                         }
                     }
+                    telemetry.record_codec_work(
+                        in_b,
+                        raw.len() as u64,
+                        t0.elapsed().as_micros() as u64,
+                    );
                     writer.write_audio_sample_with_duration(idx, &raw, spc)?;
                     Ok(())
                 })?;
             }
         }
         AudioCodecChoice::Alac => {
-            let mut encoded_tracks = Vec::with_capacity(metas.len());
-            for (t_idx, meta) in metas.iter().enumerate() {
-                let track = audio_store.load_track_full(t_idx)?;
-                let pcm_track = PcmTrack {
-                    sample_rate: track.sample_rate,
-                    channels: track.channels,
-                    samples: track.samples,
-                    language: track.language,
-                    name: track.name,
-                };
-                let (cookie, packets) = alac::encode_alac_packets(&pcm_track)?;
+            let mut encoders = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                let enc = alac::AlacStreamEncoder::new(meta.sample_rate, meta.channels)?;
                 let idx = writer.add_audio(AudioTrackSpec::alac(
                     &meta.name,
                     meta.language,
                     meta.sample_rate,
                     meta.channels as u16,
-                    cookie,
+                    enc.magic_cookie(),
                 ));
-                encoded_tracks.push((idx, packets));
+                encoders.push((idx, meta.channels, enc));
             }
-            for (idx, packets) in encoded_tracks {
-                for (pkt, dur) in packets {
+            for (t_idx, (idx, channels, mut enc)) in encoders.into_iter().enumerate() {
+                let _buf_lease = telemetry
+                    .working_set
+                    .lease((4096 * channels * (size_of::<f32>() + 3)) as u64);
+                audio_store.stream_track(t_idx, 4096, |chunk| {
+                    let t0 = Instant::now();
+                    let in_b = (chunk.len() * size_of::<f32>()) as u64;
+                    let mut out_b = 0u64;
+                    for (pkt, dur) in enc.push_f32(chunk)? {
+                        out_b = out_b.saturating_add(pkt.len() as u64);
+                        writer.write_audio_sample_with_duration(idx, &pkt, dur)?;
+                    }
+                    telemetry.record_codec_work(in_b, out_b, t0.elapsed().as_micros() as u64);
+                    Ok(())
+                })?;
+                let t_flush = Instant::now();
+                if let Some((pkt, dur)) = enc.finish()? {
+                    let out_b = pkt.len() as u64;
                     writer.write_audio_sample_with_duration(idx, &pkt, dur)?;
+                    telemetry.record_codec_work(0, out_b, t_flush.elapsed().as_micros() as u64);
                 }
             }
         }
@@ -3039,15 +3448,26 @@ fn write_mp4_audio_tracks(
                     .working_set
                     .lease((3072 * channels * size_of::<f32>()) as u64);
                 audio_store.stream_track(t_idx, 3072, |chunk| {
+                    let t0 = Instant::now();
+                    let in_b = (chunk.len() * size_of::<f32>()) as u64;
+                    let mut out_b = 0u64;
                     for (frame, spc) in enc.push_f32(chunk)? {
+                        out_b = out_b.saturating_add(frame.len() as u64);
                         writer.set_audio_frame_samples(idx, spc);
                         writer.write_audio_sample(idx, &frame)?;
                     }
+                    telemetry.record_codec_work(in_b, out_b, t0.elapsed().as_micros() as u64);
                     Ok(())
                 })?;
+                let t_flush = Instant::now();
+                let mut flush_out = 0u64;
                 for (frame, spc) in enc.flush()? {
+                    flush_out = flush_out.saturating_add(frame.len() as u64);
                     writer.set_audio_frame_samples(idx, spc);
                     writer.write_audio_sample(idx, &frame)?;
+                }
+                if flush_out > 0 {
+                    telemetry.record_codec_work(0, flush_out, t_flush.elapsed().as_micros() as u64);
                 }
             }
         }
@@ -3114,19 +3534,32 @@ fn render_chunk(
             direction: s.direction,
         })
         .collect();
-    let groups: Vec<&[FrameSample]> = remapped
-        .chunk_by(|a, b| a.source_frame == b.source_frame)
-        .collect();
-    let has_motion = method == Interpolation::Motion && chunk.iter().any(|s| s.fraction > 0.0);
+    let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut pair_index: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    if method == Interpolation::Motion {
+        for s in &remapped {
+            let a = s.source_frame as usize;
+            let b = s.next_source_frame as usize;
+            if s.fraction > 0.0 && a != b && !pair_index.contains_key(&(a, b)) {
+                let idx = unique_pairs.len();
+                pair_index.insert((a, b), idx);
+                unique_pairs.push((a, b));
+            }
+        }
+    }
+    let has_motion = !unique_pairs.is_empty();
+    let pixels = (reader.header().width as u64).saturating_mul(reader.header().height as u64);
     let motion_scratch_est = if has_motion {
-        let pixels = (reader.header().width as u64).saturating_mul(reader.header().height as u64);
-        let active_w = topology.default_workers.min(groups.len().max(1)) as u64;
+        let active_w = topology
+            .default_workers
+            .min(unique_pairs.len().saturating_mul(2).max(1)) as u64;
         pixels.saturating_mul(128).saturating_mul(active_w)
     } else {
         0
     };
 
     if use_yuv_space {
+        let decode_t0 = Instant::now();
         let mut local_yuv = Vec::with_capacity(ordered_indices.len());
         let yuv_bd = out_bit_depth.clamp(8, 16);
         let mut local_bytes = 0u64;
@@ -3140,35 +3573,106 @@ fn render_chunk(
             local_bytes = local_bytes.saturating_add(yuv_picture_bytes(&pic));
             local_yuv.push(pic);
         }
+        telemetry
+            .decode_us
+            .fetch_add(decode_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         let _src_lease = telemetry.working_set.lease(local_bytes);
         let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
-        let (rendered, _) = parallel_map(topology, "time_remap_yuv", &groups, |group| {
-            let smoother_fn =
-                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(accel_plan, telemetry, buf, w, h);
-            let smoother: Option<PyramidSmoother<'_>> =
-                if accel_plan.scheduled_devices.is_empty() {
+
+        // Stage 2: Topology-scheduled bidirectional optical flow (forward & backward
+        // directions scheduled concurrently across CPU cores + GPU/self-owned CDSP).
+        let motion_pairs: Vec<MotionPair> = if has_motion {
+            let motion_t0 = Instant::now();
+            let mut dir_tasks = Vec::with_capacity(unique_pairs.len() * 2);
+            for (p_idx, &(a, b)) in unique_pairs.iter().enumerate() {
+                dir_tasks.push((p_idx, a, b));
+                dir_tasks.push((p_idx, b, a));
+            }
+            let (flows_res, _) = parallel_map(topology, "time_remap_motion_yuv", &dir_tasks, |&(_, a, b)| {
+                let conv_fn = |buf: &[f64], w: u32, h: u32, kernel: &[f32; 9]| {
+                    hw_conv3x3(accel_plan, telemetry, buf, w, h, kernel)
+                };
+                let conv: Option<Conv3x3Op<'_>> = if accel_plan.scheduled_devices.is_empty() {
                     None
                 } else {
-                    Some(&smoother_fn)
+                    Some(&conv_fn)
                 };
-            render_yuv_samples_with_smoother(&local_yuv, group, method, motion, smoother)
+                estimate_motion_yuv_with_conv(&local_yuv[a], &local_yuv[b], motion, conv)
+            });
+            let mut flows = Vec::with_capacity(flows_res.len());
+            for f in flows_res {
+                flows.push(f.map_err(|e| e.to_string())?);
+            }
+            let pair_ids: Vec<usize> = (0..unique_pairs.len()).collect();
+            let (occlusions, _) = parallel_map(topology, "time_remap_occ_yuv", &pair_ids, |&p_idx| {
+                occlusion_from_flows(&flows[p_idx * 2], &flows[p_idx * 2 + 1])
+            });
+            let mut flow_iter = flows.into_iter();
+            let mut pairs_out = Vec::with_capacity(unique_pairs.len());
+            for occ in occlusions {
+                let forward = flow_iter.next().expect("forward flow");
+                let backward = flow_iter.next().expect("backward flow");
+                pairs_out.push(MotionPair {
+                    forward,
+                    backward,
+                    occlusion: occ,
+                });
+            }
+            // Per pair: 2 luma f64 inputs + 2 (Ix,Iy) gradient fields + 2 (u,v) f64 flow fields + 2 bool occlusion masks.
+            let pair_compute_b = pixels.saturating_mul(8 * 8 + 2);
+            telemetry.motion_compute_bytes.fetch_add(
+                pair_compute_b.saturating_mul(unique_pairs.len() as u64),
+                Ordering::Relaxed,
+            );
+            telemetry
+                .motion_dispatches
+                .fetch_add(dir_tasks.len() as u64, Ordering::Relaxed);
+            telemetry
+                .motion_us
+                .fetch_add(motion_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            pairs_out
+        } else {
+            Vec::new()
+        };
+
+        // Stage 3: Per-frame parallel synthesis/blending across all workers.
+        let synth_t0 = Instant::now();
+        let (rendered, _) = parallel_map(topology, "time_remap_synth_yuv", &remapped, |sample| {
+            let a = sample.source_frame as usize;
+            let b = sample.next_source_frame as usize;
+            if a == b || sample.fraction == 0.0 {
+                return Ok(local_yuv[a].clone());
+            }
+            match method {
+                Interpolation::Blend => blend_yuv(&local_yuv[a], &local_yuv[b], sample.fraction),
+                Interpolation::Motion => {
+                    let p_idx = pair_index[&(a, b)];
+                    synthesize_yuv(&local_yuv[a], &local_yuv[b], sample.fraction, &motion_pairs[p_idx])
+                }
+            }
         });
         let mut out = Vec::with_capacity(chunk.len());
         let mut out_bytes = 0u64;
-        for group in rendered {
-            for pic in group.map_err(|e| e.to_string())? {
-                out_bytes = out_bytes.saturating_add(yuv_picture_bytes(&pic));
-                out.push(pic);
-            }
+        for pic in rendered {
+            let pic = pic.map_err(|e| e.to_string())?;
+            out_bytes = out_bytes.saturating_add(yuv_picture_bytes(&pic));
+            out.push(pic);
         }
+        telemetry
+            .synthesis_us
+            .fetch_add(synth_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        telemetry
+            .render_dispatches
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
         telemetry
             .working_set
             .observe_peak_with_extra(reader.cache_resident_bytes().saturating_add(out_bytes));
         telemetry
-            .bytes_computed
+            .video_render_bytes
             .fetch_add(local_bytes.saturating_add(out_bytes), Ordering::Relaxed);
         Ok(RenderedChunk::Yuv(out))
     } else {
+        let decode_t0 = Instant::now();
         let mut local_rgb = Vec::with_capacity(ordered_indices.len());
         let mut local_bytes = 0u64;
         for &src_idx in &ordered_indices {
@@ -3179,32 +3683,98 @@ fn render_chunk(
             local_bytes = local_bytes.saturating_add(rgb16_picture_bytes(&pic));
             local_rgb.push(pic);
         }
+        telemetry
+            .decode_us
+            .fetch_add(decode_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         let _src_lease = telemetry.working_set.lease(local_bytes);
         let _motion_lease = telemetry.working_set.lease(motion_scratch_est);
-        let (rendered, _) = parallel_map(topology, "time_remap_rgb", &groups, |group| {
-            let smoother_fn =
-                |buf: &[f64], w: u32, h: u32| hw_smooth_1d(accel_plan, telemetry, buf, w, h);
-            let smoother: Option<PyramidSmoother<'_>> =
-                if accel_plan.scheduled_devices.is_empty() {
+
+        let motion_pairs: Vec<MotionPair> = if has_motion {
+            let motion_t0 = Instant::now();
+            let mut dir_tasks = Vec::with_capacity(unique_pairs.len() * 2);
+            for (p_idx, &(a, b)) in unique_pairs.iter().enumerate() {
+                dir_tasks.push((p_idx, a, b));
+                dir_tasks.push((p_idx, b, a));
+            }
+            let (flows_res, _) = parallel_map(topology, "time_remap_motion_rgb", &dir_tasks, |&(_, a, b)| {
+                let conv_fn = |buf: &[f64], w: u32, h: u32, kernel: &[f32; 9]| {
+                    hw_conv3x3(accel_plan, telemetry, buf, w, h, kernel)
+                };
+                let conv: Option<Conv3x3Op<'_>> = if accel_plan.scheduled_devices.is_empty() {
                     None
                 } else {
-                    Some(&smoother_fn)
+                    Some(&conv_fn)
                 };
-            render_samples_with_smoother(&local_rgb, group, method, motion, smoother)
+                estimate_motion_with_conv(&local_rgb[a], &local_rgb[b], motion, conv)
+            });
+            let mut flows = Vec::with_capacity(flows_res.len());
+            for f in flows_res {
+                flows.push(f.map_err(|e| e.to_string())?);
+            }
+            let pair_ids: Vec<usize> = (0..unique_pairs.len()).collect();
+            let (occlusions, _) = parallel_map(topology, "time_remap_occ_rgb", &pair_ids, |&p_idx| {
+                occlusion_from_flows(&flows[p_idx * 2], &flows[p_idx * 2 + 1])
+            });
+            let mut flow_iter = flows.into_iter();
+            let mut pairs_out = Vec::with_capacity(unique_pairs.len());
+            for occ in occlusions {
+                let forward = flow_iter.next().expect("forward flow");
+                let backward = flow_iter.next().expect("backward flow");
+                pairs_out.push(MotionPair {
+                    forward,
+                    backward,
+                    occlusion: occ,
+                });
+            }
+            let pair_compute_b = pixels.saturating_mul(8 * 8 + 2);
+            telemetry.motion_compute_bytes.fetch_add(
+                pair_compute_b.saturating_mul(unique_pairs.len() as u64),
+                Ordering::Relaxed,
+            );
+            telemetry
+                .motion_dispatches
+                .fetch_add(dir_tasks.len() as u64, Ordering::Relaxed);
+            telemetry
+                .motion_us
+                .fetch_add(motion_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            pairs_out
+        } else {
+            Vec::new()
+        };
+
+        let synth_t0 = Instant::now();
+        let (rendered, _) = parallel_map(topology, "time_remap_synth_rgb", &remapped, |sample| {
+            let a = sample.source_frame as usize;
+            let b = sample.next_source_frame as usize;
+            if a == b || sample.fraction == 0.0 {
+                return Ok(local_rgb[a].clone());
+            }
+            match method {
+                Interpolation::Blend => blend(&local_rgb[a], &local_rgb[b], sample.fraction),
+                Interpolation::Motion => {
+                    let p_idx = pair_index[&(a, b)];
+                    synthesize(&local_rgb[a], &local_rgb[b], sample.fraction, &motion_pairs[p_idx])
+                }
+            }
         });
         let mut out = Vec::with_capacity(chunk.len());
         let mut out_bytes = 0u64;
-        for group in rendered {
-            for pic in group.map_err(|e| e.to_string())? {
-                out_bytes = out_bytes.saturating_add(rgb16_picture_bytes(&pic));
-                out.push(pic);
-            }
+        for pic in rendered {
+            let pic = pic.map_err(|e| e.to_string())?;
+            out_bytes = out_bytes.saturating_add(rgb16_picture_bytes(&pic));
+            out.push(pic);
         }
+        telemetry
+            .synthesis_us
+            .fetch_add(synth_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        telemetry
+            .render_dispatches
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
         telemetry
             .working_set
             .observe_peak_with_extra(reader.cache_resident_bytes().saturating_add(out_bytes));
         telemetry
-            .bytes_computed
+            .video_render_bytes
             .fetch_add(local_bytes.saturating_add(out_bytes), Ordering::Relaxed);
         Ok(RenderedChunk::Rgb16(out))
     }
@@ -3361,28 +3931,36 @@ fn run_streaming_two_pass_pass1(
             telemetry,
         )?;
         for i in 0..chunk.len() {
-            let (p1_bits, p1_qp, luma8) = match &mut p1_enc {
+            let t_enc = Instant::now();
+            let (p1_bits, p1_qp, luma8, enc_in_b, enc_out_b) = match &mut p1_enc {
                 Pass1Encoder::H264(enc) => {
                     let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, color);
+                    let in_b = (y.len() + u.len() + v.len()) as u64;
                     let pts = (frame_idx as u128 * 1_000_000 * u128::from(out_fps.1)
                         / u128::from(out_fps.0)) as u64;
                     let force_key = frame_idx == 0 || video_codec == VideoCodecChoice::H264Intra;
                     let (coded, _) = enc.encode_yuv420p(topology, &y, &u, &v, pts, force_key);
-                    ((coded.avcc_sample.len() as f64) * 8.0, coded.qp_used, y)
+                    let out_b = coded.avcc_sample.len() as u64;
+                    ((out_b as f64) * 8.0, coded.qp_used, y, in_b, out_b)
                 }
                 Pass1Encoder::Hevc(enc) => {
                     let yuv = rendered_to_yuv_frame(&rendered, i, out_bit_depth, out_chroma, color);
+                    let in_b = yuv_picture_bytes(&yuv);
                     let (sample, qp_used) = enc.encode_idr_hvcc_rc(&yuv)?;
+                    let out_b = sample.len() as u64;
                     let shift = out_bit_depth.saturating_sub(8);
                     let y8: Vec<u8> = yuv.y().iter().map(|&v| (v >> shift) as u8).collect();
-                    ((sample.len() as f64) * 8.0, qp_used, y8)
+                    ((out_b as f64) * 8.0, qp_used, y8, in_b, out_b)
                 }
                 Pass1Encoder::Vp8(enc) => {
                     let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, color);
+                    let in_b = (y.len() + u.len() + v.len()) as u64;
                     let sample = enc.encode_keyframe(&y, &u, &v);
-                    ((sample.len() as f64) * 8.0, enc.last_qp(), y)
+                    let out_b = sample.len() as u64;
+                    ((out_b as f64) * 8.0, enc.last_qp(), y, in_b, out_b)
                 }
             };
+            telemetry.record_codec_work(enc_in_b, enc_out_b, t_enc.elapsed().as_micros() as u64);
             let complexity = estimate_yuv420p_frame_complexity(
                 &luma8,
                 prev_luma8.as_deref(),
@@ -3514,22 +4092,32 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     let mut in_memory_audio_build_peak = 0u128;
     let mut max_single_track_spool_phase = 0u128;
     let mut running_prev_tracks = 0u128;
-    for (&in_b, &out_b) in header
+    for (t_idx, (&in_b, &out_b)) in header
         .audio_track_estimated_bytes
         .iter()
         .zip(est_retimed_audio_per_track.iter())
+        .enumerate()
     {
         let in_u = u128::from(in_b);
-        let single_track_in_mem = if options.audio_mode == AudioStretchMode::Resample {
+        let decode_peak_u = u128::from(
+            header
+                .audio_track_decode_peak_bytes
+                .get(t_idx)
+                .copied()
+                .unwrap_or(in_b)
+                .max(in_b),
+        );
+        let single_track_stretch = if options.audio_mode == AudioStretchMode::Resample {
             in_u.saturating_add(out_b)
         } else {
             // Stereo-conservative 1-channel f64 scratch: (in_frames + out_frames) * 8 <= in_u + out_b.
             let scratch_1ch = in_u.saturating_add(out_b);
             in_u.saturating_add(out_b).saturating_add(scratch_1ch)
         };
+        let single_track_in_mem = single_track_stretch.max(decode_peak_u);
         let single_track_spool = if options.audio_mode == AudioStretchMode::Resample {
             // Streaming chunked resample writes directly to disk with ~32 KiB working chunk.
-            in_u.saturating_add(64 * 1024)
+            in_u.saturating_add(64 * 1024).max(decode_peak_u)
         } else {
             single_track_in_mem
         };
@@ -3686,11 +4274,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             }
             let planned = resident
                 .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
+                .max(in_memory_audio_build_peak.saturating_add(sample_table_bytes))
                 .min(u128::from(u64::MAX)) as u64;
             (chunk_c, header.frame_count.max(2), planned, "bounded-resident")
         };
 
-    // 3. Open bounded streaming reader and resolve R20 accelerator route + single NPU scope.
+    // 3. Open bounded streaming reader and resolve R20 OS-native / self-owned accelerator route.
     let mut reader = PrecisionVideoReader::open(Path::new(source), reader_cache_frames)?;
     if !header.supports_streaming
         && (reader.header().frame_count != header.frame_count || reader.header().fps != header.fps)
@@ -3734,6 +4323,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             }
             planned_working_set_bytes = actual_resident
                 .saturating_add(motion_per_worker.saturating_mul(topology.default_workers as u128))
+                .max(in_memory_audio_build_peak.saturating_add(actual_sample_table))
                 .min(u128::from(u64::MAX)) as u64;
         }
     }
@@ -3742,12 +4332,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     motion.search_radius = options.search_radius.unwrap_or(motion.search_radius);
     motion.window_radius = options.window_radius.unwrap_or(motion.window_radius);
 
-    let accel_plan = resolve_hw_smoother(options.accelerator);
-    let _npu_session = if accel_plan.uses_npu {
-        Some(disc_os_ffi::compute::npu_session_scope())
-    } else {
-        None
-    };
+    let accel_plan = resolve_hw_compute(options.accelerator);
     let telemetry = RemapExecTelemetry::new();
     let _sample_table_lease = telemetry
         .working_set
@@ -3757,10 +4342,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     //    When `spool_audio_to_disk` is active, each retimed track is written to
     //    an auto-cleaned disk spool and dropped from RAM BEFORE Pass 1 & video
     //    encoding so resident audio never overlaps the video working set uncounted.
+    let audio_stage_t0 = Instant::now();
+    let sample_table_u64 = sample_table_bytes.min(u128::from(u64::MAX)) as u64;
     let track_budget_opt = if is_yolo {
         None
     } else {
-        Some(topology.memory.resident_ceiling_bytes)
+        Some(topology.memory.resident_ceiling_bytes.saturating_sub(sample_table_u64))
     };
     let audio_store = if header.audio_tracks == 0 {
         RetimedAudioStore::Memory(Vec::new())
@@ -3768,8 +4355,24 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         let mut spooled = Vec::with_capacity(header.audio_tracks);
         let mut sync_ms_resolved: Option<i64> = None;
         for t_idx in 0..header.audio_tracks {
-            let raw_track = reader.read_audio_track(t_idx, track_budget_opt)?;
+            let pre_decode_peak = header
+                .audio_track_decode_peak_bytes
+                .get(t_idx)
+                .copied()
+                .unwrap_or(0);
+            if let Some(limit) = track_budget_opt {
+                if pre_decode_peak > limit {
+                    return Err(format!(
+                        "Audio track {t_idx} decode peak exceeds the current memory budget ({pre_decode_peak} bytes, ceiling {limit} bytes)"
+                    ));
+                }
+            }
+            let (raw_track, measured_decode_peak) =
+                reader.read_audio_track(t_idx, track_budget_opt)?;
             let in_bytes = (raw_track.samples.len() * size_of::<f32>()) as u64;
+            telemetry
+                .working_set
+                .observe_peak_with_extra(measured_decode_peak.max(in_bytes));
             let raw_lease = telemetry.working_set.lease(in_bytes);
             if options.audio_mode == AudioStretchMode::Resample && options.sync_reference.is_none()
             {
@@ -3791,7 +4394,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 drop(raw_track);
                 drop(raw_lease);
                 telemetry
-                    .bytes_computed
+                    .audio_compute_bytes
                     .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
                 spooled.push(spool);
             } else {
@@ -3806,7 +4409,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
                 let retimed_lease = telemetry.working_set.lease(out_bytes);
                 telemetry
-                    .bytes_computed
+                    .audio_compute_bytes
                     .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
                 let effective_sync = match sync_ms_resolved {
                     Some(ms) => ms,
@@ -3829,8 +4432,23 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         let mut cumulative_audio_bytes = 0u64;
         for t_idx in 0..header.audio_tracks {
             let rem_budget = track_budget_opt.map(|c| c.saturating_sub(cumulative_audio_bytes));
-            let raw_track = reader.read_audio_track(t_idx, rem_budget)?;
+            let pre_decode_peak = header
+                .audio_track_decode_peak_bytes
+                .get(t_idx)
+                .copied()
+                .unwrap_or(0);
+            if let Some(limit) = rem_budget {
+                if pre_decode_peak > limit {
+                    return Err(format!(
+                        "Audio track {t_idx} decode peak exceeds remaining memory budget ({pre_decode_peak} bytes, remaining {limit} bytes)"
+                    ));
+                }
+            }
+            let (raw_track, measured_decode_peak) = reader.read_audio_track(t_idx, rem_budget)?;
             let in_bytes = (raw_track.samples.len() * size_of::<f32>()) as u64;
+            telemetry
+                .working_set
+                .observe_peak_with_extra(measured_decode_peak.max(in_bytes));
             let raw_lease = telemetry.working_set.lease(in_bytes);
             let retimed = soundtrack_with_budget(
                 raw_track,
@@ -3849,7 +4467,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             }
             telemetry.working_set.alloc(out_bytes);
             telemetry
-                .bytes_computed
+                .audio_compute_bytes
                 .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
             tracks.push(retimed);
         }
@@ -3869,6 +4487,11 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         }
         RetimedAudioStore::Memory(tracks)
     };
+    if header.audio_tracks > 0 {
+        telemetry
+            .audio_us
+            .fetch_add(audio_stage_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     let resident_audio_bytes = audio_store.resident_bytes();
     let audio_residency_label = audio_store.residency_label();
 
@@ -3997,8 +4620,10 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 if let Some(tp) = two_pass_ctrl.as_ref() {
                                     encoder.set_next_qp_override(tp.select_qp(idx));
                                 }
+                                let t_enc = Instant::now();
                                 let (y, u, v) =
                                     rendered_to_yuv420p8_frame(&rendered, i, header.color);
+                                let enc_in_b = (y.len() + u.len() + v.len()) as u64;
                                 let pts = (idx as u128 * 1_000_000 * u128::from(out_fps.1)
                                     / u128::from(out_fps.0)) as u64;
                                 let force_key =
@@ -4006,6 +4631,11 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 let (coded, _) = encoder.encode_yuv420p_checked(
                                     &topology, &y, &u, &v, pts, force_key,
                                 )?;
+                                telemetry.record_codec_work(
+                                    enc_in_b,
+                                    coded.avcc_sample.len() as u64,
+                                    t_enc.elapsed().as_micros() as u64,
+                                );
                                 if let Some(tp) = two_pass_ctrl.as_mut() {
                                     tp.record_frame(idx, (coded.avcc_sample.len() as u64) * 8);
                                 }
@@ -4046,6 +4676,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 if let Some(tp) = two_pass_ctrl.as_ref() {
                                     enc.set_next_qp_override(tp.select_qp(idx));
                                 }
+                                let t_enc = Instant::now();
                                 let frame = rendered_to_yuv_frame(
                                     &rendered,
                                     i,
@@ -4053,7 +4684,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                     out_chroma,
                                     header.color,
                                 );
+                                let enc_in_b = yuv_picture_bytes(&frame);
                                 let (sample, _) = enc.encode_idr_hvcc_rc(&frame)?;
+                                telemetry.record_codec_work(
+                                    enc_in_b,
+                                    sample.len() as u64,
+                                    t_enc.elapsed().as_micros() as u64,
+                                );
                                 if let Some(tp) = two_pass_ctrl.as_mut() {
                                     tp.record_frame(idx, (sample.len() as u64) * 8);
                                 }
@@ -4079,6 +4716,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 &telemetry,
                             )?;
                             for i in 0..chunk.len() {
+                                let t_enc = Instant::now();
                                 let frame = rendered_to_yuv_frame(
                                     &rendered,
                                     i,
@@ -4086,7 +4724,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                     ChromaSubsampling::Yuv422,
                                     header.color,
                                 );
+                                let enc_in_b = yuv_picture_bytes(&frame);
                                 let packed = pack_v210(&frame)?;
+                                telemetry.record_codec_work(
+                                    enc_in_b,
+                                    packed.len() as u64,
+                                    t_enc.elapsed().as_micros() as u64,
+                                );
                                 writer.write_video_sample(&packed, true)?;
                             }
                         }
@@ -4109,6 +4753,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 &telemetry,
                             )?;
                             for i in 0..chunk.len() {
+                                let t_enc = Instant::now();
                                 let frame = rendered_to_yuv_frame(
                                     &rendered,
                                     i,
@@ -4116,7 +4761,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                     out_chroma,
                                     header.color,
                                 );
+                                let enc_in_b = yuv_picture_bytes(&frame);
                                 let (_, packed) = pack_yuv16(&frame)?;
+                                telemetry.record_codec_work(
+                                    enc_in_b,
+                                    packed.len() as u64,
+                                    t_enc.elapsed().as_micros() as u64,
+                                );
                                 writer.write_video_sample(&packed, true)?;
                             }
                         }
@@ -4138,8 +4789,15 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 &telemetry,
                             )?;
                             for i in 0..chunk.len() {
+                                let t_enc = Instant::now();
                                 let pic = rendered_to_rgb16_frame(&rendered, i);
+                                let enc_in_b = rgb16_picture_bytes(&pic);
                                 let packed = pack_b64a(&pic);
+                                telemetry.record_codec_work(
+                                    enc_in_b,
+                                    packed.len() as u64,
+                                    t_enc.elapsed().as_micros() as u64,
+                                );
                                 writer.write_video_sample(&packed, true)?;
                             }
                         }
@@ -4238,6 +4896,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             if let Some(tp) = two_pass_ctrl.as_ref() {
                                 enc.set_next_qp_override(tp.select_qp(idx));
                             }
+                            let t_enc = Instant::now();
                             let frame = rendered_to_yuv_frame(
                                 &rendered,
                                 i,
@@ -4245,7 +4904,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                             );
+                            let enc_in_b = yuv_picture_bytes(&frame);
                             let (sample, _) = enc.encode_idr_hvcc_rc(&frame)?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                sample.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             if let Some(tp) = two_pass_ctrl.as_mut() {
                                 tp.record_frame(idx, (sample.len() as u64) * 8);
                             }
@@ -4278,6 +4943,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let frame = rendered_to_yuv_frame(
                                 &rendered,
                                 i,
@@ -4285,7 +4951,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 ChromaSubsampling::Yuv422,
                                 header.color,
                             );
+                            let enc_in_b = yuv_picture_bytes(&frame);
                             let packed = pack_v210(&frame)?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
@@ -4315,6 +4987,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let frame = rendered_to_yuv_frame(
                                 &rendered,
                                 i,
@@ -4322,7 +4995,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                             );
+                            let enc_in_b = yuv_picture_bytes(&frame);
                             let (_, packed) = pack_yuv16(&frame)?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
@@ -4351,8 +5030,15 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let pic = rendered_to_rgb16_frame(&rendered, i);
+                            let enc_in_b = rgb16_picture_bytes(&pic);
                             let packed = pack_b64a(&pic);
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             sink.write_video_frame(&packed, true)?;
                         }
                     }
@@ -4429,6 +5115,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let frame = rendered_to_yuv_frame(
                                 &rendered,
                                 i,
@@ -4436,7 +5123,14 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 ChromaSubsampling::Yuv422,
                                 header.color,
                             );
-                            writer.push_video_frame(&pack_v210(&frame)?)?;
+                            let enc_in_b = yuv_picture_bytes(&frame);
+                            let packed = pack_v210(&frame)?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
+                            writer.push_video_frame(&packed)?;
                         }
                     }
                     writer
@@ -4465,6 +5159,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let frame = rendered_to_yuv_frame(
                                 &rendered,
                                 i,
@@ -4472,7 +5167,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                                 out_chroma,
                                 header.color,
                             );
+                            let enc_in_b = yuv_picture_bytes(&frame);
                             let (_, packed) = pack_yuv16(&frame)?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             writer.push_video_frame(&packed)?;
                         }
                     }
@@ -4502,12 +5203,16 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             &telemetry,
                         )?;
                         for i in 0..chunk.len() {
+                            let t_enc = Instant::now();
                             let pic = rendered_to_rgb16_frame(&rendered, i);
-                            writer.push_video_frame(&pack_bgra32_avi_frame(
-                                &pic,
-                                header.width,
-                                header.height,
-                            ))?;
+                            let enc_in_b = rgb16_picture_bytes(&pic);
+                            let packed = pack_bgra32_avi_frame(&pic, header.width, header.height);
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                packed.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
+                            writer.push_video_frame(&packed)?;
                         }
                     }
                     writer
@@ -4555,7 +5260,9 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             if let Some(tp) = two_pass_ctrl.as_ref() {
                                 encoder.set_next_qp_override(tp.select_qp(idx));
                             }
+                            let t_enc = Instant::now();
                             let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, header.color);
+                            let enc_in_b = (y.len() + u.len() + v.len()) as u64;
                             let pts = (idx as u128 * 1_000_000 * u128::from(out_fps.1)
                                 / u128::from(out_fps.0)) as u64;
                             let force_key =
@@ -4563,6 +5270,11 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                             let (coded, _) = encoder.encode_yuv420p_checked(
                                 &topology, &y, &u, &v, pts, force_key,
                             )?;
+                            telemetry.record_codec_work(
+                                enc_in_b,
+                                coded.avcc_sample.len() as u64,
+                                t_enc.elapsed().as_micros() as u64,
+                            );
                             if let Some(tp) = two_pass_ctrl.as_mut() {
                                 tp.record_frame(idx, (coded.avcc_sample.len() as u64) * 8);
                             }
@@ -4692,12 +5404,20 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                         if video_codec == VideoCodecChoice::H264Intra {
                             sink.request_keyframe();
                         }
+                        let t_enc = Instant::now();
                         let (y, u, v) = rendered_to_yuv420p8_frame(&rendered, i, header.color);
+                        let enc_in_b = (y.len() + u.len() + v.len()) as u64;
                         let before_bytes = sink.segment_bytes_written();
                         sink.push_yuv420p(&y, &u, &v)?;
                         let after_bytes = sink.segment_bytes_written();
+                        let out_delta = after_bytes.saturating_sub(before_bytes);
+                        telemetry.record_codec_work(
+                            enc_in_b,
+                            out_delta,
+                            t_enc.elapsed().as_micros() as u64,
+                        );
                         if let Some(tp) = two_pass_ctrl.as_mut() {
-                            tp.record_frame(idx, after_bytes.saturating_sub(before_bytes) * 8);
+                            tp.record_frame(idx, out_delta * 8);
                         }
                         idx += 1;
                     }
@@ -4709,7 +5429,15 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 let _buf_lease = telemetry
                     .working_set
                     .lease((4096 * ch0 * size_of::<f32>()) as u64);
-                audio_store.stream_track(0, 4096, |chunk| sink.push_audio(chunk))?;
+                audio_store.stream_track(0, 4096, |chunk| {
+                    let t0 = Instant::now();
+                    let in_b = (chunk.len() * size_of::<f32>()) as u64;
+                    let before_b = sink.segment_bytes_written();
+                    sink.push_audio(chunk)?;
+                    let out_b = sink.segment_bytes_written().saturating_sub(before_b);
+                    telemetry.record_codec_work(in_b, out_b, t0.elapsed().as_micros() as u64);
+                    Ok(())
+                })?;
             }
             for ex_idx in 0..audio_metas.len().saturating_sub(1) {
                 if ex_idx < sink.extra_audio_tracks_carried() {
@@ -4718,7 +5446,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                         .working_set
                         .lease((4096 * ch * size_of::<f32>()) as u64);
                     audio_store.stream_track(ex_idx + 1, 4096, |chunk| {
-                        sink.push_extra_audio(ex_idx, chunk)
+                        let t0 = Instant::now();
+                        let in_b = (chunk.len() * size_of::<f32>()) as u64;
+                        let before_b = sink.segment_bytes_written();
+                        sink.push_extra_audio(ex_idx, chunk)?;
+                        let out_b = sink.segment_bytes_written().saturating_sub(before_b);
+                        telemetry.record_codec_work(in_b, out_b, t0.elapsed().as_micros() as u64);
+                        Ok(())
                     })?;
                 }
             }
@@ -4729,7 +5463,14 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     telemetry.working_set.free(resident_audio_bytes);
 
     let bytes_read = reader.bytes_read();
-    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let bytes_written = std::fs::metadata(output_path)
+        .map_err(|e| {
+            format!(
+                "Cannot measure written output bytes for {}: {e}",
+                output_path.display()
+            )
+        })?
+        .len();
     telemetry.bytes_read.store(bytes_read, Ordering::Relaxed);
     telemetry.bytes_written.store(bytes_written, Ordering::Relaxed);
 
@@ -4737,10 +5478,26 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     let dispatches = telemetry.accelerator_dispatches.load(Ordering::Relaxed);
     let transfers = telemetry.host_device_transfers.load(Ordering::Relaxed);
     let transfer_bytes = telemetry.host_device_transfer_bytes.load(Ordering::Relaxed);
-    let bytes_computed = telemetry.bytes_computed.load(Ordering::Relaxed);
+    let video_render_bytes = telemetry.video_render_bytes.load(Ordering::Relaxed);
+    let motion_compute_bytes = telemetry.motion_compute_bytes.load(Ordering::Relaxed);
+    let audio_compute_bytes = telemetry.audio_compute_bytes.load(Ordering::Relaxed);
+    let codec_encode_input_bytes = telemetry.codec_encode_input_bytes.load(Ordering::Relaxed);
+    let codec_encode_output_bytes = telemetry.codec_encode_output_bytes.load(Ordering::Relaxed);
+    let accelerator_compute_bytes = telemetry.accelerator_compute_bytes.load(Ordering::Relaxed);
+    let bytes_computed = telemetry.total_bytes_computed();
     let total_bytes = telemetry.total_bytes_processed();
     let measured_peak_ws = telemetry.working_set.peak_bytes();
-    let (proc_ws, proc_peak_ws) = disc_os_ffi::fs::process_memory_usage().unwrap_or((0, 0));
+    let proc_mem = disc_os_ffi::fs::process_memory_usage();
+    let proc_ws = proc_mem.map(|(w, _)| w);
+    let proc_peak_ws = proc_mem.map(|(_, p)| p);
+    let decode_us = telemetry.decode_us.load(Ordering::Relaxed);
+    let motion_us = telemetry.motion_us.load(Ordering::Relaxed);
+    let synthesis_us = telemetry.synthesis_us.load(Ordering::Relaxed);
+    let audio_us = telemetry.audio_us.load(Ordering::Relaxed);
+    let encode_us = telemetry.encode_us.load(Ordering::Relaxed);
+    let render_dispatches = telemetry.render_dispatches.load(Ordering::Relaxed);
+    let motion_dispatches = telemetry.motion_dispatches.load(Ordering::Relaxed);
+    let codec_dispatches = telemetry.codec_dispatches.load(Ordering::Relaxed);
 
     let fallback_used = accel_plan.fallback_used || runtime_fallbacks > 0;
     let fallback_reason = accel_plan.fallback_reason.or_else(|| {
@@ -4749,21 +5506,40 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     });
     let (primary_accel, mut executed_devices) = telemetry.executed_devices_summary();
     let cpu_name = cpu_device_name();
+    let cpu_compute_bytes = video_render_bytes
+        .saturating_add(motion_compute_bytes)
+        .saturating_add(audio_compute_bytes)
+        .saturating_add(codec_encode_input_bytes)
+        .saturating_add(codec_encode_output_bytes);
+    let cpu_elapsed_us = decode_us
+        .saturating_add(motion_us)
+        .saturating_add(synthesis_us)
+        .saturating_add(audio_us)
+        .saturating_add(encode_us);
+    let cpu_precision = format!("{}-bit/f64", out_bit_depth);
     let cpu_row = json!({
         "id": "cpu:0",
         "name": cpu_name,
         "backend": "cpu",
+        "engine": "owned-multicore-cpu-simd",
         "unified_memory": true,
-        "dispatches": video_frame_count.max(1),
+        "dispatches": render_dispatches
+            .saturating_add(motion_dispatches)
+            .saturating_add(codec_dispatches)
+            .max(1),
+        "bytes_computed": cpu_compute_bytes,
+        "elapsed_us": cpu_elapsed_us,
+        "residency_bytes": measured_peak_ws,
         "host_device_transfers": 0,
         "transfer_bytes": 0,
+        "precision": cpu_precision,
     });
     executed_devices.push(cpu_row);
 
     let (effective_device_id, effective_device_name, effective_engine) =
         if let Some((id, name, backend)) = primary_accel {
             let engine = match backend.as_str() {
-                "npu" => "owned-time-remap-npu-cpu",
+                "npu" => "owned-time-remap-cdsp-cpu",
                 "gpu" => "owned-time-remap-gpu-cpu",
                 _ => "owned-time-remap-accel-cpu",
             };
@@ -4776,6 +5552,96 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         .iter()
         .map(DiscoveredComputeDevice::to_json)
         .collect();
+
+    let probe = discover_accelerators_cached();
+    let cache_domains_json: Vec<Value> = probe
+        .host
+        .cache_domains
+        .iter()
+        .map(|c| {
+            json!({
+                "level": c.level,
+                "kind": c.kind,
+                "size_bytes": c.size_bytes,
+                "line_size_bytes": c.line_size_bytes,
+                "count": c.count,
+            })
+        })
+        .collect();
+    let peer_paths_json: Vec<Value> = accel_plan
+        .discovered_devices
+        .iter()
+        .flat_map(|d| {
+            d.peer_paths.iter().map(move |p| {
+                json!({
+                    "source_id": d.route_id,
+                    "peer_id": p["peer_id"],
+                    "access": p["access"],
+                    "same_numa_node": p["same_numa_node"],
+                })
+            })
+        })
+        .collect();
+    let topology_json = json!({
+        "cpu": {
+            "arch": std::env::consts::ARCH,
+            "logical_cores": probe.host.logical_processors,
+            "scheduled_workers": topology.default_workers,
+            "numa_nodes": probe.host.numa_node_count,
+            "cache_domains": cache_domains_json,
+            "isa_extensions": detect_isa_extensions(),
+        },
+        "memory": {
+            "total_system_bytes": probe.host.total_system_memory_bytes,
+            "available_system_bytes": probe.host.available_system_memory_bytes,
+            "policy": memory_policy_key(topology.memory.policy),
+            "ceiling_bytes": topology.memory.resident_ceiling_bytes,
+            "unified_memory_single_counted": topology.memory.unified_memory
+                || accel_plan.discovered_devices.iter().any(|d| d.unified_memory),
+        },
+        "media_engines": probe.media_engines,
+        "peer_paths": peer_paths_json,
+        "fabric": probe.host.fabric,
+        "external_sdk_dependencies": [],
+    });
+
+    let pipeline_stages = json!([
+        {
+            "stage": "decode",
+            "engine": "owned-streaming-reader",
+            "dispatches": video_frame_count,
+            "bytes_computed": bytes_read,
+            "elapsed_us": decode_us,
+        },
+        {
+            "stage": "motion_estimation",
+            "engine": if dispatches > 0 { effective_engine } else { "owned-multicore-cpu-simd" },
+            "dispatches": motion_dispatches.saturating_add(dispatches),
+            "bytes_computed": motion_compute_bytes.saturating_add(accelerator_compute_bytes),
+            "elapsed_us": motion_us,
+        },
+        {
+            "stage": "frame_synthesis",
+            "engine": "owned-multicore-cpu-simd",
+            "dispatches": render_dispatches,
+            "bytes_computed": video_render_bytes,
+            "elapsed_us": synthesis_us,
+        },
+        {
+            "stage": "audio_retime",
+            "engine": "owned-multicore-cpu-dsp",
+            "dispatches": audio_track_count,
+            "bytes_computed": audio_compute_bytes,
+            "elapsed_us": audio_us,
+        },
+        {
+            "stage": "codec_encode",
+            "engine": format!("owned-codec-{}", video_codec.key()),
+            "dispatches": codec_dispatches,
+            "bytes_computed": codec_encode_input_bytes.saturating_add(codec_encode_output_bytes),
+            "elapsed_us": encode_us,
+        },
+    ]);
 
     let precision = json!({
         "bit_depth": out_bit_depth,
@@ -4794,6 +5660,8 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         "discovered_accelerators": accel_plan.discovered_ids,
         "discovered_devices": discovered_devices_json,
         "executed_devices": executed_devices,
+        "topology": topology_json,
+        "pipeline_stages": pipeline_stages,
         "workers": topology.default_workers,
         "simd_tier": detect_simd_tier(),
         "residency": residency_label,
@@ -4804,10 +5672,17 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         map.insert("memory_ceiling_bytes".into(), json!(topology.memory.resident_ceiling_bytes));
         map.insert("planned_working_set_bytes".into(), json!(planned_working_set_bytes));
         map.insert("peak_working_set_bytes".into(), json!(measured_peak_ws));
+        map.insert("process_memory_measured".into(), json!(proc_mem.is_some()));
         map.insert("process_working_set_bytes".into(), json!(proc_ws));
         map.insert("process_peak_working_set_bytes".into(), json!(proc_peak_ws));
         map.insert("chunk_frames".into(), json!(chunk_frames));
         map.insert("bytes_read".into(), json!(bytes_read));
+        map.insert("video_render_bytes".into(), json!(video_render_bytes));
+        map.insert("motion_compute_bytes".into(), json!(motion_compute_bytes));
+        map.insert("audio_compute_bytes".into(), json!(audio_compute_bytes));
+        map.insert("codec_encode_input_bytes".into(), json!(codec_encode_input_bytes));
+        map.insert("codec_encode_output_bytes".into(), json!(codec_encode_output_bytes));
+        map.insert("accelerator_compute_bytes".into(), json!(accelerator_compute_bytes));
         map.insert("bytes_computed".into(), json!(bytes_computed));
         map.insert("bytes_written".into(), json!(bytes_written));
         map.insert("bytes_processed".into(), json!(total_bytes));

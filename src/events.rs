@@ -156,6 +156,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    {
+        let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = crate::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -438,6 +445,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    crate::broadcast_capture::stop_all_schedule_runners();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();

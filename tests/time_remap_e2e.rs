@@ -503,6 +503,8 @@ fn assert_receipt_shape(receipt: &Value) {
             "discovered_accelerators",
             "discovered_devices",
             "executed_devices",
+            "topology",
+            "pipeline_stages",
             "workers",
             "simd_tier",
             "residency",
@@ -511,10 +513,17 @@ fn assert_receipt_shape(receipt: &Value) {
             "memory_ceiling_bytes",
             "planned_working_set_bytes",
             "peak_working_set_bytes",
+            "process_memory_measured",
             "process_working_set_bytes",
             "process_peak_working_set_bytes",
             "chunk_frames",
             "bytes_read",
+            "video_render_bytes",
+            "motion_compute_bytes",
+            "audio_compute_bytes",
+            "codec_encode_input_bytes",
+            "codec_encode_output_bytes",
+            "accelerator_compute_bytes",
             "bytes_computed",
             "bytes_written",
             "bytes_processed",
@@ -546,11 +555,65 @@ fn assert_receipt_shape(receipt: &Value) {
         exec["discovered_devices"].is_array(),
         "execution.discovered_devices must be an array: {receipt}"
     );
+    for dev in exec["discovered_devices"].as_array().unwrap() {
+        for key in [
+            "id",
+            "name",
+            "backend",
+            "unified_memory",
+            "numa_node",
+            "media_engines",
+            "peer_paths",
+            "interconnect",
+            "cache_coherency_domain",
+            "fabric",
+            "self_owned_execution_verified",
+        ] {
+            assert!(
+                dev.get(key).is_some(),
+                "discovered_devices row missing R20 topology field {key}: {dev}"
+            );
+        }
+    }
     assert!(
         exec["executed_devices"]
             .as_array()
             .is_some_and(|rows| !rows.is_empty()),
         "execution.executed_devices must record executed devices: {receipt}"
+    );
+    let topo = exec["topology"]
+        .as_object()
+        .unwrap_or_else(|| panic!("execution.topology must be an object: {receipt}"));
+    assert!(
+        topo["cpu"]["numa_nodes"].as_u64().unwrap_or(0) >= 1,
+        "execution.topology.cpu.numa_nodes must be >= 1: {receipt}"
+    );
+    assert!(
+        topo["cpu"]["logical_cores"].as_u64().unwrap_or(0) >= 1,
+        "execution.topology.cpu.logical_cores must be >= 1: {receipt}"
+    );
+    assert!(
+        topo["cpu"]["isa_extensions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "execution.topology.cpu.isa_extensions must be non-empty: {receipt}"
+    );
+    assert!(
+        !topo["fabric"].as_str().unwrap_or("").is_empty(),
+        "execution.topology.fabric must be non-empty: {receipt}"
+    );
+    assert_eq!(
+        topo["external_sdk_dependencies"],
+        json!([]),
+        "execution.topology.external_sdk_dependencies must be empty under R1/R20: {receipt}"
+    );
+    let stages = exec["pipeline_stages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("execution.pipeline_stages must be an array: {receipt}"));
+    assert_eq!(
+        stages.len(),
+        5,
+        "execution.pipeline_stages must report all 5 video pipeline stages: {receipt}"
     );
     assert!(
         exec["workers"].as_u64().unwrap_or(0) >= 1,
@@ -568,24 +631,55 @@ fn assert_receipt_shape(receipt: &Value) {
         "execution.audio_residency must be valid: {receipt}"
     );
     let b_read = exec["bytes_read"].as_u64().unwrap_or(0);
+    let b_vid = exec["video_render_bytes"].as_u64().unwrap_or(0);
+    let b_mot = exec["motion_compute_bytes"].as_u64().unwrap_or(0);
+    let b_aud = exec["audio_compute_bytes"].as_u64().unwrap_or(0);
+    let b_cin = exec["codec_encode_input_bytes"].as_u64().unwrap_or(0);
+    let b_cout = exec["codec_encode_output_bytes"].as_u64().unwrap_or(0);
+    let b_acc = exec["accelerator_compute_bytes"].as_u64().unwrap_or(0);
     let b_comp = exec["bytes_computed"].as_u64().unwrap_or(0);
     let b_written = exec["bytes_written"].as_u64().unwrap_or(0);
     let b_total = exec["bytes_processed"].as_u64().unwrap_or(0);
     assert!(b_read > 0, "execution.bytes_read must be measured > 0: {receipt}");
     assert!(b_written > 0, "execution.bytes_written must be measured > 0: {receipt}");
+    assert!(
+        b_cin > 0 && b_cout > 0,
+        "execution must measure non-zero codec_encode_input_bytes and codec_encode_output_bytes: {receipt}"
+    );
+    assert_eq!(
+        b_comp,
+        b_vid
+            .saturating_add(b_mot)
+            .saturating_add(b_aud)
+            .saturating_add(b_cin)
+            .saturating_add(b_cout)
+            .saturating_add(b_acc),
+        "execution.bytes_computed must equal sum of measured stage/codec/accelerator compute bytes: {receipt}"
+    );
     assert_eq!(
         b_total,
         b_read.saturating_add(b_comp).saturating_add(b_written),
         "execution.bytes_processed must equal bytes_read + bytes_computed + bytes_written: {receipt}"
     );
-    assert!(
-        exec["process_working_set_bytes"].as_u64().is_some(),
-        "execution.process_working_set_bytes must be numeric: {receipt}"
-    );
-    assert!(
-        exec["process_peak_working_set_bytes"].as_u64().is_some(),
-        "execution.process_peak_working_set_bytes must be numeric: {receipt}"
-    );
+    let proc_measured = exec["process_memory_measured"]
+        .as_bool()
+        .expect("process_memory_measured must be bool");
+    if proc_measured {
+        assert!(
+            exec["process_working_set_bytes"].as_u64().unwrap_or(0) > 0,
+            "execution.process_working_set_bytes must be > 0 when measured: {receipt}"
+        );
+        assert!(
+            exec["process_peak_working_set_bytes"].as_u64().unwrap_or(0) > 0,
+            "execution.process_peak_working_set_bytes must be > 0 when measured: {receipt}"
+        );
+    } else {
+        assert!(
+            exec["process_working_set_bytes"].is_null()
+                && exec["process_peak_working_set_bytes"].is_null(),
+            "unmeasured process memory must be null, never fabricated zero: {receipt}"
+        );
+    }
 }
 
 /// Decode a written file through the product's own reader and pin the frames
@@ -2981,6 +3075,49 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         assert_eq!(footage::read(&out).unwrap().frames.len(), 48);
     }
 
+    // 4b. Verify real fractional-frame optical-flow hardware offload when an OS-native GPU
+    //     is discovered (small 4-frame clip so explicit GPU dispatch finishes in a few seconds).
+    let mut short_vo = vo.clone();
+    short_vo.frames.truncate(4);
+    let short_src = work.file("video-only-4.mp4");
+    footage::write(&short_src, &short_vo, 800).unwrap();
+    let gpu_motion_out = work.file("accel-gpu-motion.mp4");
+    let r_gpu_motion = work.cli(
+        "time_remap",
+        json!({
+            "source": short_src,
+            "output": gpu_motion_out,
+            "speed": 2.0,
+            "interpolation": "motion",
+            "refinements": 1,
+            "accelerator": "gpu"
+        }),
+    );
+    assert_receipt_shape(&r_gpu_motion);
+    let gm_exec = &r_gpu_motion["execution"];
+    let has_gpu = gm_exec["discovered_devices"]
+        .as_array()
+        .is_some_and(|devs| devs.iter().any(|d| d["backend"].as_str() == Some("gpu")));
+    if has_gpu {
+        assert!(
+            gm_exec["accelerator_dispatches"].as_u64().unwrap_or(0) > 0,
+            "explicit GPU optical-flow remap on a GPU host must record accelerator_dispatches > 0: {r_gpu_motion}"
+        );
+        assert!(
+            gm_exec["accelerator_compute_bytes"].as_u64().unwrap_or(0) > 0,
+            "explicit GPU optical-flow remap must record accelerator_compute_bytes > 0: {r_gpu_motion}"
+        );
+        assert!(
+            gm_exec["executed_devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["backend"].as_str() == Some("gpu") && d["dispatches"].as_u64().unwrap_or(0) > 0),
+            "executed_devices must include GPU device with measured dispatches: {r_gpu_motion}"
+        );
+    }
+    assert!(footage::read(&gpu_motion_out).unwrap().frames.len() >= 4);
+
     // 5. Artifact-free ordinary execution + scoped-failure isolation (no leftover spool/temp files)
     let clean_work = Work::new("r8-clean");
     let clean_src = synth_movie(&clean_work, "in.mp4");
@@ -3007,4 +3144,95 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         stray.is_empty(),
         "ordinary execution left stray temporary/spool artifacts: {stray:?}"
     );
+
+    // 6. Compressed+decoded audio peak accounting: probe header reports non-zero
+    //    compressed & decode peak bytes; AC-3 contiguous buffer peak exceeds raw PCM
+    //    estimate, while streaming AAC/ALAC decodes packet-by-packet without full
+    //    compressed-track overlap; tight ceiling strictly below decode peak refuses
+    //    before writing output.
+    let alac_src = work.file("alac-peak.mov");
+    let ac3_src = work.file("ac3-peak.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": src, "output": alac_src, "speed": 1.0, "interpolation": "blend", "audio_codec": "alac"}),
+    );
+    work.cli(
+        "time_remap",
+        json!({"source": src, "output": ac3_src, "speed": 1.0, "interpolation": "blend", "audio_codec": "ac3"}),
+    );
+    let hdr_aac = footage::probe_precision_header(&src).unwrap();
+    let hdr_alac = footage::probe_precision_header(&alac_src).unwrap();
+    let hdr_ac3 = footage::probe_precision_header(&ac3_src).unwrap();
+    for (label, hdr) in [("aac", &hdr_aac), ("alac", &hdr_alac), ("ac3", &hdr_ac3)] {
+        assert_eq!(hdr.audio_tracks, 2, "{label} track count");
+        assert_eq!(hdr.audio_track_decode_peak_bytes.len(), 2, "{label} decode peak len");
+        for i in 0..2 {
+            assert!(
+                hdr.audio_track_compressed_bytes[i] > 0,
+                "{label} track {i} compressed bytes must be > 0"
+            );
+            assert!(
+                hdr.audio_track_decode_peak_bytes[i] > hdr.audio_track_estimated_bytes[i],
+                "{label} track {i} decode peak ({}) must exceed raw PCM estimate ({})",
+                hdr.audio_track_decode_peak_bytes[i],
+                hdr.audio_track_estimated_bytes[i]
+            );
+        }
+    }
+    // Contiguous-buffer AC-3 decode peak must explicitly include full compressed buffer + PCM.
+    assert!(
+        hdr_ac3.audio_track_decode_peak_bytes[0]
+            >= hdr_ac3.audio_track_estimated_bytes[0] + hdr_ac3.audio_track_compressed_bytes[0],
+        "AC-3 decode peak must include full compressed buffer + decoded PCM"
+    );
+    // Streaming AAC/ALAC decode peak stays strictly below full compressed + PCM overlap when
+    // compressed track exceeds 64 KiB, or accounts for at least max_packet + PCM.
+    let alac_out = work.file("alac-remapped.mov");
+    work.settings_json(&["--settings-set", "memory_budget.mode=standard"]);
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=1200000"]);
+    let r_alac = work.cli(
+        "time_remap",
+        json!({
+            "source": alac_src,
+            "output": alac_out,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "audio_mode": "resample",
+            "audio_codec": "alac",
+            "accelerator": "cpu"
+        }),
+    );
+    assert_receipt_shape(&r_alac);
+    assert!(
+        r_alac["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+        "streaming ALAC remap peak exceeded 1.2 MiB ceiling: {r_alac}"
+    );
+    assert_eq!(footage::read(&alac_out).unwrap().audio.len(), 2);
+
+    // Budget set strictly between raw PCM and AC-3 decode peak must refuse cleanly before write.
+    let ac3_tight = hdr_ac3.audio_track_estimated_bytes[0] + 1024;
+    if ac3_tight < hdr_ac3.audio_track_decode_peak_bytes[0] {
+        work.settings_json(&[
+            "--settings-set",
+            &format!("memory_budget.ceiling_bytes={ac3_tight}"),
+        ]);
+        let refused_ac3 = work.file("ac3-refused.mp4");
+        let err_ac3 = work.cli_fail(
+            "time_remap",
+            &json!({
+                "source": ac3_src,
+                "output": refused_ac3,
+                "speed": 1.0,
+                "interpolation": "blend",
+                "audio_mode": "resample",
+                "accelerator": "cpu"
+            })
+            .to_string(),
+        );
+        assert!(
+            err_ac3.contains("memory budget"),
+            "AC-3 compressed+decoded overlap over ceiling must be refused: {err_ac3}"
+        );
+        assert!(!refused_ac3.exists(), "refused AC-3 remap must not write output");
+    }
 }

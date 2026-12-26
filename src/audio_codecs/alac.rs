@@ -398,6 +398,152 @@ fn encode_element_uncompressed(
     bw.finish()
 }
 
+fn encode_alac_frame_interleaved(
+    elements: &[(u8, Vec<usize>)],
+    channels: usize,
+    samples: &[f32],
+    count: usize,
+) -> Vec<u8> {
+    let is_partial = count != ALAC_FRAME_LENGTH as usize;
+    let mut ch_bufs = vec![Vec::with_capacity(count); channels];
+    for i in 0..count {
+        let base = i * channels;
+        for c in 0..channels {
+            ch_bufs[c].push(f32_to_i24(samples[base + c]));
+        }
+    }
+    let mut pkt = BitWriter::new();
+    let mut sce_idx = 0u8;
+    let mut cpe_idx = 0u8;
+    let mut lfe_idx = 0u8;
+    for (tag, ch_indices) in elements {
+        let instance = match *tag {
+            ID_SCE => {
+                let v = sce_idx;
+                sce_idx += 1;
+                v
+            }
+            ID_CPE => {
+                let v = cpe_idx;
+                cpe_idx += 1;
+                v
+            }
+            ID_LFE => {
+                let v = lfe_idx;
+                lfe_idx += 1;
+                v
+            }
+            _ => 0,
+        };
+        let refs: Vec<&[i32]> = ch_indices.iter().map(|&idx| ch_bufs[idx].as_slice()).collect();
+        let comp = encode_element_compressed(*tag, instance, &refs, count as u32, is_partial);
+        let raw = encode_element_uncompressed(*tag, instance, &refs, count as u32, is_partial);
+        let use_comp = comp.len() < raw.len();
+        write_element_into(&mut pkt, *tag, instance, &refs, count as u32, is_partial, use_comp);
+    }
+    pkt.write(u32::from(ID_END), 3);
+    pkt.finish()
+}
+
+/// Build a 24-byte `ALACSpecificConfig` magic cookie.
+pub fn build_alac_magic_cookie(
+    sample_rate: u32,
+    channels: usize,
+    max_frame_bytes: u32,
+    avg_bitrate: u32,
+) -> Vec<u8> {
+    let mut cookie = Vec::with_capacity(24);
+    cookie.extend_from_slice(&ALAC_FRAME_LENGTH.to_be_bytes());
+    cookie.push(0); // compatibleVersion
+    cookie.push(24); // bitDepth
+    cookie.push(ALAC_PB);
+    cookie.push(ALAC_MB);
+    cookie.push(ALAC_KB);
+    cookie.push(channels as u8);
+    cookie.extend_from_slice(&ALAC_MAX_RUN.to_be_bytes());
+    cookie.extend_from_slice(&max_frame_bytes.to_be_bytes());
+    cookie.extend_from_slice(&avg_bitrate.to_be_bytes());
+    cookie.extend_from_slice(&sample_rate.to_be_bytes());
+    cookie
+}
+
+/// Streaming ALAC encoder that encodes bounded 4096-frame chunks directly into
+/// packets without retaining full-track PCM or full packet arrays in memory.
+pub struct AlacStreamEncoder {
+    sample_rate: u32,
+    channels: usize,
+    elements: Vec<(u8, Vec<usize>)>,
+    pending: Vec<f32>,
+}
+
+impl AlacStreamEncoder {
+    pub fn new(sample_rate: u32, channels: usize) -> Result<Self, String> {
+        if sample_rate == 0 {
+            return Err("ALAC sample rate must be positive".into());
+        }
+        let elements = alac_elements(channels)?;
+        Ok(Self {
+            sample_rate,
+            channels,
+            elements,
+            pending: Vec::with_capacity(ALAC_FRAME_LENGTH as usize * channels),
+        })
+    }
+
+    /// Conservative streaming `ALACSpecificConfig` magic cookie valid for any
+    /// 24-bit 4096-sample ALAC stream with this channel count and sample rate.
+    pub fn magic_cookie(&self) -> Vec<u8> {
+        // Uncompressed worst-case 24-bit packet size + per-element headers.
+        let worst_case_bytes = ALAC_FRAME_LENGTH
+            .saturating_mul(self.channels as u32)
+            .saturating_mul(3)
+            .saturating_add(64);
+        build_alac_magic_cookie(self.sample_rate, self.channels, worst_case_bytes, 0)
+    }
+
+    /// Push interleaved f32 samples and emit every completed 4096-frame packet.
+    pub fn push_f32(&mut self, interleaved: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if interleaved.len() % self.channels != 0 {
+            return Err("ALAC interleaved chunk is not aligned to channel count".into());
+        }
+        self.pending.extend_from_slice(interleaved);
+        let frame_samples = ALAC_FRAME_LENGTH as usize * self.channels;
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        while self.pending.len().saturating_sub(consumed) >= frame_samples {
+            let pkt = encode_alac_frame_interleaved(
+                &self.elements,
+                self.channels,
+                &self.pending[consumed..consumed + frame_samples],
+                ALAC_FRAME_LENGTH as usize,
+            );
+            out.push((pkt, ALAC_FRAME_LENGTH));
+            consumed += frame_samples;
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        Ok(out)
+    }
+
+    /// Flush any final partial frame (< 4096 samples) as an ALAC packet.
+    pub fn finish(&mut self) -> Result<Option<(Vec<u8>, u32)>, String> {
+        let rem_frames = self.pending.len() / self.channels;
+        if rem_frames == 0 {
+            self.pending.clear();
+            return Ok(None);
+        }
+        let pkt = encode_alac_frame_interleaved(
+            &self.elements,
+            self.channels,
+            &self.pending[..rem_frames * self.channels],
+            rem_frames,
+        );
+        self.pending.clear();
+        Ok(Some((pkt, rem_frames as u32)))
+    }
+}
+
 /// Encode a `PcmTrack` into `(24-byte ALACSpecificConfig, Vec<(alac_packet, frame_samples)>)`.
 pub fn encode_alac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
     if track.frames() == 0 || track.channels == 0 {
@@ -414,50 +560,12 @@ pub fn encode_alac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
 
     while pos < total_frames {
         let count = (ALAC_FRAME_LENGTH as usize).min(total_frames - pos);
-        let is_partial = count != ALAC_FRAME_LENGTH as usize;
-        let mut ch_bufs = vec![Vec::with_capacity(count); channels];
-        for i in 0..count {
-            let base = (pos + i) * channels;
-            for c in 0..channels {
-                ch_bufs[c].push(f32_to_i24(track.samples[base + c]));
-            }
-        }
-        // Build packet: try compressed per element, fall back to uncompressed if smaller
-        let mut pkt = BitWriter::new();
-        let mut sce_idx = 0u8;
-        let mut cpe_idx = 0u8;
-        let mut lfe_idx = 0u8;
-        for (tag, ch_indices) in &elements {
-            let instance = match *tag {
-                ID_SCE => {
-                    let v = sce_idx;
-                    sce_idx += 1;
-                    v
-                }
-                ID_CPE => {
-                    let v = cpe_idx;
-                    cpe_idx += 1;
-                    v
-                }
-                ID_LFE => {
-                    let v = lfe_idx;
-                    lfe_idx += 1;
-                    v
-                }
-                _ => 0,
-            };
-            let refs: Vec<&[i32]> = ch_indices.iter().map(|&idx| ch_bufs[idx].as_slice()).collect();
-            let comp = encode_element_compressed(*tag, instance, &refs, count as u32, is_partial);
-            let raw = encode_element_uncompressed(*tag, instance, &refs, count as u32, is_partial);
-            // Notice: when concatenating multiple elements, write uncompressed/compressed directly
-            // into a fresh single-packet bitstream if multi-element. For cleanest bit alignment,
-            // choose compressed vs uncompressed for the whole packet when single element,
-            // or write directly into `pkt`!
-            let use_comp = comp.len() < raw.len();
-            write_element_into(&mut pkt, *tag, instance, &refs, count as u32, is_partial, use_comp);
-        }
-        pkt.write(u32::from(ID_END), 3);
-        let bytes = pkt.finish();
+        let bytes = encode_alac_frame_interleaved(
+            &elements,
+            channels,
+            &track.samples[pos * channels..(pos + count) * channels],
+            count,
+        );
         max_frame_bytes = max_frame_bytes.max(bytes.len() as u32);
         total_bytes += bytes.len() as u64;
         packets.push((bytes, count as u32));
@@ -466,19 +574,7 @@ pub fn encode_alac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
 
     let dur_secs = (total_frames as f64 / f64::from(track.sample_rate)).max(1e-6);
     let avg_bitrate = ((total_bytes as f64 * 8.0) / dur_secs).min(f64::from(u32::MAX)) as u32;
-
-    let mut cookie = Vec::with_capacity(24);
-    cookie.extend_from_slice(&ALAC_FRAME_LENGTH.to_be_bytes());
-    cookie.push(0); // compatibleVersion
-    cookie.push(24); // bitDepth
-    cookie.push(ALAC_PB);
-    cookie.push(ALAC_MB);
-    cookie.push(ALAC_KB);
-    cookie.push(channels as u8);
-    cookie.extend_from_slice(&ALAC_MAX_RUN.to_be_bytes());
-    cookie.extend_from_slice(&max_frame_bytes.to_be_bytes());
-    cookie.extend_from_slice(&avg_bitrate.to_be_bytes());
-    cookie.extend_from_slice(&track.sample_rate.to_be_bytes());
+    let cookie = build_alac_magic_cookie(track.sample_rate, channels, max_frame_bytes, avg_bitrate);
 
     Ok((cookie, packets))
 }
@@ -635,38 +731,70 @@ fn unpc_block(
     out
 }
 
-/// Decode Apple Lossless packets given the 24-byte `ALACSpecificConfig` (or
-/// 28-byte version/flags-prefixed `alac` atom payload).
-pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrack, String> {
-    let cfg = if magic_cookie.len() >= 28 && magic_cookie[0..4] == [0, 0, 0, 0] {
-        &magic_cookie[4..28]
-    } else if magic_cookie.len() >= 24 {
-        &magic_cookie[..24]
-    } else {
-        return Err("ALAC magic cookie is truncated".into());
-    };
-    let frame_length = u32::from_be_bytes([cfg[0], cfg[1], cfg[2], cfg[3]]) as usize;
-    let bit_depth = cfg[5];
-    let pb_cfg = u32::from(cfg[6]);
-    let mb_cfg = u32::from(cfg[7]);
-    let kb_cfg = cfg[8];
-    let channels = usize::from(cfg[9]);
-    let sample_rate = u32::from_be_bytes([cfg[20], cfg[21], cfg[22], cfg[23]]);
+/// Streaming ALAC packet decoder that decodes one compressed packet at a time
+/// directly into a caller-supplied PCM buffer without retaining the full
+/// compressed packet list in RAM.
+pub struct AlacStreamDecoder {
+    frame_length: usize,
+    bit_depth: u8,
+    pb_cfg: u32,
+    mb_cfg: u32,
+    kb_cfg: u8,
+    channels: usize,
+    sample_rate: u32,
+    layout: Vec<(u8, Vec<usize>)>,
+    scale: f64,
+}
 
-    if frame_length == 0 || channels == 0 || channels > 8 || sample_rate == 0 {
-        return Err("Invalid ALACSpecificConfig parameters".into());
+impl AlacStreamDecoder {
+    pub fn new(magic_cookie: &[u8]) -> Result<Self, String> {
+        let cfg = if magic_cookie.len() >= 28 && magic_cookie[0..4] == [0, 0, 0, 0] {
+            &magic_cookie[4..28]
+        } else if magic_cookie.len() >= 24 {
+            &magic_cookie[..24]
+        } else {
+            return Err("ALAC magic cookie is truncated".into());
+        };
+        let frame_length = u32::from_be_bytes([cfg[0], cfg[1], cfg[2], cfg[3]]) as usize;
+        let bit_depth = cfg[5];
+        let pb_cfg = u32::from(cfg[6]);
+        let mb_cfg = u32::from(cfg[7]);
+        let kb_cfg = cfg[8];
+        let channels = usize::from(cfg[9]);
+        let sample_rate = u32::from_be_bytes([cfg[20], cfg[21], cfg[22], cfg[23]]);
+
+        if frame_length == 0 || channels == 0 || channels > 8 || sample_rate == 0 {
+            return Err("Invalid ALACSpecificConfig parameters".into());
+        }
+        if !matches!(bit_depth, 16 | 24 | 32) {
+            return Err(format!("Unsupported ALAC bit depth {bit_depth}"));
+        }
+        let layout = alac_elements(channels)?;
+        let scale = (1u64 << (bit_depth - 1)) as f64;
+        Ok(Self {
+            frame_length,
+            bit_depth,
+            pb_cfg,
+            mb_cfg,
+            kb_cfg,
+            channels,
+            sample_rate,
+            layout,
+            scale,
+        })
     }
-    if !matches!(bit_depth, 16 | 24 | 32) {
-        return Err(format!("Unsupported ALAC bit depth {bit_depth}"));
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
-    let layout = alac_elements(channels)?;
-    let mut samples = Vec::new();
-    let scale = (1u64 << (bit_depth - 1)) as f64;
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 
-    for pkt in packets {
+    pub fn decode_packet(&self, pkt: &[u8], samples: &mut Vec<f32>) -> Result<(), String> {
         if pkt.is_empty() {
-            continue;
+            return Ok(());
         }
         let mut br = BitReader::new(pkt);
         let mut elem_outputs: Vec<Vec<Vec<i32>>> = Vec::new();
@@ -678,7 +806,6 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
                 break;
             }
             if tag == 6 {
-                // Fill element (skip)
                 let mut count = br.read(4)? as usize;
                 if count == 15 {
                     count += br.read(8)? as usize - 1;
@@ -701,15 +828,15 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
             let n = if has_size {
                 br.read(32)? as usize
             } else {
-                frame_length
+                self.frame_length
             };
-            if n == 0 || n > frame_length {
+            if n == 0 || n > self.frame_length {
                 return Err("Invalid ALAC frame sample count".into());
             }
             pkt_frames = n;
             let extra_bits = bytes_shifted * 8;
             let chan_bits =
-                i32::from(bit_depth) - i32::from(extra_bits) + ch_count as i32 - 1;
+                i32::from(self.bit_depth) - i32::from(extra_bits) + ch_count as i32 - 1;
             if chan_bits < 1 || chan_bits > 32 {
                 return Err(format!("Unsupported ALAC per-channel width {chan_bits} bits"));
             }
@@ -718,7 +845,7 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
                 let mut chs = vec![Vec::with_capacity(n); ch_count];
                 for _ in 0..n {
                     for ch in &mut chs {
-                        ch.push(br.read_signed(bit_depth)?);
+                        ch.push(br.read_signed(self.bit_depth)?);
                     }
                 }
                 chs
@@ -734,7 +861,7 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
                     let den_shift = br.read(4)? as u8;
                     let pb_factor = br.read(3)? as u32;
                     let num_active = br.read(5)? as usize;
-                    if num_active >= frame_length || den_shift == 0 {
+                    if num_active >= self.frame_length || den_shift == 0 {
                         return Err("Invalid ALAC predictor configuration".into());
                     }
                     let mut coefs = vec![0i16; num_active];
@@ -754,13 +881,10 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
                 let mut chs = Vec::with_capacity(ch_count);
                 for c in 0..ch_count {
                     let (mode, den_shift, pb_factor, num_active, ref coefs) = pred_cfg[c];
-                    let pb = (pb_cfg * pb_factor) / 4;
+                    let pb = (self.pb_cfg * pb_factor) / 4;
                     let residuals =
-                        dyn_decomp(&mut br, n, pb, mb_cfg, kb_cfg, chan_bits)?;
+                        dyn_decomp(&mut br, n, pb, self.mb_cfg, self.kb_cfg, chan_bits)?;
                     let residuals = if mode == 15 {
-                        // Prediction type 15 runs the adaptive FIR twice; the
-                        // first pass is the order-31 first-order cumulative
-                        // special case (ffmpeg lpc_prediction with coef_num 31).
                         first_order_pass(&residuals, chan_bits)
                     } else {
                         residuals
@@ -790,31 +914,47 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
             elem_outputs.push(decoded_ch);
         }
 
-        if elem_outputs.len() != layout.len() {
+        if elem_outputs.len() != self.layout.len() {
             return Err("ALAC packet element count does not match channel layout".into());
         }
-        let mut frame_chs = vec![vec![0i32; pkt_frames]; channels];
-        for ((_, indices), decoded) in layout.iter().zip(elem_outputs.into_iter()) {
+        let mut frame_chs = vec![vec![0i32; pkt_frames]; self.channels];
+        for ((_, indices), decoded) in self.layout.iter().zip(elem_outputs.into_iter()) {
             for (&dst_ch, data) in indices.iter().zip(decoded.into_iter()) {
                 frame_chs[dst_ch] = data;
             }
         }
+        samples.reserve(pkt_frames * self.channels);
         for i in 0..pkt_frames {
-            for c in 0..channels {
-                let s = if bit_depth == 24 {
+            for c in 0..self.channels {
+                let s = if self.bit_depth == 24 {
                     i24_to_f32(frame_chs[c][i])
                 } else {
-                    (f64::from(frame_chs[c][i]) / scale) as f32
+                    (f64::from(frame_chs[c][i]) / self.scale) as f32
                 };
                 samples.push(s);
             }
         }
+        Ok(())
+    }
+}
+
+/// Decode Apple Lossless packets given the 24-byte `ALACSpecificConfig` (or
+/// 28-byte version/flags-prefixed `alac` atom payload).
+pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrack, String> {
+    let decoder = AlacStreamDecoder::new(magic_cookie)?;
+    let mut samples = Vec::new();
+    for pkt in packets {
+        decoder.decode_packet(pkt, &mut samples)?;
     }
 
     if samples.is_empty() {
         return Err("ALAC track decoded zero frames".into());
     }
-    Ok(PcmTrack::new(sample_rate, channels, samples))
+    Ok(PcmTrack::new(
+        decoder.sample_rate(),
+        decoder.channels(),
+        samples,
+    ))
 }
 
 #[cfg(test)]
@@ -846,6 +986,40 @@ mod tests {
             for (a, b) in src.samples.iter().zip(&decoded.samples) {
                 assert!((a - b).abs() < 1e-6, "ALAC 24-bit mismatch {a} vs {b}");
             }
+        }
+    }
+
+    #[test]
+    fn alac_stream_encoder_and_decoder_roundtrip_across_chunk_boundaries() {
+        let rate = 48_000u32;
+        let channels = 2usize;
+        let frames = 9000usize;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(rate);
+                [
+                    (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.4,
+                    (2.0 * std::f64::consts::PI * 880.0 * t).sin() as f32 * 0.3,
+                ]
+            })
+            .collect();
+        let mut enc = AlacStreamEncoder::new(rate, channels).unwrap();
+        let cookie = enc.magic_cookie();
+        assert_eq!(cookie.len(), 24);
+        let dec = AlacStreamDecoder::new(&cookie).unwrap();
+        let mut decoded = Vec::new();
+        // Push uneven 1300-frame chunks to exercise cross-frame buffering.
+        for chunk in samples.chunks(1300 * channels) {
+            for (pkt, _dur) in enc.push_f32(chunk).unwrap() {
+                dec.decode_packet(&pkt, &mut decoded).unwrap();
+            }
+        }
+        if let Some((pkt, _dur)) = enc.finish().unwrap() {
+            dec.decode_packet(&pkt, &mut decoded).unwrap();
+        }
+        assert_eq!(decoded.len(), samples.len());
+        for (a, b) in samples.iter().zip(&decoded) {
+            assert!((a - b).abs() < 1e-6, "streaming ALAC mismatch {a} vs {b}");
         }
     }
 }

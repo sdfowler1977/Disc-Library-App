@@ -840,6 +840,28 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
     if let Some(ran) = response["executed_count"].as_u64() {
         push_wrapped(&mut lines, format!("Due schedules executed: {ran}"));
     }
+    if let Some(sched) = response["scheduler"].as_object() {
+        let running = sched
+            .get("running")
+            .and_then(OperationValue::as_bool)
+            .unwrap_or(false);
+        let cont = response["continuation_mode"]
+            .as_str()
+            .or_else(|| sched.get("continuation_mode").and_then(OperationValue::as_str))
+            .unwrap_or("one-shot-cli");
+        let auto_ran = sched
+            .get("auto_executed_count")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let mut line = format!(
+            "Schedule runner: {} ({cont})  ·  Auto-executed: {auto_ran}",
+            if running { "running" } else { "stopped" }
+        );
+        if let Some(poll_ms) = sched.get("poll_interval_ms").and_then(OperationValue::as_u64) {
+            line.push_str(&format!("  ·  Poll: {poll_ms} ms"));
+        }
+        push_wrapped(&mut lines, line);
+    }
     lines
 }
 

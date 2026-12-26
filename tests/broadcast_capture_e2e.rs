@@ -576,7 +576,84 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
     assert_eq!(sync2["downloaded"], 0, "{sync2}");
     assert_eq!(sync2["skipped_existing"], 2, "{sync2}");
 
-    // 5. One-time and weekly recording schedules + due execution via MCP
+    // 5. Auto-started background schedule runner + unattended execution + future-clock schedule_run_due via MCP
+    //    McpServer (--serve) automatically starts the unattended background schedule runner!
+    let sched_status = server.call_ok("broadcast_capture", json!({"action": "schedule_status"}));
+    assert_eq!(
+        sched_status["continuation_mode"], "background-worker",
+        "served host must report background-worker continuation mode: {sched_status}"
+    );
+    assert_eq!(sched_status["scheduler"]["running"], true, "{sched_status}");
+
+    // Tune fast poll interval and add a real wall-clock due schedule (now + 1s).
+    // NEVER call schedule_run_due for this schedule — prove the background runner fires it unattended!
+    let restarted = server.call_ok(
+        "broadcast_capture",
+        json!({"action": "schedule_start", "poll_interval_ms": 100}),
+    );
+    assert_eq!(restarted["scheduler"]["running"], true);
+    let now_wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let unattended_dir = work.file("unattended-captures");
+    let unattended = server.call_ok(
+        "broadcast_capture",
+        json!({
+            "action": "schedule_add",
+            "name": "Unattended Jazz Timer",
+            "station_id": st_a_id,
+            "schedule_kind": "once",
+            "start_epoch_sec": now_wall + 1,
+            "duration_seconds": 2,
+            "output_dir": unattended_dir
+        }),
+    );
+    let unattended_id = unattended["schedule"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(unattended["continuation_mode"], "background-worker");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut fired_unattended = false;
+    while std::time::Instant::now() < deadline {
+        let listed = server.call_ok("broadcast_capture", json!({"action": "schedule_list"}));
+        if let Some(entry) = listed["schedules"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["id"] == unattended_id))
+        {
+            if entry["run_count"].as_u64() == Some(1) && entry["enabled"] == false {
+                fired_unattended = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    assert!(
+        fired_unattended,
+        "background schedule runner inside --serve did not execute due schedule unattended"
+    );
+    let after_auto = server.call_ok("broadcast_capture", json!({"action": "schedule_status"}));
+    assert!(
+        after_auto["scheduler"]["auto_executed_count"].as_u64().unwrap_or(0) >= 1,
+        "scheduler must report auto_executed_count >= 1: {after_auto}"
+    );
+    let unattended_track = unattended_dir
+        .join("Radio")
+        .join("Unattended Jazz Timer")
+        .join("Miles Davis")
+        .join("01 - So What.mp3");
+    assert!(
+        unattended_track.is_file(),
+        "unattended schedule must write tagged track at {}",
+        unattended_track.display()
+    );
+
+    // Stop runner to verify truthful continuation_mode transition to one-shot-cli, then restart.
+    let stopped_sched = server.call_ok("broadcast_capture", json!({"action": "schedule_stop"}));
+    assert_eq!(stopped_sched["continuation_mode"], "one-shot-cli");
+    assert_eq!(stopped_sched["scheduler"]["running"], false);
+
+    // Explicit future-clock one-time and weekly schedule_run_due evaluation (deterministic, no race)
+    let future_base = now_wall + 7_200;
     let one_time = server.call_ok(
         "broadcast_capture",
         json!({
@@ -584,7 +661,7 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
             "name": "One-Time Jazz Special",
             "station_id": st_a_id,
             "schedule_kind": "once",
-            "start_epoch_sec": 1_700_000_000u64,
+            "start_epoch_sec": future_base,
             "duration_seconds": 3,
             "output_dir": out_dir
         }),
@@ -600,16 +677,16 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
             "schedule_kind": "weekly",
             "weekdays": ["mon", "fri"],
             "time_of_day": "20:00",
-            "now_epoch_sec": 1_700_000_000u64,
+            "now_epoch_sec": future_base,
             "duration_seconds": 3,
             "output_dir": out_dir
         }),
     );
     assert_eq!(weekly["schedule"]["schedule_kind"], "weekly");
     let weekly_next = weekly["schedule"]["next_run_epoch_sec"].as_u64().unwrap();
-    assert!(weekly_next > 1_700_000_000u64);
+    assert!(weekly_next > future_base);
 
-    // Run due schedules at a timestamp after both triggers
+    // Run due schedules at a future timestamp after both triggers
     let ran = server.call_ok(
         "broadcast_capture",
         json!({
@@ -650,7 +727,228 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
     let status = server.call_ok("broadcast_capture", json!({"action": "status"}));
     assert_eq!(status["stations_count"], 2);
     assert_eq!(status["podcasts_count"], 1);
-    assert_eq!(status["schedules_count"], 2);
+    assert_eq!(status["schedules_count"], 3);
+}
+
+fn rtmp_amf0_str(s: &str) -> Vec<u8> {
+    let mut out = vec![0x02];
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn rtmp_amf0_num(n: f64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn rtmp_amf0_obj(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0x03];
+    for (k, v) in fields {
+        out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(v);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+fn rtmp_chunk_pkt(csid: u8, msg_type: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u32;
+    let mut out = vec![
+        csid & 0x3F,
+        0,
+        0,
+        0,
+        (len >> 16) as u8,
+        (len >> 8) as u8,
+        len as u8,
+        msg_type,
+    ];
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    for (idx, block) in payload.chunks(128).enumerate() {
+        if idx > 0 {
+            out.push(0xC0 | (csid & 0x3F));
+        }
+        out.extend_from_slice(block);
+    }
+    out
+}
+
+fn find_amf0_number(payload: &[u8], key: &str) -> Option<f64> {
+    let kb = key.as_bytes();
+    let klen = (kb.len() as u16).to_be_bytes();
+    let mut needle = Vec::with_capacity(2 + kb.len() + 1);
+    needle.extend_from_slice(&klen);
+    needle.extend_from_slice(kb);
+    needle.push(0x00); // AMF0 number marker
+    let pos = payload.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let start = pos + needle.len();
+    if start + 8 > payload.len() {
+        return None;
+    }
+    Some(f64::from_be_bytes(payload[start..start + 8].try_into().ok()?))
+}
+
+struct RtmpWireVerify {
+    video_datarate_kbps: Option<f64>,
+    audio_datarate_kbps: Option<f64>,
+    video_packets: usize,
+    audio_packets: usize,
+}
+
+fn spawn_rtmp_metadata_listener() -> (u16, thread::JoinHandle<RtmpWireVerify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback RTMP");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut c0c1 = vec![0u8; 1537];
+        stream.read_exact(&mut c0c1).expect("read C0+C1");
+        let mut s1 = vec![0u8; 8];
+        s1.extend_from_slice(&[0x5Au8; 1528]);
+        let mut s0s1s2 = vec![3u8];
+        s0s1s2.extend_from_slice(&s1);
+        s0s1s2.extend_from_slice(&c0c1[1..]);
+        stream.write_all(&s0s1s2).expect("write S0+S1+S2");
+        let mut c2 = vec![0u8; 1536];
+        stream.read_exact(&mut c2).expect("read C2");
+
+        #[derive(Clone, Copy)]
+        struct Hdr {
+            len: usize,
+            msg_type: u8,
+        }
+        let mut chunk_size = 128usize;
+        let mut headers: std::collections::HashMap<u32, Hdr> = std::collections::HashMap::new();
+        let mut video_datarate_kbps = None;
+        let mut audio_datarate_kbps = None;
+        let mut video_packets = 0usize;
+        let mut audio_packets = 0usize;
+
+        let read_basic = |s: &mut TcpStream| -> Option<(u8, u32)> {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).ok()?;
+            let fmt = b[0] >> 6;
+            let low = (b[0] & 0x3F) as u32;
+            let csid = if low == 0 {
+                let mut x = [0u8; 1];
+                s.read_exact(&mut x).ok()?;
+                u32::from(x[0]) + 64
+            } else if low == 1 {
+                let mut x = [0u8; 2];
+                s.read_exact(&mut x).ok()?;
+                u32::from(u16::from_le_bytes(x)) + 64
+            } else {
+                low
+            };
+            Some((fmt, csid))
+        };
+
+        while let Some((fmt, csid)) = read_basic(&mut stream) {
+            let prev = headers.get(&csid).copied();
+            let hdr = match fmt {
+                0 => {
+                    let mut raw = [0u8; 11];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    if [raw[0], raw[1], raw[2]] == [0xFF, 0xFF, 0xFF] {
+                        let mut ext = [0u8; 4];
+                        let _ = stream.read_exact(&mut ext);
+                    }
+                    Hdr {
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                    }
+                }
+                1 => {
+                    let mut raw = [0u8; 7];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    Hdr {
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                    }
+                }
+                2 => {
+                    let mut raw = [0u8; 3];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    prev.unwrap()
+                }
+                _ => prev.unwrap(),
+            };
+            headers.insert(csid, hdr);
+            let mut payload = Vec::with_capacity(hdr.len);
+            while payload.len() < hdr.len {
+                if !payload.is_empty() && read_basic(&mut stream).is_none() {
+                    break;
+                }
+                let want = (hdr.len - payload.len()).min(chunk_size);
+                let mut part = vec![0u8; want];
+                if stream.read_exact(&mut part).is_err() {
+                    break;
+                }
+                payload.extend_from_slice(&part);
+            }
+            match hdr.msg_type {
+                0x01 if payload.len() >= 4 => {
+                    chunk_size =
+                        (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                            & 0x7FFF_FFFF) as usize;
+                }
+                0x14 => {
+                    if payload.windows(7).any(|w| w == b"connect") {
+                        let mut reply = rtmp_amf0_str("_result");
+                        reply.extend_from_slice(&rtmp_amf0_num(1.0));
+                        reply.push(0x05);
+                        reply.extend_from_slice(&rtmp_amf0_obj(&[(
+                            "code",
+                            rtmp_amf0_str("NetConnection.Connect.Success"),
+                        )]));
+                        let _ = stream.write_all(&rtmp_chunk_pkt(3, 0x14, 0, &reply));
+                    } else if payload.windows(12).any(|w| w == b"createStream") {
+                        let mut reply = rtmp_amf0_str("_result");
+                        reply.extend_from_slice(&rtmp_amf0_num(2.0));
+                        reply.push(0x05);
+                        reply.extend_from_slice(&rtmp_amf0_num(1.0));
+                        let _ = stream.write_all(&rtmp_chunk_pkt(3, 0x14, 0, &reply));
+                    } else if payload.windows(7).any(|w| w == b"publish") {
+                        let mut reply = rtmp_amf0_str("onStatus");
+                        reply.extend_from_slice(&rtmp_amf0_num(0.0));
+                        reply.push(0x05);
+                        reply.extend_from_slice(&rtmp_amf0_obj(&[
+                            ("level", rtmp_amf0_str("status")),
+                            ("code", rtmp_amf0_str("NetStream.Publish.Start")),
+                        ]));
+                        let _ = stream.write_all(&rtmp_chunk_pkt(5, 0x14, 1, &reply));
+                    }
+                }
+                0x12 => {
+                    if let Some(v) = find_amf0_number(&payload, "videodatarate") {
+                        video_datarate_kbps = Some(v);
+                    }
+                    if let Some(a) = find_amf0_number(&payload, "audiodatarate") {
+                        audio_datarate_kbps = Some(a);
+                    }
+                }
+                0x09 => video_packets += 1,
+                0x08 => audio_packets += 1,
+                _ => {}
+            }
+        }
+        RtmpWireVerify {
+            video_datarate_kbps,
+            audio_datarate_kbps,
+            video_packets,
+            audio_packets,
+        }
+    });
+    (port, handle)
 }
 
 #[test]
@@ -660,10 +958,10 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
     // Configure streaming encoder/bitrate/rate-control independently from recording output
     work.cli(&["--settings-set", "stream.video_encoder=h264"]);
     work.cli(&["--settings-set", "stream.rate_control=cbr"]);
-    work.cli(&["--settings-set", "stream.video_bitrate_kbps=4500"]);
-    work.cli(&["--settings-set", "stream.video_max_bitrate_kbps=4500"]);
-    work.cli(&["--settings-set", "stream.audio_bitrate_kbps=128"]);
-    work.cli(&["--settings-set", "stream.keyframe_interval_sec=2"]);
+    work.cli(&["--settings-set", "stream.video_bitrate_kbps=2500"]);
+    work.cli(&["--settings-set", "stream.video_max_bitrate_kbps=2500"]);
+    work.cli(&["--settings-set", "stream.audio_bitrate_kbps=96"]);
+    work.cli(&["--settings-set", "stream.keyframe_interval_sec=3"]);
 
     work.cli(&["--settings-set", "output.video_encoder=hevc"]);
     work.cli(&["--settings-set", "output.rate_control=vbr"]);
@@ -677,10 +975,61 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
     assert_eq!(work.cli(&["--settings-get", "output.video_encoder"])["value"], "hevc");
     assert_eq!(work.cli(&["--settings-get", "stream.rate_control"])["value"], "cbr");
     assert_eq!(work.cli(&["--settings-get", "output.rate_control"])["value"], "vbr");
-    assert_eq!(work.cli(&["--settings-get", "stream.video_bitrate_kbps"])["value"], 4500);
+    assert_eq!(work.cli(&["--settings-get", "stream.video_bitrate_kbps"])["value"], 2500);
     assert_eq!(work.cli(&["--settings-get", "output.video_bitrate_kbps"])["value"], 24000);
-    assert_eq!(work.cli(&["--settings-get", "stream.audio_bitrate_kbps"])["value"], 128);
+    assert_eq!(work.cli(&["--settings-get", "stream.audio_bitrate_kbps"])["value"], 96);
     assert_eq!(work.cli(&["--settings-get", "output.audio_bitrate_kbps"])["value"], 320);
+
+    // Start a REAL loopback RTMP live stream WITHOUT per-target bitrate/keyframe overrides
+    // and prove that `stream.*` encoder settings (NOT `output.*` recording settings) drive
+    // BOTH the live encoder negotiation AND wire-level RTMP onMetaData + media packets!
+    let (rtmp_port, rtmp_srv) = spawn_rtmp_metadata_listener();
+    let _added = work.cli(&[
+        "--streaming-outputs",
+        &json!({
+            "action": "add",
+            "id": "live-stream",
+            "name": "live-stream",
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "stream_key": "sk_stream_parity_test",
+            "width": 320,
+            "height": 180,
+            "frame_rate": 30,
+            "audio_tracks": 1
+        })
+        .to_string(),
+    ]);
+    let fanout = work.cli(&[
+        "--streaming-outputs",
+        &json!({
+            "action": "fanout",
+            "targets": ["live-stream"],
+            "frames": 3
+        })
+        .to_string(),
+    ]);
+    let target = &fanout["targets"][0];
+    assert_eq!(target["state"], "live", "stream target must go live: {fanout}");
+    assert_eq!(target["codec"], "h264", "stream must use stream.video_encoder=h264, not output=hevc: {fanout}");
+    assert_eq!(target["rate_control"], "cbr", "stream must use stream.rate_control=cbr, not output=vbr: {fanout}");
+    assert_eq!(target["video_bitrate_kbps"], 2500, "stream must use stream.video_bitrate_kbps=2500: {fanout}");
+    assert_eq!(target["video_max_bitrate_kbps"], 2500, "stream must use stream.video_max_bitrate_kbps=2500: {fanout}");
+    assert_eq!(target["audio_bitrate_kbps"], 96, "stream must use stream.audio_bitrate_kbps=96, not output=320: {fanout}");
+    assert_eq!(target["keyframe_interval_seconds"], 3, "stream must use stream.keyframe_interval_sec=3, not output=1: {fanout}");
+
+    let wire = rtmp_srv.join().expect("RTMP loopback listener finished");
+    assert_eq!(
+        wire.video_datarate_kbps,
+        Some(2500.0),
+        "wire RTMP onMetaData videodatarate must reflect stream.video_bitrate_kbps=2500"
+    );
+    assert_eq!(
+        wire.audio_datarate_kbps,
+        Some(96.0),
+        "wire RTMP onMetaData audiodatarate must reflect stream.audio_bitrate_kbps=96"
+    );
+    assert!(wire.video_packets >= 3, "expected >= 3 RTMP video packets, got {}", wire.video_packets);
+    assert!(wire.audio_packets >= 1, "expected >= 1 RTMP audio packet, got {}", wire.audio_packets);
 
     // Verify 6 recording audio tracks and replay-buffer hotkey defaults
     assert_eq!(
@@ -707,6 +1056,11 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
     assert!(actions.iter().any(|a| a == "radio_record_parallel"));
     assert!(actions.iter().any(|a| a == "podcast_sync"));
     assert!(actions.iter().any(|a| a == "schedule_run_due"));
+    assert!(actions.iter().any(|a| a == "schedule_start"));
+    assert!(actions.iter().any(|a| a == "schedule_stop"));
+    assert!(actions.iter().any(|a| a == "schedule_status"));
+    let fields = bc["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f == "poll_interval_ms:uint"));
     let declared = doc["content_digest"].as_str().unwrap();
     let mut body = doc.clone();
     body.as_object_mut().unwrap().remove("content_digest");

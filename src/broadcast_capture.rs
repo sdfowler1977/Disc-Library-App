@@ -8,12 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio_track_splitter::stream::{
@@ -54,7 +55,15 @@ pub const ACTIONS: &[&str] = &[
     "schedule_remove",
     "schedule_list",
     "schedule_run_due",
+    "schedule_start",
+    "schedule_stop",
+    "schedule_status",
 ];
+
+const DEFAULT_SCHEDULE_POLL_MS: u64 = 1_000;
+const MIN_SCHEDULE_POLL_MS: u64 = 50;
+const MAX_SCHEDULE_POLL_MS: u64 = 60_000;
+const SCHEDULE_ERROR_BACKOFF_SECS: u64 = 5;
 
 // ---------------------------------------------------------------------------
 // Durable State Model
@@ -74,6 +83,14 @@ pub struct BroadcastState {
     pub schedules: Vec<RecordingSchedule>,
     #[serde(default)]
     pub schedule_lease_until_epoch: u64,
+    #[serde(default)]
+    pub schedule_lease_owner_pid: u32,
+    #[serde(default)]
+    pub runner_auto_executed_count: u64,
+    #[serde(default)]
+    pub runner_last_poll_epoch_sec: u64,
+    #[serde(default)]
+    pub runner_last_run_epoch_sec: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,21 +252,667 @@ impl BroadcastState {
     }
 
     pub fn save(&self, data_dir: &Path) -> R<()> {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("Cannot create data directory {}: {e}", data_dir.display()))?;
         let path = data_dir.join(STATE_FILE);
-        let tmp = data_dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = data_dir.join(format!("{STATE_FILE}.tmp.{}.{seq}", std::process::id()));
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Cannot serialize broadcast capture state: {e}"))?;
         fs::write(&tmp, text)
             .map_err(|e| format!("Cannot write temporary broadcast capture state: {e}"))?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        if let Err(first_err) = fs::rename(&tmp, &path) {
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+            }
+            if let Err(second_err) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "Cannot commit broadcast capture state {} ({first_err}; retry: {second_err})",
+                    path.display()
+                ));
+            }
         }
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("Cannot commit broadcast capture state {}: {e}", path.display()))?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Directory State Serialization & Unattended Background Schedule Runner
+// ---------------------------------------------------------------------------
+
+fn normalize_dir_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+fn state_mutex_for(data_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = normalize_dir_key(data_dir);
+    let mut map = LOCKS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+#[derive(Debug)]
+struct RunnerWake {
+    wake_seq: u64,
+    poll_interval_ms: u64,
+    stop: bool,
+}
+
+struct ScheduleRunnerHandle {
+    data_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<RunnerWake>, Condvar)>,
+    poll_count: Arc<AtomicU64>,
+    auto_executed_count: Arc<AtomicU64>,
+    last_poll_epoch_sec: Arc<AtomicU64>,
+    last_run_epoch_sec: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<String>>>,
+    resource_mode: Arc<Mutex<ResourceMode>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ScheduleRunnerHandle {
+    fn is_live(&self) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn poll_interval_ms(&self) -> u64 {
+        let (lock, _) = &*self.wake;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll_interval_ms
+    }
+
+    fn status_json(&self) -> Value {
+        let running = self.is_live();
+        let last_poll = self.last_poll_epoch_sec.load(Ordering::Acquire);
+        let last_run = self.last_run_epoch_sec.load(Ordering::Acquire);
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        json!({
+            "running": running,
+            "continuation_mode": if running { "background-worker" } else { "one-shot-cli" },
+            "data_dir": self.data_dir.display().to_string(),
+            "pid": if running { json!(std::process::id()) } else { Value::Null },
+            "poll_interval_ms": self.poll_interval_ms(),
+            "poll_count": self.poll_count.load(Ordering::Acquire),
+            "auto_executed_count": self.auto_executed_count.load(Ordering::Acquire),
+            "last_poll_epoch_sec": last_poll,
+            "last_poll_utc": if last_poll > 0 { Value::String(format_utc_timestamp(last_poll)) } else { Value::Null },
+            "last_run_epoch_sec": last_run,
+            "last_run_utc": if last_run > 0 { Value::String(format_utc_timestamp(last_run)) } else { Value::Null },
+            "last_error": last_error,
+        })
+    }
+}
+
+fn runner_registry() -> &'static Mutex<BTreeMap<PathBuf, Arc<ScheduleRunnerHandle>>> {
+    static RUNNERS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<ScheduleRunnerHandle>>>> = OnceLock::new();
+    RUNNERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn clamp_poll_interval_ms(ms: u64) -> u64 {
+    ms.clamp(MIN_SCHEDULE_POLL_MS, MAX_SCHEDULE_POLL_MS)
+}
+
+/// Returns true when a real unattended background schedule runner thread is
+/// actively running in this process for `data_dir`.
+pub fn is_schedule_runner_active(data_dir: &Path) -> bool {
+    let key = normalize_dir_key(data_dir);
+    let map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).is_some_and(|h| h.is_live())
+}
+
+/// Truthful continuation mode label for responses: `"background-worker"` only
+/// when an active background scheduler thread is running for `data_dir`,
+/// otherwise `"one-shot-cli"`.
+pub fn continuation_mode_for(data_dir: &Path) -> &'static str {
+    if is_schedule_runner_active(data_dir) {
+        "background-worker"
+    } else {
+        "one-shot-cli"
+    }
+}
+
+/// Live status snapshot of the unattended schedule runner for `data_dir`.
+pub fn schedule_runner_status(data_dir: &Path) -> Value {
+    let key = normalize_dir_key(data_dir);
+    let handle = {
+        let map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    };
+    if let Some(h) = handle {
+        if h.is_live() {
+            return h.status_json();
+        }
+    }
+    let persisted = BroadcastState::load(data_dir).unwrap_or_default();
+    let last_poll = persisted.runner_last_poll_epoch_sec;
+    let last_run = persisted.runner_last_run_epoch_sec;
+    json!({
+        "running": false,
+        "continuation_mode": "one-shot-cli",
+        "data_dir": data_dir.display().to_string(),
+        "pid": Value::Null,
+        "poll_interval_ms": Value::Null,
+        "poll_count": 0,
+        "auto_executed_count": persisted.runner_auto_executed_count,
+        "last_poll_epoch_sec": last_poll,
+        "last_poll_utc": if last_poll > 0 { Value::String(format_utc_timestamp(last_poll)) } else { Value::Null },
+        "last_run_epoch_sec": last_run,
+        "last_run_utc": if last_run > 0 { Value::String(format_utc_timestamp(last_run)) } else { Value::Null },
+        "last_error": Value::Null,
+    })
+}
+
+/// Wake an active background schedule runner for `data_dir` immediately after a
+/// schedule mutation (`schedule_add`, `schedule_remove`).
+pub fn notify_schedule_runner(data_dir: &Path) {
+    let key = normalize_dir_key(data_dir);
+    let handle = {
+        let map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).cloned()
+    };
+    if let Some(h) = handle {
+        let (lock, cvar) = &*h.wake;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wake_seq = guard.wake_seq.saturating_add(1);
+        cvar.notify_all();
+    }
+}
+
+/// Ensure an unattended background schedule runner OS thread is running for
+/// `data_dir`. Idempotent: if already running, updates its poll interval and
+/// wakes it cleanly.
+pub fn ensure_schedule_runner(
+    data_dir: &Path,
+    poll_interval_ms: u64,
+    resource_mode: ResourceMode,
+) -> R<Value> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Cannot create schedule runner data_dir {}: {e}", data_dir.display()))?;
+    let key = normalize_dir_key(data_dir);
+    let poll_ms = clamp_poll_interval_ms(if poll_interval_ms == 0 {
+        DEFAULT_SCHEDULE_POLL_MS
+    } else {
+        poll_interval_ms
+    });
+
+    let mut map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&key) {
+        if existing.is_live() {
+            {
+                let mut rm = existing
+                    .resource_mode
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *rm = resource_mode;
+            }
+            {
+                let (lock, cvar) = &*existing.wake;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.poll_interval_ms = poll_ms;
+                guard.wake_seq = guard.wake_seq.saturating_add(1);
+                cvar.notify_all();
+            }
+            let mut status = existing.status_json();
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert("already_running".into(), json!(true));
+            }
+            return Ok(status);
+        }
+    }
+
+    let persisted = BroadcastState::load(&key).unwrap_or_default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((
+        Mutex::new(RunnerWake {
+            wake_seq: 0,
+            poll_interval_ms: poll_ms,
+            stop: false,
+        }),
+        Condvar::new(),
+    ));
+    let poll_count = Arc::new(AtomicU64::new(0));
+    let auto_executed_count = Arc::new(AtomicU64::new(persisted.runner_auto_executed_count));
+    let last_poll_epoch_sec = Arc::new(AtomicU64::new(persisted.runner_last_poll_epoch_sec));
+    let last_run_epoch_sec = Arc::new(AtomicU64::new(persisted.runner_last_run_epoch_sec));
+    let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let rm_arc = Arc::new(Mutex::new(resource_mode));
+
+    let t_dir = key.clone();
+    let t_stop = Arc::clone(&stop);
+    let t_wake = Arc::clone(&wake);
+    let t_poll_count = Arc::clone(&poll_count);
+    let t_auto_exec = Arc::clone(&auto_executed_count);
+    let t_last_poll = Arc::clone(&last_poll_epoch_sec);
+    let t_last_run = Arc::clone(&last_run_epoch_sec);
+    let t_last_err = Arc::clone(&last_error);
+    let t_rm = Arc::clone(&rm_arc);
+
+    let join = std::thread::Builder::new()
+        .name("broadcast-schedule-runner".into())
+        .spawn(move || {
+            let mut retry_after: BTreeMap<String, Instant> = BTreeMap::new();
+            let mut seen_seq = 0u64;
+            while !t_stop.load(Ordering::Acquire) && !disc_os_ffi::fs::shutdown_requested() {
+                let now = now_epoch_sec();
+                let mode = *t_rm.lock().unwrap_or_else(|e| e.into_inner());
+                let default_out = t_dir.join("broadcast");
+                match run_due_schedules_internal(
+                    &t_dir,
+                    &default_out,
+                    now,
+                    mode,
+                    Duration::from_secs(15),
+                    true,
+                    Some(&mut retry_after),
+                ) {
+                    Ok(report) => {
+                        t_poll_count.fetch_add(1, Ordering::AcqRel);
+                        t_last_poll.store(now, Ordering::Release);
+                        if report.executed_count > 0 {
+                            t_auto_exec.fetch_add(report.executed_count as u64, Ordering::AcqRel);
+                            t_last_run.store(now, Ordering::Release);
+                        }
+                        if let Some(err_msg) = report.first_error {
+                            *t_last_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err_msg);
+                        } else if report.executed_count > 0 {
+                            *t_last_err.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                    }
+                    Err(err) => {
+                        t_poll_count.fetch_add(1, Ordering::AcqRel);
+                        t_last_poll.store(now, Ordering::Release);
+                        // Active lease held by another caller is expected contention, not fatal.
+                        if !err.contains("lease is active") {
+                            *t_last_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
+                    }
+                }
+
+                if t_stop.load(Ordering::Acquire) || disc_os_ffi::fs::shutdown_requested() {
+                    break;
+                }
+
+                let next_due = {
+                    let state_lock = state_mutex_for(&t_dir);
+                    let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    BroadcastState::load(&t_dir)
+                        .ok()
+                        .and_then(|st| {
+                            st.schedules
+                                .iter()
+                                .filter(|s| s.enabled && s.next_run_epoch_sec > 0)
+                                .map(|s| s.next_run_epoch_sec)
+                                .min()
+                        })
+                };
+
+                let (lock, cvar) = &*t_wake;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.stop || t_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if guard.wake_seq != seen_seq {
+                    seen_seq = guard.wake_seq;
+                    retry_after.clear();
+                    continue;
+                }
+                let poll_dur = Duration::from_millis(clamp_poll_interval_ms(guard.poll_interval_ms));
+                let sleep_dur = match next_due {
+                    Some(due_sec) => {
+                        let cur = now_epoch_sec();
+                        if due_sec <= cur {
+                            poll_dur
+                        } else {
+                            let until = Duration::from_secs(due_sec.saturating_sub(cur));
+                            poll_dur.min(until).max(Duration::from_millis(MIN_SCHEDULE_POLL_MS))
+                        }
+                    }
+                    None => poll_dur,
+                };
+                let (new_guard, _) = cvar
+                    .wait_timeout(guard, sleep_dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                if new_guard.wake_seq != seen_seq {
+                    seen_seq = new_guard.wake_seq;
+                    retry_after.clear();
+                }
+            }
+        })
+        .map_err(|e| format!("Failed to spawn broadcast schedule runner thread: {e}"))?;
+
+    let handle = Arc::new(ScheduleRunnerHandle {
+        data_dir: key.clone(),
+        stop,
+        wake,
+        poll_count,
+        auto_executed_count,
+        last_poll_epoch_sec,
+        last_run_epoch_sec,
+        last_error,
+        resource_mode: rm_arc,
+        thread: Mutex::new(Some(join)),
+    });
+    let mut status = handle.status_json();
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("already_running".into(), json!(false));
+    }
+    map.insert(key, handle);
+    Ok(status)
+}
+
+/// Stop the background schedule runner thread for `data_dir`, joining it
+/// cleanly before returning.
+pub fn stop_schedule_runner(data_dir: &Path) -> Value {
+    let key = normalize_dir_key(data_dir);
+    let removed = {
+        let mut map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key)
+    };
+    if let Some(handle) = removed {
+        handle.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*handle.wake;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.wake_seq = guard.wake_seq.saturating_add(1);
+            cvar.notify_all();
+        }
+        let join = handle
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(j) = join {
+            let _ = j.join();
+        }
+        let mut status = handle.status_json();
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("was_running".into(), json!(true));
+        }
+        status
+    } else {
+        let mut status = schedule_runner_status(data_dir);
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("was_running".into(), json!(false));
+        }
+        status
+    }
+}
+
+/// Stop and join all active background schedule runners in this process.
+pub fn stop_all_schedule_runners() {
+    let handles: Vec<Arc<ScheduleRunnerHandle>> = {
+        let mut map = runner_registry().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *map).into_values().collect()
+    };
+    for handle in &handles {
+        handle.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*handle.wake;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.wake_seq = guard.wake_seq.saturating_add(1);
+        cvar.notify_all();
+    }
+    for handle in handles {
+        let join = handle
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(j) = join {
+            let _ = j.join();
+        }
+    }
+}
+
+struct DueRunOutcome {
+    due_count: usize,
+    executed_count: usize,
+    results_json: Vec<Value>,
+    first_error: Option<String>,
+}
+
+fn run_due_schedules_internal(
+    data_dir: &Path,
+    default_output_dir: &Path,
+    now: u64,
+    resource_mode: ResourceMode,
+    timeout: Duration,
+    from_background_runner: bool,
+    mut retry_after: Option<&mut BTreeMap<String, Instant>>,
+) -> R<DueRunOutcome> {
+    let (max_parallel_workers, default_stream_cap, _) = resolve_resource_limits(resource_mode);
+    let state_lock = state_mutex_for(data_dir);
+
+    // Phase 1 (locked): check expiring lease, select due schedules, persist lease.
+    let reqs: Vec<(String, String, PathBuf, RadioCaptureRequest)> = {
+        let _guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = BroadcastState::load(data_dir)?;
+        if state.schedule_lease_until_epoch > now {
+            return Err(format!(
+                "Scheduled station recording lease is active until {}",
+                format_utc_timestamp(state.schedule_lease_until_epoch)
+            ));
+        }
+        let now_instant = Instant::now();
+        let due_indices: Vec<usize> = state
+            .schedules
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                if !s.enabled || s.next_run_epoch_sec == 0 || s.next_run_epoch_sec > now {
+                    return false;
+                }
+                if let Some(ref map) = retry_after {
+                    if map.get(&s.id).is_some_and(|&until| now_instant < until) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if due_indices.is_empty() {
+            return Ok(DueRunOutcome {
+                due_count: 0,
+                executed_count: 0,
+                results_json: Vec::new(),
+                first_error: None,
+            });
+        }
+
+        let max_dur = due_indices
+            .iter()
+            .map(|&i| state.schedules[i].duration_seconds)
+            .max()
+            .unwrap_or(60);
+        state.schedule_lease_until_epoch = now.saturating_add(max_dur.saturating_add(30));
+        state.schedule_lease_owner_pid = std::process::id();
+        if from_background_runner {
+            state.runner_last_poll_epoch_sec = now;
+        }
+        state.save(data_dir)?;
+
+        due_indices
+            .iter()
+            .map(|&i| {
+                let s = &state.schedules[i];
+                let out_d = if s.output_dir.trim().is_empty() {
+                    default_output_dir.to_path_buf()
+                } else {
+                    PathBuf::from(&s.output_dir)
+                };
+                let genre = s
+                    .station_id
+                    .as_deref()
+                    .and_then(|sid| state.stations.iter().find(|st| st.id == sid))
+                    .map(|st| st.genre.clone())
+                    .unwrap_or_default();
+                let br = s
+                    .station_id
+                    .as_deref()
+                    .and_then(|sid| state.stations.iter().find(|st| st.id == sid))
+                    .map(|st| st.bitrate_kbps)
+                    .unwrap_or(0);
+                (
+                    s.id.clone(),
+                    s.schedule_kind.clone(),
+                    out_d.clone(),
+                    RadioCaptureRequest {
+                        station_name: s.name.clone(),
+                        stream_url: s.stream_url.clone(),
+                        genre,
+                        bitrate_kbps: br,
+                        output_dir: out_d,
+                        output_format: s.output_format.clone(),
+                        duration_seconds: s.duration_seconds,
+                        max_bytes: s.max_bytes.unwrap_or(default_stream_cap),
+                        auto_split: s.auto_split,
+                        acoustic_split: true,
+                        write_tags: s.write_tags,
+                        track_sheet: true,
+                        timeout,
+                    },
+                )
+            })
+            .collect()
+    };
+
+    // Phase 2 (unlocked): capture all due radio streams in parallel respecting R16 workers.
+    let due_count = reqs.len();
+    let workers = reqs.len().min(max_parallel_workers).max(1);
+    let mut exec_outcomes: Vec<(String, String, PathBuf, R<StationCaptureResult>)> =
+        Vec::with_capacity(reqs.len());
+    for batch in reqs.chunks(workers) {
+        let batch_out: Vec<(String, String, PathBuf, R<StationCaptureResult>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(id, kind, out_d, req)| {
+                        (
+                            id.clone(),
+                            kind.clone(),
+                            out_d.clone(),
+                            scope.spawn(|| capture_single_radio_station(req)),
+                        )
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(id, kind, out_d, h)| {
+                        (
+                            id,
+                            kind,
+                            out_d,
+                            h.join().unwrap_or_else(|_| {
+                                Err("Scheduled radio capture worker panicked".into())
+                            }),
+                        )
+                    })
+                    .collect()
+            });
+        exec_outcomes.extend(batch_out);
+    }
+
+    // Phase 3 (locked): reload latest state to preserve concurrent mutations, commit outcomes, release lease.
+    let mut results_json = Vec::with_capacity(exec_outcomes.len());
+    let mut executed_count = 0usize;
+    let mut first_error = None;
+    {
+        let _guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = BroadcastState::load(data_dir)?;
+        for (sched_id, sched_kind, sched_out_dir, outcome) in exec_outcomes {
+            match outcome {
+                Ok(cap) => {
+                    executed_count += 1;
+                    if let Some(ref mut map) = retry_after {
+                        map.remove(&sched_id);
+                    }
+                    let wl = apply_wishlist_to_tracks(&mut state, &cap.tracks, &sched_out_dir);
+                    let mut next_utc = None;
+                    if let Some(s) = state.schedules.iter_mut().find(|s| s.id == sched_id) {
+                        s.last_run_epoch_sec = now;
+                        s.run_count = s.run_count.saturating_add(1);
+                        if sched_kind == "once" {
+                            s.enabled = false;
+                            s.next_run_epoch_sec = 0;
+                        } else {
+                            s.next_run_epoch_sec =
+                                next_weekly_occurrence(&s.weekdays, &s.time_of_day, now + 60)
+                                    .unwrap_or(0);
+                        }
+                        next_utc = (s.next_run_epoch_sec > 0)
+                            .then(|| format_utc_timestamp(s.next_run_epoch_sec));
+                    }
+                    results_json.push(json!({
+                        "schedule_id": sched_id,
+                        "schedule_kind": sched_kind,
+                        "status": "completed",
+                        "station": cap.station_name,
+                        "tracks_saved": cap.tracks.len(),
+                        "bytes_written": cap.bytes_written,
+                        "wishlist_matches": wl,
+                        "next_run_utc": next_utc,
+                    }));
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err.clone());
+                    }
+                    if let Some(ref mut map) = retry_after {
+                        map.insert(
+                            sched_id.clone(),
+                            Instant::now() + Duration::from_secs(SCHEDULE_ERROR_BACKOFF_SECS),
+                        );
+                    }
+                    results_json.push(json!({
+                        "schedule_id": sched_id,
+                        "schedule_kind": sched_kind,
+                        "status": "failed",
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        state.schedule_lease_until_epoch = 0;
+        state.schedule_lease_owner_pid = 0;
+        if from_background_runner {
+            state.runner_last_poll_epoch_sec = now;
+            if executed_count > 0 {
+                state.runner_auto_executed_count = state
+                    .runner_auto_executed_count
+                    .saturating_add(executed_count as u64);
+                state.runner_last_run_epoch_sec = now;
+            }
+        }
+        state.save(data_dir)?;
+    }
+
+    Ok(DueRunOutcome {
+        due_count,
+        executed_count,
+        results_json,
+        first_error,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,6 +2585,7 @@ pub fn validate_request(fields: &Map<String, Value>) -> R<()> {
         "weekdays",
         "time_of_day",
         "now_epoch_sec",
+        "poll_interval_ms",
         "timeout_ms",
         "data_dir",
     ];
@@ -2004,7 +2668,90 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
     let (max_parallel_workers, default_stream_cap, default_enclosure_cap) =
         resolve_resource_limits(resource_mode);
 
-    let mut state = BroadcastState::load(&data_dir)?;
+    match action {
+        "schedule_start" => {
+            let poll_ms = opt_u64(fields, "poll_interval_ms")?.unwrap_or(DEFAULT_SCHEDULE_POLL_MS);
+            if poll_ms < MIN_SCHEDULE_POLL_MS {
+                return Err(format!(
+                    "broadcast_capture: poll_interval_ms must be at least {MIN_SCHEDULE_POLL_MS}"
+                ));
+            }
+            let scheduler = ensure_schedule_runner(&data_dir, poll_ms, resource_mode)?;
+            return Ok(json!({
+                "action": "schedule_start",
+                "data_dir": data_dir.display().to_string(),
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": scheduler,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
+        "schedule_stop" => {
+            let scheduler = stop_schedule_runner(&data_dir);
+            return Ok(json!({
+                "action": "schedule_stop",
+                "data_dir": data_dir.display().to_string(),
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": scheduler,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
+        "schedule_status" => {
+            let state_lock = state_mutex_for(&data_dir);
+            let state = {
+                let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                BroadcastState::load(&data_dir)?
+            };
+            let enabled_count = state.schedules.iter().filter(|s| s.enabled).count();
+            let next_sched = state
+                .schedules
+                .iter()
+                .filter(|s| s.enabled && s.next_run_epoch_sec > 0)
+                .map(|s| s.next_run_epoch_sec)
+                .min();
+            return Ok(json!({
+                "action": "schedule_status",
+                "data_dir": data_dir.display().to_string(),
+                "schedules_count": state.schedules.len(),
+                "enabled_schedules_count": enabled_count,
+                "next_scheduled_epoch_sec": next_sched,
+                "next_scheduled_utc": next_sched.map(format_utc_timestamp),
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": schedule_runner_status(&data_dir),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
+        "schedule_run_due" => {
+            let now = opt_u64(fields, "now_epoch_sec")?.unwrap_or_else(now_epoch_sec);
+            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let outcome = run_due_schedules_internal(
+                &data_dir,
+                &output_dir,
+                now,
+                resource_mode,
+                timeout,
+                false,
+                None,
+            )?;
+            return Ok(json!({
+                "action": "schedule_run_due",
+                "evaluated_epoch_sec": now,
+                "evaluated_utc": format_utc_timestamp(now),
+                "due_count": outcome.due_count,
+                "executed_count": outcome.executed_count,
+                "results": outcome.results_json,
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": schedule_runner_status(&data_dir),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
+        _ => {}
+    }
+
+    let state_lock = state_mutex_for(&data_dir);
+    let mut state = {
+        let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        BroadcastState::load(&data_dir)?
+    };
 
     match action {
         "status" => {
@@ -2026,7 +2773,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 "schedules_count": state.schedules.len(),
                 "next_scheduled_epoch_sec": next_sched,
                 "next_scheduled_utc": next_sched.map(format_utc_timestamp),
-                "continuation_mode": "bounded-turn-check",
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": schedule_runner_status(&data_dir),
                 "elapsed_ms": started.elapsed().as_millis() as u64,
             }))
         }
@@ -2841,15 +3589,23 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 last_run_epoch_sec: 0,
                 run_count: 0,
             };
-            state.schedules.retain(|s| s.id != sched.id);
-            state.schedules.push(sched.clone());
-            state.save(&data_dir)?;
+            {
+                let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut latest = BroadcastState::load(&data_dir)?;
+                latest.next_id = latest.next_id.max(state.next_id);
+                latest.schedules.retain(|s| s.id != sched.id);
+                latest.schedules.push(sched.clone());
+                latest.save(&data_dir)?;
+                state = latest;
+            }
+            notify_schedule_runner(&data_dir);
             Ok(json!({
                 "action": "schedule_add",
                 "schedule": sched,
                 "next_run_utc": format_utc_timestamp(sched.next_run_epoch_sec),
                 "total_schedules": state.schedules.len(),
-                "continuation_mode": "bounded-turn-check",
+                "continuation_mode": continuation_mode_for(&data_dir),
+                "scheduler": schedule_runner_status(&data_dir),
             }))
         }
 
@@ -2871,185 +3627,28 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 "last_run_epoch_sec": s.last_run_epoch_sec,
                 "run_count": s.run_count,
             })).collect::<Vec<_>>(),
-            "continuation_mode": "bounded-turn-check",
+            "continuation_mode": continuation_mode_for(&data_dir),
+            "scheduler": schedule_runner_status(&data_dir),
         })),
 
         "schedule_remove" => {
             let id = opt_str(fields, "id").ok_or("schedule_remove requires id")?;
-            let before = state.schedules.len();
-            state.schedules.retain(|s| s.id != id);
-            if state.schedules.len() == before {
-                return Err(format!("Recording schedule {id:?} not found"));
-            }
-            state.save(&data_dir)?;
+            let total_schedules = {
+                let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut latest = BroadcastState::load(&data_dir)?;
+                let before = latest.schedules.len();
+                latest.schedules.retain(|s| s.id != id);
+                if latest.schedules.len() == before {
+                    return Err(format!("Recording schedule {id:?} not found"));
+                }
+                latest.save(&data_dir)?;
+                latest.schedules.len()
+            };
+            notify_schedule_runner(&data_dir);
             Ok(json!({
                 "action": "schedule_remove",
                 "removed": id,
-                "total_schedules": state.schedules.len(),
-            }))
-        }
-
-        "schedule_run_due" => {
-            let now = opt_u64(fields, "now_epoch_sec")?.unwrap_or_else(now_epoch_sec);
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
-
-            // R21 bounded expiring ownership lease preventing overlapping duplicate runs.
-            if state.schedule_lease_until_epoch > now {
-                return Err(format!(
-                    "Scheduled station recording lease is active until {}",
-                    format_utc_timestamp(state.schedule_lease_until_epoch)
-                ));
-            }
-            let due_indices: Vec<usize> = state
-                .schedules
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.enabled && s.next_run_epoch_sec > 0 && s.next_run_epoch_sec <= now)
-                .map(|(i, _)| i)
-                .collect();
-
-            if due_indices.is_empty() {
-                return Ok(json!({
-                    "action": "schedule_run_due",
-                    "evaluated_epoch_sec": now,
-                    "evaluated_utc": format_utc_timestamp(now),
-                    "due_count": 0,
-                    "executed_count": 0,
-                    "results": [],
-                    "continuation_mode": "bounded-turn-check",
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
-                }));
-            }
-
-            let max_dur = due_indices
-                .iter()
-                .map(|&i| state.schedules[i].duration_seconds)
-                .max()
-                .unwrap_or(60);
-            state.schedule_lease_until_epoch = now.saturating_add(max_dur.saturating_add(30));
-            state.save(&data_dir)?;
-
-            let reqs: Vec<(usize, RadioCaptureRequest)> = due_indices
-                .iter()
-                .map(|&i| {
-                    let s = &state.schedules[i];
-                    let out_d = if s.output_dir.trim().is_empty() {
-                        output_dir.clone()
-                    } else {
-                        PathBuf::from(&s.output_dir)
-                    };
-                    let genre = s
-                        .station_id
-                        .as_deref()
-                        .and_then(|sid| state.stations.iter().find(|st| st.id == sid))
-                        .map(|st| st.genre.clone())
-                        .unwrap_or_default();
-                    let br = s
-                        .station_id
-                        .as_deref()
-                        .and_then(|sid| state.stations.iter().find(|st| st.id == sid))
-                        .map(|st| st.bitrate_kbps)
-                        .unwrap_or(0);
-                    (
-                        i,
-                        RadioCaptureRequest {
-                            station_name: s.name.clone(),
-                            stream_url: s.stream_url.clone(),
-                            genre,
-                            bitrate_kbps: br,
-                            output_dir: out_d,
-                            output_format: s.output_format.clone(),
-                            duration_seconds: s.duration_seconds,
-                            max_bytes: s.max_bytes.unwrap_or(default_stream_cap),
-                            auto_split: s.auto_split,
-                            acoustic_split: true,
-                            write_tags: s.write_tags,
-                            track_sheet: true,
-                            timeout,
-                        },
-                    )
-                })
-                .collect();
-
-            let workers = reqs.len().min(max_parallel_workers).max(1);
-            let mut exec_outcomes: Vec<(usize, R<StationCaptureResult>)> = Vec::with_capacity(reqs.len());
-            for batch in reqs.chunks(workers) {
-                let batch_out: Vec<(usize, R<StationCaptureResult>)> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = batch
-                        .iter()
-                        .map(|(idx, req)| (*idx, scope.spawn(|| capture_single_radio_station(req))))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|(idx, h)| {
-                            (
-                                idx,
-                                h.join().unwrap_or_else(|_| {
-                                    Err("Scheduled radio capture worker panicked".into())
-                                }),
-                            )
-                        })
-                        .collect()
-                });
-                exec_outcomes.extend(batch_out);
-            }
-
-            let mut results_json = Vec::new();
-            let mut executed_count = 0usize;
-            for (idx, outcome) in exec_outcomes {
-                let sched_id = state.schedules[idx].id.clone();
-                let sched_kind = state.schedules[idx].schedule_kind.clone();
-                let sched_out_dir = PathBuf::from(&state.schedules[idx].output_dir);
-                match outcome {
-                    Ok(cap) => {
-                        executed_count += 1;
-                        let wl = apply_wishlist_to_tracks(&mut state, &cap.tracks, &sched_out_dir);
-                        let s = &mut state.schedules[idx];
-                        s.last_run_epoch_sec = now;
-                        s.run_count = s.run_count.saturating_add(1);
-                        if sched_kind == "once" {
-                            s.enabled = false;
-                            s.next_run_epoch_sec = 0;
-                        } else {
-                            s.next_run_epoch_sec =
-                                next_weekly_occurrence(&s.weekdays, &s.time_of_day, now + 60)
-                                    .unwrap_or(0);
-                        }
-                        let next_utc = (s.next_run_epoch_sec > 0)
-                            .then(|| format_utc_timestamp(s.next_run_epoch_sec));
-                        results_json.push(json!({
-                            "schedule_id": sched_id,
-                            "schedule_kind": sched_kind,
-                            "status": "completed",
-                            "station": cap.station_name,
-                            "tracks_saved": cap.tracks.len(),
-                            "bytes_written": cap.bytes_written,
-                            "wishlist_matches": wl,
-                            "next_run_utc": next_utc,
-                        }));
-                    }
-                    Err(err) => {
-                        results_json.push(json!({
-                            "schedule_id": sched_id,
-                            "schedule_kind": sched_kind,
-                            "status": "failed",
-                            "error": err,
-                        }));
-                    }
-                }
-            }
-            state.schedule_lease_until_epoch = 0;
-            state.save(&data_dir)?;
-
-            Ok(json!({
-                "action": "schedule_run_due",
-                "evaluated_epoch_sec": now,
-                "evaluated_utc": format_utc_timestamp(now),
-                "due_count": due_indices.len(),
-                "executed_count": executed_count,
-                "results": results_json,
-                "continuation_mode": "bounded-turn-check",
-                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "total_schedules": total_schedules,
             }))
         }
 
@@ -3327,6 +3926,104 @@ mod tests {
         .unwrap();
         assert_eq!(ran["due_count"], 2);
         assert_eq!(ran["executed_count"], 2);
+
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_schedule_runner_executes_due_schedule_unattended() {
+        let dir = temp_dir("bg-runner");
+        let out_dir = dir.join("out");
+        let mp3 = synthetic_mp3_bytes(3);
+        let metaint = 512usize;
+        let icy = build_icy_payload(metaint, &[("Trio North - Dawn Pulse", &mp3)]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream_url = format!("http://127.0.0.1:{port}/live");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let hdr = format!(
+                    "ICY 200 OK\r\nicy-name: Night Pulse FM\r\nicy-genre: Ambient\r\nicy-br: 192\r\nicy-metaint: {metaint}\r\nContent-Type: audio/mpeg\r\n\r\n"
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&icy);
+            }
+        });
+
+        // Before starting the runner, continuation_mode must honestly report one-shot-cli.
+        let before = operation_in(&json!({"action": "schedule_status"}), &dir, ResourceMode::Standard)
+            .unwrap();
+        assert_eq!(before["continuation_mode"], "one-shot-cli");
+        assert_eq!(before["scheduler"]["running"], false);
+
+        // Start real unattended background runner with a fast poll interval.
+        let started = operation_in(
+            &json!({"action": "schedule_start", "poll_interval_ms": 100}),
+            &dir,
+            ResourceMode::Standard,
+        )
+        .unwrap();
+        assert_eq!(started["continuation_mode"], "background-worker");
+        assert_eq!(started["scheduler"]["running"], true);
+
+        // Add a one-time schedule due in 1 second; NEVER call schedule_run_due.
+        let due_at = now_epoch_sec().saturating_add(1);
+        let added = operation_in(
+            &json!({
+                "action": "schedule_add",
+                "name": "Unattended Night Pulse",
+                "url": stream_url,
+                "schedule_kind": "once",
+                "start_epoch_sec": due_at,
+                "duration_seconds": 2,
+                "output_dir": out_dir
+            }),
+            &dir,
+            ResourceMode::Standard,
+        )
+        .unwrap();
+        assert_eq!(added["continuation_mode"], "background-worker");
+
+        // Wait up to 8 seconds for the background runner to fire unattended.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut fired = false;
+        while Instant::now() < deadline {
+            let list = operation_in(&json!({"action": "schedule_list"}), &dir, ResourceMode::Standard)
+                .unwrap();
+            let s = &list["schedules"][0];
+            if s["run_count"].as_u64() == Some(1) && s["enabled"] == false {
+                fired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(fired, "background schedule runner did not execute due schedule unattended");
+
+        let status = operation_in(&json!({"action": "schedule_status"}), &dir, ResourceMode::Standard)
+            .unwrap();
+        assert!(
+            status["scheduler"]["auto_executed_count"].as_u64().unwrap_or(0) >= 1,
+            "scheduler must report auto_executed_count >= 1: {status}"
+        );
+
+        let track_path = out_dir
+            .join("Radio")
+            .join("Unattended Night Pulse")
+            .join("Trio North")
+            .join("01 - Dawn Pulse.mp3");
+        assert!(track_path.is_file(), "expected unattended track at {}", track_path.display());
+        let tagged = parse_id3v2(&fs::read(&track_path).unwrap()).unwrap();
+        assert_eq!(tagged.artist.as_deref(), Some("Trio North"));
+        assert_eq!(tagged.title.as_deref(), Some("Dawn Pulse"));
+
+        let stopped = operation_in(&json!({"action": "schedule_stop"}), &dir, ResourceMode::Standard)
+            .unwrap();
+        assert_eq!(stopped["continuation_mode"], "one-shot-cli");
+        assert_eq!(stopped["scheduler"]["running"], false);
 
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);

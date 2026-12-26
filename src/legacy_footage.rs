@@ -1077,7 +1077,7 @@ pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, S
     let mut out = Vec::new();
     let count = count_matroska_audio_tracks(path)?;
     for idx in 0..count {
-        let (track, _) = read_matroska_audio_track(path, idx, None)?;
+        let (track, _, _) = read_matroska_audio_track(path, idx, None)?;
         out.push(track);
     }
     Ok(out)
@@ -1328,14 +1328,82 @@ fn count_matroska_audio_tracks(path: &Path) -> Result<usize, String> {
     Ok(tracks.iter().filter(|t| t.kind == 2).count())
 }
 
+/// Append one raw Matroska PCM packet directly into `pcm` without buffering the
+/// full compressed track.
+fn append_mkv_pcm_packet(track: &MkvTrack, packet: &[u8], pcm: &mut Vec<f32>) -> Result<(), String> {
+    match track.codec.as_str() {
+        "A_PCM/FLOAT/IEEE" if track.depth == 32 => {
+            pcm.reserve(packet.len() / 4);
+            for value in packet.chunks_exact(4) {
+                let f = f32::from_le_bytes(value.try_into().map_err(|_| "Invalid float sample")?);
+                if !f.is_finite() {
+                    return Err("Nonfinite Matroska audio".into());
+                }
+                pcm.push(f);
+            }
+            Ok(())
+        }
+        "A_PCM/FLOAT/IEEE" if track.depth == 64 => {
+            pcm.reserve(packet.len() / 8);
+            for value in packet.chunks_exact(8) {
+                let f = f64::from_le_bytes(value.try_into().map_err(|_| "Invalid float sample")?)
+                    as f32;
+                if !f.is_finite() {
+                    return Err("Nonfinite Matroska audio".into());
+                }
+                pcm.push(f);
+            }
+            Ok(())
+        }
+        "A_PCM/INT/LIT" => {
+            pcm.extend(pcm_samples(packet, 1, track.depth as u16)?);
+            Ok(())
+        }
+        "A_PCM/INT/BIG" => {
+            match track.depth {
+                16 => {
+                    pcm.reserve(packet.len() / 2);
+                    for c in packet.chunks_exact(2) {
+                        pcm.push(f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0);
+                    }
+                }
+                24 => {
+                    pcm.reserve(packet.len() / 3);
+                    for c in packet.chunks_exact(3) {
+                        let v = ((i32::from(c[0]) << 24)
+                            | (i32::from(c[1]) << 16)
+                            | (i32::from(c[2]) << 8))
+                            >> 8;
+                        pcm.push((f64::from(v) / 8_388_608.0) as f32);
+                    }
+                }
+                32 => {
+                    pcm.reserve(packet.len() / 4);
+                    for c in packet.chunks_exact(4) {
+                        pcm.push(
+                            i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0,
+                        );
+                    }
+                }
+                _ => return Err(format!("Unsupported big-endian Matroska PCM depth {}", track.depth)),
+            }
+            Ok(())
+        }
+        other => Err(format!("Unsupported streaming Matroska PCM codec {other}")),
+    }
+}
+
 /// Streaming single-track Matroska audio reader: seeks through cluster headers
 /// via `File::seek` without calling `std::fs::read` on the file or copying
-/// video block payloads, and enforces `budget_bytes` before buffering/decoding.
+/// video block payloads. AAC, ALAC, and PCM decode block-by-block with zero
+/// full-track compressed overlap; codecs requiring a packet buffer enforce
+/// `compressed_bytes + decoded_pcm_bytes <= budget_bytes` and return the true
+/// `(Soundtrack, compressed_bytes_read, peak_decode_resident_bytes)`.
 pub(crate) fn read_matroska_audio_track(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
-) -> Result<(Soundtrack, u64), String> {
+) -> Result<(Soundtrack, u64, u64), String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (tracks, cluster_spans) = scan_matroska_header_and_clusters(&mut file)?;
@@ -1353,10 +1421,123 @@ pub(crate) fn read_matroska_audio_track(
         .get(track_index)
         .ok_or_else(|| format!("Matroska audio track {track_index} does not exist"))?;
     validate_mkv_audio_track(track)?;
+    if track.channels == 0 || track.rate == 0 {
+        return Err("Invalid Matroska audio format".into());
+    }
 
-    let mut samples: Vec<Vec<u8>> = Vec::new();
+    enum MkvStreamDecode {
+        Aac {
+            dec: crate::media_pipeline::aac_lc::AacLcStreamDecoder,
+            pcm: Vec<f32>,
+        },
+        Alac {
+            dec: disc_library::audio_codecs::alac::AlacStreamDecoder,
+            pcm: Vec<f32>,
+        },
+        Pcm {
+            pcm: Vec<f32>,
+        },
+        FlatBytes(Vec<u8>),
+        Packets(Vec<Vec<u8>>),
+    }
+
+    let mut sink = match track.codec.as_str() {
+        "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => MkvStreamDecode::Aac {
+            dec: crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                track.channels,
+                track.rate,
+            )?,
+            pcm: Vec::new(),
+        },
+        "A_ALAC" => MkvStreamDecode::Alac {
+            dec: disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.private)?,
+            pcm: Vec::new(),
+        },
+        "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => {
+            MkvStreamDecode::Pcm { pcm: Vec::new() }
+        }
+        "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" | "A_AC3" => {
+            MkvStreamDecode::FlatBytes(Vec::new())
+        }
+        _ => MkvStreamDecode::Packets(Vec::new()),
+    };
+
     let mut bytes_read = 0u64;
     let mut buffered_bytes = 0u64;
+    let mut decode_peak_bytes = 0u64;
+
+    let mut push_packet = |pkt: &[u8], block_overhead: u64| -> Result<(), String> {
+        match &mut sink {
+            MkvStreamDecode::Aac { dec, pcm } => {
+                dec.decode_frame(pkt, pcm)?;
+                let live = (pcm.len() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_add(block_overhead.max(pkt.len() as u64))
+                    .saturating_add(dec.state_bytes());
+                decode_peak_bytes = decode_peak_bytes.max(live);
+                if let Some(limit) = budget_bytes {
+                    if live > limit {
+                        return Err(format!(
+                            "Matroska AAC audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+            }
+            MkvStreamDecode::Alac { dec, pcm } => {
+                dec.decode_packet(pkt, pcm)?;
+                let live = (pcm.len() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_add(block_overhead.max(pkt.len() as u64));
+                decode_peak_bytes = decode_peak_bytes.max(live);
+                if let Some(limit) = budget_bytes {
+                    if live > limit {
+                        return Err(format!(
+                            "Matroska ALAC audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+            }
+            MkvStreamDecode::Pcm { pcm } => {
+                append_mkv_pcm_packet(track, pkt, pcm)?;
+                let live = (pcm.len() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_add(block_overhead.max(pkt.len() as u64));
+                decode_peak_bytes = decode_peak_bytes.max(live);
+                if let Some(limit) = budget_bytes {
+                    if live > limit {
+                        return Err(format!(
+                            "Matroska PCM audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+            }
+            MkvStreamDecode::FlatBytes(buf) => {
+                buffered_bytes = buffered_bytes.saturating_add(pkt.len() as u64);
+                decode_peak_bytes = decode_peak_bytes.max(buffered_bytes);
+                if let Some(limit) = budget_bytes {
+                    if buffered_bytes > limit {
+                        return Err(format!(
+                            "Matroska audio track exceeds the current memory budget ({buffered_bytes} compressed bytes, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+                buf.extend_from_slice(pkt);
+            }
+            MkvStreamDecode::Packets(pkts) => {
+                buffered_bytes = buffered_bytes.saturating_add(pkt.len() as u64);
+                decode_peak_bytes = decode_peak_bytes.max(buffered_bytes);
+                if let Some(limit) = budget_bytes {
+                    if buffered_bytes > limit {
+                        return Err(format!(
+                            "Matroska audio track exceeds the current memory budget ({buffered_bytes} compressed bytes, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+                pkts.push(pkt.to_vec());
+            }
+        }
+        Ok(())
+    };
 
     for (cstart, cend) in cluster_spans {
         let mut p = cstart;
@@ -1412,27 +1593,11 @@ pub(crate) fn read_matroska_audio_track(
                                 let lacing = (hdr3[2] >> 1) & 0x03;
                                 if lacing == 0 {
                                     let payload_len = blk_len - (tv_len + 3);
-                                    buffered_bytes = buffered_bytes.saturating_add(payload_len as u64);
-                                    if let Some(limit) = budget_bytes {
-                                        if buffered_bytes > limit {
-                                            return Err(format!(
-                                                "Matroska audio track exceeds the current memory budget ({buffered_bytes} compressed bytes, ceiling {limit} bytes)"
-                                            ));
-                                        }
-                                    }
                                     let mut payload = vec![0u8; payload_len];
                                     file.read_exact(&mut payload).map_err(|e| e.to_string())?;
                                     bytes_read = bytes_read.saturating_add(payload_len as u64);
-                                    samples.push(payload);
+                                    push_packet(&payload, payload_len as u64)?;
                                 } else {
-                                    buffered_bytes = buffered_bytes.saturating_add(blk_len as u64);
-                                    if let Some(limit) = budget_bytes {
-                                        if buffered_bytes > limit {
-                                            return Err(format!(
-                                                "Matroska audio track exceeds the current memory budget ({buffered_bytes} compressed bytes, ceiling {limit} bytes)"
-                                            ));
-                                        }
-                                    }
                                     let mut full = vec![0u8; blk_len];
                                     file.seek(SeekFrom::Start(blk_off))
                                         .map_err(|e| e.to_string())?;
@@ -1440,7 +1605,7 @@ pub(crate) fn read_matroska_audio_track(
                                     bytes_read = bytes_read.saturating_add(blk_len as u64);
                                     let (_, _, parts) = block_frames(&full)?;
                                     for part in parts {
-                                        samples.push(part.to_vec());
+                                        push_packet(part, blk_len as u64)?;
                                     }
                                 }
                             }
@@ -1452,16 +1617,95 @@ pub(crate) fn read_matroska_audio_track(
         }
     }
 
-    let sound = decode_mkv_audio_samples(track, samples)?;
+    let mut sound = match sink {
+        MkvStreamDecode::Aac { pcm, .. } => {
+            if pcm.is_empty() {
+                return Err("Empty AAC track".into());
+            }
+            Soundtrack::new(track.rate, track.channels, pcm)
+        }
+        MkvStreamDecode::Alac { dec, pcm } => {
+            if pcm.is_empty() {
+                return Err("ALAC track decoded zero frames".into());
+            }
+            Soundtrack::new(dec.sample_rate(), dec.channels(), pcm)
+        }
+        MkvStreamDecode::Pcm { pcm } => {
+            if pcm.len() % track.channels != 0 {
+                return Err("Matroska audio channel alignment mismatch".into());
+            }
+            Soundtrack::new(track.rate, track.channels, pcm)
+        }
+        MkvStreamDecode::FlatBytes(bytes) => {
+            // Preflight: compressed bytes + conservative decoded PCM lower bound
+            // (at least 1x compressed size for lossy codecs) must fit budget before decode.
+            if let Some(limit) = budget_bytes {
+                let min_overlap = buffered_bytes.saturating_mul(2);
+                if min_overlap > limit {
+                    return Err(format!(
+                        "Matroska audio track compressed+decoded overlap exceeds the current memory budget ({min_overlap} bytes minimum, ceiling {limit} bytes)"
+                    ));
+                }
+            }
+            let s = match track.codec.as_str() {
+                "A_MPEG/L3" => {
+                    let decoded =
+                        disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)?;
+                    Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+                }
+                "A_MPEG/L2" | "A_MPEG/L1" => {
+                    if let Ok(decoded) = crate::media_pipeline::mp2::decode_pcm(&bytes) {
+                        Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+                    } else {
+                        let decoded =
+                            disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)?;
+                        Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+                    }
+                }
+                "A_AC3" => {
+                    let decoded = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
+                    let count = decoded.planes.first().map_or(0, Vec::len);
+                    let mut pcm = Vec::with_capacity(count * decoded.channels);
+                    for index in 0..count {
+                        for channel in &decoded.planes {
+                            pcm.push(f32::from(channel[index]) / 32768.0);
+                        }
+                    }
+                    Soundtrack::new(decoded.sample_rate, decoded.channels, pcm)
+                }
+                _ => unreachable!(),
+            };
+            let pcm_bytes =
+                (s.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+            decode_peak_bytes = decode_peak_bytes.max(buffered_bytes.saturating_add(pcm_bytes));
+            s
+        }
+        MkvStreamDecode::Packets(samples) => {
+            if let Some(limit) = budget_bytes {
+                let min_overlap = buffered_bytes.saturating_mul(2);
+                if min_overlap > limit {
+                    return Err(format!(
+                        "Matroska audio track compressed+decoded overlap exceeds the current memory budget ({min_overlap} bytes minimum, ceiling {limit} bytes)"
+                    ));
+                }
+            }
+            let s = decode_mkv_audio_samples(track, samples)?;
+            let pcm_bytes =
+                (s.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+            decode_peak_bytes = decode_peak_bytes.max(buffered_bytes.saturating_add(pcm_bytes));
+            s
+        }
+    };
+    sound.language = track.language;
+    sound.name = track.name.clone();
     if let Some(limit) = budget_bytes {
-        let pcm_bytes = (sound.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
-        if pcm_bytes > limit {
+        if decode_peak_bytes > limit {
             return Err(format!(
-                "Decoded Matroska audio track exceeds the current memory budget ({pcm_bytes} bytes, ceiling {limit} bytes)"
+                "Decoded Matroska audio track peak exceeds the current memory budget ({decode_peak_bytes} bytes, ceiling {limit} bytes)"
             ));
         }
     }
-    Ok((sound, bytes_read))
+    Ok((sound, bytes_read, decode_peak_bytes))
 }
 
 fn read_matroska_inner(
@@ -1926,7 +2170,7 @@ pub(crate) fn read_avi_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String
     let audio_count = streams.iter().filter(|s| s.kind == *b"auds").count();
     let mut audio = Vec::with_capacity(audio_count);
     for idx in 0..audio_count {
-        if let Some((sound, _)) = read_avi_audio_track_inner(path, idx, None)? {
+        if let Some((sound, _, _)) = read_avi_audio_track_inner(path, idx, None)? {
             audio.push(sound);
         }
     }
@@ -1937,7 +2181,7 @@ pub(crate) fn read_avi_audio_track(
     path: &Path,
     audio_track_index: usize,
     budget_bytes: Option<u64>,
-) -> Result<(Soundtrack, u64), String> {
+) -> Result<(Soundtrack, u64, u64), String> {
     read_avi_audio_track_inner(path, audio_track_index, budget_bytes)?
         .ok_or_else(|| format!("AVI audio track {audio_track_index} contains no samples"))
 }
@@ -2000,7 +2244,7 @@ fn read_avi_audio_track_inner(
     path: &Path,
     audio_track_index: usize,
     budget_bytes: Option<u64>,
-) -> Result<Option<(Soundtrack, u64)>, String> {
+) -> Result<Option<(Soundtrack, u64, u64)>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (streams, movi_span) = scan_avi_headers_streaming(&mut file)?;
@@ -2036,12 +2280,19 @@ fn read_avi_audio_track_inner(
         }
     }
 
-    let need_packets = codec == 0x00ff;
+    let is_aac = codec == 0x00ff;
     let is_raw_pcm = !matches!(codec, 0x00ff | 0x0050 | 0x0055 | 0x2000);
+    let mut aac_dec = if is_aac {
+        Some(crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+            channels, rate,
+        )?)
+    } else {
+        None
+    };
     let mut audio_bytes: Vec<u8> = Vec::new();
-    let mut audio_packets: Vec<Vec<u8>> = Vec::new();
     let mut pcm_stream: Vec<f32> = Vec::new();
     let mut bytes_read = 0u64;
+    let mut decode_peak_bytes = 0u64;
     let mut mp = mstart;
     while mp + 8 <= mend {
         file.seek(SeekFrom::Start(mp)).map_err(|e| e.to_string())?;
@@ -2066,25 +2317,33 @@ fn read_avi_audio_track_inner(
             if is_raw_pcm {
                 let decoded_chunk = pcm_samples(&payload, codec, bits)?;
                 pcm_stream.extend(decoded_chunk);
+                let live = (pcm_stream.len() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_add(chunk_len as u64);
+                decode_peak_bytes = decode_peak_bytes.max(live);
                 if let Some(limit) = budget_bytes {
-                    let cur_bytes =
-                        (pcm_stream.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
-                    if cur_bytes > limit {
+                    if live > limit {
                         return Err(format!(
-                            "AVI audio track exceeds the current memory budget ({cur_bytes} bytes, ceiling {limit} bytes)"
+                            "AVI audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
                         ));
                     }
                 }
-            } else if need_packets {
+            } else if let Some(dec) = aac_dec.as_mut() {
+                dec.decode_frame(&payload, &mut pcm_stream)?;
+                let live = (pcm_stream.len() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64)
+                    .saturating_add(chunk_len as u64)
+                    .saturating_add(dec.state_bytes());
+                decode_peak_bytes = decode_peak_bytes.max(live);
                 if let Some(limit) = budget_bytes {
-                    if bytes_read > limit {
+                    if live > limit {
                         return Err(format!(
-                            "AVI audio track exceeds the current memory budget ({bytes_read} compressed bytes, ceiling {limit} bytes)"
+                            "AVI AAC audio track exceeds the current memory budget ({live} bytes live decode peak, ceiling {limit} bytes)"
                         ));
                     }
                 }
-                audio_packets.push(payload);
             } else {
+                decode_peak_bytes = decode_peak_bytes.max(bytes_read);
                 if let Some(limit) = budget_bytes {
                     if bytes_read > limit {
                         return Err(format!(
@@ -2102,15 +2361,10 @@ fn read_avi_audio_track_inner(
         return Ok(None);
     }
     let (mut sound_rate, mut sound_channels) = (rate, channels);
-    let samples = if is_raw_pcm {
+    let samples = if is_raw_pcm || is_aac {
         pcm_stream
     } else {
-        match codec {
-            0x00ff => crate::media_pipeline::aac_lc::decode_audio_with_rate(
-                &audio_packets,
-                channels,
-                rate,
-            )?,
+        let decoded_pcm = match codec {
             0x0050 => {
                 let decoded = crate::media_pipeline::mp2::decode_pcm(&audio_bytes)?;
                 sound_rate = decoded.sample_rate;
@@ -2139,23 +2393,26 @@ fn read_avi_audio_track_inner(
                 pcm
             }
             _ => unreachable!(),
-        }
+        };
+        let pcm_bytes =
+            (decoded_pcm.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+        decode_peak_bytes = decode_peak_bytes.max(bytes_read.saturating_add(pcm_bytes));
+        decoded_pcm
     };
     if samples.len() % sound_channels != 0 {
         return Err("AVI audio channel alignment mismatch".into());
     }
     if let Some(limit) = budget_bytes {
-        let pcm_bytes = (samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
-        if pcm_bytes > limit {
+        if decode_peak_bytes > limit {
             return Err(format!(
-                "Decoded AVI audio track exceeds the current memory budget ({pcm_bytes} bytes, ceiling {limit} bytes)"
+                "Decoded AVI audio track peak exceeds the current memory budget ({decode_peak_bytes} bytes, ceiling {limit} bytes)"
             ));
         }
     }
     let mut sound = Soundtrack::new(sound_rate, sound_channels, samples);
     sound.name = format!("Sound {}", audio_track_index + 1);
     sound.language = *b"und";
-    Ok(Some((sound, bytes_read)))
+    Ok(Some((sound, bytes_read, decode_peak_bytes)))
 }
 
 /// Precision reader for RIFF AVI preserving 10-bit 4:2:2 `v210`, 32-bit BGRA alpha,
@@ -2642,6 +2899,8 @@ pub(crate) struct MkvPrecisionIndex {
     pub(crate) frames: Vec<(u64, usize, bool)>,
     pub(crate) audio_tracks: usize,
     pub(crate) audio_track_estimated_bytes: Vec<u64>,
+    pub(crate) audio_track_compressed_bytes: Vec<u64>,
+    pub(crate) audio_track_decode_peak_bytes: Vec<u64>,
     pub(crate) estimated_audio_bytes: u64,
 }
 
@@ -2757,7 +3016,18 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         .iter()
         .find(|t| t.kind == 1)
         .ok_or("Matroska has no video track")?;
-    let audio_tracks_meta: Vec<_> = tracks.iter().filter(|t| t.kind == 2).collect();
+    let mut audio_tracks_meta: Vec<_> = tracks.iter().filter(|t| t.kind == 2).collect();
+    audio_tracks_meta.sort_by_key(|track| {
+        let english = track.language.eq_ignore_ascii_case(b"eng");
+        match (english, track.default_track) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    });
+    let mut audio_compressed_bytes = vec![0u64; audio_tracks_meta.len()];
+    let mut audio_max_block_bytes = vec![0u64; audio_tracks_meta.len()];
 
     let default_frame_ticks = (video.default_duration > 0 && scale > 0)
         .then(|| video.default_duration / scale)
@@ -2831,6 +3101,12 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                         p = bend;
                         continue;
                     };
+                    if let Some(ai) = audio_tracks_meta.iter().position(|t| t.number == track_num) {
+                        let payload_b = blk_len.saturating_sub(tv_len + 3) as u64;
+                        audio_compressed_bytes[ai] =
+                            audio_compressed_bytes[ai].saturating_add(payload_b);
+                        audio_max_block_bytes[ai] = audio_max_block_bytes[ai].max(blk_len as u64);
+                    }
                     if track_num == video.number && tv_len + 3 <= blk_len {
                         let mut hdr3 = [0u8; 3];
                         file.read_exact(&mut hdr3).map_err(|e| e.to_string())?;
@@ -2990,14 +3266,32 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
     };
 
     let duration_secs = (raw_entries.len() as f64) * f64::from(fps.1.max(1)) / f64::from(fps.0.max(1));
-    let audio_track_estimated_bytes: Vec<u64> = audio_tracks_meta
-        .iter()
-        .map(|t| {
-            let sr = u64::from(t.rate.max(48_000));
-            let ch = t.channels.max(1) as u64;
-            ((duration_secs * sr as f64).ceil() as u64).saturating_mul(ch * 4)
-        })
-        .collect();
+    let mut audio_track_estimated_bytes = Vec::with_capacity(audio_tracks_meta.len());
+    let mut audio_track_decode_peak_bytes = Vec::with_capacity(audio_tracks_meta.len());
+    for (ai, t) in audio_tracks_meta.iter().enumerate() {
+        let sr = u64::from(t.rate.max(48_000));
+        let ch = t.channels.max(1) as u64;
+        let est_pcm = ((duration_secs * sr as f64).ceil() as u64).saturating_mul(ch * 4);
+        let compressed = audio_compressed_bytes[ai];
+        let max_blk = audio_max_block_bytes[ai];
+        let streaming = matches!(
+            t.codec.as_str(),
+            "A_AAC"
+                | "A_AAC/MPEG4/LC"
+                | "A_AAC/MPEG2/LC"
+                | "A_ALAC"
+                | "A_PCM/FLOAT/IEEE"
+                | "A_PCM/INT/LIT"
+                | "A_PCM/INT/BIG"
+        );
+        let decode_peak = if streaming {
+            est_pcm.saturating_add(max_blk.max(64 * 1024))
+        } else {
+            est_pcm.saturating_add(compressed)
+        };
+        audio_track_estimated_bytes.push(est_pcm);
+        audio_track_decode_peak_bytes.push(decode_peak);
+    }
     let estimated_audio_bytes: u64 = audio_track_estimated_bytes.iter().copied().sum();
 
     Ok(MkvPrecisionIndex {
@@ -3017,6 +3311,8 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             .collect(),
         audio_tracks: audio_tracks_meta.len(),
         audio_track_estimated_bytes,
+        audio_track_compressed_bytes: audio_compressed_bytes,
+        audio_track_decode_peak_bytes,
         estimated_audio_bytes,
     })
 }
@@ -3041,6 +3337,8 @@ pub(crate) struct AviPrecisionIndex {
     pub(crate) frames: Vec<(u64, usize)>,
     pub(crate) audio_tracks: usize,
     pub(crate) audio_track_estimated_bytes: Vec<u64>,
+    pub(crate) audio_track_compressed_bytes: Vec<u64>,
+    pub(crate) audio_track_decode_peak_bytes: Vec<u64>,
     pub(crate) estimated_audio_bytes: u64,
 }
 
@@ -3163,6 +3461,7 @@ pub(crate) fn probe_avi_precision_index(path: &Path) -> Result<Option<AviPrecisi
     let (mstart, mend) = movi_span.ok_or("AVI has no movie data")?;
     let mut frames = Vec::new();
     let mut audio_stream_bytes = vec![0u64; streams.len()];
+    let mut audio_stream_max_chunk = vec![0u64; streams.len()];
     let mut mp = mstart;
     while mp + 8 <= mend {
         file.seek(SeekFrom::Start(mp)).map_err(|e| e.to_string())?;
@@ -3186,6 +3485,7 @@ pub(crate) fn probe_avi_precision_index(path: &Path) -> Result<Option<AviPrecisi
             if let Some(si) = idx_opt {
                 if si < audio_stream_bytes.len() {
                     audio_stream_bytes[si] = audio_stream_bytes[si].saturating_add(size);
+                    audio_stream_max_chunk[si] = audio_stream_max_chunk[si].max(size);
                 }
             }
         }
@@ -3197,24 +3497,37 @@ pub(crate) fn probe_avi_precision_index(path: &Path) -> Result<Option<AviPrecisi
     let duration_secs =
         (frames.len() as f64) * f64::from(video.scale.max(1)) / f64::from(video.rate.max(1));
     let mut audio_track_estimated_bytes = Vec::new();
+    let mut audio_track_compressed_bytes = Vec::new();
+    let mut audio_track_decode_peak_bytes = Vec::new();
     for (si, s) in streams.iter().enumerate() {
         if s.kind == *b"auds" {
             let raw_b = audio_stream_bytes[si];
-            let est = if s.format.len() >= 16 {
+            let max_ch = audio_stream_max_chunk[si];
+            let (est, whole_buf) = if s.format.len() >= 16 {
                 let codec = u16le(&s.format, 0).unwrap_or(1);
                 let channels = u16le(&s.format, 2).unwrap_or(2).max(1) as u64;
                 let rate = u32le(&s.format, 4).unwrap_or(48_000).max(1) as u64;
                 let bits = u16le(&s.format, 14).unwrap_or(16).max(8) as u64;
                 if matches!(codec, 0x0001 | 0x0003) {
                     let bps = (bits / 8).max(1);
-                    (raw_b / bps).saturating_mul(4)
+                    ((raw_b / bps).saturating_mul(4), false)
                 } else {
-                    ((duration_secs * rate as f64).ceil() as u64).saturating_mul(channels * 4)
+                    let pcm = ((duration_secs * rate as f64).ceil() as u64)
+                        .saturating_mul(channels * 4);
+                    let buffered = matches!(codec, 0x0050 | 0x0055 | 0x2000);
+                    (pcm, buffered)
                 }
             } else {
-                raw_b.saturating_mul(2)
+                (raw_b.saturating_mul(2), true)
+            };
+            let decode_peak = if whole_buf {
+                est.saturating_add(raw_b)
+            } else {
+                est.saturating_add(max_ch.max(64 * 1024))
             };
             audio_track_estimated_bytes.push(est);
+            audio_track_compressed_bytes.push(raw_b);
+            audio_track_decode_peak_bytes.push(decode_peak);
         }
     }
     let estimated_audio_bytes: u64 = audio_track_estimated_bytes.iter().copied().sum();
@@ -3230,6 +3543,8 @@ pub(crate) fn probe_avi_precision_index(path: &Path) -> Result<Option<AviPrecisi
         frames,
         audio_tracks,
         audio_track_estimated_bytes,
+        audio_track_compressed_bytes,
+        audio_track_decode_peak_bytes,
         estimated_audio_bytes,
     }))
 }

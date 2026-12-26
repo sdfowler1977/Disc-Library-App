@@ -1103,10 +1103,20 @@ impl Level {
 /// deterministic CPU fallback for that level.
 pub type PyramidSmoother<'a> = &'a (dyn Fn(&[f64], u32, u32) -> Option<Vec<f64>> + Sync);
 
+/// Optional accelerator-backed 3x3 cross-correlation operator (unit stride,
+/// 1-pixel zero padding) used for pyramid smoothing and spatial image gradient
+/// extraction (`Ix`, `Iy`) during optical-flow estimation. Returning `None`
+/// triggers exact deterministic CPU fallback for that pass.
+pub type Conv3x3Op<'a> = &'a (dyn Fn(&[f64], u32, u32, &[f32; 9]) -> Option<Vec<f64>> + Sync);
+
+const SMOOTH_HORIZ_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0];
+const GRAD_X_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, -0.5, 0.0, 0.5, 0.0, 0.0, 0.0];
+const GRAD_Y_KERNEL: [f32; 9] = [0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
+
 /// The levels a picture is measured on: the picture itself and the smaller
 /// pictures it is reduced to.
 fn pyramid(luma: Vec<f64>, width: u32, height: u32) -> Vec<Level> {
-    pyramid_with_smoother(luma, width, height, None)
+    pyramid_with_conv(luma, width, height, None)
 }
 
 fn pyramid_with_smoother(
@@ -1114,6 +1124,17 @@ fn pyramid_with_smoother(
     width: u32,
     height: u32,
     smoother: Option<PyramidSmoother<'_>>,
+) -> Vec<Level> {
+    let adapter = |buf: &[f64], w: u32, h: u32, _k: &[f32; 9]| smoother.and_then(|f| f(buf, w, h));
+    let conv: Option<Conv3x3Op<'_>> = smoother.map(|_| &adapter as Conv3x3Op<'_>);
+    pyramid_with_conv(luma, width, height, conv)
+}
+
+fn pyramid_with_conv(
+    luma: Vec<f64>,
+    width: u32,
+    height: u32,
+    conv: Option<Conv3x3Op<'_>>,
 ) -> Vec<Level> {
     let mut levels = vec![Level {
         width,
@@ -1125,9 +1146,9 @@ fn pyramid_with_smoother(
         .map(|level| level.width >= 8 && level.height >= 8)
         == Some(true)
     {
-        let reduced = reduce_with_smoother(
+        let reduced = reduce_with_conv(
             levels.last().expect("the last level is there"),
-            smoother,
+            conv,
         );
         levels.push(reduced);
     }
@@ -1136,12 +1157,12 @@ fn pyramid_with_smoother(
 
 /// The next smaller picture: the brightness is smoothed and every other
 /// pixel is kept.
-fn reduce_with_smoother(level: &Level, smoother: Option<PyramidSmoother<'_>>) -> Level {
+fn reduce_with_conv(level: &Level, conv: Option<Conv3x3Op<'_>>) -> Level {
     let width = (level.width / 2).max(1);
     let height = (level.height / 2).max(1);
     let expected = level.width as usize * level.height as usize;
-    let smoothed = smoother
-        .and_then(|f| f(&level.luma, level.width, level.height))
+    let smoothed = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &SMOOTH_HORIZ_KERNEL))
         .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
         .unwrap_or_else(|| {
             let mut buf = vec![0.0; expected];
@@ -1179,6 +1200,58 @@ fn reduce_with_smoother(level: &Level, smoother: Option<PyramidSmoother<'_>>) ->
         height,
         luma,
     }
+}
+
+/// The motion from one picture to the next, with an optional accelerator-backed
+/// 3x3 convolution operator for both pyramid smoothing and spatial gradients.
+pub fn estimate_motion_with_conv(
+    first: &Picture,
+    second: &Picture,
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Result<Flow, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two pictures are not the same size"));
+    }
+    if first.width == 0 || first.height == 0 {
+        return Err(invalid("a picture must hold at least one pixel"));
+    }
+    let first_levels = pyramid_with_conv(first.brightness(), first.width, first.height, conv);
+    let second_levels = pyramid_with_conv(second.brightness(), second.width, second.height, conv);
+    Ok(estimate_through_levels_with_conv(
+        &first_levels,
+        &second_levels,
+        settings,
+        conv,
+    ))
+}
+
+/// Single-direction optical flow directly on full-bit-depth YUV luma planes,
+/// offloading both pyramid smoothing and spatial gradient passes via `conv`.
+pub fn estimate_motion_yuv_with_conv(
+    first: &YuvPicture,
+    second: &YuvPicture,
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Result<Flow, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two YUV pictures are not the same size"));
+    }
+    let first_levels = pyramid_with_conv(first.brightness(), first.width, first.height, conv);
+    let second_levels = pyramid_with_conv(second.brightness(), second.width, second.height, conv);
+    Ok(estimate_through_levels_with_conv(
+        &first_levels,
+        &second_levels,
+        settings,
+        conv,
+    ))
+}
+
+/// Compute bidirectional occlusion masks from already-estimated forward and
+/// backward motion fields (allowing callers to compute both directions in
+/// parallel across CPU cores and accelerators).
+pub fn occlusion_from_flows(forward: &Flow, backward: &Flow) -> Occlusion {
+    measure_occlusion(forward, backward)
 }
 
 /// The motion from one picture to the next, with an optional accelerator-backed
@@ -1246,6 +1319,15 @@ pub fn estimate_motion(
 
 /// The motion through a pyramid of two pictures.
 fn estimate_through_levels(first: &[Level], second: &[Level], settings: MotionSettings) -> Flow {
+    estimate_through_levels_with_conv(first, second, settings, None)
+}
+
+fn estimate_through_levels_with_conv(
+    first: &[Level],
+    second: &[Level],
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Flow {
     let coarsest = first.len() - 1;
     let mut motion =
         vec![(0.0f64, 0.0f64); (first[coarsest].width * first[coarsest].height) as usize];
@@ -1259,7 +1341,14 @@ fn estimate_through_levels(first: &[Level], second: &[Level], settings: MotionSe
                 first[level].height,
             );
         }
-        measure_level(&first[level], &second[level], level, settings, &mut motion);
+        measure_level_with_conv(
+            &first[level],
+            &second[level],
+            level,
+            settings,
+            conv,
+            &mut motion,
+        );
     }
     let width = first[0].width;
     let height = first[0].height;
@@ -1315,12 +1404,46 @@ fn scale_motion(
     scaled
 }
 
+fn compute_level_gradients(level: &Level, conv: Option<Conv3x3Op<'_>>) -> (Vec<f64>, Vec<f64>) {
+    let w = level.width as usize;
+    let h = level.height as usize;
+    let expected = w * h;
+    let grad_x = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &GRAD_X_KERNEL))
+        .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let mut buf = vec![0.0; expected];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    buf[y as usize * w + x as usize] =
+                        0.5 * (level.at(x + 1, y) - level.at(x - 1, y));
+                }
+            }
+            buf
+        });
+    let grad_y = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &GRAD_Y_KERNEL))
+        .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let mut buf = vec![0.0; expected];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    buf[y as usize * w + x as usize] =
+                        0.5 * (level.at(x, y + 1) - level.at(x, y - 1));
+                }
+            }
+            buf
+        });
+    (grad_x, grad_y)
+}
+
 /// The motion measured at one level of the pyramid.
-fn measure_level(
+fn measure_level_with_conv(
     first: &Level,
     second: &Level,
     level: usize,
     settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
     motion: &mut [(f64, f64)],
 ) {
     let window = (settings.window_radius >> level).max(1) as i64;
@@ -1359,13 +1482,16 @@ fn measure_level(
             );
         }
     }
+    let (grad_x, grad_y) = compute_level_gradients(first, conv);
     for y in window..height - window {
         for x in window..width - window {
             let index = y as usize * width as usize + x as usize;
             let mut displacement = motion[index];
-            refine_pixel(
+            refine_pixel_with_gradients(
                 first,
                 second,
+                &grad_x,
+                &grad_y,
                 x,
                 y,
                 window,
@@ -1450,25 +1576,31 @@ fn block_cost(
     cost
 }
 
-/// The motion of one pixel, carried to a part of a pixel.
-fn refine_pixel(
+/// The motion of one pixel, carried to a part of a pixel, using precomputed
+/// horizontal/vertical spatial gradients.
+#[allow(clippy::too_many_arguments)]
+fn refine_pixel_with_gradients(
     first: &Level,
     second: &Level,
+    grad_x: &[f64],
+    grad_y: &[f64],
     x: i64,
     y: i64,
     window: i64,
     refinements: u32,
     displacement: &mut (f64, f64),
 ) {
+    let w = first.width as usize;
     let mut gxx = 0.0;
     let mut gxy = 0.0;
     let mut gyy = 0.0;
     for j in -window..=window {
+        let py = (y + j) as usize;
+        let row_off = py * w;
         for i in -window..=window {
-            let px = x + i;
-            let py = y + j;
-            let ix = 0.5 * (first.at(px + 1, py) - first.at(px - 1, py));
-            let iy = 0.5 * (first.at(px, py + 1) - first.at(px, py - 1));
+            let idx = row_off + (x + i) as usize;
+            let ix = grad_x[idx];
+            let iy = grad_y[idx];
             gxx += ix * ix;
             gxy += ix * iy;
             gyy += iy * iy;
@@ -1483,11 +1615,13 @@ fn refine_pixel(
         let mut bx = 0.0;
         let mut by = 0.0;
         for j in -window..=window {
+            let py = y + j;
+            let row_off = py as usize * w;
             for i in -window..=window {
                 let px = x + i;
-                let py = y + j;
-                let ix = 0.5 * (first.at(px + 1, py) - first.at(px - 1, py));
-                let iy = 0.5 * (first.at(px, py + 1) - first.at(px, py - 1));
+                let idx = row_off + px as usize;
+                let ix = grad_x[idx];
+                let iy = grad_y[idx];
                 let warped =
                     second.at_point(px as f64 + displacement.0, py as f64 + displacement.1);
                 let Some(warped) = warped else { continue };

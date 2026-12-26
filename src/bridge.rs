@@ -4877,8 +4877,22 @@ impl State {
         if !address.starts_with("http") {
             return Err(address);
         }
+        let poll_ms = configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = disc_library::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
         Ok((s, rx))
     }
+}
+
+pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("broadcast_capture.poll_interval_ms").ok())
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v >= 50)
+        .unwrap_or(1_000)
 }
 
 /// Neutral server pairing key filename under the application data folder.
@@ -6271,6 +6285,7 @@ impl Desktop {
                     ("weekdays", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
                     ("time_of_day", json!({"type": "string", "minLength": 1})),
                     ("now_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("poll_interval_ms", json!({"type": "integer", "minimum": 50, "maximum": 60000})),
                     ("timeout_ms", json!({"type": "integer", "minimum": 1})),
                     ("data_dir", json!({"type": "string", "minLength": 1})),
                 ] {
@@ -7531,6 +7546,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    disc_library::broadcast_capture::stop_all_schedule_runners();
     Ok(())
 }
 
