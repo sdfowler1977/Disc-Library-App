@@ -5104,6 +5104,94 @@ pub(crate) fn sync_encode_device_from_settings(
     );
 }
 
+pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "daemon.mcp"
+            | "daemon.acp"
+            | "daemon.a2a"
+            | "daemon.share"
+            | "daemon.advertise"
+            | "daemon.serve_port"
+    )
+}
+
+pub(crate) fn sync_daemon_endpoints_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    use crate::settings_registry::SettingValue;
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let cfg = crate::queue::Config::load();
+    let pairs: [(&str, SettingValue); 6] = [
+        ("daemon.mcp", SettingValue::Bool(cfg.mcp)),
+        ("daemon.acp", SettingValue::Bool(cfg.extra.serve_acp)),
+        ("daemon.a2a", SettingValue::Bool(cfg.extra.serve_a2a)),
+        ("daemon.share", SettingValue::Bool(cfg.share)),
+        ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
+        (
+            "daemon.serve_port",
+            SettingValue::Int(i64::from(
+                crate::overrides::resolve_serve_port(&cfg.extra)
+                    .value
+                    .unwrap_or(crate::serve_controls::SERVE_PORT),
+            )),
+        ),
+    ];
+    for (key, value) in pairs {
+        if settings.get(key).ok().as_ref() != Some(&value) {
+            let _ = settings.set_user(key, value);
+        }
+    }
+}
+
+pub(crate) fn save_daemon_setting_to_config(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if !is_daemon_endpoint_setting(key) {
+        return Ok(());
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cfg = crate::queue::Config::load();
+    match key {
+        "daemon.mcp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.mcp = v;
+            }
+        }
+        "daemon.acp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_acp = v;
+            }
+        }
+        "daemon.a2a" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_a2a = v;
+            }
+        }
+        "daemon.share" => {
+            if let Some(v) = value.as_bool() {
+                cfg.share = v;
+            }
+        }
+        "daemon.advertise" => {
+            if let Some(v) = value.as_bool() {
+                cfg.advertise = v;
+            }
+        }
+        "daemon.serve_port" => {
+            if let Some(v) = value.as_int().and_then(|p| u16::try_from(p).ok()) {
+                cfg.extra.serve_port = (v != crate::serve_controls::SERVE_PORT).then_some(v);
+            }
+        }
+        _ => {}
+    }
+    crate::queue::save(&dir.join("settings"), &cfg.data())
+}
+
 /// Content fingerprint of the shared `studio.json` document.
 ///
 /// The fingerprint is derived from the document bytes, so a same-second
@@ -7616,6 +7704,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
             if let Some(key) = args.get(1) {
@@ -7623,6 +7712,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if is_daemon_endpoint_setting(key) {
+                    sync_daemon_endpoints_from_settings(&mut settings);
                 }
             }
         }
@@ -7734,6 +7825,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
                 }
+            }
+            if is_daemon_endpoint_setting(final_row.key) {
+                save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;
