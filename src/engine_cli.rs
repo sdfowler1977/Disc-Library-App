@@ -1924,6 +1924,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "min_bar",
                     "max_bar_percent",
                     "peer_max_shrink_percent",
+                    "accepted_crop",
                     "video_bitrate_kbps",
                 ],
                 "layout" => &["action", "source", "layout"],
@@ -4604,7 +4605,11 @@ fn smart_crop_operation(x: &Value) -> R<Value> {
     let luma = engine_luma_plane(&media.frames[0]);
     let view = crate::smart_crop::Frame::new(media.width, media.height, &luma)?;
     let crop = crate::smart_crop::detect(&view, &settings);
-    let content = crop.content;
+    let content = match x.get("accepted_crop") {
+        None => crop.content,
+        Some(Value::String(bounds)) => crop.accepted_bounds(bounds, &settings)?,
+        Some(_) => return Err("accepted_crop must be x,y,width,height".into()),
+    };
     let mut report = json!({
         "operation": "smart_crop",
         "action": action,
@@ -4625,6 +4630,15 @@ fn smart_crop_operation(x: &Value) -> R<Value> {
         "cropped": content.width != media.width || content.height != media.height,
     });
     let Some((output, format, bitrate)) = apply_target else {
+        // Only detection consults the configured advisor. Applying the
+        // result is deterministic and never calls a provider a second time.
+        if settings.peer_max_shrink_percent > 0 {
+            let advice = crate::smart_crop::frame(&view, &settings);
+            if matches!(advice.source, crate::autopilot::DecisionSource::Refined) {
+                let b = advice.proposal.content;
+                report["proposed_crop"] = json!(format!("{},{},{},{}", b.x, b.y, b.width, b.height));
+            }
+        }
         return Ok(report);
     };
     if content.x < 0 || content.y < 0 || content.width == 0 || content.height == 0 {

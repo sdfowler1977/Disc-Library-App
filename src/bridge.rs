@@ -5558,6 +5558,7 @@ impl Desktop {
                     "min_bar": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "max_bar_percent": {"type": "integer", "minimum": 0, "maximum": 100},
                     "peer_max_shrink_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "accepted_crop": {"type": "string", "minLength": 1, "description": "Apply a reviewed crop in even pixels (x,y,width,height) inside measured content."},
                     "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX}
                 });
             } else if name == "output_projector" {

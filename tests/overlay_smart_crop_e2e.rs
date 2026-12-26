@@ -630,6 +630,23 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     assert_eq!(report["crop_width"], 64);
     assert_eq!(report["crop_height"], 32);
     assert_eq!(report["cropped"], true);
+    assert!(report.get("proposed_crop").is_none());
+
+    // A reviewed adjustment is rechecked against this picture and the
+    // caller's limit even if it came from a previous detection.
+    let adjusted = dir.path().join("accepted.ppm");
+    let apply = |bounds: &str| {
+        json!({"source": letterbox, "output": adjusted, "accepted_crop": bounds,
+               "peer_max_shrink_percent": 25}).to_string()
+    };
+    for invalid in ["", "2,8,0,32", "0,8,63,32", "0,6,64,32", "0,8,46,32", "0,8,64,32,0"] {
+        let err = cli_fail(&data, &["--smart-crop", "apply", &apply(invalid)]);
+        assert!(err.contains("accepted_crop"), "{err}");
+        assert!(!adjusted.exists());
+    }
+    cli_ok(&data, &["--smart-crop", "apply", &apply("8,12,48,24")]);
+    let (width, height, _) = read_ppm(&adjusted);
+    assert_eq!((width, height), (48, 24));
 
     let pillarbox = bar_picture(dir.path(), "pillarbox.ppm", 0, 0, 8, 8);
     let report = cli_ok(
@@ -735,6 +752,68 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
         assert!(error.contains("extension") || error.contains("format"), "{error}");
         assert!(!unsupported.exists(), "{bad_name} must leave zero bytes");
     }
+}
+
+#[test]
+fn smart_crop_proposal_obeys_saved_limit_and_needs_explicit_acceptance() {
+    let dir = ScratchDir::new("review-crop");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let picture = bar_picture(dir.path(), "review.ppm", 8, 8, 0, 0);
+    cli_ok(
+        &data,
+        &["--settings-set", "crop.peer_max_shrink_percent=25"],
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/chat", listener.local_addr().unwrap());
+    fs::write(
+        data.join("providers.json"),
+        json!({
+            "enabled": true,
+            "providers": [{"id":"local-peer","kind":"chat","url":url,"capabilities":["vision"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let request = String::from_utf8(body).unwrap();
+        assert!(request.contains("64 by 48"));
+        assert!(!request.contains("review.ppm"));
+        let answer = json!({"top":25,"bottom":25,"left":25,"right":25}).to_string();
+        let reply = json!({"choices":[{"message":{"content":answer}}]}).to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    });
+    let request = json!({"source":picture}).to_string();
+    let detected = cli_ok(&data, &["--smart-crop", "detect", &request]);
+    assert_eq!(detected["proposed_crop"], "8,12,48,24", "{detected}");
+    peer.join().unwrap();
+    let mut apply = json!({"source":picture, "output":dir.path().join("measured.ppm")});
+    let measured = cli_ok(&data, &["--smart-crop", "apply", &apply.to_string()]);
+    assert_eq!(measured["width"], 64);
+    assert_eq!(measured["height"], 32);
+    apply["output"] = json!(dir.path().join("accepted.ppm"));
+    apply["accepted_crop"] = detected["proposed_crop"].clone();
+    let reviewed = cli_ok(&data, &["--smart-crop", "apply", &apply.to_string()]);
+    assert_eq!(reviewed["width"], 48);
+    assert_eq!(reviewed["height"], 24);
 }
 
 #[test]
@@ -900,6 +979,7 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     assert_eq!(cp["min_bar"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     assert_eq!(cp["max_bar_percent"], json!({"type": "integer", "minimum": 0, "maximum": 100}));
     assert_eq!(cp["peer_max_shrink_percent"], json!({"type": "integer", "minimum": 0, "maximum": 100}));
+    assert_eq!(cp["accepted_crop"]["type"], "string");
     assert_eq!(cp["video_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
 
     // All three MCP call forms (direct, input object, input text) + direct JSON-RPC method.
@@ -946,6 +1026,12 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
         json!({"action": "detect", "source": letterbox.display().to_string()}),
     );
     assert_eq!(shown["borders"]["top"], 8);
+
+    let accepted = dir.path().join("reviewed.ppm");
+    let response = server.ok("smart_crop", json!({
+        "action":"apply", "source":letterbox, "output":accepted, "accepted_crop":"4,10,56,28"
+    }));
+    assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(56), Some(28)));
 
     // Genuine container output + anti-spoofing over MCP.
     let mkv = dir.path().join("rpc-clean.mkv");
@@ -1395,6 +1481,7 @@ fn operations_widget_declares_both_operations_with_canonical_digest() {
     assert!(crop_fields.contains(&"output:path"));
     assert!(crop_fields.contains(&"min_bar:uint"));
     assert!(crop_fields.contains(&"fps:text"));
+    assert!(crop_fields.contains(&"accepted_crop:text"));
     assert!(crop_fields.contains(&"video_bitrate_kbps:uint"));
 }
 

@@ -573,6 +573,37 @@ pub struct Crop {
 }
 
 impl Crop {
+    /// Recheck an explicitly accepted rectangle against this source and
+    /// the current limits. A previous suggestion never authorizes a write.
+    pub(crate) fn accepted_bounds(&self, text: &str, settings: &Settings) -> R<CaptureBounds> {
+        let invalid = "accepted_crop needs four even pixel values (x,y,width,height)";
+        let mut values = text.split(',').map(|n| n.trim().parse::<u32>());
+        let mut next = || values.next().ok_or(invalid)?.map_err(|_| invalid);
+        let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+        if values.next().is_some() || (x | y | width | height) & 1 != 0 || width == 0 || height == 0 {
+            return Err(invalid.into());
+        }
+        let measured = self.content;
+        let allowed = |start: u32, extent: u32, origin: i32, size: u32| {
+            let offset = i64::from(start) - i64::from(origin);
+            offset >= 0
+                && offset + i64::from(extent) <= i64::from(size)
+                && u64::from(size - extent) * 100
+                    <= u64::from(size) * u64::from(settings.peer_max_shrink_percent)
+        };
+        if !allowed(x, width, measured.x, measured.width)
+            || !allowed(y, height, measured.y, measured.height)
+        {
+            return Err("accepted_crop exceeds the measured content or the shrink limit".into());
+        }
+        Ok(CaptureBounds {
+            x: i32::try_from(x).map_err(|_| invalid)?,
+            y: i32::try_from(y).map_err(|_| invalid)?,
+            width,
+            height,
+        })
+    }
+
     /// The shape of the crop.
     pub fn kind(&self) -> CropKind {
         self.borders.kind()

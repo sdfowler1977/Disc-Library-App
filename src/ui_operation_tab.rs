@@ -4071,6 +4071,12 @@ fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
             if cropped { "yes" } else { "no" }
         ),
     );
+    if let Some(bounds) = response["proposed_crop"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("To use the suggested framing, enter {bounds} in Accepted crop (x,y,width,height) on Apply."),
+        );
+    }
     lines
 }
 
@@ -4518,7 +4524,7 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
                     "layout" => key == "source",
-                    "detect" => !matches!(key, "output" | "video_bitrate_kbps"),
+                    "detect" => !matches!(key, "output" | "video_bitrate_kbps" | "accepted_crop"),
                     _ => true,
                 }
             });
@@ -12851,6 +12857,9 @@ mod operation_tests {
         assert!(crop_detect_lines[0].starts_with("Smart crop detect (letterbox):"), "{crop_detect_lines:?}");
         assert!(crop_detect_lines.iter().any(|l| l.starts_with("Borders:")), "{crop_detect_lines:?}");
         assert!(crop_detect_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{crop_detect_lines:?}");
+        assert!(!app.operation.visible_fields().contains(&"accepted_crop:text"));
+        let hint = format_smart_crop_lines(&serde_json::json!({"proposed_crop": "4,10,56,28"}));
+        assert!(hint.iter().any(|line| line.contains("4,10,56,28")));
 
         // Invalid input on smart_crop clears stale last_response.
         app.action("op:field:min_bar").unwrap();
@@ -12881,6 +12890,7 @@ mod operation_tests {
         // Apply action writes cropped PPM and formats human-readable lines.
         app.action("op:action:apply").unwrap();
         app.operation.source = letterbox.to_str().unwrap().to_owned();
+        assert!(app.operation.visible_fields().contains(&"accepted_crop:text"));
         app.action("op:field:output").unwrap();
         app.input(cropped.to_str().unwrap());
         execute(&mut app, &mut canvas);
