@@ -75,3 +75,58 @@ pub fn mci_send_string(command: &str) -> u32 {
     // SAFETY: w is a NUL-terminated UTF-16 command string and return buffer length is 0 (NULL buffer).
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
+
+/// Eject a Linux optical drive natively via kernel `umount2` and CD-ROM ioctls
+/// (`CDROM_LOCKDOOR` unlock + `CDROMEJECT`), without spawning external `eject`.
+#[cfg(target_os = "linux")]
+pub fn eject_optical_device(dev: &std::path::Path, mount_root: &std::path::Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn open(path: *const std::ffi::c_char, oflag: i32) -> i32;
+        fn close(fd: i32) -> i32;
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn umount2(target: *const std::ffi::c_char, flags: i32) -> i32;
+    }
+
+    const O_RDONLY: i32 = 0;
+    const O_NONBLOCK: i32 = 0o4000;
+    const CDROMEJECT: usize = 0x5309;
+    const CDROM_LOCKDOOR: usize = 0x5329;
+
+    if !mount_root.as_os_str().is_empty() {
+        if let Ok(mnt) = CString::new(mount_root.as_os_str().as_bytes()) {
+            // SAFETY: mnt is a valid NUL-terminated C string; best-effort unmount before tray eject.
+            unsafe {
+                let _ = umount2(mnt.as_ptr(), 0);
+            }
+        }
+    }
+
+    let dev_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| "Invalid optical device path".to_owned())?;
+    // SAFETY: dev_c is a valid NUL-terminated C string opened read-only non-blocking for CD-ROM ioctl.
+    let fd = unsafe { open(dev_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
+    if fd < 0 {
+        return Err(format!(
+            "Cannot open optical device {}: {}",
+            dev.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fd is an open file descriptor; CDROM_LOCKDOOR(0) unlocks the tray and CDROMEJECT opens it.
+    unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0usize);
+    }
+    let rc = unsafe { ioctl(fd, CDROMEJECT, 0usize) };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        close(fd);
+    }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("Please eject manually ({err})"))
+    }
+}

@@ -204,351 +204,58 @@ fn acquire_worker_lease(budget: usize, max_workers_needed: usize) -> (WorkerLeas
 }
 
 // ---------------------------------------------------------------------------
-// R20 CPU-cluster runtime-dispatched SIMD / vector kernels
+// R20 CPU-cluster runtime-dispatched SIMD / vector / matrix kernels
+// (All unsafe intrinsics and CPUID/XGETBV/AMX/SME probes live in disc-os-ffi.)
 // ---------------------------------------------------------------------------
 
-/// Runtime-detected CPU SIMD/vector tier used for compositor pixel kernels.
+/// Runtime-detected CPU SIMD/vector/matrix tier used for compositor kernels.
 pub fn detected_cpu_isa() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            return "avx512f";
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            return "avx2+fma";
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return "avx2";
-        }
-        if std::arch::is_x86_feature_detected!("sse4.1") {
-            return "sse4.1";
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            return "sse2";
-        }
-        "scalar"
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("sve2") {
-            return "sve2";
-        }
-        if std::arch::is_aarch64_feature_detected!("sve") {
-            return "sve";
-        }
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            return "neon";
-        }
-        "scalar"
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        "scalar"
-    }
+    disc_os_ffi::simd::detected_cpu_isa()
+}
+
+/// Complete runtime-discovered CPU vector, matrix, cache, and NUMA topology.
+pub fn cpu_vector_matrix_caps() -> &'static disc_os_ffi::simd::CpuVectorMatrixCaps {
+    disc_os_ffi::simd::cpu_vector_matrix_caps()
 }
 
 /// Quantize a normalized `f32` RGBA span to 8-bit RGBA or BGRA bytes using
 /// runtime-dispatched SIMD when enabled, with bit-exact scalar equivalence.
 pub fn quantize_rgba_f32_to_u8_span(src: &[Pixel], dst: &mut [[u8; 4]], bgra: bool) -> &'static str {
-    debug_assert_eq!(src.len(), dst.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified at runtime above.
-            unsafe { quantize_f32_to_u8_avx2(src, dst, bgra) };
-            return if std::arch::is_x86_feature_detected!("fma") {
-                "avx2+fma"
-            } else {
-                "avx2"
-            };
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: SSE2 availability verified at runtime above.
-            unsafe { quantize_f32_to_u8_sse2(src, dst, bgra) };
-            return if std::arch::is_x86_feature_detected!("sse4.1") {
-                "sse4.1"
-            } else {
-                "sse2"
-            };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON availability verified at runtime above.
-            unsafe { quantize_f32_to_u8_neon(src, dst, bgra) };
-            return "neon";
-        }
-    }
-    quantize_f32_to_u8_scalar(src, dst, bgra);
-    "scalar"
+    disc_os_ffi::simd::quantize_rgba_f32_to_u8_span(src, dst, bgra)
 }
 
+#[cfg(test)]
 fn quantize_f32_to_u8_scalar(src: &[Pixel], dst: &mut [[u8; 4]], bgra: bool) {
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        *out = p.map(|v| (v.clamp(0., 1.) * 255. + 0.5) as u8);
-        if bgra {
-            out.swap(0, 2);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn quantize_f32_to_u8_avx2(src: &[Pixel], dst: &mut [[u8; 4]], bgra: bool) {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
-    let scale = _mm256_set1_ps(255.0);
-    let half = _mm256_set1_ps(0.5);
-    let mut i = 0usize;
-    let len = src.len();
-    while i + 2 <= len {
-        let ptr = src.as_ptr().add(i) as *const f32;
-        let v = _mm256_loadu_ps(ptr);
-        let clamped = _mm256_min_ps(_mm256_max_ps(v, zero), one);
-        let rounded = _mm256_add_ps(_mm256_mul_ps(clamped, scale), half);
-        let ints = _mm256_cvttps_epi32(rounded);
-        let mut tmp = [0i32; 8];
-        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, ints);
-        if bgra {
-            dst[i] = [tmp[2] as u8, tmp[1] as u8, tmp[0] as u8, tmp[3] as u8];
-            dst[i + 1] = [tmp[6] as u8, tmp[5] as u8, tmp[4] as u8, tmp[7] as u8];
-        } else {
-            dst[i] = [tmp[0] as u8, tmp[1] as u8, tmp[2] as u8, tmp[3] as u8];
-            dst[i + 1] = [tmp[4] as u8, tmp[5] as u8, tmp[6] as u8, tmp[7] as u8];
-        }
-        i += 2;
-    }
-    if i < len {
-        quantize_f32_to_u8_scalar(&src[i..], &mut dst[i..], bgra);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn quantize_f32_to_u8_sse2(src: &[Pixel], dst: &mut [[u8; 4]], bgra: bool) {
-    use std::arch::x86_64::*;
-    let zero = _mm_setzero_ps();
-    let one = _mm_set1_ps(1.0);
-    let scale = _mm_set1_ps(255.0);
-    let half = _mm_set1_ps(0.5);
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        let v = _mm_loadu_ps(p.as_ptr());
-        let clamped = _mm_min_ps(_mm_max_ps(v, zero), one);
-        let rounded = _mm_add_ps(_mm_mul_ps(clamped, scale), half);
-        let ints = _mm_cvttps_epi32(rounded);
-        let mut tmp = [0i32; 4];
-        _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, ints);
-        if bgra {
-            *out = [tmp[2] as u8, tmp[1] as u8, tmp[0] as u8, tmp[3] as u8];
-        } else {
-            *out = [tmp[0] as u8, tmp[1] as u8, tmp[2] as u8, tmp[3] as u8];
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn quantize_f32_to_u8_neon(src: &[Pixel], dst: &mut [[u8; 4]], bgra: bool) {
-    use std::arch::aarch64::*;
-    let zero = vdupq_n_f32(0.0);
-    let one = vdupq_n_f32(1.0);
-    let scale = vdupq_n_f32(255.0);
-    let half = vdupq_n_f32(0.5);
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        let v = vld1q_f32(p.as_ptr());
-        let clamped = vminq_f32(vmaxq_f32(v, zero), one);
-        let rounded = vaddq_f32(vmulq_f32(clamped, scale), half);
-        let ints = vcvtq_u32_f32(rounded);
-        let mut tmp = [0u32; 4];
-        vst1q_u32(tmp.as_mut_ptr(), ints);
-        if bgra {
-            *out = [tmp[2] as u8, tmp[1] as u8, tmp[0] as u8, tmp[3] as u8];
-        } else {
-            *out = [tmp[0] as u8, tmp[1] as u8, tmp[2] as u8, tmp[3] as u8];
-        }
-    }
+    disc_os_ffi::simd::quantize_f32_to_u8_scalar(src, dst, bgra)
 }
 
 /// Quantize a normalized `f32` RGBA span to 16-bit RGBA `[0..=65535]` samples
 /// using runtime-dispatched SIMD when enabled.
 pub fn quantize_rgba_f32_to_u16_span(src: &[Pixel], dst: &mut [[u16; 4]]) -> &'static str {
-    debug_assert_eq!(src.len(), dst.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified at runtime above.
-            unsafe { quantize_f32_to_u16_avx2(src, dst) };
-            return if std::arch::is_x86_feature_detected!("fma") {
-                "avx2+fma"
-            } else {
-                "avx2"
-            };
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: SSE2 availability verified at runtime above.
-            unsafe { quantize_f32_to_u16_sse2(src, dst) };
-            return if std::arch::is_x86_feature_detected!("sse4.1") {
-                "sse4.1"
-            } else {
-                "sse2"
-            };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON availability verified at runtime above.
-            unsafe { quantize_f32_to_u16_neon(src, dst) };
-            return "neon";
-        }
-    }
-    quantize_f32_to_u16_scalar(src, dst);
-    "scalar"
+    disc_os_ffi::simd::quantize_rgba_f32_to_u16_span(src, dst)
 }
 
+#[cfg(test)]
 fn quantize_f32_to_u16_scalar(src: &[Pixel], dst: &mut [[u16; 4]]) {
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        *out = p.map(|v| (v.clamp(0., 1.) * 65535. + 0.5) as u16);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn quantize_f32_to_u16_avx2(src: &[Pixel], dst: &mut [[u16; 4]]) {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
-    let scale = _mm256_set1_ps(65535.0);
-    let half = _mm256_set1_ps(0.5);
-    let mut i = 0usize;
-    let len = src.len();
-    while i + 2 <= len {
-        let v = _mm256_loadu_ps(src.as_ptr().add(i) as *const f32);
-        let clamped = _mm256_min_ps(_mm256_max_ps(v, zero), one);
-        let rounded = _mm256_add_ps(_mm256_mul_ps(clamped, scale), half);
-        let ints = _mm256_cvttps_epi32(rounded);
-        let mut tmp = [0i32; 8];
-        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, ints);
-        dst[i] = [tmp[0] as u16, tmp[1] as u16, tmp[2] as u16, tmp[3] as u16];
-        dst[i + 1] = [tmp[4] as u16, tmp[5] as u16, tmp[6] as u16, tmp[7] as u16];
-        i += 2;
-    }
-    if i < len {
-        quantize_f32_to_u16_scalar(&src[i..], &mut dst[i..]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn quantize_f32_to_u16_sse2(src: &[Pixel], dst: &mut [[u16; 4]]) {
-    use std::arch::x86_64::*;
-    let zero = _mm_setzero_ps();
-    let one = _mm_set1_ps(1.0);
-    let scale = _mm_set1_ps(65535.0);
-    let half = _mm_set1_ps(0.5);
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        let v = _mm_loadu_ps(p.as_ptr());
-        let clamped = _mm_min_ps(_mm_max_ps(v, zero), one);
-        let rounded = _mm_add_ps(_mm_mul_ps(clamped, scale), half);
-        let ints = _mm_cvttps_epi32(rounded);
-        let mut tmp = [0i32; 4];
-        _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, ints);
-        *out = [tmp[0] as u16, tmp[1] as u16, tmp[2] as u16, tmp[3] as u16];
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn quantize_f32_to_u16_neon(src: &[Pixel], dst: &mut [[u16; 4]]) {
-    use std::arch::aarch64::*;
-    let zero = vdupq_n_f32(0.0);
-    let one = vdupq_n_f32(1.0);
-    let scale = vdupq_n_f32(65535.0);
-    let half = vdupq_n_f32(0.5);
-    for (p, out) in src.iter().zip(dst.iter_mut()) {
-        let v = vld1q_f32(p.as_ptr());
-        let clamped = vminq_f32(vmaxq_f32(v, zero), one);
-        let rounded = vaddq_f32(vmulq_f32(clamped, scale), half);
-        let ints = vcvtq_u32_f32(rounded);
-        let mut tmp = [0u32; 4];
-        vst1q_u32(tmp.as_mut_ptr(), ints);
-        *out = [tmp[0] as u16, tmp[1] as u16, tmp[2] as u16, tmp[3] as u16];
-    }
+    disc_os_ffi::simd::quantize_f32_to_u16_scalar(src, dst)
 }
 
 /// Porter-Duff Source-Over (`BlendMode::Normal`) pixel blend using SIMD 4-lane
 /// vector arithmetic on `[f32; 4]`.
 #[inline]
 fn blend_normal_pixel(dst: &mut Pixel, src: Pixel, opacity: f32) {
-    let a = src[3] * opacity;
-    if a == 0.0 {
-        return;
-    }
-    if a == 1.0 {
-        *dst = src;
-        return;
-    }
-    let b = dst[3];
-    let alpha = a + b * (1.0 - a);
-    if alpha <= 0.0 {
-        *dst = [0.0; 4];
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: SSE2 availability verified at runtime above.
-            unsafe { blend_normal_pixel_sse2(dst, src, a, b, alpha) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON availability verified at runtime above.
-            unsafe { blend_normal_pixel_neon(dst, src, a, b, alpha) };
-            return;
-        }
-    }
-    let wa = a / alpha;
-    let wb = b * (1.0 - a) / alpha;
-    for c in 0..3 {
-        dst[c] = src[c] * wa + dst[c] * wb;
-    }
-    dst[3] = alpha;
+    disc_os_ffi::simd::blend_normal_pixel(dst, src, opacity);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn blend_normal_pixel_sse2(dst: &mut Pixel, src: Pixel, a: f32, b: f32, alpha: f32) {
-    use std::arch::x86_64::*;
-    let p = _mm_loadu_ps(src.as_ptr());
-    let d = _mm_loadu_ps(dst.as_ptr());
-    let wa = _mm_set1_ps(a / alpha);
-    let wb = _mm_set1_ps(b * (1.0 - a) / alpha);
-    let blended = _mm_add_ps(_mm_mul_ps(p, wa), _mm_mul_ps(d, wb));
-    let mut out = [0.0f32; 4];
-    _mm_storeu_ps(out.as_mut_ptr(), blended);
-    out[3] = alpha;
-    *dst = out;
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn blend_normal_pixel_neon(dst: &mut Pixel, src: Pixel, a: f32, b: f32, alpha: f32) {
-    use std::arch::aarch64::*;
-    let p = vld1q_f32(src.as_ptr());
-    let d = vld1q_f32(dst.as_ptr());
-    let wa = vdupq_n_f32(a / alpha);
-    let wb = vdupq_n_f32(b * (1.0 - a) / alpha);
-    let blended = vaddq_f32(vmulq_f32(p, wa), vmulq_f32(d, wb));
-    let mut out = [0.0f32; 4];
-    vst1q_f32(out.as_mut_ptr(), blended);
-    out[3] = alpha;
-    *dst = out;
+/// Apply an affine 4x4 RGBA color matrix using runtime-dispatched matrix/SIMD
+/// kernels (AMX-BF16 / SME / SME2 / AVX-512F / AVX2+FMA / SSE2 / NEON / scalar).
+pub fn apply_color_matrix_4x4_span(
+    pixels: &mut [Pixel],
+    matrix: &[[f32; 4]; 4],
+    bias: [f32; 4],
+    require_exact_f32: bool,
+) -> &'static str {
+    disc_os_ffi::simd::apply_color_matrix_4x4_span(pixels, matrix, bias, require_exact_f32)
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +272,8 @@ pub struct DiscoveredDevice {
     pub dedicated_bytes: Option<u64>,
     pub shared_bytes: Option<u64>,
     pub unified: bool,
+    pub coherency_domain: &'static str,
+    pub numeric_formats: Vec<&'static str>,
 }
 
 impl DiscoveredDevice {
@@ -578,6 +287,8 @@ impl DiscoveredDevice {
             "dedicated_bytes": self.dedicated_bytes,
             "shared_bytes": self.shared_bytes,
             "unified": self.unified,
+            "coherency_domain": self.coherency_domain,
+            "numeric_formats": self.numeric_formats,
         })
     }
 }
@@ -631,6 +342,7 @@ pub struct ComputeReport {
     pub engine: String,
     pub requested_accelerator: String,
     pub cpu_isa: &'static str,
+    pub matrix_kernel_used: Option<&'static str>,
     pub workers: usize,
     pub worker_budget: usize,
     pub precision: &'static str,
@@ -648,10 +360,26 @@ pub struct ComputeReport {
 
 impl ComputeReport {
     pub fn to_json(&self) -> Value {
+        let caps = cpu_vector_matrix_caps();
         json!({
             "engine": self.engine,
             "requested_accelerator": self.requested_accelerator,
             "cpu_isa": self.cpu_isa,
+            "matrix_kernel_used": self.matrix_kernel_used,
+            "cpu_topology": {
+                "arch": caps.arch,
+                "tier": caps.tier,
+                "vector_bits": caps.vector_bits,
+                "matrix_unit": caps.matrix_unit,
+                "matrix_hw_present": caps.matrix_hw_present,
+                "matrix_os_enabled": caps.matrix_os_enabled,
+                "matrix_tile_bytes": caps.matrix_tile_bytes,
+                "sve_vl_bytes": caps.sve_vl_bytes,
+                "sme_svl_bytes": caps.sme_svl_bytes,
+                "cache_line_bytes": caps.cache_line_bytes,
+                "numa_nodes": caps.numa_nodes,
+                "features": caps.features,
+            },
             "workers": self.workers,
             "worker_budget": self.worker_budget,
             "precision": self.precision,
@@ -659,6 +387,7 @@ impl ComputeReport {
             "device_transfer_bytes": self.device_transfer_bytes,
             "residency": {
                 "unified_memory": self.unified_memory,
+                "coherency_domain": if self.unified_memory { "coherent_unified" } else { "host_discrete" },
                 "system_bytes": self.canvas_bytes as u64,
                 "device_bytes": if self.unified_memory { 0 } else { self.device_bytes },
                 "counted_once": self.unified_memory,
@@ -680,18 +409,32 @@ impl ComputeReport {
 /// any already-verified compute probe results.
 pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
     let memory = memory_budget::measure();
+    let caps = cpu_vector_matrix_caps();
     let cached = disc_os_ffi::compute::cached_probe();
     let os_accels = disc_os_ffi::accel::accelerators();
     let mut unified = cfg!(target_arch = "aarch64") || memory.unified;
+    let mut cpu_formats = vec!["f32", "u16", "u8"];
+    if caps.matrix_os_enabled {
+        cpu_formats.push("bf16");
+        cpu_formats.push("i8");
+    }
     let mut out = vec![DiscoveredDevice {
         id: "cpu".into(),
-        name: format!("CPU ({} cores, {})", memory_budget::host_cpu_cores(), detected_cpu_isa()),
+        name: format!(
+            "CPU ({} cores, {} NUMA, {}, matrix={})",
+            memory_budget::host_cpu_cores(),
+            caps.numa_nodes,
+            caps.tier,
+            caps.matrix_unit
+        ),
         backend: "cpu".into(),
         available: true,
         verified: true,
         dedicated_bytes: None,
         shared_bytes: (memory.system_total > 0).then_some(memory.system_total),
         unified,
+        coherency_domain: if unified { "coherent_unified" } else { "cpu_cache_coherent" },
+        numeric_formats: cpu_formats,
     }];
     let mut seen_ids = std::collections::BTreeSet::new();
     seen_ids.insert("cpu".to_string());
@@ -718,6 +461,12 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                     dedicated_bytes: dev.dedicated_bytes,
                     shared_bytes: dev.shared_bytes,
                     unified: is_unified,
+                    coherency_domain: if is_unified { "coherent_unified" } else { "discrete_pcie" },
+                    numeric_formats: if dev.backend == "npu" {
+                        vec!["f16", "i8"]
+                    } else {
+                        vec!["f32", "f16", "u8"]
+                    },
                 });
             }
         }
@@ -744,11 +493,18 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                 dedicated_bytes: (acc.device_bytes > 0).then_some(acc.device_bytes),
                 shared_bytes: (acc.shared_bytes > 0).then_some(acc.shared_bytes),
                 unified: acc.unified,
+                coherency_domain: if acc.unified { "coherent_unified" } else { "discrete_pcie" },
+                numeric_formats: if backend == "npu" {
+                    vec!["f16", "i8"]
+                } else {
+                    vec!["f32", "f16", "u8"]
+                },
             });
         }
     }
     if let Some(cpu_entry) = out.first_mut() {
         cpu_entry.unified = unified;
+        cpu_entry.coherency_domain = if unified { "coherent_unified" } else { "cpu_cache_coherent" };
     }
     (out, unified)
 }
@@ -761,6 +517,7 @@ struct ComputeTelemetry {
     total_transfer_bytes: u64,
     accelerator_us: u64,
     cpu_us: u64,
+    matrix_kernel_used: Option<&'static str>,
     probed_report: Option<disc_os_ffi::compute::Report>,
 }
 
@@ -869,6 +626,13 @@ impl<'a> Render<'a> {
     fn record_simd(&self, isa: &str) {
         if isa != "scalar" {
             self.simd_used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn record_matrix_kernel(&self, tier: &'static str) {
+        self.record_simd(tier);
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.matrix_kernel_used = Some(tier);
         }
     }
 
@@ -1037,6 +801,16 @@ impl<'a> Render<'a> {
                         dedicated_bytes: dev.dedicated_bytes,
                         shared_bytes: dev.shared_bytes,
                         unified: is_unified,
+                        coherency_domain: if is_unified {
+                            "coherent_unified"
+                        } else {
+                            "discrete_pcie"
+                        },
+                        numeric_formats: if dev.backend == "npu" {
+                            vec!["f16", "i8"]
+                        } else {
+                            vec!["f32", "f16", "u8"]
+                        },
                     });
                 }
             }
@@ -1078,6 +852,7 @@ impl<'a> Render<'a> {
             engine,
             requested_accelerator: self.accelerator_policy.clone(),
             cpu_isa,
+            matrix_kernel_used: guard.matrix_kernel_used,
             workers: self.workers(),
             worker_budget: self.cores,
             precision: "f32",
@@ -1092,6 +867,80 @@ impl<'a> Render<'a> {
             device_executions: guard.executions.clone(),
             fallbacks,
         }
+    }
+
+    /// Partition `data` into disjoint slices across bounded multicore workers
+    /// using safe `split_at_mut`, calling `f(start_index, slice)` in parallel.
+    pub fn tiles_slices<T: Send>(
+        &self,
+        data: &mut [T],
+        chunk_len: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) -> R<()> {
+        self.check()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let chunk_len = chunk_len.max(1);
+        let pass_started = Instant::now();
+        let (_lease, workers) = acquire_worker_lease(self.cores, data.len().div_ceil(chunk_len));
+        let helpers = workers.saturating_sub(1);
+        let run = |start: usize, slice: &mut [T]| -> R<()> {
+            for (c_idx, chunk) in slice.chunks_mut(chunk_len).enumerate() {
+                self.check()?;
+                f(start + c_idx * chunk_len, chunk);
+            }
+            Ok(())
+        };
+        let result = if helpers == 0 {
+            run(0, data)
+        } else {
+            thread::scope(|scope| -> R<()> {
+                let mut handles = Vec::new();
+                handles
+                    .try_reserve_exact(helpers)
+                    .map_err(|e| e.to_string())?;
+                let mut tail = data;
+                for left in (2..=workers).rev() {
+                    let n = tail.len() / left;
+                    let (rest, part) = tail.split_at_mut(tail.len() - n);
+                    let offset = rest.len();
+                    let job = &run;
+                    handles.push(
+                        thread::Builder::new()
+                            .spawn_scoped(scope, move || job(offset, part))
+                            .map_err(|e| format!("Cannot start a compositor worker: {e}"))?,
+                    );
+                    tail = rest;
+                }
+                let main_res = run(0, tail);
+                let mut worker_err = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if worker_err.is_none() => worker_err = Some(e),
+                        Ok(Err(_)) => {}
+                        Err(_) if worker_err.is_none() => {
+                            worker_err = Some("Compositor worker interrupted".into());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                main_res?;
+                if let Some(e) = worker_err {
+                    return Err(e);
+                }
+                Ok(())
+            })
+        };
+        self.peak_workers.fetch_max(workers, Ordering::Relaxed);
+        self.record_cpu_elapsed(
+            pass_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64,
+        );
+        result
     }
 
     // Every worker has a disjoint part of the same backing, and every layer
@@ -1284,19 +1133,9 @@ impl Surface {
         out.resize(len, [0u16; 4]);
         let isa = quantize_rgba_f32_to_u16_span(&self.pixels[..0], &mut out[..0]);
         work.record_simd(isa);
-        // Process row chunks in parallel using runtime-dispatched SIMD per chunk.
-        let chunk_len = 256usize;
-        let chunks = len.div_ceil(chunk_len);
-        let mut indices: Vec<usize> = (0..chunks).collect();
-        let out_ptr = out.as_mut_ptr() as usize;
         let src = &self.pixels;
-        work.tiles(&mut indices, |chunk_idx, _| {
-            let start = chunk_idx * chunk_len;
-            let end = (start + chunk_len).min(len);
-            // SAFETY: every chunk index covers a disjoint subslice `[start..end)`.
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut((out_ptr as *mut [u16; 4]).add(start), end - start)
-            };
+        work.tiles_slices(&mut out, 256, |start, dst_slice| {
+            let end = start + dst_slice.len();
             quantize_rgba_f32_to_u16_span(&src[start..end], dst_slice);
         })?;
         Ok(out)
@@ -1315,22 +1154,48 @@ impl Surface {
         out.resize(len, 0);
         let isa = detected_cpu_isa();
         work.record_simd(isa);
-        let pixel_count = self.pixels.len();
-        let chunk_len = 256usize;
-        let chunks = pixel_count.div_ceil(chunk_len);
-        let mut indices: Vec<usize> = (0..chunks).collect();
-        let out_ptr = out.as_mut_ptr() as usize;
         let src = &self.pixels;
-        work.tiles(&mut indices, |chunk_idx, _| {
-            let start = chunk_idx * chunk_len;
-            let end = (start + chunk_len).min(pixel_count);
-            // SAFETY: every chunk index covers a disjoint subslice `[start..end)`.
-            let dst_slice = unsafe {
-                std::slice::from_raw_parts_mut((out_ptr as *mut [u8; 4]).add(start), end - start)
-            };
-            quantize_rgba_f32_to_u8_span(&src[start..end], dst_slice, bgra);
+        work.tiles_slices(&mut out, 256 * 4, |byte_start, dst_bytes| {
+            let px_start = byte_start / 4;
+            let px_count = dst_bytes.len() / 4;
+            let mut tmp = [[0u8; 4]; 256];
+            let mut offset = 0usize;
+            while offset < px_count {
+                let take = (px_count - offset).min(256);
+                quantize_rgba_f32_to_u8_span(
+                    &src[px_start + offset..px_start + offset + take],
+                    &mut tmp[..take],
+                    bgra,
+                );
+                for (k, px) in tmp[..take].iter().enumerate() {
+                    let at = (offset + k) * 4;
+                    dst_bytes[at..at + 4].copy_from_slice(px);
+                }
+                offset += take;
+            }
         })?;
         Ok(out)
+    }
+
+    /// Apply a 4x4 affine RGB color matrix across bounded multicore CPU workers
+    /// using runtime-dispatched matrix/vector units (AMX / SME / AVX-512 / AVX2 / NEON).
+    pub fn apply_color_matrix(
+        &mut self,
+        work: &Render,
+        matrix: &[[f32; 4]; 4],
+        bias: [f32; 4],
+    ) -> R<&'static str> {
+        let exact = work.high_precision_output;
+        let used = std::sync::Mutex::new("scalar");
+        work.tiles_slices(&mut self.pixels, 256, |_, slice| {
+            let tier = apply_color_matrix_4x4_span(slice, matrix, bias, exact);
+            if let Ok(mut g) = used.lock() {
+                *g = tier;
+            }
+        })?;
+        let tier = *used.lock().unwrap_or_else(|e| e.into_inner());
+        work.record_matrix_kernel(tier);
+        Ok(tier)
     }
 
     fn at(&self, x: usize, y: usize) -> Pixel {
@@ -1754,6 +1619,29 @@ impl Surface {
                         }
                         p
                     })?;
+                }
+                Filter::ColorCorrection {
+                    brightness,
+                    contrast,
+                    saturation,
+                    gamma,
+                    hue_degrees,
+                } if brightness == 0.0
+                    && contrast == 1.0
+                    && (gamma - 1.0).abs() < 1e-6
+                    && hue_degrees % 360.0 == 0.0 =>
+                {
+                    // Pure Rec.709 saturation matrix: executes directly on R20
+                    // matrix/vector kernels (AMX / SME / AVX-512 / AVX2 / NEON).
+                    let inv = 1.0 - saturation;
+                    let (lr, lg, lb) = (0.2126 * inv, 0.7152 * inv, 0.0722 * inv);
+                    let matrix = [
+                        [lr + saturation, lg, lb, 0.0],
+                        [lr, lg + saturation, lb, 0.0],
+                        [lr, lg, lb + saturation, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ];
+                    self.apply_color_matrix(work, &matrix, [0.0; 4])?;
                 }
                 _ => work.tiles(&mut self.pixels, |_, p| filter_pixel(p, filter))?,
             }

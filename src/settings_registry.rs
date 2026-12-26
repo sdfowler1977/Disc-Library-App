@@ -3806,6 +3806,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Report compositor status or render a show or live scene set to a new output (show or show_file, scene, sources or sources_file, width, height, bit_depth, transparent, cancel_file)",
         "{}",
     ),
+    (
+        "radio_podcast",
+        "Internet radio and podcast capture, ICY track splitting, parallel station recording, RSS/Atom feed sync, and recurring schedules (status, add_station, remove_station, list_stations, discover_stations, record_station, record_parallel, subscribe_podcast, remove_podcast, list_podcasts, fetch_feed, download_episode, sync_podcasts, schedule_add, schedule_list, schedule_remove, schedule_due, schedule_run_due)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

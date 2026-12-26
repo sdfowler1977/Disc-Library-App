@@ -1701,9 +1701,7 @@ impl App {
     #[cfg(target_os="linux")]
     fn open(&self,p:PathBuf)->R<()>{
         if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
-        std::thread::spawn(move || {let _=child.wait();});
-        Ok(())
+        disc_os_ffi::fs::shell_open_folder_linux(&p)
     }
     #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {

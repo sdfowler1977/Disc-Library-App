@@ -1824,26 +1824,36 @@ impl App {
         let list_top = t + 126;
         let list_avail = (bottom - 62 - list_top).max(34);
         let row_step = 34;
-        let visible = (list_avail / row_step).max(1) as usize;
-        let max_scroll = list.len().saturating_sub(visible);
-        self.pb_scroll = self.pb_scroll.min(max_scroll);
+        let page_size = ((list_avail / row_step).max(1) as usize).min(7);
+        let total_pages = list.len().div_ceil(page_size).max(1);
+        let current_page = (self.pb_scroll / page_size).min(total_pages - 1);
+        self.pb_scroll = current_page * page_size;
         c.txt(
             x,
             t + 98,
-            list_w - 68,
+            list_w - 104,
             &format!("Playbooks ({})", list.len()),
             14,
             true,
             CYAN,
         );
-        if list.len() > visible {
+        if total_pages > 1 {
+            c.txt(
+                x + list_w - 102,
+                t + 100,
+                40,
+                &format!("{}/{total_pages}", current_page + 1),
+                11,
+                false,
+                MUTED,
+            );
             self.btn(
                 c,
                 x + list_w - 60,
                 t + 94,
                 28,
                 26,
-                if self.pb_scroll > 0 { "pb:scroll_prev" } else { "" },
+                if current_page > 0 { "pb:scroll_prev" } else { "" },
                 "<",
                 0,
             );
@@ -1853,7 +1863,7 @@ impl App {
                 t + 94,
                 28,
                 26,
-                if self.pb_scroll + visible < list.len() { "pb:scroll_next" } else { "" },
+                if current_page + 1 < total_pages { "pb:scroll_next" } else { "" },
                 ">",
                 0,
             );
@@ -1862,7 +1872,7 @@ impl App {
             .iter()
             .enumerate()
             .skip(self.pb_scroll)
-            .take(visible)
+            .take(page_size)
             .enumerate()
         {
             self.btn(
@@ -2175,17 +2185,27 @@ impl App {
             let bindings = self.hk_profile.bindings.clone();
             let list_top = t + 244;
             let row_step = 34;
-            let visible = ((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize;
-            let max_scroll = bindings.len().saturating_sub(visible);
-            self.hk_scroll = self.hk_scroll.min(max_scroll);
-            if bindings.len() > visible {
+            let page_size = (((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize).min(6);
+            let total_pages = bindings.len().div_ceil(page_size).max(1);
+            let current_page = (self.hk_scroll / page_size).min(total_pages - 1);
+            self.hk_scroll = current_page * page_size;
+            if total_pages > 1 {
+                c.txt(
+                    right - 122,
+                    t + 102,
+                    56,
+                    &format!("Page {}/{total_pages}", current_page + 1),
+                    11,
+                    false,
+                    MUTED,
+                );
                 self.btn(
                     c,
                     right - 62,
                     t + 96,
                     28,
                     28,
-                    if self.hk_scroll > 0 { "hk:scroll_prev" } else { "" },
+                    if current_page > 0 { "hk:scroll_prev" } else { "" },
                     "<",
                     0,
                 );
@@ -2195,7 +2215,7 @@ impl App {
                     t + 96,
                     28,
                     28,
-                    if self.hk_scroll + visible < bindings.len() {
+                    if current_page + 1 < total_pages {
                         "hk:scroll_next"
                     } else {
                         ""
@@ -2369,17 +2389,27 @@ impl App {
             let rules = self.hk_profile.rules.clone();
             let list_top = t + 254;
             let row_step = 34;
-            let visible = ((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize;
-            let max_scroll = rules.len().saturating_sub(visible);
-            self.hk_rule_scroll = self.hk_rule_scroll.min(max_scroll);
-            if rules.len() > visible {
+            let page_size = (((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize).min(6);
+            let total_pages = rules.len().div_ceil(page_size).max(1);
+            let current_page = (self.hk_rule_scroll / page_size).min(total_pages - 1);
+            self.hk_rule_scroll = current_page * page_size;
+            if total_pages > 1 {
+                c.txt(
+                    right - 122,
+                    t + 102,
+                    56,
+                    &format!("Page {}/{total_pages}", current_page + 1),
+                    11,
+                    false,
+                    MUTED,
+                );
                 self.btn(
                     c,
                     right - 62,
                     t + 96,
                     28,
                     28,
-                    if self.hk_rule_scroll > 0 { "hk:rule_prev" } else { "" },
+                    if current_page > 0 { "hk:rule_prev" } else { "" },
                     "<",
                     0,
                 );
@@ -2389,7 +2419,7 @@ impl App {
                     t + 96,
                     28,
                     28,
-                    if self.hk_rule_scroll + visible < rules.len() {
+                    if current_page + 1 < total_pages {
                         "hk:rule_next"
                     } else {
                         ""
@@ -2728,11 +2758,11 @@ impl App {
                 self.pb_note = format!("Loaded {} playbook(s).", self.pb_list.len());
             }
             "scroll_prev" => {
-                self.pb_scroll = self.pb_scroll.saturating_sub(1);
+                self.pb_scroll = self.pb_scroll.saturating_sub(7);
             }
             "scroll_next" => {
-                if self.pb_scroll + 1 < self.pb_list.len() {
-                    self.pb_scroll += 1;
+                if self.pb_scroll + 7 < self.pb_list.len() {
+                    self.pb_scroll += 7;
                 }
             }
             "auto_toggle" => {
@@ -3022,19 +3052,19 @@ impl App {
                 self.hk_editing.clear();
             }
             "scroll_prev" => {
-                self.hk_scroll = self.hk_scroll.saturating_sub(1);
+                self.hk_scroll = self.hk_scroll.saturating_sub(6);
             }
             "scroll_next" => {
-                if self.hk_scroll + 1 < self.hk_profile.bindings.len() {
-                    self.hk_scroll += 1;
+                if self.hk_scroll + 6 < self.hk_profile.bindings.len() {
+                    self.hk_scroll += 6;
                 }
             }
             "rule_prev" => {
-                self.hk_rule_scroll = self.hk_rule_scroll.saturating_sub(1);
+                self.hk_rule_scroll = self.hk_rule_scroll.saturating_sub(6);
             }
             "rule_next" => {
-                if self.hk_rule_scroll + 1 < self.hk_profile.rules.len() {
-                    self.hk_rule_scroll += 1;
+                if self.hk_rule_scroll + 6 < self.hk_profile.rules.len() {
+                    self.hk_rule_scroll += 6;
                 }
             }
             "focus_cycle" => {

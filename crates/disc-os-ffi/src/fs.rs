@@ -132,6 +132,226 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a folder in the user's file manager on Linux using the native
+/// Freedesktop Session D-Bus Unix domain socket (`org.freedesktop.FileManager1.ShowFolders`),
+/// without spawning any external helper program (`xdg-open`).
+#[cfg(target_os = "linux")]
+pub fn shell_open_folder_linux(path: &Path) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve folder {}: {e}", path.display()))?;
+    let uri = format!("file://{}", percent_encode_file_uri(&canonical));
+    let bus_path = resolve_dbus_session_socket()?;
+    let mut stream = UnixStream::connect(&bus_path)
+        .map_err(|e| format!("Cannot connect to session D-Bus at {}: {e}", bus_path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    // 1. SASL EXTERNAL authentication using effective UID.
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() has no preconditions and returns the caller's UID.
+    let uid_str = unsafe { geteuid() }.to_string();
+    let uid_hex: String = uid_str.bytes().map(|b| format!("{b:02x}")).collect();
+    let auth = format!("\0AUTH EXTERNAL {uid_hex}\r\n");
+    stream
+        .write_all(auth.as_bytes())
+        .map_err(|e| format!("D-Bus auth write failed: {e}"))?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 256 {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|e| format!("D-Bus auth read failed: {e}"))?;
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    if !line.starts_with(b"OK ") {
+        return Err("Session D-Bus authentication was declined".into());
+    }
+    stream
+        .write_all(b"BEGIN\r\n")
+        .map_err(|e| format!("D-Bus BEGIN failed: {e}"))?;
+
+    // 2. Call org.freedesktop.DBus.Hello (serial 1).
+    let hello = build_dbus_method_call(
+        1,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        "org.freedesktop.DBus",
+        "",
+        &[],
+    );
+    stream
+        .write_all(&hello)
+        .map_err(|e| format!("D-Bus Hello failed: {e}"))?;
+    let _ = read_dbus_message(&mut stream);
+
+    // 3. Call org.freedesktop.FileManager1.ShowFolders([uri], "") (serial 2).
+    let mut body = Vec::new();
+    let mut arr = Vec::new();
+    push_dbus_string(&mut arr, &uri);
+    body.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+    body.extend_from_slice(&arr);
+    push_dbus_string(&mut body, "");
+    let show = build_dbus_method_call(
+        2,
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1",
+        "ShowFolders",
+        "org.freedesktop.FileManager1",
+        "ass",
+        &body,
+    );
+    stream
+        .write_all(&show)
+        .map_err(|e| format!("D-Bus ShowFolders write failed: {e}"))?;
+    let reply_type = read_dbus_message(&mut stream)?;
+    if reply_type == 3 {
+        return Err("Desktop file manager service did not accept ShowFolders".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_dbus_session_socket() -> Result<std::path::PathBuf, String> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        for part in addr.split(';') {
+            if let Some(rest) = part.strip_prefix("unix:") {
+                for kv in rest.split(',') {
+                    if let Some(p) = kv.strip_prefix("path=") {
+                        let candidate = std::path::PathBuf::from(p);
+                        if candidate.exists() {
+                            return Ok(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let candidate = std::path::PathBuf::from(runtime).join("bus");
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() has no preconditions.
+    let uid = unsafe { geteuid() };
+    let fallback = std::path::PathBuf::from(format!("/run/user/{uid}/bus"));
+    if fallback.exists() {
+        Ok(fallback)
+    } else {
+        Err("No active Linux session D-Bus socket is available to open folders".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn percent_encode_file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn pad_to(buf: &mut Vec<u8>, align: usize) {
+    while buf.len() % align != 0 {
+        buf.push(0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn push_dbus_string(buf: &mut Vec<u8>, s: &str) {
+    pad_to(buf, 4);
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+}
+
+#[cfg(target_os = "linux")]
+fn push_dbus_header_field(fields: &mut Vec<u8>, code: u8, sig: u8, value: &str) {
+    pad_to(fields, 8);
+    fields.push(code);
+    fields.push(1); // signature length
+    fields.push(sig);
+    fields.push(0);
+    if sig == b'g' {
+        fields.push(value.len() as u8);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    } else {
+        push_dbus_string(fields, value);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_dbus_method_call(
+    serial: u32,
+    path: &str,
+    interface: &str,
+    member: &str,
+    destination: &str,
+    signature: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut fields = Vec::new();
+    push_dbus_header_field(&mut fields, 1, b'o', path);
+    push_dbus_header_field(&mut fields, 2, b's', interface);
+    push_dbus_header_field(&mut fields, 3, b's', member);
+    push_dbus_header_field(&mut fields, 6, b's', destination);
+    if !signature.is_empty() {
+        push_dbus_header_field(&mut fields, 8, b'g', signature);
+    }
+    let mut msg = Vec::with_capacity(16 + fields.len() + 8 + body.len());
+    msg.push(b'l'); // little-endian
+    msg.push(1); // METHOD_CALL
+    msg.push(0); // flags
+    msg.push(1); // protocol version 1
+    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&serial.to_le_bytes());
+    msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&fields);
+    pad_to(&mut msg, 8);
+    msg.extend_from_slice(body);
+    msg
+}
+
+#[cfg(target_os = "linux")]
+fn read_dbus_message(stream: &mut std::os::unix::net::UnixStream) -> Result<u8, String> {
+    use std::io::Read;
+    let mut hdr = [0u8; 16];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("D-Bus reply header failed: {e}"))?;
+    let msg_type = hdr[1];
+    let body_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let fields_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+    let padded_fields = (fields_len + 7) & !7;
+    let total = padded_fields.saturating_add(body_len).min(1024 * 1024);
+    let mut discard = vec![0u8; total];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|e| format!("D-Bus reply body failed: {e}"))?;
+    Ok(msg_type)
+}
+
 /// Send SIGKILL to a Unix process group (-pgid).
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {
@@ -405,3 +625,96 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+/// Terminate a child process and all of its descendants natively using the
+/// Win32 Toolhelp snapshot and `TerminateProcess` APIs, without spawning
+/// external `taskkill.exe`.
+#[cfg(windows)]
+pub fn terminate_process_tree(root_pid: u32) {
+    use core::ffi::c_void;
+
+    if root_pid == 0 || root_pid == std::process::id() {
+        return;
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    // SAFETY: CreateToolhelp32Snapshot takes bitflag + 0 and returns a valid handle or INVALID_HANDLE_VALUE.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && (snap as isize) != INVALID_HANDLE_VALUE {
+        // SAFETY: ProcessEntry32W is POD and dw_size is set to its exact byte size.
+        let mut entry: ProcessEntry32W = unsafe { core::mem::zeroed() };
+        entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+    }
+
+    // BFS from root_pid to discover all descendants, then terminate bottom-up.
+    let mut tree = vec![root_pid];
+    let mut cursor = 0usize;
+    let self_pid = std::process::id();
+    while cursor < tree.len() {
+        let parent = tree[cursor];
+        cursor += 1;
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && pid != 0 && pid != self_pid && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+    }
+
+    for &pid in tree.iter().rev() {
+        // SAFETY: OpenProcess/TerminateProcess/CloseHandle are standard Win32 calls.
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !h.is_null() {
+            unsafe {
+                let _ = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate_process_tree(root_pid: u32) {
+    #[cfg(unix)]
+    kill_process_group(root_pid);
+    #[cfg(not(unix))]
+    let _ = root_pid;
+}

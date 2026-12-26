@@ -55,12 +55,7 @@ impl Drop for Tasks {
                 #[cfg(unix)]
                 disc_os_ffi::fs::kill_process_group(c.id());
                 #[cfg(windows)]
-                if let Some(root) = std::env::var_os("SystemRoot") {
-                    let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
-                        .creation_flags(0x08000000)
-                        .args(["/PID", &c.id().to_string(), "/T", "/F"])
-                        .output();
-                }
+                disc_os_ffi::fs::terminate_process_tree(c.id());
                 let _ = c.kill();
                 let _ = c.wait();
             }

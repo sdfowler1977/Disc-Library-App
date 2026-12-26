@@ -1162,13 +1162,22 @@ pub fn validate_still(
     if width == 0 || height == 0 {
         return Err("Output dimensions must be positive".into());
     }
-    if !matches!(depth, 8 | 16)
-        || (depth == 16 && !matches!(format, CaptureOutputFormat::Png | CaptureOutputFormat::Ppm))
-    {
-        return Err("The requested format does not support this channel depth".into());
+    let depth_ok = match format {
+        CaptureOutputFormat::Png | CaptureOutputFormat::Ppm => matches!(depth, 8 | 16),
+        CaptureOutputFormat::Bmp | CaptureOutputFormat::Jpeg => depth == 8,
+        CaptureOutputFormat::Mp4 => matches!(depth, 8 | 10),
+        CaptureOutputFormat::Mov => matches!(depth, 8 | 10 | 16),
+    };
+    if !depth_ok {
+        return Err(format!(
+            "The requested format ({}) does not support {depth}-bit output",
+            format.name()
+        ));
     }
-    if transparent && format != CaptureOutputFormat::Png {
-        return Err("Transparency requires PNG output".into());
+    let alpha_ok = format == CaptureOutputFormat::Png
+        || (format == CaptureOutputFormat::Mov && depth == 16);
+    if transparent && !alpha_ok {
+        return Err("Transparency requires PNG output or 16-bit QuickTime MOV (b64a)".into());
     }
     match format {
         CaptureOutputFormat::Jpeg if width > u16::MAX as u32 || height > u16::MAX as u32 => {
@@ -1312,7 +1321,41 @@ pub fn encode_still(
         }
         CaptureOutputFormat::Jpeg | CaptureOutputFormat::Mp4 | CaptureOutputFormat::Mov => {
             if format.is_video() {
-                let opts = CompositorVideoEncodeOptions::from_registry_defaults();
+                let mut opts = CompositorVideoEncodeOptions::from_registry_defaults();
+                opts.bit_depth = depth;
+                if format == CaptureOutputFormat::Mov && depth == 16 {
+                    opts.codec = "b64a".into();
+                    opts.rate_control = "lossless".into();
+                    opts.passes = 1;
+                    opts.keyframe_interval = 1;
+                    opts.b_frames = 0;
+                    opts.bitrate_kbps = 0;
+                    opts.max_bitrate_kbps = None;
+                    opts.qp = None;
+                    opts.profile = "mezzanine".into();
+                } else if depth == 10 {
+                    opts.codec = "hevc_intra".into();
+                    opts.rate_control = "lossless".into();
+                    opts.passes = 1;
+                    opts.keyframe_interval = 1;
+                    opts.b_frames = 0;
+                    opts.bitrate_kbps = 0;
+                    opts.max_bitrate_kbps = None;
+                    opts.qp = None;
+                    opts.profile = "main10".into();
+                } else if matches!(opts.codec.as_str(), "hevc" | "hevc_intra") {
+                    opts.codec = "hevc_intra".into();
+                    opts.rate_control = "lossless".into();
+                    opts.passes = 1;
+                    opts.keyframe_interval = 1;
+                    opts.b_frames = 0;
+                    opts.bitrate_kbps = 0;
+                    opts.max_bitrate_kbps = None;
+                    opts.qp = None;
+                    opts.profile = "main".into();
+                } else if opts.profile == "main" {
+                    opts.profile = "high".into();
+                }
                 encode_compositor_video(
                     path,
                     file,
@@ -1395,6 +1438,7 @@ pub struct CompositorAudioTrackInput {
 #[derive(Clone, Debug)]
 pub struct CompositorVideoEncodeOptions {
     pub codec: String,
+    pub bit_depth: u8,
     pub rate_control: String,
     pub passes: u8,
     pub bitrate_kbps: u32,
@@ -1403,6 +1447,9 @@ pub struct CompositorVideoEncodeOptions {
     pub fps_num: u32,
     pub fps_den: u32,
     pub cfr: bool,
+    /// Per-frame display durations in milliseconds for genuine VFR (`cfr = false`)
+    /// exports written into the MP4/MOV `stts` table.
+    pub frame_durations_ms: Vec<u32>,
     pub keyframe_interval: u32,
     pub b_frames: u8,
     pub profile: String,
@@ -1417,6 +1464,7 @@ impl Default for CompositorVideoEncodeOptions {
     fn default() -> Self {
         Self {
             codec: "h264".into(),
+            bit_depth: 8,
             rate_control: "vbr".into(),
             passes: 1,
             bitrate_kbps: 8_000,
@@ -1425,6 +1473,7 @@ impl Default for CompositorVideoEncodeOptions {
             fps_num: 30,
             fps_den: 1,
             cfr: true,
+            frame_durations_ms: Vec::new(),
             keyframe_interval: 60,
             b_frames: 0,
             profile: "high".into(),
@@ -1502,7 +1551,10 @@ impl CompositorVideoEncodeOptions {
         }
         if let Ok(prof) = reg.get_text("output.profile") {
             let norm = prof.trim().to_ascii_lowercase();
-            if matches!(norm.as_str(), "baseline" | "main" | "high" | "mezzanine") {
+            if matches!(
+                norm.as_str(),
+                "baseline" | "main" | "main10" | "high" | "mezzanine"
+            ) {
                 opts.profile = norm;
             }
         }
@@ -1531,18 +1583,28 @@ impl CompositorVideoEncodeOptions {
     }
 
     pub fn is_intraframe_mezzanine(&self) -> bool {
-        matches!(self.codec.as_str(), "h264_intra" | "hevc_intra")
+        matches!(self.codec.as_str(), "h264_intra" | "hevc_intra" | "b64a")
             || self.profile.eq_ignore_ascii_case("mezzanine")
             || self.keyframe_interval == 1
     }
 
     pub fn validate(&self) -> R<()> {
+        self.validate_for_format(CaptureOutputFormat::Mov)
+    }
+
+    /// Validate that every accepted control is genuinely executed by the
+    /// selected codec, bit depth, container, and timing path (no ignored or
+    /// silently downgraded controls).
+    pub fn validate_for_format(&self, format: CaptureOutputFormat) -> R<()> {
+        if !format.is_video() {
+            return Err("Video encoding requires MP4 or MOV output".into());
+        }
         if !matches!(
             self.codec.as_str(),
-            "h264" | "h264_intra" | "hevc" | "hevc_intra"
+            "h264" | "h264_intra" | "hevc" | "hevc_intra" | "b64a"
         ) {
             return Err(format!(
-                "Unsupported video codec {:?}; expected h264, h264_intra, hevc, or hevc_intra",
+                "Unsupported video codec {:?}; expected h264, h264_intra, hevc, hevc_intra, or b64a",
                 self.codec
             ));
         }
@@ -1557,36 +1619,6 @@ impl CompositorVideoEncodeOptions {
         }
         if !matches!(self.passes, 1 | 2) {
             return Err("Encode passes must be 1 or 2".into());
-        }
-        if self.passes == 2 {
-            if matches!(self.codec.as_str(), "hevc" | "hevc_intra") {
-                return Err("Two-pass encoding is supported for h264 and h264_intra".into());
-            }
-            if !matches!(self.rate_control.as_str(), "vbr" | "cbr") {
-                return Err(format!(
-                    "Two-pass encoding requires vbr or cbr rate_control, not {:?}",
-                    self.rate_control
-                ));
-            }
-        }
-        if matches!(self.rate_control.as_str(), "vbr" | "cbr") && self.bitrate_kbps == 0 {
-            return Err("bitrate_kbps must be positive for vbr/cbr rate control".into());
-        }
-        if let Some(max_br) = self.max_bitrate_kbps {
-            if max_br == 0 {
-                return Err("max_bitrate_kbps must be positive".into());
-            }
-            if matches!(self.rate_control.as_str(), "vbr" | "cbr") && max_br < self.bitrate_kbps {
-                return Err(format!(
-                    "max_bitrate_kbps ({max_br}) must be greater than or equal to bitrate_kbps ({})",
-                    self.bitrate_kbps
-                ));
-            }
-        }
-        if let Some(q) = self.qp {
-            if q > 51 {
-                return Err(format!("qp/crf value {q} must be between 0 and 51"));
-            }
         }
         if self.fps_num == 0 || self.fps_den == 0 {
             return Err("Frame rate numerator and denominator must be positive".into());
@@ -1605,15 +1637,6 @@ impl CompositorVideoEncodeOptions {
             return Err("b_frames must be between 0 and 3".into());
         }
         if !matches!(
-            self.profile.as_str(),
-            "baseline" | "main" | "high" | "mezzanine"
-        ) {
-            return Err(format!(
-                "Unsupported profile {:?}; expected baseline, main, high, or mezzanine",
-                self.profile
-            ));
-        }
-        if !matches!(
             self.color_space.as_str(),
             "bt709" | "bt601" | "bt2020_pq" | "bt2020_hlg"
         ) {
@@ -1622,6 +1645,163 @@ impl CompositorVideoEncodeOptions {
                 self.color_space
             ));
         }
+
+        // Strict CFR/VFR timing validation so `cfr=false` never silently writes CFR.
+        if self.cfr {
+            if let Some(&first) = self.frame_durations_ms.first() {
+                if first == 0 || self.frame_durations_ms.iter().any(|&d| d != first) {
+                    return Err("Varying frame_durations_ms requires cfr=false".into());
+                }
+            }
+        } else {
+            if self.frame_durations_ms.is_empty() {
+                return Err(
+                    "VFR export (cfr=false) requires explicit frame_durations_ms with one positive millisecond duration per frame"
+                        .into(),
+                );
+            }
+            if self.frame_durations_ms.iter().any(|&d| d == 0) {
+                return Err("Every frame_durations_ms entry must be positive".into());
+            }
+        }
+
+        match self.codec.as_str() {
+            "b64a" => {
+                if format != CaptureOutputFormat::Mov {
+                    return Err(
+                        "16-bit uncompressed ARGB (b64a) requires QuickTime .mov output".into(),
+                    );
+                }
+                if self.bit_depth != 16 {
+                    return Err(format!(
+                        "Codec b64a requires bit_depth=16, got {}",
+                        self.bit_depth
+                    ));
+                }
+                if self.rate_control != "lossless" {
+                    return Err(format!(
+                        "Codec b64a is uncompressed lossless mezzanine; rate_control {:?} is not supported (use 'lossless')",
+                        self.rate_control
+                    ));
+                }
+                if self.passes != 1
+                    || self.keyframe_interval != 1
+                    || self.b_frames != 0
+                    || self.bitrate_kbps != 0
+                    || self.max_bitrate_kbps.is_some()
+                    || self.qp.is_some()
+                {
+                    return Err(
+                        "Codec b64a is lossless all-intra uncompressed 16-bit ARGB (passes=1, keyframe_interval=1, b_frames=0, no bitrate/QP override)"
+                            .into(),
+                    );
+                }
+                if !matches!(self.profile.as_str(), "mezzanine" | "high") {
+                    return Err(format!(
+                        "Unsupported profile {:?} for b64a; expected mezzanine",
+                        self.profile
+                    ));
+                }
+            }
+            "hevc" | "hevc_intra" => {
+                if !matches!(self.bit_depth, 8 | 10) {
+                    return Err(format!(
+                        "Owned HEVC supports 8-bit Main or 10-bit Main 10, not {}-bit (use QuickTime .mov b64a for 16-bit)",
+                        self.bit_depth
+                    ));
+                }
+                if self.rate_control != "lossless" {
+                    return Err(format!(
+                        "Owned HEVC compositor export executes lossless all-intra PCM (rate_control='lossless', keyframe_interval=1, b_frames=0); rate_control {:?} is unsupported for HEVC (use codec='h264' or 'h264_intra' for VBR/CBR/CQP/CRF)",
+                        self.rate_control
+                    ));
+                }
+                if self.passes != 1 {
+                    return Err(
+                        "Two-pass encoding is supported for h264 and h264_intra; owned HEVC is single-pass lossless all-intra"
+                            .into(),
+                    );
+                }
+                if self.keyframe_interval != 1 {
+                    return Err(format!(
+                        "Owned HEVC compositor export emits all-intra IDR frames (keyframe_interval=1); keyframe_interval={} is unsupported for HEVC",
+                        self.keyframe_interval
+                    ));
+                }
+                if self.b_frames != 0 {
+                    return Err(format!(
+                        "Owned HEVC compositor export emits all-intra IDR frames (b_frames=0); b_frames={} is unsupported for HEVC",
+                        self.b_frames
+                    ));
+                }
+                if self.bitrate_kbps != 0 || self.max_bitrate_kbps.is_some() || self.qp.is_some() {
+                    return Err(
+                        "Owned HEVC lossless PCM export does not consume bitrate_kbps, max_bitrate_kbps, qp, or crf; omit them or select codec='h264'/'h264_intra'"
+                            .into(),
+                    );
+                }
+                match (self.bit_depth, self.profile.as_str()) {
+                    (8, "main" | "mezzanine") | (10, "main10" | "mezzanine") => {}
+                    (8, other) => {
+                        return Err(format!(
+                            "8-bit HEVC supports profile 'main' or 'mezzanine', not {other:?}"
+                        ));
+                    }
+                    (10, other) => {
+                        return Err(format!(
+                            "10-bit HEVC supports profile 'main10' or 'mezzanine', not {other:?}"
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                // H.264 / H.264 All-Intra
+                if self.bit_depth != 8 {
+                    return Err(format!(
+                        "Owned H.264 supports 8-bit output only, not {}-bit (use codec='hevc_intra' with bit_depth=10 or QuickTime .mov codec='b64a' with bit_depth=16)",
+                        self.bit_depth
+                    ));
+                }
+                if !matches!(self.profile.as_str(), "baseline" | "high" | "mezzanine") {
+                    return Err(format!(
+                        "Owned H.264 supports profile 'baseline' (CAVLC, profile_idc=66) and 'high'/'mezzanine' (CABAC+8x8, profile_idc=100), not {:?}",
+                        self.profile
+                    ));
+                }
+                if self.profile == "baseline" && self.b_frames > 0 {
+                    return Err("H.264 Baseline profile does not support B-frames (b_frames must be 0)".into());
+                }
+                if self.passes == 2 && !matches!(self.rate_control.as_str(), "vbr" | "cbr") {
+                    return Err(format!(
+                        "Two-pass encoding requires vbr or cbr rate_control, not {:?}",
+                        self.rate_control
+                    ));
+                }
+                if matches!(self.rate_control.as_str(), "vbr" | "cbr") && self.bitrate_kbps == 0 {
+                    return Err("bitrate_kbps must be positive for vbr/cbr rate control".into());
+                }
+                if let Some(max_br) = self.max_bitrate_kbps {
+                    if max_br == 0 {
+                        return Err("max_bitrate_kbps must be positive".into());
+                    }
+                    if matches!(self.rate_control.as_str(), "vbr" | "cbr")
+                        && max_br < self.bitrate_kbps
+                    {
+                        return Err(format!(
+                            "max_bitrate_kbps ({max_br}) must be greater than or equal to bitrate_kbps ({})",
+                            self.bitrate_kbps
+                        ));
+                    }
+                }
+                if let Some(q) = self.qp {
+                    if q > 51 {
+                        return Err(format!("qp/crf value {q} must be between 0 and 51"));
+                    }
+                }
+            }
+        }
+
         if let Some(ref resync) = self.audio_resync {
             if !resync.video_speed_ratio.is_finite()
                 || !(0.5..=2.0).contains(&resync.video_speed_ratio)
@@ -1645,23 +1825,36 @@ impl CompositorVideoEncodeOptions {
     }
 }
 
-/// Truthful measured receipt produced by `encode_compositor_video`.
+/// Truthful measured receipt produced by `encode_compositor_video` after
+/// probing the written MP4/MOV sample tables, codec headers, and bitrate windows.
 #[derive(Clone, Debug)]
 pub struct CompositorEncodeReceipt {
     pub container: &'static str,
     pub codec: String,
+    pub measured_fourcc: String,
+    pub measured_profile: String,
+    pub measured_bit_depth: u8,
+    pub pixel_format: &'static str,
     pub mezzanine_intraframe: bool,
     pub rate_control: String,
     pub passes: u8,
     pub pass1_analyzed_frames: usize,
-    pub target_bitrate_kbps: u32,
+    pub target_bitrate_kbps: Option<u32>,
     pub max_bitrate_kbps: Option<u32>,
     pub actual_avg_bitrate_kbps: u32,
     pub peak_bitrate_kbps: u32,
+    pub window_1s_max_bitrate_kbps: u32,
     pub qp_or_crf: Option<u8>,
+    pub qp_min_used: Option<u8>,
+    pub qp_max_used: Option<u8>,
+    pub qp_avg_used: Option<f64>,
     pub fps_num: u32,
     pub fps_den: u32,
     pub cfr: bool,
+    pub measured_timescale: u32,
+    pub measured_min_sample_delta: u32,
+    pub measured_max_sample_delta: u32,
+    pub measured_distinct_sample_deltas: usize,
     pub keyframe_interval: u32,
     pub b_frames: u8,
     pub profile: String,
@@ -1669,6 +1862,7 @@ pub struct CompositorEncodeReceipt {
     pub full_range: bool,
     pub frames_encoded: usize,
     pub idr_frames: usize,
+    pub total_video_bytes: u64,
     pub audio_tracks: usize,
     pub audio_resync: Option<serde_json::Value>,
 }
@@ -1678,6 +1872,10 @@ impl CompositorEncodeReceipt {
         serde_json::json!({
             "container": self.container,
             "codec": self.codec,
+            "measured_fourcc": self.measured_fourcc,
+            "measured_profile": self.measured_profile,
+            "measured_bit_depth": self.measured_bit_depth,
+            "pixel_format": self.pixel_format,
             "mezzanine_intraframe": self.mezzanine_intraframe,
             "rate_control": self.rate_control,
             "passes": self.passes,
@@ -1686,10 +1884,18 @@ impl CompositorEncodeReceipt {
             "max_bitrate_kbps": self.max_bitrate_kbps,
             "actual_avg_bitrate_kbps": self.actual_avg_bitrate_kbps,
             "peak_bitrate_kbps": self.peak_bitrate_kbps,
+            "window_1s_max_bitrate_kbps": self.window_1s_max_bitrate_kbps,
             "qp_or_crf": self.qp_or_crf,
+            "qp_min_used": self.qp_min_used,
+            "qp_max_used": self.qp_max_used,
+            "qp_avg_used": self.qp_avg_used,
             "fps_num": self.fps_num,
             "fps_den": self.fps_den,
             "cfr": self.cfr,
+            "measured_timescale": self.measured_timescale,
+            "measured_min_sample_delta": self.measured_min_sample_delta,
+            "measured_max_sample_delta": self.measured_max_sample_delta,
+            "measured_distinct_sample_deltas": self.measured_distinct_sample_deltas,
             "keyframe_interval": self.keyframe_interval,
             "b_frames": self.b_frames,
             "profile": self.profile,
@@ -1697,6 +1903,7 @@ impl CompositorEncodeReceipt {
             "full_range": self.full_range,
             "frames_encoded": self.frames_encoded,
             "idr_frames": self.idr_frames,
+            "total_video_bytes": self.total_video_bytes,
             "audio_tracks": self.audio_tracks,
             "audio_resync": self.audio_resync,
         })
@@ -1793,10 +2000,287 @@ fn load_audio_track_f32(track: &CompositorAudioTrackInput) -> R<(u32, u16, Vec<f
     read_wav_f32(path)
 }
 
+fn yuv_matrix_kr_kb(color_space: &str) -> (f64, f64) {
+    match color_space {
+        "bt601" => (0.299, 0.114),
+        "bt2020_pq" | "bt2020_hlg" => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    }
+}
+
+/// Convert normalized `f32` RGBA directly to 8-bit planar YUV 4:2:0 using the
+/// exact colour space matrix and limited/full range without intermediate RGB8
+/// double-rounding.
+fn rgba_f32_to_yuv420p8(
+    pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    color_space: &str,
+    full_range: bool,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (kr, kb) = yuv_matrix_kr_kb(color_space);
+    let kg = 1.0 - kr - kb;
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut y = vec![0u8; width * height];
+    let mut cb = vec![0u8; cw * ch];
+    let mut cr = vec![0u8; cw * ch];
+    let (y_off, y_scale, y_lo, y_hi) = if full_range {
+        (0.0, 255.0, 0.0, 255.0)
+    } else {
+        (16.0, 219.0, 16.0, 235.0)
+    };
+    let (c_scale, c_lo, c_hi) = if full_range {
+        (255.0, 0.0, 255.0)
+    } else {
+        (224.0, 16.0, 240.0)
+    };
+    for cy in 0..ch {
+        let r0 = cy * 2;
+        let r1 = r0 + 1;
+        for cx in 0..cw {
+            let c0 = cx * 2;
+            let mut cb_sum = 0.0f64;
+            let mut cr_sum = 0.0f64;
+            for (row, col) in [(r0, c0), (r0, c0 + 1), (r1, c0), (r1, c0 + 1)] {
+                let px = pixels[row * width + col];
+                let r = f64::from(px[0].clamp(0.0, 1.0));
+                let g = f64::from(px[1].clamp(0.0, 1.0));
+                let b = f64::from(px[2].clamp(0.0, 1.0));
+                let luma = kr * r + kg * g + kb * b;
+                y[row * width + col] = (y_off + y_scale * luma).round().clamp(y_lo, y_hi) as u8;
+                cb_sum += (b - luma) / (2.0 * (1.0 - kb));
+                cr_sum += (r - luma) / (2.0 * (1.0 - kr));
+            }
+            cb[cy * cw + cx] = (128.0 + c_scale * (cb_sum * 0.25))
+                .round()
+                .clamp(c_lo, c_hi) as u8;
+            cr[cy * cw + cx] = (128.0 + c_scale * (cr_sum * 0.25))
+                .round()
+                .clamp(c_lo, c_hi) as u8;
+        }
+    }
+    (y, cb, cr)
+}
+
+/// Convert normalized `f32` RGBA directly to 10-bit planar YUV 4:2:0 (`[0..=1023]`)
+/// with zero 8-bit quantization, preserving full 10-bit precision for HEVC Main 10.
+fn rgba_f32_to_yuv420p10(
+    pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    color_space: &str,
+    full_range: bool,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let (kr, kb) = yuv_matrix_kr_kb(color_space);
+    let kg = 1.0 - kr - kb;
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut y = vec![0u16; width * height];
+    let mut cb = vec![0u16; cw * ch];
+    let mut cr = vec![0u16; cw * ch];
+    let (y_off, y_scale, y_lo, y_hi) = if full_range {
+        (0.0, 1023.0, 0.0, 1023.0)
+    } else {
+        (64.0, 876.0, 64.0, 940.0)
+    };
+    let (c_scale, c_lo, c_hi) = if full_range {
+        (1023.0, 0.0, 1023.0)
+    } else {
+        (896.0, 64.0, 960.0)
+    };
+    for cy in 0..ch {
+        let r0 = cy * 2;
+        let r1 = r0 + 1;
+        for cx in 0..cw {
+            let c0 = cx * 2;
+            let mut cb_sum = 0.0f64;
+            let mut cr_sum = 0.0f64;
+            for (row, col) in [(r0, c0), (r0, c0 + 1), (r1, c0), (r1, c0 + 1)] {
+                let px = pixels[row * width + col];
+                let r = f64::from(px[0].clamp(0.0, 1.0));
+                let g = f64::from(px[1].clamp(0.0, 1.0));
+                let b = f64::from(px[2].clamp(0.0, 1.0));
+                let luma = kr * r + kg * g + kb * b;
+                y[row * width + col] = (y_off + y_scale * luma).round().clamp(y_lo, y_hi) as u16;
+                cb_sum += (b - luma) / (2.0 * (1.0 - kb));
+                cr_sum += (r - luma) / (2.0 * (1.0 - kr));
+            }
+            cb[cy * cw + cx] = (512.0 + c_scale * (cb_sum * 0.25))
+                .round()
+                .clamp(c_lo, c_hi) as u16;
+            cr[cy * cw + cx] = (512.0 + c_scale * (cr_sum * 0.25))
+                .round()
+                .clamp(c_lo, c_hi) as u16;
+        }
+    }
+    (y, cb, cr)
+}
+
+/// Convert normalized `f32` RGBA directly into Apple QuickTime `b64a`
+/// (16-bit-per-channel big-endian ARGB, 64 bits/pixel, full 4:4:4:4 precision).
+fn rgba_f32_to_b64a(pixels: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 8);
+    for p in pixels {
+        let a = (p[3].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let r = (p[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let g = (p[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let b = (p[2].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&r.to_be_bytes());
+        out.extend_from_slice(&g.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+    }
+    out
+}
+
+/// Probe the finalized MP4/MOV file and measure real codec profile, bit depth,
+/// frame durations, CFR/VFR conformance, sync frames, average/peak/1s-window
+/// bitrates, and audio track count directly from the written container boxes.
+fn probe_written_video_container(
+    path: &Path,
+) -> R<(
+    String,
+    String,
+    u8,
+    usize,
+    usize,
+    bool,
+    u32,
+    u32,
+    u32,
+    usize,
+    u64,
+    u32,
+    u32,
+    u32,
+    bool,
+    usize,
+)> {
+    let tracks = crate::media_pipeline::mp4::read_tracks(path)?;
+    let vtrack = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or_else(|| "Written video container holds no video track".to_owned())?;
+    let audio_count = tracks.iter().filter(|t| t.is_audio()).count();
+
+    let (measured_profile, measured_bit_depth) = match vtrack.codec.as_str() {
+        "hvc1" | "hev1" => {
+            let cfg = crate::hevc_av1::parse_hvcc(&vtrack.avcc_record)?;
+            (
+                cfg.profile_tier_level.profile_name().to_owned(),
+                cfg.bit_depth_luma,
+            )
+        }
+        "avc1" | "avc3" => {
+            let pidc = vtrack.avcc_record.get(1).copied().unwrap_or(0);
+            let prof = match pidc {
+                66 => "baseline",
+                77 => "main",
+                100 => "high",
+                _ => "unknown",
+            };
+            (prof.to_owned(), 8u8)
+        }
+        "b64a" => {
+            let bpc = if vtrack.video_depth == 64 {
+                16
+            } else {
+                (vtrack.video_depth / 4).max(8) as u8
+            };
+            ("uncompressed_argb16".to_owned(), bpc)
+        }
+        other => (other.to_owned(), 8u8),
+    };
+
+    let frames = vtrack.sizes.len();
+    let idr_frames = if vtrack.sync_samples.is_empty() && vtrack.codec == "b64a" {
+        frames
+    } else {
+        vtrack.sync_samples.len()
+    };
+    let has_ctts_bframes = vtrack.composition_offsets.iter().any(|&o| o != 0);
+    let timescale = vtrack.timescale.max(1);
+    let durations: Vec<u32> = if vtrack.sample_durations.len() == frames && !vtrack.sample_durations.is_empty() {
+        vtrack.sample_durations.clone()
+    } else {
+        vec![vtrack.sample_delta.max(1); frames]
+    };
+    let mut unique_deltas = std::collections::BTreeSet::new();
+    let mut min_delta = u32::MAX;
+    let mut max_delta = 0u32;
+    for &d in &durations {
+        unique_deltas.insert(d);
+        min_delta = min_delta.min(d);
+        max_delta = max_delta.max(d);
+    }
+    if durations.is_empty() {
+        min_delta = 0;
+    }
+    let measured_cfr = unique_deltas.len() <= 1;
+
+    let total_bytes: u64 = vtrack.sizes.iter().map(|&s| u64::from(s)).sum();
+    let total_ticks: u64 = durations.iter().map(|&d| u64::from(d)).sum::<u64>().max(1);
+    let avg_kbps = ((u128::from(total_bytes) * 8 * u128::from(timescale))
+        / (u128::from(total_ticks) * 1000))
+        .min(u128::from(u32::MAX)) as u32;
+
+    let mut peak_kbps = 0u32;
+    for (&sz, &dur) in vtrack.sizes.iter().zip(durations.iter()) {
+        let d = u128::from(dur.max(1));
+        let inst = ((u128::from(sz) * 8 * u128::from(timescale)) / (d * 1000))
+            .min(u128::from(u32::MAX)) as u32;
+        peak_kbps = peak_kbps.max(inst);
+    }
+
+    // Sliding 1-second bitrate window over actual sample sizes and stts durations.
+    let mut window_1s_max_kbps = 0u32;
+    let mut start_idx = 0usize;
+    let mut win_bytes = 0u64;
+    let mut win_ticks = 0u64;
+    let one_sec_ticks = u64::from(timescale);
+    for end_idx in 0..frames {
+        win_bytes = win_bytes.saturating_add(u64::from(vtrack.sizes[end_idx]));
+        win_ticks = win_ticks.saturating_add(u64::from(durations[end_idx].max(1)));
+        while start_idx < end_idx
+            && win_ticks.saturating_sub(u64::from(durations[start_idx].max(1))) >= one_sec_ticks
+        {
+            win_bytes = win_bytes.saturating_sub(u64::from(vtrack.sizes[start_idx]));
+            win_ticks = win_ticks.saturating_sub(u64::from(durations[start_idx].max(1)));
+            start_idx += 1;
+        }
+        let denom_ticks = win_ticks.max(one_sec_ticks).max(1);
+        let win_kbps = ((u128::from(win_bytes) * 8 * u128::from(timescale))
+            / (u128::from(denom_ticks) * 1000))
+            .min(u128::from(u32::MAX)) as u32;
+        window_1s_max_kbps = window_1s_max_kbps.max(win_kbps);
+    }
+
+    Ok((
+        vtrack.codec.clone(),
+        measured_profile,
+        measured_bit_depth,
+        frames,
+        idr_frames,
+        measured_cfr,
+        timescale,
+        min_delta,
+        max_delta,
+        unique_deltas.len(),
+        total_bytes,
+        avg_kbps,
+        peak_kbps,
+        window_1s_max_kbps,
+        has_ctts_bframes,
+        audio_count,
+    ))
+}
+
 /// Encode one or more normalized `f32` RGBA frames into an exclusive MP4 or
 /// QuickTime MOV staging file with full VBR 1-pass/2-pass, CBR, CQP, CRF,
-/// constant frame rate, edit-ready intraframe mezzanine codecs, multi-track
-/// AAC audio, and optional lossless / GCC-PHAT reference audio resync.
+/// constant/variable frame rate, 8-bit/10-bit/16-bit edit-ready mezzanine
+/// codecs, multi-track AAC audio, optional lossless / GCC-PHAT reference audio
+/// resync, and container-probed measured receipts.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_compositor_video(
     stage_path: &Path,
@@ -1810,7 +2294,6 @@ pub fn encode_compositor_video(
 ) -> R<CompositorEncodeReceipt> {
     use crate::media_pipeline::{
         aac::AacEncoder,
-        color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
         h264::{encode_two_pass_vbr, H264EncoderConfig, RateControlMode, RealH264Encoder},
         mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer},
     };
@@ -1820,39 +2303,38 @@ pub fn encode_compositor_video(
     if !format.is_video() {
         return Err("encode_compositor_video requires an MP4 or MOV output format".into());
     }
-    validate_still(format, width, height, 8, false)?;
-    options.validate()?;
+    validate_still(
+        format,
+        width,
+        height,
+        options.bit_depth,
+        format == CaptureOutputFormat::Mov && options.bit_depth == 16,
+    )?;
+    options.validate_for_format(format)?;
     if frames_pixels.is_empty() {
         return Err("Video export requires at least one composited frame".into());
+    }
+    if !options.frame_durations_ms.is_empty()
+        && options.frame_durations_ms.len() != frames_pixels.len()
+    {
+        return Err(format!(
+            "frame_durations_ms length ({}) must match frame count ({})",
+            options.frame_durations_ms.len(),
+            frames_pixels.len()
+        ));
     }
     let count = (width as usize)
         .checked_mul(height as usize)
         .ok_or("Video dimensions overflow")?;
+    for pixels in frames_pixels {
+        if pixels.len() != count {
+            return Err("Output pixel count does not match dimensions".into());
+        }
+    }
     let w = width as usize;
     let h = height as usize;
     let rounded_fps = options.rounded_fps();
     let (primaries, transfer, matrix) = options.color_nclx();
-
-    let mut yuv_frames = Vec::with_capacity(frames_pixels.len());
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(count.checked_mul(3).ok_or("RGB allocation overflow")?)
-        .map_err(|e| format!("RGB allocation failed: {e}"))?;
-    for pixels in frames_pixels {
-        check()?;
-        if pixels.len() != count {
-            return Err("Output pixel count does not match dimensions".into());
-        }
-        rgb.clear();
-        for p in *pixels {
-            rgb.extend_from_slice(&[still_byte(p[0]), still_byte(p[1]), still_byte(p[2])]);
-        }
-        let planes = match options.color_space.as_str() {
-            "bt601" => rgb24_to_yuv420p(&rgb, w, h)?,
-            "bt2020_pq" | "bt2020_hlg" => rgb24_to_yuv420p_bt2020(&rgb, w, h)?,
-            _ => rgb24_to_yuv420p_bt709(&rgb, w, h)?,
-        };
-        yuv_frames.push(planes);
-    }
 
     let topology = crate::media_pipeline::active_topology(false);
     let mut writer = Mp4Writer::create_with_file(
@@ -1869,38 +2351,72 @@ pub fn encode_compositor_video(
     } else {
         writer.set_brand(Mp4Brand::Isom);
     }
-    writer.set_picture_rate(options.fps_num, options.fps_den)?;
+    if !options.cfr {
+        // VFR uses millisecond media clock so per-frame `frame_durations_ms`
+        // entries map directly into ISO BMFF `stts` sample deltas.
+        writer.set_picture_rate(1000, 1)?;
+    } else {
+        writer.set_picture_rate(options.fps_num, options.fps_den)?;
+    }
     writer.set_color_info(primaries, transfer, matrix, options.full_range);
 
     let mezzanine = options.is_intraframe_mezzanine();
     let effective_kf = if mezzanine { 1 } else { options.keyframe_interval.max(1) };
     let effective_bframes = if mezzanine { 0 } else { options.b_frames };
-    let mut idr_frames = 0usize;
     let mut pass1_analyzed_frames = 0usize;
-    let mut actual_avg_bitrate_kbps = 0u32;
-    let mut peak_bitrate_kbps = 0u32;
-    let mut total_video_bits = 0u64;
+    let mut qp_samples: Vec<u8> = Vec::new();
+    let pixel_format: &'static str;
 
-    if matches!(options.codec.as_str(), "hevc" | "hevc_intra") {
-        let enc = crate::container_recording::HevcIntraEncoder::new(
+    if options.codec == "b64a" {
+        pixel_format = "argb64be";
+        writer.set_video_raw_codec(*b"b64a", 64);
+        for pixels in frames_pixels {
+            check()?;
+            let sample = rgba_f32_to_b64a(pixels);
+            writer.write_video_sample(&sample, true)?;
+        }
+    } else if matches!(options.codec.as_str(), "hevc" | "hevc_intra") {
+        let enc = crate::container_recording::HevcIntraEncoder::new_with_config(
             w,
             h,
             (options.fps_num, options.fps_den),
+            options.bit_depth,
+            Some((primaries as u8, transfer as u8, matrix as u8, options.full_range)),
         );
         writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc().to_vec());
-        for (y, u, v) in &yuv_frames {
-            check()?;
-            let sample = enc.encode_idr_hvcc(y, u, v);
-            let bits = (sample.len() as u64) * 8;
-            total_video_bits = total_video_bits.saturating_add(bits);
-            let inst_kbps = (bits.saturating_mul(u64::from(rounded_fps)) / 1000) as u32;
-            peak_bitrate_kbps = peak_bitrate_kbps.max(inst_kbps);
-            writer.write_video_sample(&sample, true)?;
-            idr_frames += 1;
+        if options.bit_depth == 10 {
+            pixel_format = "yuv420p10le";
+            for pixels in frames_pixels {
+                check()?;
+                let (y, u, v) =
+                    rgba_f32_to_yuv420p10(pixels, w, h, &options.color_space, options.full_range);
+                let sample = enc.encode_idr_hvcc_10bit(&y, &u, &v);
+                writer.write_video_sample(&sample, true)?;
+            }
+        } else {
+            pixel_format = "yuv420p";
+            for pixels in frames_pixels {
+                check()?;
+                let (y, u, v) =
+                    rgba_f32_to_yuv420p8(pixels, w, h, &options.color_space, options.full_range);
+                let sample = enc.encode_idr_hvcc(&y, &u, &v);
+                writer.write_video_sample(&sample, true)?;
+            }
         }
-        actual_avg_bitrate_kbps = ((total_video_bits.saturating_mul(u64::from(rounded_fps)))
-            / (yuv_frames.len() as u64 * 1000).max(1)) as u32;
     } else {
+        pixel_format = "yuv420p";
+        let mut yuv_frames = Vec::with_capacity(frames_pixels.len());
+        for pixels in frames_pixels {
+            check()?;
+            yuv_frames.push(rgba_f32_to_yuv420p8(
+                pixels,
+                w,
+                h,
+                &options.color_space,
+                options.full_range,
+            ));
+        }
+
         let mut hcfg = H264EncoderConfig::new(w, h, rounded_fps, options.bitrate_kbps.max(1));
         hcfg.keyframe_interval = effective_kf;
         hcfg.b_frames = effective_bframes;
@@ -1914,6 +2430,7 @@ pub fn encode_compositor_video(
         hcfg.transfer_characteristics = Some(transfer as u8);
         hcfg.matrix_coefficients = Some(matrix as u8);
         hcfg.full_range = options.full_range;
+        hcfg.fixed_frame_rate = options.cfr;
         if mezzanine {
             hcfg.qp_min = 4;
         }
@@ -1953,9 +2470,7 @@ pub fn encode_compositor_video(
             writer.set_video_config(avcc);
             for frame in &encoded {
                 check()?;
-                if frame.keyframe {
-                    idr_frames += 1;
-                }
+                qp_samples.push(frame.qp_used);
                 writer.write_video_sample_at(
                     &frame.avcc_sample,
                     frame.keyframe,
@@ -1963,8 +2478,6 @@ pub fn encode_compositor_video(
                 )?;
             }
             pass1_analyzed_frames = report.pass1_frames;
-            actual_avg_bitrate_kbps = report.pass2_avg_bitrate_kbps;
-            peak_bitrate_kbps = report.peak_bitrate_kbps;
         } else {
             let mut encoder = RealH264Encoder::with_config(hcfg);
             writer.set_video_config(encoder.avcc_record());
@@ -1974,9 +2487,7 @@ pub fn encode_compositor_video(
                     let pts_us = (idx as u64).saturating_mul(1_000_000) / u64::from(rounded_fps);
                     let emitted = encoder.encode_picture(&topology, y, u, v, pts_us, idx == 0);
                     for (frame, _) in emitted {
-                        if frame.keyframe {
-                            idr_frames += 1;
-                        }
+                        qp_samples.push(frame.qp_used);
                         writer.write_video_sample_at(
                             &frame.avcc_sample,
                             frame.keyframe,
@@ -1985,9 +2496,7 @@ pub fn encode_compositor_video(
                     }
                 }
                 for (frame, _) in encoder.flush_pictures(&topology) {
-                    if frame.keyframe {
-                        idr_frames += 1;
-                    }
+                    qp_samples.push(frame.qp_used);
                     writer.write_video_sample_at(
                         &frame.avcc_sample,
                         frame.keyframe,
@@ -2001,9 +2510,7 @@ pub fn encode_compositor_video(
                     let force_key = idx == 0 || mezzanine;
                     let (compressed, _) =
                         encoder.encode_yuv420p(&topology, y, u, v, pts_us, force_key);
-                    if compressed.keyframe {
-                        idr_frames += 1;
-                    }
+                    qp_samples.push(compressed.qp_used);
                     writer.write_video_sample_at(
                         &compressed.avcc_sample,
                         compressed.keyframe,
@@ -2011,13 +2518,14 @@ pub fn encode_compositor_video(
                     )?;
                 }
             }
-            actual_avg_bitrate_kbps = encoder.average_bitrate_kbps();
-            peak_bitrate_kbps = encoder.peak_bitrate_kbps();
         }
     }
 
+    if !options.cfr {
+        writer.set_video_durations(&options.frame_durations_ms)?;
+    }
+
     // Encode and mux every attached audio track (AAC-LC).
-    let mut audio_tracks_written = 0usize;
     for track in &options.audio_tracks {
         check()?;
         let (src_rate, channels, samples) = load_audio_track_f32(track)?;
@@ -2036,7 +2544,6 @@ pub fn encode_compositor_video(
             check()?;
             writer.write_audio_sample(track_idx, &au.data)?;
         }
-        audio_tracks_written += 1;
     }
 
     writer.finish()?;
@@ -2094,36 +2601,87 @@ pub fn encode_compositor_video(
         }
     }
 
+    // Probe the actual written file to report measured codec/rate/timing facts
+    // rather than echoing request options.
+    let (
+        measured_fourcc,
+        measured_profile,
+        measured_bit_depth,
+        measured_frames,
+        measured_idr_frames,
+        measured_cfr,
+        measured_timescale,
+        measured_min_sample_delta,
+        measured_max_sample_delta,
+        measured_distinct_sample_deltas,
+        total_video_bytes,
+        actual_avg_bitrate_kbps,
+        peak_bitrate_kbps,
+        window_1s_max_bitrate_kbps,
+        has_ctts_bframes,
+        audio_tracks_written,
+    ) = probe_written_video_container(stage_path)?;
+
+    let (qp_min_used, qp_max_used, qp_avg_used) = if qp_samples.is_empty() {
+        (None, None, None)
+    } else {
+        let min_q = qp_samples.iter().copied().min().unwrap_or(0);
+        let max_q = qp_samples.iter().copied().max().unwrap_or(0);
+        let sum_q: u64 = qp_samples.iter().map(|&q| u64::from(q)).sum();
+        let avg_q = ((sum_q as f64 / qp_samples.len() as f64) * 100.0).round() / 100.0;
+        (Some(min_q), Some(max_q), Some(avg_q))
+    };
+
+    let measured_mezzanine = measured_idr_frames == measured_frames && !has_ctts_bframes;
+    let measured_b_frames = if has_ctts_bframes { effective_bframes } else { 0 };
+    let measured_kf = if measured_mezzanine { 1 } else { effective_kf };
+    let target_bitrate_kbps = if matches!(options.rate_control.as_str(), "vbr" | "cbr") {
+        Some(options.bitrate_kbps)
+    } else {
+        None
+    };
+
     Ok(CompositorEncodeReceipt {
         container: format.name(),
         codec: options.codec.clone(),
-        mezzanine_intraframe: mezzanine,
+        measured_fourcc,
+        measured_profile: measured_profile.clone(),
+        measured_bit_depth,
+        pixel_format,
+        mezzanine_intraframe: measured_mezzanine,
         rate_control: options.rate_control.clone(),
         passes: options.passes,
         pass1_analyzed_frames,
-        target_bitrate_kbps: options.bitrate_kbps,
+        target_bitrate_kbps,
         max_bitrate_kbps: options.max_bitrate_kbps,
         actual_avg_bitrate_kbps,
         peak_bitrate_kbps,
-        qp_or_crf: if matches!(options.rate_control.as_str(), "cqp" | "crf" | "lossless") {
-            Some(if options.rate_control == "lossless" {
-                0
-            } else {
-                options.qp.unwrap_or(18)
-            })
+        window_1s_max_bitrate_kbps,
+        qp_or_crf: if matches!(options.rate_control.as_str(), "cqp" | "crf") {
+            Some(options.qp.unwrap_or(18))
+        } else if options.rate_control == "lossless" && !qp_samples.is_empty() {
+            Some(0)
         } else {
             None
         },
+        qp_min_used,
+        qp_max_used,
+        qp_avg_used,
         fps_num: options.fps_num,
         fps_den: options.fps_den,
-        cfr: options.cfr,
-        keyframe_interval: effective_kf,
-        b_frames: effective_bframes,
-        profile: options.profile.clone(),
+        cfr: measured_cfr,
+        measured_timescale,
+        measured_min_sample_delta,
+        measured_max_sample_delta,
+        measured_distinct_sample_deltas,
+        keyframe_interval: measured_kf,
+        b_frames: measured_b_frames,
+        profile: measured_profile,
         color_space: options.color_space.clone(),
         full_range: options.full_range,
-        frames_encoded: yuv_frames.len(),
-        idr_frames,
+        frames_encoded: measured_frames,
+        idr_frames: measured_idr_frames,
+        total_video_bytes,
         audio_tracks: audio_tracks_written,
         audio_resync: audio_resync_receipt,
     })

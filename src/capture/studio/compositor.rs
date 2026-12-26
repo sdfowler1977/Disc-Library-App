@@ -172,6 +172,7 @@ fn reject_unknown_fields(object: &serde_json::Map<String, Value>, allowed: &[&st
 /// may name.
 fn status_report() -> Value {
     let (devices, unified) = surface::discover_compute_devices();
+    let caps = surface::cpu_vector_matrix_caps();
     json!({
         "action": "status",
         "format": COLLECTION_FORMAT,
@@ -192,19 +193,34 @@ fn status_report() -> Value {
         "transitions": ["cut", "fade", "swipe", "slide", "luma_wipe", "stinger"],
         "layouts": ["program", "studio_mode", "multiview"],
         "outputs": ["png", "bmp", "ppm", "jpeg", "mp4", "mov"],
-        "video_codecs": ["h264", "h264_intra", "hevc", "hevc_intra"],
+        "video_codecs": ["h264", "h264_intra", "hevc", "hevc_intra", "b64a"],
         "rate_control_modes": ["vbr", "cbr", "cqp", "crf", "lossless"],
         "vbr_passes": [1, 2],
+        "timing_modes": ["cfr", "vfr"],
         "color_spaces": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"],
         "audio_resync_modes": ["explicit_lossless", "gcc_phat_reference"],
-        "bit_depths": {"png": [8,16], "ppm": [8,16]},
-        "transparent_outputs": ["png"],
+        "bit_depths": {"png": [8, 16], "ppm": [8, 16], "mp4": [8, 10], "mov": [8, 10, 16]},
+        "transparent_outputs": ["png", "mov_b64a_16bit"],
         "show_formats": [COLLECTION_FORMAT, "capture-scenes"],
         "source_images": ["P6", "PNG", "BMP"],
         "scene_store": super::scene::SceneSet::path().to_string_lossy(),
         "compute": {
             "cpu_cores": disc_library::memory_budget::host_cpu_cores(),
             "cpu_isa": surface::detected_cpu_isa(),
+            "cpu_topology": {
+                "arch": caps.arch,
+                "tier": caps.tier,
+                "vector_bits": caps.vector_bits,
+                "matrix_unit": caps.matrix_unit,
+                "matrix_hw_present": caps.matrix_hw_present,
+                "matrix_os_enabled": caps.matrix_os_enabled,
+                "matrix_tile_bytes": caps.matrix_tile_bytes,
+                "sve_vl_bytes": caps.sve_vl_bytes,
+                "sme_svl_bytes": caps.sme_svl_bytes,
+                "cache_line_bytes": caps.cache_line_bytes,
+                "numa_nodes": caps.numa_nodes,
+                "features": caps.features,
+            },
             "unified_memory": unified,
             "accelerators_supported": ["auto", "cpu", "gpu", "npu"],
             "devices_discovered": devices.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
@@ -214,6 +230,7 @@ fn status_report() -> Value {
             "transitions": "scene_transitions",
             "audio_mixer": "studio_audio_mixer",
             "track_splitter": "audio_track_splitter",
+            "radio_podcast": "radio_podcast",
             "hotkeys_and_macros": "hotkey_macros",
             "projectors_and_multiview": "output_projector",
             "simulcast_streaming": "streaming_outputs",
@@ -236,6 +253,7 @@ const VIDEO_ONLY_FIELDS: &[&str] = &[
     "fps_num",
     "fps_den",
     "cfr",
+    "frame_durations_ms",
     "codec",
     "rate_control",
     "passes",
@@ -347,9 +365,16 @@ fn parse_lang(raw: Option<&str>) -> [u8; 3] {
     }
 }
 
-fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideoEncodeOptions> {
+fn parse_video_options(
+    object: &Object,
+    format: Format,
+    depth: u8,
+    frame_count: usize,
+) -> R<CompositorVideoEncodeOptions> {
     let mut opts = CompositorVideoEncodeOptions::from_registry_defaults();
-    if let Some(codec) = opt_text(object, "codec")? {
+    opts.bit_depth = depth;
+    let explicit_codec = opt_text(object, "codec")?;
+    if let Some(codec) = explicit_codec {
         let lower = codec.to_ascii_lowercase();
         opts.codec = if lower == "avc" {
             "h264".into()
@@ -358,9 +383,45 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
         } else {
             lower
         };
+    } else if format == Format::Mov && depth == 16 {
+        opts.codec = "b64a".into();
+    } else if depth == 10 {
+        opts.codec = "hevc_intra".into();
     }
+
+    // For lossless all-intra mezzanine codecs (`hevc_intra`, `b64a`), do NOT
+    // inherit lossy VBR/bitrate/GOP defaults from SettingsRegistry unless the
+    // caller explicitly passed them (in which case validate_for_format refuses
+    // unsupported controls truthfully instead of silently ignoring them).
+    if matches!(opts.codec.as_str(), "hevc_intra" | "b64a") {
+        opts.rate_control = "lossless".into();
+        opts.passes = 1;
+        opts.keyframe_interval = 1;
+        opts.b_frames = 0;
+        opts.bitrate_kbps = 0;
+        opts.max_bitrate_kbps = None;
+        opts.qp = None;
+        opts.profile = if opts.codec == "b64a" {
+            "mezzanine".into()
+        } else if opts.bit_depth == 10 {
+            "main10".into()
+        } else {
+            "main".into()
+        };
+    }
+
     if let Some(rc) = opt_text(object, "rate_control")? {
         opts.rate_control = rc.to_ascii_lowercase();
+        if opts.rate_control == "lossless"
+            && !object.contains_key("bitrate_kbps")
+            && !object.contains_key("max_bitrate_kbps")
+            && !object.contains_key("qp")
+            && !object.contains_key("crf")
+        {
+            opts.bitrate_kbps = 0;
+            opts.max_bitrate_kbps = None;
+            opts.qp = None;
+        }
     }
     if let Some(passes) = object.get("passes") {
         let p = passes
@@ -372,7 +433,7 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
     let explicit_bitrate = object.contains_key("bitrate_kbps");
     if explicit_bitrate {
         opts.bitrate_kbps = number(object, "bitrate_kbps", opts.bitrate_kbps)?;
-        if !object.contains_key("max_bitrate_kbps") {
+        if !object.contains_key("max_bitrate_kbps") && opts.rate_control == "vbr" {
             opts.max_bitrate_kbps = Some(opts.bitrate_kbps.saturating_add(opts.bitrate_kbps / 2));
         }
     }
@@ -403,6 +464,29 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
     if let Some(cfr) = opt_bool(object, "cfr")? {
         opts.cfr = cfr;
     }
+    if let Some(durs_val) = object.get("frame_durations_ms") {
+        let arr = durs_val
+            .as_array()
+            .ok_or("frame_durations_ms must be an array of positive millisecond integers")?;
+        let mut durs = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let v = item
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!("frame_durations_ms[{i}] must be a positive 32-bit integer")
+                })?;
+            durs.push(v);
+        }
+        if durs.len() != frame_count {
+            return Err(format!(
+                "frame_durations_ms length ({}) must match frames ({frame_count})",
+                durs.len()
+            ));
+        }
+        opts.frame_durations_ms = durs;
+    }
     if object.contains_key("keyframe_interval") {
         opts.keyframe_interval = number(object, "keyframe_interval", opts.keyframe_interval)?;
     }
@@ -411,6 +495,10 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
     }
     if let Some(profile) = opt_text(object, "profile")? {
         opts.profile = profile.to_ascii_lowercase();
+    } else if opts.codec == "hevc" && opts.bit_depth == 10 {
+        opts.profile = "main10".into();
+    } else if opts.codec == "hevc" && opts.bit_depth == 8 {
+        opts.profile = "main".into();
     }
     if let Some(cs) = opt_text(object, "color_space")? {
         opts.color_space = cs.to_ascii_lowercase();
@@ -545,7 +633,7 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
             reference_audio,
         });
     }
-    opts.validate()?;
+    opts.validate_for_format(format)?;
     Ok(opts)
 }
 
@@ -679,6 +767,7 @@ fn render(object: &Object) -> R<Value> {
             "fps_num",
             "fps_den",
             "cfr",
+            "frame_durations_ms",
             "codec",
             "rate_control",
             "passes",
@@ -713,8 +802,20 @@ fn render(object: &Object) -> R<Value> {
             }
         }
     }
-    let depth =
-        u8::try_from(number(object, "bit_depth", 8)?).map_err(|_| "Invalid channel depth")?;
+    let default_depth = if format == Format::Mov
+        && opt_text(object, "codec")?
+            .is_some_and(|c| c.eq_ignore_ascii_case("b64a"))
+    {
+        16
+    } else if opt_text(object, "profile")?
+        .is_some_and(|p| p.eq_ignore_ascii_case("main10"))
+    {
+        10
+    } else {
+        8
+    };
+    let depth = u8::try_from(number(object, "bit_depth", default_depth)?)
+        .map_err(|_| "Invalid channel depth")?;
     let transparent = object
         .get("transparent")
         .map(|v| v.as_bool().ok_or("transparent must be boolean"))
@@ -757,7 +858,7 @@ fn render(object: &Object) -> R<Value> {
         return Err("Multi-frame export requires MP4 or MOV output".into());
     }
     let video_opts = if format.is_video() {
-        Some(parse_video_options(object, frame_count)?)
+        Some(parse_video_options(object, format, depth, frame_count)?)
     } else {
         None
     };
@@ -767,7 +868,7 @@ fn render(object: &Object) -> R<Value> {
         accelerator,
         None,
         true,
-        depth == 16,
+        depth >= 10,
     );
     work.check()?;
     let selection = object
