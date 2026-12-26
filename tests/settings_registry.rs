@@ -1,7 +1,7 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
-pub use disc_library::audio_track_splitter;
+pub use disc_library::{audio_track_splitter, multiview_grid};
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -332,6 +332,33 @@ fn a_zero_or_an_odd_picture_size_is_refused_and_the_value_is_untouched() {
         registry.get_with_origin("cap.pro.output_height").unwrap().1,
         Origin::UserOverride
     );
+}
+
+#[test]
+fn multiview_settings_share_pixel_bounds_and_broadcast_category() {
+    let mut registry = SettingsRegistry::new();
+    let mut keys = Vec::new();
+    for desc in built_in_descriptors() {
+        if desc.key.starts_with("multiview.") || desc.key == "multiview_grid" {
+            assert_eq!(settings_registry::setting_category(desc.key), "broadcast_output");
+            keys.push(desc.key);
+        }
+    }
+    assert_eq!(keys.len(), 7);
+    let max = i64::from(multiview_grid::MAX_CANVAS_EDGE);
+    for key in ["multiview.width", "multiview.height"] {
+        assert_eq!(registry.descriptor(key).unwrap().unit, Unit::Pixels);
+        for n in [1, max] {
+            registry.set_user(key, SettingValue::Int(n)).unwrap();
+            assert_eq!(registry.get_int(key).unwrap(), n);
+        }
+        for n in [0, max + 1, 20000, i64::from(u32::MAX)] {
+            assert!(registry.set_user(key, SettingValue::Int(n)).is_err());
+            assert!(SettingsRegistry::from_json_value(&json!({"overrides":{(key):n}})).is_err());
+            assert_eq!(registry.get_int(key).unwrap(), max);
+        }
+    }
+    assert!(registry.audit().is_empty());
 }
 
 #[test]

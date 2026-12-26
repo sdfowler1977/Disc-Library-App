@@ -549,6 +549,13 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
     let string_ok = |s: &str| {
         s.len() >= min_len
             && max_len.is_none_or(|limit| s.len() <= limit)
+            && match d.get("pattern").and_then(V::as_str) {
+                Some(r"\S") => !s.trim().is_empty(),
+                Some("^#[0-9A-Fa-f]{6}$") => s.strip_prefix('#').is_some_and(|hex| {
+                    hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+                _ => true,
+            }
             && !s
                 .chars()
                 .any(|c| c.is_control() && !(allow_multiline && matches!(c, '\n' | '\r' | '\t')))
@@ -607,7 +614,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
                 Some("array") => v.is_array(),
-                Some("object") => v.is_object(),
+                Some("object") => matches_object_schema(d, v),
                 Some("null") => v.is_null(),
                 _ => false,
             })
@@ -622,6 +629,12 @@ fn matches_object_schema(d: &V, v: &V) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
+    let count = obj.len() as u64;
+    if d.get("minProperties").and_then(V::as_u64).is_some_and(|n| count < n)
+        || d.get("maxProperties").and_then(V::as_u64).is_some_and(|n| count > n)
+    {
+        return false;
+    }
     let req_ok = d
         .get("required")
         .and_then(V::as_array)
@@ -658,29 +671,33 @@ fn matches_schema_base(d: &V, v: &V) -> bool {
     if d["type"].is_string() || d["type"].is_array() {
         return matches_schema_type(d, v);
     }
-    if d.get("properties").is_some() || d.get("required").is_some() {
+    if ["properties", "required", "minProperties", "maxProperties"]
+        .iter().any(|key| d.get(*key).is_some())
+    {
         return matches_object_schema(d, v);
     }
-    d.get("oneOf").is_some() || d.get("anyOf").is_some() || d.get("not").is_some()
+    d.is_object()
 }
 
 /// One schema against one value. The schema's own constraints hold together
 /// with the composition keywords it carries: `oneOf` wants exactly one
 /// alternative, `anyOf` wants at least one, and `not` wants none.
 fn matches_schema_prop(d: &V, v: &V) -> bool {
-    if !matches_schema_base(d, v) {
-        return false;
-    }
+    matches_schema_base(d, v) && matches_composition(d, v)
+}
+
+fn matches_composition(d: &V, v: &V) -> bool {
     if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
-        return alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() == 1;
+        if alts.iter().filter(|alt| matches_schema_prop(alt, v)).take(2).count() != 1 {
+            return false;
+        }
     }
     if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
-        return alts.iter().any(|alt| matches_schema_prop(alt, v));
+        if !alts.iter().any(|alt| matches_schema_prop(alt, v)) {
+            return false;
+        }
     }
-    if let Some(negated) = d.get("not") {
-        return !matches_schema_prop(negated, v);
-    }
-    true
+    d.get("not").is_none_or(|negated| !matches_schema_prop(negated, v))
 }
 
 /// Canonical JSON duplicate-key lexer. Lives in `net` because that is the one
@@ -848,6 +865,11 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
             }
             return Err((-32602, format!("Invalid {key}")));
         }
+    }
+    // Field validation above preserves operation-specific diagnostics. Also
+    // enforce constraints on the envelope itself before entering dispatch.
+    if !matches_composition(schema, x) {
+        return Err((-32602, format!("Invalid {k} argument combination")));
     }
     let exec = match k {
         "get_capabilities" => Ok(
@@ -3273,6 +3295,40 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+
+    #[test]
+    fn schema_composition_requires_all_siblings_and_object_bounds() {
+        let mut schema = json!({
+            "type":"object",
+            "oneOf":[{"required":["action"]},{"required":["input"],"maxProperties":1}],
+            "anyOf":[{"required":["action"]},{"required":["other"]}],
+            "not":{"required":["forbidden"]}
+        });
+        assert!(matches_schema_prop(&schema, &json!({"action":"status"})));
+        assert!(!matches_schema_prop(&schema, &json!({"input":{}})));
+        assert!(!matches_schema_prop(&schema, &json!({"input":{}, "other":true})));
+        let forbidden = json!({"action":"status", "forbidden":true});
+        assert!(!matches_schema_prop(&schema, &forbidden));
+        schema.as_object_mut().unwrap().remove("oneOf");
+        assert!(!matches_schema_prop(&schema, &forbidden));
+        let bounds = json!({"minProperties":1,"maxProperties":1});
+        assert!(!matches_schema_prop(&bounds, &json!({})));
+        assert!(matches_schema_prop(&bounds, &json!({"input":{}})));
+        assert!(!matches_schema_prop(&bounds, &json!({"input":{}, "width":1})));
+        assert!(!matches_schema_prop(&json!({"oneOf":[{"type":"number"},{"type":"integer"}]}), &json!(1)));
+    }
+
+    #[test]
+    fn schema_string_patterns_preserve_multiline_handling() {
+        let text = json!({"type":"string","pattern":r"\S","format":"multiline"});
+        assert!(matches_schema_prop(&text, &json!("  \nTile\t2")));
+        assert!(!matches_schema_prop(&text, &json!(" \r\n\t\u{2003}")));
+        let color = json!({"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"});
+        assert!(matches_schema_prop(&color, &json!("#fF00a9")));
+        for invalid in ["#fffff", "ff00aa", "#FFGG00", "#AA00BB ", "#000000\n"] {
+            assert!(!matches_schema_prop(&color, &json!(invalid)));
+        }
+    }
     #[test]
     fn paired_devices_resolve_against_peer_inventory() {
         let peer = json!({"devices":[

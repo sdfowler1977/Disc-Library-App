@@ -12804,6 +12804,33 @@ mod operation_tests {
     }
 
     #[test]
+    fn multiview_grid_settings_reject_invalid_edges_before_saving() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("multiview-settings");
+        let mut app = App::new(start(true));
+        app.action("cfg:tab:1").unwrap();
+        app.settings_search = "multiview".into();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw_settings_registry_browser(&mut canvas, 18, 54, 1164, 648);
+        assert_eq!(app.settings_category_keys(1).len(), 7);
+        if let Some(path) = std::env::var_os("MULTIVIEW_SETTINGS_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        }
+        for key in ["multiview.width", "multiview.height"] {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("cfg:edit:{key}")));
+            app.action(&format!("cfg:set:{key}:16384")).unwrap();
+            let path = data.path.join("studio.json");
+            let saved = fs::read(&path).unwrap();
+            for value in ["0", "16385", "20000"] {
+                let error = app.action(&format!("cfg:set:{key}:{value}")).unwrap_err();
+                assert!(error.contains("16384"), "{error}");
+                assert_eq!(app.studio_settings.get_int(key).unwrap(), 16384);
+                assert_eq!(fs::read(&path).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
     fn multiview_grid_operations_tab_formats_clean_lines_and_clears_stale_response() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("multiview-grid-ops-tab");

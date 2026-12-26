@@ -5495,6 +5495,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    } else if matches!(key, "multiview.width" | "multiview.height") {
+        let edge = value.as_int().ok_or_else(|| format!("{key} requires an integer"))?;
+        crate::multiview_grid::validate_canvas_edge(key, edge)?;
     }
     Ok(())
 }
@@ -5912,12 +5915,6 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         .map_err(|e| format!("{variable}: {e}"))?;
                     validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
-                    if matches!(key, "multiview.width" | "multiview.height") {
-                        if let Some(edge) = value.as_int() {
-                            crate::multiview_grid::validate_canvas_edge(key, edge)
-                                .map_err(|e| format!("{variable}: {e}"))?;
-                        }
-                    }
                     value.to_json()
                 }
                 None if prefix == "audio."
@@ -7842,11 +7839,6 @@ pub fn settings_command(args: &[String]) -> R<String> {
             validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
-            }
-            if matches!(row.key, "multiview.width" | "multiview.height") {
-                if let Some(edge) = row.value.as_int() {
-                    crate::multiview_grid::validate_canvas_edge(row.key, edge)?;
-                }
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args

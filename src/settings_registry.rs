@@ -4077,9 +4077,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             key,
             label,
             ValueType::Int,
-            Unit::None,
+            Unit::Pixels,
             SettingValue::Int(value),
-            Rule::PositiveU32,
+            Rule::BoundedInt {
+                min: 1,
+                max: i64::from(crate::multiview_grid::MAX_CANVAS_EDGE),
+            },
             BOTH_MODES,
             1,
         ));
@@ -5164,6 +5167,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
+        || key.starts_with("multiview.")
+        || key == "multiview_grid"
         || key.starts_with("output.")
         || key.starts_with("srt.")
         || key.starts_with("captions.")

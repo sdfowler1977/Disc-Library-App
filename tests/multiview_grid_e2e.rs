@@ -972,6 +972,14 @@ fn served_rpc_lists_and_calls_the_multiview_tool() {
     assert_eq!(status["width"], 640);
     assert_eq!(status["height"], 360);
 
+    // Exercise the studio client against the current server key and registry.
+    let connection = data.join("connection");
+    fs::write(&connection, format!("127.0.0.1:{}\n{}\n", server.port, server.key)).unwrap();
+    let studio = cli_ok(&data, &[
+        "--studio", connection.to_str().unwrap(), "multiview_grid", r#"{"action":"status"}"#,
+    ]);
+    assert_eq!(studio, status);
+
     // The render call writes a real PNG on the server's file system.
     let camera = scratch.path().join("camera.ppm");
     write_ppm(&camera, 16, 8, [0, 0, 255]);
@@ -1008,6 +1016,45 @@ fn served_rpc_lists_and_calls_the_multiview_tool() {
         json!({"input": {"action": "status"}, "layout": "2x2"}),
     );
     assert!(error.contains("Use either input or direct operation arguments"), "{error}");
+}
+
+#[test]
+fn environment_edges_and_resource_modes_are_scoped_to_the_requested_operation() {
+    let scratch = Scratch::new("policy");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    for axis in ["WIDTH", "HEIGHT"] {
+        let variable = format!("DISC_LIBRARY_MULTIVIEW_{axis}");
+        let status = |edge: &str| {
+            command(&data, &["--multiview-grid", "status"])
+                .env(&variable, edge)
+                .output()
+                .unwrap()
+        };
+        let bad = status("20000");
+        assert!(!bad.status.success());
+        assert!(combined(&bad).contains(&variable), "{}", combined(&bad));
+        let good = status("16384");
+        assert!(good.status.success(), "{}", combined(&good));
+        let parsed: Value = serde_json::from_slice(&good.stdout).unwrap();
+        assert_eq!(parsed[axis.to_ascii_lowercase()], 16384);
+    }
+
+    let source = scratch.path().join("camera.ppm");
+    write_ppm(&source, 256, 256, [12, 34, 56]);
+    let output = scratch.path().join("safe.png");
+    let request = json!({"action":"safe_areas", "source":source, "output":output}).to_string();
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=500000"]);
+    for mode in ["standard", "performance"] {
+        cli_ok(&data, &["--settings-set", &format!("memory_budget.mode={mode}")]);
+        let error = cli_fails(&data, &["--multiview-grid", &request]);
+        assert!(error.contains("PNG encoding"), "{error}");
+        assert!(!output.exists());
+    }
+    let result = cli_ok(&data, &["--yolo", "--multiview-grid", &request]);
+    assert_eq!(result["bytes"], output.metadata().unwrap().len());
+    let decoded = multiview_grid::decode_png_file(&output).unwrap();
+    assert_eq!(pixel(&decoded, 128, 128), [12, 34, 56]);
 }
 
 #[test]

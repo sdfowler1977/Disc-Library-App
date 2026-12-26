@@ -6917,11 +6917,6 @@ impl App for Desktop {
                         },
                     }
                 };
-                if matches!(key, "multiview.width" | "multiview.height") {
-                    if let Some(edge) = parsed.as_int() {
-                        crate::multiview_grid::validate_canvas_edge(key, edge)?;
-                    }
-                }
                 if desc.kind == crate::settings_registry::ValueType::Text && key == "pipeline.steps" {
                     if let Some(raw) = parsed.as_text() {
                         crate::planner::pipeline_steps(Some(raw))?;
