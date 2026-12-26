@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_file;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
+
 const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
@@ -1247,7 +1252,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    symlink_file(&link_target, &link_path).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1272,7 +1277,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    symlink_file(data.join("nowhere.bmp"), &dangling).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1340,11 +1345,6 @@ fn the_server_owns_a_native_projector_window() {
             }
         },
     };
-    #[cfg(not(target_os = "linux"))]
-    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
-        eprintln!("this host reports no display; the native window check needs one");
-        return;
-    };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
     #[cfg(target_os = "linux")]
@@ -1381,16 +1381,19 @@ fn the_server_owns_a_native_projector_window() {
         "the open drew no frame in its window: {opened}"
     );
 
-    // The window system lists the window the projector owns.
-    let listed = std::process::Command::new("xwininfo")
-        .args(["-root", "-tree", "-display", &display])
-        .output();
-    if let Ok(listed) = listed {
-        let tree = String::from_utf8_lossy(&listed.stdout);
-        assert!(
-            tree.contains(&format!("0x{window:x}")),
-            "the window {window:x} is not on the display server:\n{tree}"
-        );
+    #[cfg(target_os = "linux")]
+    {
+        // The window system lists the window the projector owns.
+        let listed = std::process::Command::new("xwininfo")
+            .args(["-root", "-tree", "-display", &display])
+            .output();
+        if let Ok(listed) = listed {
+            let tree = String::from_utf8_lossy(&listed.stdout);
+            assert!(
+                tree.contains(&format!("0x{window:x}")),
+                "the window {window:x} is not on the display server:\n{tree}"
+            );
+        }
     }
 
     // The frame the projector draws is on the screen (capture the projector window directly).
@@ -1408,16 +1411,21 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    let frame = Bmp::parse(&fs::read(data.join("frame.bmp")).unwrap());
+    assert_eq!(frame.pixel(frame.width / 2, frame.height / 2), [255; 3]);
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

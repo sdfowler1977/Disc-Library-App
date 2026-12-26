@@ -795,6 +795,9 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
             if v.as_str().is_some_and(|s| s.trim().is_empty()) {
                 return Err((-32602, format!("{key} must not be empty")));
             }
+        } else if d.is_null() && k == "crash_safe_recover" {
+            // Keep direct requests consistent with the wrapped and CLI validators.
+            return Err((-32602, format!("{k}: unknown field {key:?}")));
         } else if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }

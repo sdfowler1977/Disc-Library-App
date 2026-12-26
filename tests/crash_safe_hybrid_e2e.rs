@@ -738,6 +738,15 @@ fn crash_safe_recover_rejects_unknown_fields_on_cli_and_rpc() {
         rpc_recover.to_string().contains("unknown field"),
         "{rpc_recover}"
     );
+    let wrapped = server.call(
+        "crash_safe_recover",
+        json!({"input": {"path": &dir, "bogus_field": 1}}),
+    );
+    assert_eq!(wrapped["isError"], true, "{wrapped}");
+    for response in [&rpc_recover, &wrapped] {
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("unknown field") && text.contains("bogus_field"), "{text}");
+    }
 
     let rpc_recover_only = server.call("crash_safe_recover", json!({"bogus_field": 1}));
     assert_eq!(rpc_recover_only["isError"], json!(true), "{rpc_recover_only}");
