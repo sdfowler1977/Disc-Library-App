@@ -68,13 +68,17 @@ impl Rect {
     }
 }
 
-/// One top-down BGRA video frame with a presentation timestamp.
+/// One top-down video frame with a presentation timestamp.
+/// Carries 8-bit BGRA for display/preview consumers and optional 16-bit
+/// straight RGBA (`0..=65535`) so live compositing and 10-bit/HDR encoders
+/// preserve full precision end-to-end without 8-bit truncation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
     pub bgra: Vec<u8>,
+    pub rgba16: Option<Vec<[u16; 4]>>,
 }
 
 impl Frame {
@@ -85,6 +89,7 @@ impl Frame {
             height,
             pts_ms,
             bgra: vec![0u8; width as usize * height as usize * 4],
+            rgba16: None,
         }
     }
 
@@ -106,7 +111,74 @@ impl Frame {
                 bgra.len()
             ));
         }
-        Ok(Self { width, height, pts_ms, bgra })
+        Ok(Self {
+            width,
+            height,
+            pts_ms,
+            bgra,
+            rgba16: None,
+        })
+    }
+
+    /// Build a frame from 16-bit straight RGBA samples (`0..=65535` per
+    /// channel), deriving an 8-bit BGRA preview buffer alongside the lossless
+    /// 16-bit plane.
+    pub fn from_rgba16(
+        width: u32,
+        height: u32,
+        pts_ms: u64,
+        rgba16: Vec<[u16; 4]>,
+    ) -> R<Self> {
+        let expected = width as usize * height as usize;
+        if rgba16.len() != expected {
+            return Err(format!(
+                "16-bit frame buffer holds {} pixels, expected {expected} for {width}x{height}",
+                rgba16.len()
+            ));
+        }
+        let mut bgra = Vec::with_capacity(expected * 4);
+        for &[r, g, b, a] in &rgba16 {
+            let to8 = |v: u16| ((u32::from(v) * 255 + 32_767) / 65_535) as u8;
+            bgra.extend_from_slice(&[to8(b), to8(g), to8(r), to8(a)]);
+        }
+        Ok(Self {
+            width,
+            height,
+            pts_ms,
+            bgra,
+            rgba16: Some(rgba16),
+        })
+    }
+
+    /// Attach a 16-bit straight RGBA plane to this frame after validating its length.
+    pub fn with_rgba16(mut self, rgba16: Vec<[u16; 4]>) -> R<Self> {
+        let expected = self.width as usize * self.height as usize;
+        if rgba16.len() != expected {
+            return Err(format!(
+                "16-bit frame buffer holds {} pixels, expected {expected} for {}x{}",
+                rgba16.len(),
+                self.width,
+                self.height
+            ));
+        }
+        self.rgba16 = Some(rgba16);
+        Ok(self)
+    }
+
+    /// The 16-bit straight RGBA pixel at `(x, y)` (lossless when `rgba16` is
+    /// present, or uniformly expanded from 8-bit BGRA otherwise).
+    pub fn pixel16(&self, x: u32, y: u32) -> [u16; 4] {
+        let idx = y as usize * self.width as usize + x as usize;
+        if let Some(ref high) = self.rgba16 {
+            return high[idx];
+        }
+        let p = self.pixel(x, y);
+        [
+            u16::from(p[2]) * 257,
+            u16::from(p[1]) * 257,
+            u16::from(p[0]) * 257,
+            u16::from(p[3]) * 257,
+        ]
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
@@ -143,11 +215,20 @@ impl Frame {
             let start = ((rect.y + row as i32) as usize * self.width as usize + rect.x as usize) * 4;
             out.extend_from_slice(&self.bgra[start..start + rect.width as usize * 4]);
         }
+        let rgba16 = self.rgba16.as_ref().map(|high| {
+            let mut out16 = Vec::with_capacity(rect.area() as usize);
+            for row in 0..rect.height {
+                let start = (rect.y + row as i32) as usize * self.width as usize + rect.x as usize;
+                out16.extend_from_slice(&high[start..start + rect.width as usize]);
+            }
+            out16
+        });
         Ok(Frame {
             width: rect.width,
             height: rect.height,
             pts_ms: self.pts_ms,
             bgra: out,
+            rgba16,
         })
     }
 

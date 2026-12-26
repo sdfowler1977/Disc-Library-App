@@ -670,7 +670,7 @@ fn run(
     register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
 
     // The recording file: the platform encoder writes the composited
-    // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
+    // picture into a real media file, optionally gated by automated commercial ad auto-skip.
     let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     #[cfg(windows)]
@@ -1072,7 +1072,7 @@ fn run(
             }
         }
         let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
-        // Audials-grade debounced commercial ad auto-skip & chapter boundary detection.
+        // Debounced automated commercial ad auto-skip & chapter boundary detection.
         if analysis.visual == VisualKind::CommercialAd {
             ad_streak = ad_streak.saturating_add(1);
             content_streak = 0;
@@ -2185,6 +2185,10 @@ impl PacketSink for ProgramOutputs {
         for sink in &mut self.0 { sink.write_packet(packet)?; }
         Ok(())
     }
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        for sink in &mut self.0 { sink.write_video_packet_16bit(packet, rgba16)?; }
+        Ok(())
+    }
     fn finish(&mut self) -> R<()> {
         for sink in &mut self.0 { sink.finish()?; }
         Ok(())
@@ -2901,8 +2905,8 @@ impl EncodedStreamSink {
     }
 }
 
-impl PacketSink for EncodedStreamSink {
-    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+impl EncodedStreamSink {
+    fn write_video_inner(&mut self, packet: &Packet, rgba16: Option<&[[u16; 4]]>) -> R<()> {
         match packet.kind {
             super::encoder::PacketKind::Config => Ok(()),
             super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
@@ -2958,12 +2962,21 @@ impl PacketSink for EncodedStreamSink {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
                             self.pixel_buf.resize(self.width * self.height * 3, 0);
                         }
-                        crate::capture::bgra_to_p010(
-                            &packet.bytes,
-                            self.width,
-                            self.height,
-                            &mut self.pixel_buf,
-                        );
+                        if let Some(high) = rgba16.filter(|s| s.len() == self.width * self.height) {
+                            crate::capture::rgba16_to_p010(
+                                high,
+                                self.width,
+                                self.height,
+                                &mut self.pixel_buf,
+                            );
+                        } else {
+                            crate::capture::bgra_to_p010(
+                                &packet.bytes,
+                                self.width,
+                                self.height,
+                                &mut self.pixel_buf,
+                            );
+                        }
                     } else {
                         if self.pixel_buf.len() != self.width * self.height * 3 / 2 {
                             self.pixel_buf.resize(self.width * self.height * 3 / 2, 0);
@@ -3136,6 +3149,17 @@ impl PacketSink for EncodedStreamSink {
             }
         }
     }
+}
+
+impl PacketSink for EncodedStreamSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        self.write_video_inner(packet, None)
+    }
+
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        self.write_video_inner(packet, Some(rgba16))
+    }
+
     fn finish(&mut self) -> R<()> {
         let trailing = match &mut self.encoder {
             #[cfg(windows)]
@@ -3212,6 +3236,31 @@ impl PacketSink for ResilientSink {
         Ok(())
     }
 
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        let broken = self
+            .failure
+            .lock()
+            .map(|f| f.as_deref().is_some_and(|error| !is_retryable_stream_error(error)))
+            .unwrap_or(true);
+        if broken {
+            return Ok(());
+        }
+        if let Err(e) = self.inner.write_video_packet_16bit(packet, rgba16) {
+            if is_retryable_stream_error(&e) {
+                if let Ok(mut failure) = self.failure.lock() {
+                    *failure = Some(e);
+                }
+            } else {
+                self.keep(&e);
+            }
+        } else if let Ok(mut failure) = self.failure.lock() {
+            if failure.as_deref().is_some_and(is_retryable_stream_error) {
+                *failure = None;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> R<()> {
         if let Err(e) = self.inner.finish() {
             self.keep(&e);
@@ -3230,7 +3279,7 @@ impl ResilientSink {
     }
 }
 
-/// Recording sink wrapper implementing Audials-grade commercial ad auto-skip:
+/// Recording sink wrapper implementing automated commercial ad auto-skip:
 /// drops video/audio recording packets while `paused` is true while always letting
 /// Config and `finish()` pass cleanly so the output container stays 100% valid.
 struct AdGateSink {
@@ -3246,6 +3295,15 @@ impl PacketSink for AdGateSink {
             return Ok(());
         }
         self.inner.write_packet(packet)
+    }
+
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        if self.paused.load(Ordering::Relaxed)
+            && !matches!(packet.kind, super::encoder::PacketKind::Config)
+        {
+            return Ok(());
+        }
+        self.inner.write_video_packet_16bit(packet, rgba16)
     }
 
     fn finish(&mut self) -> R<()> {
@@ -3438,13 +3496,18 @@ impl Mp4Sink {
 }
 
 #[cfg(windows)]
-impl PacketSink for Mp4Sink {
-    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+impl Mp4Sink {
+    fn write_video_with_precision(&mut self, packet: &Packet, rgba16: Option<&[[u16; 4]]>) -> R<()> {
         let writer = self.writer.as_mut().ok_or("Recording is already finalized")?;
-        match packet.kind {
-            // The config packet announces the codec; it carries no picture.
-            PacketKind::Config => Ok(()),
-            PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+        if self.profile.bit_depth >= 10 {
+            if let Some(high) = rgba16.filter(|s| s.len() == self.width * self.height) {
+                self.profile.prepare_picture_rgba16(
+                    high,
+                    self.width as u32,
+                    self.height as u32,
+                    &mut self.picture,
+                )?;
+            } else {
                 let expected = self.width * self.height * 4;
                 if packet.bytes.len() != expected {
                     return Err(format!(
@@ -3455,34 +3518,58 @@ impl PacketSink for Mp4Sink {
                     ));
                 }
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
-                // The picture is handed over in the format the profile
-                // names, so a ten bit encoder is fed ten bit samples.
                 self.profile.prepare_picture(
                     &self.nv12,
                     self.width as u32,
                     self.height as u32,
                     &mut self.picture,
                 )?;
-                // A constant frame rate recording stamps each picture from
-                // its index and the frame rate, so the timeline is
-                // deterministic and a reader can reconstruct the whole
-                // recording from the frame rate alone; a variable frame rate
-                // recording stamps each picture from the wall clock instead.
-                let (v_ts, v_dur) = if self.cfr {
-                    (
-                        cfr_frame_timestamp_hns(self.frame_index, self.fps),
-                        cfr_frame_duration_hns(self.frame_index, self.fps),
-                    )
-                } else {
-                    (
-                        video_timing(packet.pts_ms.saturating_sub(self.paused_offset_ms)),
-                        self.frame_dur_hns,
-                    )
-                };
-                self.frame_index += 1;
-                writer.write_video(&self.picture, v_ts, v_dur)
+            }
+        } else {
+            let expected = self.width * self.height * 4;
+            if packet.bytes.len() != expected {
+                return Err(format!(
+                    "the composited picture holds {} bytes, expected {expected} for {}x{}",
+                    packet.bytes.len(),
+                    self.width,
+                    self.height
+                ));
+            }
+            crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
+            self.profile.prepare_picture(
+                &self.nv12,
+                self.width as u32,
+                self.height as u32,
+                &mut self.picture,
+            )?;
+        }
+        let (v_ts, v_dur) = if self.cfr {
+            (
+                cfr_frame_timestamp_hns(self.frame_index, self.fps),
+                cfr_frame_duration_hns(self.frame_index, self.fps),
+            )
+        } else {
+            (
+                video_timing(packet.pts_ms.saturating_sub(self.paused_offset_ms)),
+                self.frame_dur_hns,
+            )
+        };
+        self.frame_index += 1;
+        writer.write_video(&self.picture, v_ts, v_dur)
+    }
+}
+
+#[cfg(windows)]
+impl PacketSink for Mp4Sink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        match packet.kind {
+            // The config packet announces the codec; it carries no picture.
+            PacketKind::Config => Ok(()),
+            PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                self.write_video_with_precision(packet, None)
             }
             PacketKind::Audio => {
+                let writer = self.writer.as_mut().ok_or("Recording is already finalized")?;
                 // 16-bit stereo: four bytes per sample frame.
                 let sample_frames = (packet.bytes.len() / 4) as u64;
                 if sample_frames == 0 {
@@ -3493,6 +3580,15 @@ impl PacketSink for Mp4Sink {
                 self.audio_samples += sample_frames;
                 Ok(())
             }
+        }
+    }
+
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        match packet.kind {
+            PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                self.write_video_with_precision(packet, Some(rgba16))
+            }
+            _ => self.write_packet(packet),
         }
     }
 
@@ -3872,6 +3968,29 @@ impl PacketSink for PausingSink {
             self.inner.request_keyframe();
         }
         self.inner.write_packet(packet)
+    }
+
+    fn write_video_packet_16bit(&mut self, packet: &Packet, rgba16: &[[u16; 4]]) -> R<()> {
+        let (paused, resume_keyframe, paused_ms) = {
+            let mut controller = self
+                .pause
+                .lock()
+                .map_err(|_| "The recording pause lock failed".to_string())?;
+            let status = controller.status();
+            if status.state == PauseState::Paused {
+                (true, false, status.paused_ms())
+            } else {
+                (false, controller.take_resume_keyframe(), status.paused_ms())
+            }
+        };
+        if paused {
+            return Ok(());
+        }
+        self.inner.set_paused_offset_ms(paused_ms);
+        if resume_keyframe {
+            self.inner.request_keyframe();
+        }
+        self.inner.write_video_packet_16bit(packet, rgba16)
     }
 
     fn finish(&mut self) -> R<()> {

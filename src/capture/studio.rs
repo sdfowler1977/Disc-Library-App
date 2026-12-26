@@ -545,6 +545,13 @@ impl StudioSession {
         };
         let mut sent = 0;
         for sink in self.sinks.iter_mut() {
+            if kind != PacketKind::Config {
+                if let Some(ref rgba16) = canvas.rgba16 {
+                    sink.write_video_packet_16bit(&video, rgba16)?;
+                    sent += 1;
+                    continue;
+                }
+            }
             sink.write_packet(&video)?;
             sent += 1;
         }
@@ -618,8 +625,9 @@ fn rgba_to_bgra_bytes(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Blend `outgoing` and `incoming` BGRA frames at `elapsed_ms / duration_ms`
-/// through `disc_library::scene_transitions::SceneChange` (16-bit internal precision).
+/// Blend `outgoing` and `incoming` frames at `elapsed_ms / duration_ms`
+/// through `disc_library::scene_transitions::SceneChange` (16-bit internal precision),
+/// ingesting and preserving 16-bit `rgba16` planes whenever present.
 pub fn blend_transition_frames(
     outgoing: &Frame,
     incoming: &Frame,
@@ -632,15 +640,22 @@ pub fn blend_transition_frames(
     };
     let w = incoming.width;
     let h = incoming.height;
-    let mut from_pic = Picture::from_rgba8(
-        outgoing.width,
-        outgoing.height,
-        &bgra_to_rgba_bytes(&outgoing.bgra),
-    )?;
+    let to_picture = |frame: &Frame| -> R<Picture> {
+        if let Some(ref high) = frame.rgba16 {
+            let mut flat = Vec::with_capacity(high.len() * 4);
+            for px in high {
+                flat.extend_from_slice(px);
+            }
+            Picture::new(frame.width, frame.height, flat)
+        } else {
+            Picture::from_rgba8(frame.width, frame.height, &bgra_to_rgba_bytes(&frame.bgra))
+        }
+    };
+    let mut from_pic = to_picture(outgoing)?;
     if outgoing.width != w || outgoing.height != h {
         from_pic = from_pic.resize_nearest(w, h);
     }
-    let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
+    let to_pic = to_picture(incoming)?;
     let soft = (w / 16).max(2);
     let tr_kind = match kind.to_ascii_lowercase().as_str() {
         "cut" => TransitionKind::Cut,
@@ -656,13 +671,21 @@ pub fn blend_transition_frames(
     };
     let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
     let blended = change.render(elapsed_ms);
-    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+    let mut rgba16 = Vec::with_capacity(w as usize * h as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba16.push(blended.pixel(x, y).unwrap_or([0, 0, 0, u16::MAX]));
+        }
+    }
+    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))?
+        .with_rgba16(rgba16)
 }
 
-/// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`.
+/// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`,
+/// preserving full 16-bit precision when `frame.rgba16` is present.
 pub fn apply_broadcast_filter_preset(frame: &mut Frame, preset: &str) {
     use disc_library::video_filters::{
-        ColorCorrectionSettings, Effect, FilterChain, Frame16, SharpenSettings,
+        ColorCorrectionSettings, Effect, FilterChain, Frame16, Sample16, SharpenSettings,
     };
     let mut chain = FilterChain::new();
     match preset.trim().to_ascii_lowercase().as_str() {
@@ -709,10 +732,26 @@ pub fn apply_broadcast_filter_preset(frame: &mut Frame, preset: &str) {
     if chain.is_empty() {
         return;
     }
-    let rgba = bgra_to_rgba_bytes(&frame.bgra);
-    if let Ok(mut f16) = Frame16::from_rgba8(frame.width, frame.height, &rgba) {
+    let f16_opt = if let Some(ref high) = frame.rgba16 {
+        Frame16::new(frame.width, frame.height).ok().map(|mut f16| {
+            for (dst, &[r, g, b, a]) in f16.pixels_mut().iter_mut().zip(high.iter()) {
+                *dst = Sample16 { r, g, b, a };
+            }
+            f16
+        })
+    } else {
+        let rgba = bgra_to_rgba_bytes(&frame.bgra);
+        Frame16::from_rgba8(frame.width, frame.height, &rgba).ok()
+    };
+    if let Some(mut f16) = f16_opt {
         if chain.apply(&mut f16).is_ok() {
             frame.bgra = rgba_to_bgra_bytes(&f16.to_rgba8());
+            frame.rgba16 = Some(
+                f16.pixels()
+                    .iter()
+                    .map(|p| [p.r, p.g, p.b, p.a])
+                    .collect(),
+            );
         }
     }
 }

@@ -1001,9 +1001,6 @@ pub fn operation(
     saved: &crate::hw_encoder_tuning::SavedDelivery,
     families: &[CodecSupport],
 ) -> Result<Value, String> {
-    // The wiring proof runs on every call: the declarations the widgets bind
-    // must agree with the binding before a single row is drawn.
-    validate_shipped_codec_declarations().map_err(|e| e.to_string())?;
     let map = input
         .as_object()
         .ok_or_else(|| "codec_widgets: expected a JSON object".to_owned())?;

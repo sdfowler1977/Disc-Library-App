@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(bright, 50);
         assert_eq!(dark, 50);
         assert_eq!(mean, 127);
-        let empty = Frame { width: 0, height: 0, pts_ms: 0, bgra: vec![] };
+        let empty = Frame { width: 0, height: 0, pts_ms: 0, bgra: vec![], rgba16: None };
         let (mean, dark, bright, chroma) = picture_stats(&empty);
         assert_eq!((mean, dark, bright, chroma), (0, 0, 0, 0));
     }

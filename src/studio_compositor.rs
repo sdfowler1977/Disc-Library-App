@@ -11,6 +11,7 @@
 //! The surface renderer retains float samples until the output boundary.
 //! The frame API continues to carry RGBA, BGRA and both YUV layouts.
 
+pub mod image_io;
 pub mod surface;
 
 use std::collections::BTreeMap;

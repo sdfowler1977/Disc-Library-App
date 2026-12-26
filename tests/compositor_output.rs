@@ -292,3 +292,355 @@ fn preferences_cancellation_and_memory_refusals_are_local() {
     }
     assert_eq!(session.read("out.ppm").len(), 13 + 32 * 64 * 3);
 }
+
+fn write_test_wav(path: &std::path::Path, sample_rate: u32, samples_stereo: &[(f32, f32)]) {
+    let data_bytes = (samples_stereo.len() * 4) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &(l, r) in samples_stereo {
+        let li = (l.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        let ri = (r.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        out.extend_from_slice(&li.to_le_bytes());
+        out.extend_from_slice(&ri.to_le_bytes());
+    }
+    fs::write(path, out).unwrap();
+}
+
+fn two_scene_show() -> Value {
+    let mut show = SceneCollection::new("BroadcastShow");
+    let mut scene_a = Scene::new("scene_a", "Scene A");
+    scene_a.add_source(Source::new(
+        "plate_a",
+        "Plate A",
+        SourceKind::Image,
+        SourceContent::External,
+    ));
+    let mut scene_b = Scene::new("scene_b", "Scene B");
+    scene_b.add_source(Source::new(
+        "plate_b",
+        "Plate B",
+        SourceKind::Image,
+        SourceContent::External,
+    ));
+    show.add_scene(scene_a);
+    show.add_scene(scene_b);
+    serde_json::from_str(&show.to_json()).unwrap()
+}
+
+#[test]
+fn ingest_ready_vbr_two_pass_cbr_cqp_crf_cfr_and_mezzanine_exports() {
+    let session = Session::new();
+
+    // 1. Real 2-pass VBR multi-frame CFR (23.976 = 24000/1001) with animated fade transition.
+    let vbr2 = json!({
+        "action": "render",
+        "show": two_scene_show(),
+        "scene": "scene_a",
+        "transition_to_scene": "scene_b",
+        "transition": "fade",
+        "sources": {
+            "plate_a": {"color": "#e03020"},
+            "plate_b": {"color": "#2060e0"}
+        },
+        "width": 64,
+        "height": 64,
+        "frames": 6,
+        "fps_num": 24000,
+        "fps_den": 1001,
+        "cfr": true,
+        "codec": "h264",
+        "rate_control": "vbr",
+        "passes": 2,
+        "bitrate_kbps": 2000,
+        "max_bitrate_kbps": 3000,
+        "color_space": "bt709",
+        "output": "vbr2.mp4"
+    });
+    let rep = session.render(&vbr2);
+    assert_eq!(rep["frames"], 6);
+    assert_eq!(rep["encode"]["passes"], 2);
+    assert_eq!(rep["encode"]["pass1_analyzed_frames"], 6);
+    assert_eq!(rep["encode"]["rate_control"], "vbr");
+    assert_eq!(rep["encode"]["target_bitrate_kbps"], 2000);
+    assert_eq!(rep["encode"]["max_bitrate_kbps"], 3000);
+    assert_eq!(rep["encode"]["fps_num"], 24000);
+    assert_eq!(rep["encode"]["fps_den"], 1001);
+    assert_eq!(rep["encode"]["cfr"], true);
+    assert_eq!(rep["encode"]["frames_encoded"], 6);
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&session.0.join("vbr2.mp4")).unwrap();
+    let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(vtrack.sizes.len(), 6);
+    assert_eq!(vtrack.timescale, 24000);
+    assert_eq!(vtrack.sample_delta, 1001);
+
+    // 2. Edit-ready H.264 All-Intra Mezzanine in QuickTime .mov container at 60 fps CFR.
+    let mut mov = vbr2.clone();
+    mov["output"] = json!("mezz.mov");
+    mov["codec"] = json!("h264_intra");
+    mov["profile"] = json!("mezzanine");
+    mov["passes"] = json!(1);
+    mov["frames"] = json!(4);
+    mov.as_object_mut().unwrap().remove("fps_num");
+    mov.as_object_mut().unwrap().remove("fps_den");
+    mov["fps"] = json!(60);
+    let mov_rep = session.render(&mov);
+    assert_eq!(mov_rep["format"], "mov");
+    assert_eq!(mov_rep["encode"]["mezzanine_intraframe"], true);
+    assert_eq!(mov_rep["encode"]["idr_frames"], 4);
+    let mov_bytes = session.read("mezz.mov");
+    assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
+
+    // 3. Edit-ready HEVC All-Intra Mezzanine .mp4 (`hvc1` / `hvcC`).
+    let mut hevc = mov.clone();
+    hevc["output"] = json!("mezz_hevc.mp4");
+    hevc["codec"] = json!("hevc_intra");
+    hevc["frames"] = json!(3);
+    hevc["fps"] = json!(30);
+    let hevc_rep = session.render(&hevc);
+    assert_eq!(hevc_rep["encode"]["codec"], "hevc_intra");
+    assert_eq!(hevc_rep["encode"]["mezzanine_intraframe"], true);
+    assert_eq!(hevc_rep["encode"]["idr_frames"], 3);
+    let hevc_bytes = session.read("mezz_hevc.mp4");
+    assert!(hevc_bytes.windows(4).any(|w| w == b"hvc1"));
+    assert!(hevc_bytes.windows(4).any(|w| w == b"hvcC"));
+
+    // 4. CBR, CQP, and CRF rate-control modes.
+    for (name, rc, extra_key, extra_val) in [
+        ("mode_cbr.mp4", "cbr", "bitrate_kbps", json!(1500)),
+        ("mode_cqp.mp4", "cqp", "qp", json!(20)),
+        ("mode_crf.mp4", "crf", "crf", json!(22)),
+    ] {
+        let mut req = request(name);
+        req["frames"] = json!(4);
+        req["fps"] = json!(30);
+        req["rate_control"] = json!(rc);
+        req[extra_key] = extra_val;
+        let r = session.render(&req);
+        assert_eq!(r["encode"]["rate_control"], rc);
+        assert_eq!(r["encode"]["frames_encoded"], 4);
+    }
+
+    // 5. Invalid encoder settings are refused locally without writing output.
+    let mut bad_max = request("bad_max.mp4");
+    bad_max["rate_control"] = json!("vbr");
+    bad_max["bitrate_kbps"] = json!(4000);
+    bad_max["max_bitrate_kbps"] = json!(2000);
+    session.refuse(&bad_max);
+    assert!(!session.0.join("bad_max.mp4").exists());
+
+    let mut bad_still = request("bad_still.png");
+    bad_still["codec"] = json!("h264");
+    session.refuse(&bad_still);
+    assert!(!session.0.join("bad_still.png").exists());
+}
+
+#[test]
+fn lossless_and_gcc_phat_reference_audio_resync_exports() {
+    let session = Session::new();
+    let sr = 48_000u32;
+    let total = sr as usize * 3; // 3 seconds for reliable multi-window GCC-PHAT correlation
+    // Reference soundtrack: deterministic multi-frequency chirp burst starting at 0.500s.
+    let mut ref_samples = vec![(0.0f32, 0.0f32); total];
+    let mut delayed_samples = vec![(0.0f32, 0.0f32); total];
+    let shift_samples = (sr as usize * 120) / 1000; // +120 ms offset in target vs ref
+    for i in 0..total {
+        let t = i as f64 / f64::from(sr);
+        let env = if (0.3..=2.4).contains(&t) { 0.6 } else { 0.0 };
+        let sig = (env
+            * ((2.0 * std::f64::consts::PI * (220.0 + 400.0 * t) * t).sin()
+                + 0.5 * (2.0 * std::f64::consts::PI * (710.0 * t + 80.0 * t * t)).sin()))
+            as f32;
+        ref_samples[i] = (sig, sig);
+        if i + shift_samples < total {
+            delayed_samples[i + shift_samples] = (sig, sig);
+        }
+    }
+    let ref_wav = session.0.join("ref.wav");
+    let src_wav = session.0.join("src.wav");
+    write_test_wav(&ref_wav, sr, &ref_samples);
+    write_test_wav(&src_wav, sr, &delayed_samples);
+
+    // 1. Explicit lossless offset + clock speed ratio resync.
+    let explicit = json!({
+        "action": "render",
+        "show": show(),
+        "sources": {"s": {"color": "#3080c0"}},
+        "width": 64,
+        "height": 64,
+        "frames": 15,
+        "fps": 30,
+        "audio_source": "ref.wav",
+        "audio_resync": {
+            "offset_ms": 80,
+            "video_speed_ratio": 1.001
+        },
+        "output": "resync_explicit.mp4"
+    });
+    let exp_rep = session.render(&explicit);
+    assert_eq!(exp_rep["encode"]["audio_tracks"], 1);
+    assert_eq!(exp_rep["encode"]["audio_resync"]["mode"], "explicit_lossless");
+    assert_eq!(exp_rep["encode"]["audio_resync"]["report"]["offset_ms"], 80);
+    let diag =
+        disc_library::media_pipeline::audio_sync::analyze_mp4_sync(&session.0.join("resync_explicit.mp4"))
+            .unwrap();
+    assert_eq!(diag.audio_tracks.len(), 1);
+    assert!(diag.audio_tracks[0].start_delay_ms >= 75);
+
+    // 2. Reference waveform GCC-PHAT auto-resync.
+    let auto_req = json!({
+        "action": "render",
+        "show": show(),
+        "sources": {"s": {"color": "#40a060"}},
+        "width": 64,
+        "height": 64,
+        "frames": 15,
+        "fps": 30,
+        "audio_source": "src.wav",
+        "audio_resync": {
+            "reference_audio": "ref.wav"
+        },
+        "output": "resync_auto.mp4"
+    });
+    let auto_rep = session.render(&auto_req);
+    assert_eq!(auto_rep["encode"]["audio_tracks"], 1);
+    assert_eq!(auto_rep["encode"]["audio_resync"]["mode"], "gcc_phat_reference");
+    let measured = auto_rep["encode"]["audio_resync"]["estimate"]["offset_ms"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        (measured + 120).abs() <= 25,
+        "GCC-PHAT should recover ~-120ms shift, got {measured}ms"
+    );
+}
+
+#[test]
+fn multi_format_image_sources_layouts_and_compute_topology_receipt() {
+    let session = Session::new();
+
+    // Check status advertises expanded capabilities and compute topology.
+    let status = response(
+        session
+            .command()
+            .args(["--studio-compositor", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert!(status["outputs"].as_array().unwrap().contains(&json!("mov")));
+    assert!(status["source_images"].as_array().unwrap().contains(&json!("PNG")));
+    assert!(status["source_images"].as_array().unwrap().contains(&json!("BMP")));
+    assert!(status["video_codecs"].as_array().unwrap().contains(&json!("h264_intra")));
+    assert!(status["video_codecs"].as_array().unwrap().contains(&json!("hevc_intra")));
+    assert!(status["compute"]["devices_discovered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == "cpu"));
+
+    // Render a 16-bit PNG plate and a 24-bit BMP plate, then consume BOTH as inputs!
+    let mut make_png = request("plate16.png");
+    make_png["bit_depth"] = json!(16);
+    make_png["transparent"] = json!(true);
+    make_png["sources"]["s"] = json!({"color": "#123456789abcffff"});
+    make_png["width"] = json!(16);
+    make_png["height"] = json!(16);
+    session.render(&make_png);
+
+    let mut make_bmp = request("plate24.bmp");
+    make_bmp["sources"]["s"] = json!({"color": "#10c040"});
+    make_bmp["width"] = json!(16);
+    make_bmp["height"] = json!(16);
+    session.render(&make_bmp);
+
+    // Round-trip 16-bit PNG input -> 16-bit PPM output without 8-bit loss!
+    let mut rt = request("roundtrip16.ppm");
+    rt["bit_depth"] = json!(16);
+    rt["width"] = json!(16);
+    rt["height"] = json!(16);
+    rt["sources"]["s"] = json!({"image": "plate16.png"});
+    let rt_rep = session.render(&rt);
+    assert!(rt_rep["compute"]["cpu_isa"].as_str().is_some());
+    assert!(rt_rep["compute"]["worker_budget"].as_u64().unwrap() >= 1);
+    assert!(rt_rep["compute"]["residency"]["system_bytes"].as_u64().unwrap() > 0);
+    let rt_ppm = session.read("roundtrip16.ppm");
+    assert!(rt_ppm.ends_with(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]));
+
+    // Studio Mode (side-by-side preview + program) reading BMP + PNG sources!
+    let sm = json!({
+        "action": "render",
+        "show": two_scene_show(),
+        "scene": "scene_a",
+        "layout": "studio_mode",
+        "sources": {
+            "plate_a": {"image": "plate24.bmp"},
+            "plate_b": {"image": "plate16.png"}
+        },
+        "width": 32,
+        "height": 16,
+        "accelerator": "cpu",
+        "output": "studio_mode.ppm"
+    });
+    let sm_rep = session.render(&sm);
+    assert_eq!(sm_rep["layout"], "studio_mode");
+    assert!(sm_rep["compute"]["engine"].as_str().unwrap().starts_with("cpu"));
+    let sm_bytes = session.read("studio_mode.ppm");
+    let header_end = sm_bytes.len() - (32 * 16 * 3);
+    // Sample dead center of each Studio Mode cell (16x16 source centered inside 32x16 scene):
+    // left cell center (8, 8) = preview (scene_b = plate16.png), right cell center (24, 8) = program (scene_a = plate24.bmp).
+    let left_off = header_end + (8 * 32 + 8) * 3;
+    let right_off = header_end + (8 * 32 + 24) * 3;
+    let left_px = &sm_bytes[left_off..left_off + 3];
+    let right_px = &sm_bytes[right_off..right_off + 3];
+    assert_eq!(right_px, &[0x10, 0xc0, 0x40]);
+    assert_ne!(left_px, right_px);
+
+    // Multiview layout renders both scenes into a grid.
+    let mut mv = sm.clone();
+    mv["layout"] = json!("multiview");
+    mv["output"] = json!("multiview.ppm");
+    let mv_rep = session.render(&mv);
+    assert_eq!(mv_rep["layout"], "multiview");
+}
+
+#[test]
+fn restore_commands_execute_without_digest_gates_and_isolate_errors() {
+    let session = Session::new();
+    // Scoped failure on absent input for positional --legacy-intake, --vhs-restore, --vhs-calibrate
+    // must report the real input error, NEVER a declaration content_digest mismatch.
+    for args in [
+        vec!["--legacy-intake", "absent-tape.dv"],
+        vec!["--vhs-restore", "absent-tape.y4m", "out.y4m"],
+        vec!["--vhs-calibrate", "absent-tape.y4m", "out.y4m"],
+    ] {
+        let out = session.command().args(&args).output().unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("content_digest"),
+            "command {args:?} hit a declaration digest gate: {combined}"
+        );
+    }
+    // Unrelated studio_compositor status stays healthy after scoped errors.
+    let status = response(
+        session
+            .command()
+            .args(["--studio-compositor", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["action"], "status");
+}

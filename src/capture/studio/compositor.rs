@@ -4,7 +4,11 @@ use super::super::frame::{Frame, R};
 use super::filters::FitMode;
 use super::scene::{Layer, Scene, SceneSet};
 use super::sources::{SourceKind, SourceSpec};
-use crate::capture_select::{encode_still, validate_still, CaptureOutputFormat as Format};
+use crate::capture_select::{
+    encode_compositor_video, encode_still, validate_still, CaptureOutputFormat as Format,
+    CompositorAudioResync, CompositorAudioTrackInput, CompositorEncodeReceipt,
+    CompositorVideoEncodeOptions,
+};
 use crate::studio_compositor::{
     surface::{self, Pixel, Render, Surface},
     BlendMode, Rgb, SceneCollection, COLLECTION_FORMAT,
@@ -26,6 +30,9 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
         if frame.width == 0 || frame.height == 0 {
             return Ok(None);
         }
+        if let Some(ref high) = frame.rgba16 {
+            return Surface::from_rgba16(&work, frame.width, frame.height, high).map(Some);
+        }
         let mut image = Surface::new(&work, frame.width, frame.height, [0.; 4])?;
         if frame.bgra.len() != image.pixels.len() * 4 {
             return Err("Live source pixel count mismatch".into());
@@ -36,12 +43,9 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
         })?;
         Ok(Some(image))
     })?;
-    Frame::from_bgra(
-        scene.width,
-        scene.height,
-        pts_ms,
-        canvas.bytes(&work, true)?,
-    )
+    let rgba16 = canvas.rgba16(&work)?;
+    let bgra = canvas.bytes(&work, true)?;
+    Frame::from_bgra(scene.width, scene.height, pts_ms, bgra)?.with_rgba16(rgba16)
 }
 
 fn live_surface(
@@ -163,9 +167,11 @@ fn reject_unknown_fields(object: &serde_json::Map<String, Value>, allowed: &[&st
 }
 
 /// What the compositor module holds: the file format it reads and writes,
-/// the canvas a render falls back to, and every vocabulary a show or a scene
+/// the canvas a render falls back to, the video/audio ingest controls, the
+/// discovered host compute topology, and every vocabulary a show or scene
 /// may name.
 fn status_report() -> Value {
+    let (devices, unified) = surface::discover_compute_devices();
     json!({
         "action": "status",
         "format": COLLECTION_FORMAT,
@@ -184,14 +190,69 @@ fn status_report() -> Value {
         ],
         "source_contents": ["color", "scene", "external"],
         "transitions": ["cut", "fade", "swipe", "slide", "luma_wipe", "stinger"],
-        "outputs": ["png", "bmp", "ppm", "jpeg", "mp4"],
-        "bit_depths": {"png": [8,16], "ppm": [8,16]}, "transparent_outputs": ["png"],
-        "show_formats": [COLLECTION_FORMAT, "capture-scenes"], "source_images": ["P6"],
+        "layouts": ["program", "studio_mode", "multiview"],
+        "outputs": ["png", "bmp", "ppm", "jpeg", "mp4", "mov"],
+        "video_codecs": ["h264", "h264_intra", "hevc", "hevc_intra"],
+        "rate_control_modes": ["vbr", "cbr", "cqp", "crf", "lossless"],
+        "vbr_passes": [1, 2],
+        "color_spaces": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"],
+        "audio_resync_modes": ["explicit_lossless", "gcc_phat_reference"],
+        "bit_depths": {"png": [8,16], "ppm": [8,16]},
+        "transparent_outputs": ["png"],
+        "show_formats": [COLLECTION_FORMAT, "capture-scenes"],
+        "source_images": ["P6", "PNG", "BMP"],
         "scene_store": super::scene::SceneSet::path().to_string_lossy(),
+        "compute": {
+            "cpu_cores": disc_library::memory_budget::host_cpu_cores(),
+            "cpu_isa": surface::detected_cpu_isa(),
+            "unified_memory": unified,
+            "accelerators_supported": ["auto", "cpu", "gpu", "npu"],
+            "devices_discovered": devices.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
+        },
+        "connected_modules": {
+            "live_compositor": "studio_compositor",
+            "transitions": "scene_transitions",
+            "audio_mixer": "studio_audio_mixer",
+            "track_splitter": "audio_track_splitter",
+            "hotkeys_and_macros": "hotkey_macros",
+            "projectors_and_multiview": "output_projector",
+            "simulcast_streaming": "streaming_outputs",
+            "scheduled_playbooks": "capture_playbooks",
+            "media_organization": "media_organizer",
+            "recording_pause": "recording_pause",
+            "chapter_markers": "live_chapter_markers",
+            "replay_buffer": "replay_save",
+            "scene_collections": "scene_collections",
+            "webrtc_whep": "whep_studio",
+        },
     })
 }
 
 type Object = serde_json::Map<String, Value>;
+
+const VIDEO_ONLY_FIELDS: &[&str] = &[
+    "frames",
+    "fps",
+    "fps_num",
+    "fps_den",
+    "cfr",
+    "codec",
+    "rate_control",
+    "passes",
+    "bitrate_kbps",
+    "max_bitrate_kbps",
+    "qp",
+    "crf",
+    "keyframe_interval",
+    "b_frames",
+    "profile",
+    "color_space",
+    "full_range",
+    "audio_source",
+    "audio_tracks",
+    "audio_bitrate_kbps",
+    "audio_resync",
+];
 
 fn number(object: &Object, key: &str, default: u32) -> R<u32> {
     match object.get(key) {
@@ -201,6 +262,39 @@ fn number(object: &Object, key: &str, default: u32) -> R<u32> {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n != 0)
             .ok_or_else(|| format!("The render {key} must be a positive 32-bit integer")),
+    }
+}
+
+fn non_negative_u8(object: &Object, key: &str) -> R<Option<u8>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("The render {key} must be a non-negative 8-bit integer")),
+    }
+}
+
+fn opt_text<'a>(object: &'a Object, key: &str) -> R<Option<&'a str>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(|| format!("The render {key} must be a nonblank string")),
+    }
+}
+
+fn opt_bool(object: &Object, key: &str) -> R<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("The render {key} must be boolean")),
     }
 }
 
@@ -240,6 +334,325 @@ fn document<'a>(
     }
 }
 
+fn parse_lang(raw: Option<&str>) -> [u8; 3] {
+    let bytes = raw.unwrap_or("eng").trim().as_bytes();
+    if bytes.len() == 3 && bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+        [
+            bytes[0].to_ascii_lowercase(),
+            bytes[1].to_ascii_lowercase(),
+            bytes[2].to_ascii_lowercase(),
+        ]
+    } else {
+        *b"eng"
+    }
+}
+
+fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideoEncodeOptions> {
+    let mut opts = CompositorVideoEncodeOptions::from_registry_defaults();
+    if let Some(codec) = opt_text(object, "codec")? {
+        let lower = codec.to_ascii_lowercase();
+        opts.codec = if lower == "avc" {
+            "h264".into()
+        } else if lower == "h265" {
+            "hevc".into()
+        } else {
+            lower
+        };
+    }
+    if let Some(rc) = opt_text(object, "rate_control")? {
+        opts.rate_control = rc.to_ascii_lowercase();
+    }
+    if let Some(passes) = object.get("passes") {
+        let p = passes
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or("The render passes must be 1 or 2")?;
+        opts.passes = p;
+    }
+    let explicit_bitrate = object.contains_key("bitrate_kbps");
+    if explicit_bitrate {
+        opts.bitrate_kbps = number(object, "bitrate_kbps", opts.bitrate_kbps)?;
+        if !object.contains_key("max_bitrate_kbps") {
+            opts.max_bitrate_kbps = Some(opts.bitrate_kbps.saturating_add(opts.bitrate_kbps / 2));
+        }
+    }
+    if object.contains_key("max_bitrate_kbps") {
+        opts.max_bitrate_kbps = Some(number(object, "max_bitrate_kbps", opts.bitrate_kbps)?);
+    }
+    if let Some(q) = non_negative_u8(object, "qp")? {
+        if object.contains_key("crf") {
+            return Err("Specify either qp or crf, not both".into());
+        }
+        opts.qp = Some(q);
+    } else if let Some(c) = non_negative_u8(object, "crf")? {
+        opts.qp = Some(c);
+        if !object.contains_key("rate_control") {
+            opts.rate_control = "crf".into();
+        }
+    }
+    if object.contains_key("fps") {
+        if object.contains_key("fps_num") || object.contains_key("fps_den") {
+            return Err("Specify either fps or fps_num/fps_den, not both".into());
+        }
+        opts.fps_num = number(object, "fps", opts.fps_num)?;
+        opts.fps_den = 1;
+    } else if object.contains_key("fps_num") || object.contains_key("fps_den") {
+        opts.fps_num = number(object, "fps_num", opts.fps_num)?;
+        opts.fps_den = number(object, "fps_den", opts.fps_den)?;
+    }
+    if let Some(cfr) = opt_bool(object, "cfr")? {
+        opts.cfr = cfr;
+    }
+    if object.contains_key("keyframe_interval") {
+        opts.keyframe_interval = number(object, "keyframe_interval", opts.keyframe_interval)?;
+    }
+    if let Some(bf) = non_negative_u8(object, "b_frames")? {
+        opts.b_frames = bf;
+    }
+    if let Some(profile) = opt_text(object, "profile")? {
+        opts.profile = profile.to_ascii_lowercase();
+    }
+    if let Some(cs) = opt_text(object, "color_space")? {
+        opts.color_space = cs.to_ascii_lowercase();
+    }
+    if let Some(full) = opt_bool(object, "full_range")? {
+        opts.full_range = full;
+    }
+    if object.contains_key("audio_bitrate_kbps") {
+        let abr = number(object, "audio_bitrate_kbps", opts.audio_bitrate_kbps)?;
+        if !(64..=512).contains(&abr) {
+            return Err("audio_bitrate_kbps must be between 64 and 512".into());
+        }
+        opts.audio_bitrate_kbps = abr;
+    }
+    if let Some(audio_path) = path_field(object, "audio_source")? {
+        opts.audio_tracks.push(CompositorAudioTrackInput {
+            name: "Program Audio".into(),
+            language: *b"eng",
+            path: Some(audio_path.to_path_buf()),
+            samples_f32: None,
+            sample_rate: 48_000,
+            channels: 2,
+        });
+    }
+    if let Some(tracks_val) = object.get("audio_tracks") {
+        let arr = tracks_val
+            .as_array()
+            .ok_or("audio_tracks must be an array of track descriptors")?;
+        let clip_secs = (frame_count as f64) * f64::from(opts.fps_den.max(1))
+            / f64::from(opts.fps_num.max(1));
+        for (idx, item) in arr.iter().enumerate() {
+            let tobj = item
+                .as_object()
+                .ok_or_else(|| format!("audio_tracks[{idx}] must be an object"))?;
+            for k in tobj.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "name" | "language" | "path" | "tone_hz" | "duration_seconds" | "sample_rate" | "channels" | "gain_db"
+                ) {
+                    return Err(format!("Unknown audio_tracks[{idx}] field {k:?}"));
+                }
+            }
+            let name = tobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Track {}", idx + 1));
+            let language = parse_lang(tobj.get("language").and_then(Value::as_str));
+            let path = path_field(tobj, "path")?.map(Path::to_path_buf);
+            let tone_hz = tobj.get("tone_hz").and_then(Value::as_f64);
+            let sr = number(tobj, "sample_rate", 48_000)?;
+            let ch = u16::try_from(number(tobj, "channels", 2)?)
+                .map_err(|_| "Invalid audio track channel count")?
+                .clamp(1, 6);
+            match (path, tone_hz) {
+                (Some(p), None) => {
+                    opts.audio_tracks.push(CompositorAudioTrackInput {
+                        name,
+                        language,
+                        path: Some(p),
+                        samples_f32: None,
+                        sample_rate: sr,
+                        channels: ch,
+                    });
+                }
+                (None, Some(hz)) => {
+                    if !hz.is_finite() || hz <= 0.0 || hz > 20_000.0 {
+                        return Err(format!("audio_tracks[{idx}].tone_hz must be in (0, 20000]"));
+                    }
+                    let dur_s = tobj
+                        .get("duration_seconds")
+                        .and_then(Value::as_f64)
+                        .unwrap_or_else(|| clip_secs.max(0.25));
+                    if !dur_s.is_finite() || dur_s <= 0.0 || dur_s > 600.0 {
+                        return Err(format!("audio_tracks[{idx}].duration_seconds must be in (0, 600]"));
+                    }
+                    let gain_db = tobj.get("gain_db").and_then(Value::as_f64).unwrap_or(-6.0);
+                    let amp = 10.0_f64.powf(gain_db.clamp(-96.0, 0.0) / 20.0);
+                    let frames_n = ((dur_s * f64::from(sr)).round() as usize).max(1024);
+                    let mut samples = Vec::with_capacity(frames_n * usize::from(ch));
+                    for n in 0..frames_n {
+                        let t = n as f64 / f64::from(sr);
+                        let v = (amp * (2.0 * std::f64::consts::PI * hz * t).sin()) as f32;
+                        for _ in 0..ch {
+                            samples.push(v);
+                        }
+                    }
+                    opts.audio_tracks.push(CompositorAudioTrackInput {
+                        name,
+                        language,
+                        path: None,
+                        samples_f32: Some(samples),
+                        sample_rate: sr,
+                        channels: ch,
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "audio_tracks[{idx}] requires either path or tone_hz"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(resync_val) = object.get("audio_resync") {
+        let robj = resync_val
+            .as_object()
+            .ok_or("audio_resync must be an object")?;
+        for k in robj.keys() {
+            if !matches!(k.as_str(), "offset_ms" | "video_speed_ratio" | "reference_audio") {
+                return Err(format!("Unknown audio_resync field {k:?}"));
+            }
+        }
+        let offset_ms = match robj.get("offset_ms") {
+            None => 0,
+            Some(v) => v
+                .as_i64()
+                .ok_or("audio_resync.offset_ms must be an integer")?,
+        };
+        let video_speed_ratio = match robj.get("video_speed_ratio") {
+            None => 1.0,
+            Some(v) => v
+                .as_f64()
+                .filter(|r| r.is_finite())
+                .ok_or("audio_resync.video_speed_ratio must be a finite number")?,
+        };
+        let reference_audio = path_field(robj, "reference_audio")?.map(Path::to_path_buf);
+        opts.audio_resync = Some(CompositorAudioResync {
+            offset_ms,
+            video_speed_ratio,
+            reference_audio,
+        });
+    }
+    opts.validate()?;
+    Ok(opts)
+}
+
+/// Blend two equal-sized `f32` surfaces according to a named transition style
+/// (`cut`, `fade`, `swipe`, `slide`, `luma_wipe`) at progress `t in [0.0, 1.0]`.
+fn blend_surface_transition(
+    work: &Render,
+    from: &Surface,
+    to: &Surface,
+    kind: &str,
+    t: f32,
+) -> R<Surface> {
+    let t = t.clamp(0.0, 1.0);
+    let w = from.width;
+    let h = from.height;
+    let mut out = Surface::new(work, w, h, [0.0; 4])?;
+    let wf = w as f32;
+    let wi = w as i64;
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    work.tiles(&mut out.pixels, |i, dst| {
+        let x = (i % w as usize) as f32;
+        let y = (i / w as usize) as f32;
+        let a = from.pixels[i];
+        let b = to.pixels[i];
+        match kind_norm.as_str() {
+            "cut" => *dst = if t >= 0.5 { b } else { a },
+            "swipe" => {
+                let edge = t * wf;
+                let soft = (wf * 0.04).max(1.0);
+                let mix = ((edge - x) / soft + 0.5).clamp(0.0, 1.0);
+                for c in 0..4 {
+                    dst[c] = a[c] * (1.0 - mix) + b[c] * mix;
+                }
+            }
+            "slide" => {
+                let shift = (t * wf).round() as i64;
+                let xi = (i % w as usize) as i64;
+                let yi = i / w as usize;
+                if xi < shift {
+                    let sx = (xi + wi - shift).clamp(0, wi - 1) as usize;
+                    *dst = to.pixels[yi * w as usize + sx];
+                } else {
+                    let sx = (xi - shift).clamp(0, wi - 1) as usize;
+                    *dst = from.pixels[yi * w as usize + sx];
+                }
+            }
+            "luma_wipe" => {
+                let ramp = (x / wf.max(1.0) * 0.7 + y / (h as f32).max(1.0) * 0.3).clamp(0.0, 1.0);
+                let soft = 0.08f32;
+                let mix = ((t * (1.0 + soft) - ramp) / soft).clamp(0.0, 1.0);
+                for c in 0..4 {
+                    dst[c] = a[c] * (1.0 - mix) + b[c] * mix;
+                }
+            }
+            _ => {
+                for c in 0..4 {
+                    dst[c] = a[c] * (1.0 - t) + b[c] * t;
+                }
+            }
+        }
+    })?;
+    Ok(out)
+}
+
+/// Arrange surfaces into a Studio Mode (side-by-side preview + program) or
+/// Multiview grid canvas of size `width x height`.
+fn compose_layout_canvas(
+    work: &Render,
+    layout: &str,
+    panels: &[Surface],
+    width: u32,
+    height: u32,
+) -> R<Surface> {
+    let mut canvas = Surface::new(work, width, height, surface::rgba(Rgb::BLACK))?;
+    if panels.is_empty() {
+        return Ok(canvas);
+    }
+    let (cols, rows) = if layout == "studio_mode" {
+        (2u32, 1u32)
+    } else {
+        let count = panels.len() as u32;
+        let c = (count as f64).sqrt().ceil() as u32;
+        let r = count.div_ceil(c.max(1));
+        (c.max(1), r.max(1))
+    };
+    let cell_w = (width / cols).max(1);
+    let cell_h = (height / rows).max(1);
+    for (idx, panel) in panels.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        if row >= rows {
+            break;
+        }
+        let mut tile = Surface::from_pixels(work, panel.width, panel.height, panel.pixels.clone())?;
+        tile.resize(work, cell_w, cell_h)?;
+        canvas.blend(
+            work,
+            &tile,
+            i64::from(col * cell_w),
+            i64::from(row * cell_h),
+            BlendMode::Normal,
+            1.0,
+        )?;
+    }
+    Ok(canvas)
+}
+
 fn render(object: &Object) -> R<Value> {
     reject_unknown_fields(
         object,
@@ -256,6 +669,32 @@ fn render(object: &Object) -> R<Value> {
             "bit_depth",
             "transparent",
             "cancel_file",
+            "accelerator",
+            "layout",
+            "transition",
+            "transition_to_scene",
+            "transition_progress",
+            "frames",
+            "fps",
+            "fps_num",
+            "fps_den",
+            "cfr",
+            "codec",
+            "rate_control",
+            "passes",
+            "bitrate_kbps",
+            "max_bitrate_kbps",
+            "qp",
+            "crf",
+            "keyframe_interval",
+            "b_frames",
+            "profile",
+            "color_space",
+            "full_range",
+            "audio_source",
+            "audio_tracks",
+            "audio_bitrate_kbps",
+            "audio_resync",
         ],
     )?;
     let output = path_field(object, "output")?.ok_or("The render names no output picture")?;
@@ -265,6 +704,15 @@ fn render(object: &Object) -> R<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("Cannot inspect output: {e}")),
     }
+    if !format.is_video() {
+        for key in VIDEO_ONLY_FIELDS {
+            if object.contains_key(*key) {
+                return Err(format!(
+                    "Video encode field {key:?} requires MP4 or MOV output"
+                ));
+            }
+        }
+    }
     let depth =
         u8::try_from(number(object, "bit_depth", 8)?).map_err(|_| "Invalid channel depth")?;
     let transparent = object
@@ -272,7 +720,55 @@ fn render(object: &Object) -> R<Value> {
         .map(|v| v.as_bool().ok_or("transparent must be boolean"))
         .transpose()?
         .unwrap_or(false);
-    let work = Render::new(path_field(object, "cancel_file")?);
+    let accelerator = opt_text(object, "accelerator")?;
+    if let Some(acc) = accelerator {
+        Render::validate_accelerator_policy(acc)?;
+    }
+    let layout = opt_text(object, "layout")?.unwrap_or("program").to_ascii_lowercase();
+    if !matches!(layout.as_str(), "program" | "studio_mode" | "multiview") {
+        return Err(format!(
+            "Unsupported layout {layout:?}; expected program, studio_mode, or multiview"
+        ));
+    }
+    let transition_kind = opt_text(object, "transition")?
+        .unwrap_or("fade")
+        .to_ascii_lowercase();
+    if !matches!(
+        transition_kind.as_str(),
+        "cut" | "fade" | "swipe" | "slide" | "luma_wipe"
+    ) {
+        return Err(format!(
+            "Unsupported transition {transition_kind:?}; expected cut, fade, swipe, slide, or luma_wipe"
+        ));
+    }
+    let transition_to_scene = opt_text(object, "transition_to_scene")?;
+    let transition_progress = match object.get("transition_progress") {
+        None => None,
+        Some(v) => {
+            let p = v
+                .as_f64()
+                .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                .ok_or("transition_progress must be a finite number between 0 and 1")?;
+            Some(p as f32)
+        }
+    };
+    let frame_count = number(object, "frames", 1)? as usize;
+    if frame_count > 1 && !format.is_video() {
+        return Err("Multi-frame export requires MP4 or MOV output".into());
+    }
+    let video_opts = if format.is_video() {
+        Some(parse_video_options(object, frame_count)?)
+    } else {
+        None
+    };
+
+    let work = Render::with_options(
+        path_field(object, "cancel_file")?,
+        accelerator,
+        None,
+        true,
+        depth == 16,
+    );
     work.check()?;
     let selection = object
         .get("scene")
@@ -311,8 +807,10 @@ fn render(object: &Object) -> R<Value> {
             .ok_or("The render sources must be an object")?,
         None => &empty,
     };
-    let (title, name, layers, mut image, missing) = if let Some(scene) = live_scene {
-        let (image, missing) = live_surface(&work, scene, transparent, |spec| {
+
+    let render_live_by_name = |set: &SceneSet, scene: &Scene| -> R<(Surface, Vec<String>)> {
+        let _ = set;
+        let (mut img, miss) = live_surface(&work, scene, transparent, |spec| {
             if let Some(v) = sources.get(&spec.id) {
                 return source_frame(&work, v, scene.width, scene.height, &spec.id).map(Some);
             }
@@ -327,65 +825,231 @@ fn render(object: &Object) -> R<Value> {
             }
             Ok(None)
         })?;
-        (
-            "capture-scenes".to_owned(),
-            scene.name.clone(),
-            scene.layers.len(),
-            image,
-            missing,
-        )
-    } else {
-        let show = SceneCollection::from_value(&raw)?;
-        let index = match selection {
-            None => 0,
-            Some(name) => {
-                let mut matches = show
+        img.resize(&work, width, height)?;
+        Ok((img, miss))
+    };
+
+    let (title, name, layers, primary_image, secondary_image, multiview_panels, missing) =
+        if let (Some(set), Some(scene)) = (live.as_ref(), live_scene) {
+            let (image, mut missing) = render_live_by_name(set, scene)?;
+            let secondary = if let Some(target_name) = transition_to_scene {
+                let target = set
                     .scenes
                     .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.id == name || s.name == name);
-                let (i, _) = matches
-                    .next()
-                    .ok_or_else(|| format!("No scene named {name}"))?;
-                if matches.next().is_some() {
-                    return Err(format!("Ambiguous scene name {name}"));
+                    .find(|s| s.name == target_name)
+                    .ok_or_else(|| format!("No live scene named {target_name}"))?;
+                let (img2, miss2) = render_live_by_name(set, target)?;
+                for m in miss2 {
+                    if !missing.contains(&m) {
+                        missing.push(m);
+                    }
                 }
-                i
-            }
+                Some(img2)
+            } else if layout == "studio_mode" {
+                let preview = set
+                    .scenes
+                    .iter()
+                    .find(|s| s.name != scene.name)
+                    .unwrap_or(scene);
+                let (img2, _) = render_live_by_name(set, preview)?;
+                Some(img2)
+            } else {
+                None
+            };
+            let panels = if layout == "multiview" {
+                let mut list = Vec::with_capacity(set.scenes.len());
+                for s in &set.scenes {
+                    let (panel, _) = render_live_by_name(set, s)?;
+                    list.push(panel);
+                }
+                list
+            } else {
+                Vec::new()
+            };
+            (
+                "capture-scenes".to_owned(),
+                scene.name.clone(),
+                scene.layers.len(),
+                image,
+                secondary,
+                panels,
+                missing,
+            )
+        } else {
+            let show = SceneCollection::from_value(&raw)?;
+            let find_index = |sel: Option<&str>| -> R<usize> {
+                match sel {
+                    None => Ok(0),
+                    Some(name) => {
+                        let mut matches = show
+                            .scenes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.id == name || s.name == name);
+                        let (i, _) = matches
+                            .next()
+                            .ok_or_else(|| format!("No scene named {name}"))?;
+                        if matches.next().is_some() {
+                            return Err(format!("Ambiguous scene name {name}"));
+                        }
+                        Ok(i)
+                    }
+                }
+            };
+            let index = find_index(selection)?;
+            let scene = show.scenes.get(index).ok_or("The show holds no scenes")?;
+            let render_idx = |idx: usize| -> R<(Surface, Vec<String>)> {
+                let (mut img, miss) = surface::compose(
+                    &work,
+                    &show.scenes,
+                    idx,
+                    width,
+                    height,
+                    transparent,
+                    |s| {
+                        sources
+                            .get(&s.id)
+                            .map(|entry| source_frame(&work, entry, width, height, &s.id))
+                            .transpose()
+                    },
+                )?;
+                img.resize(&work, width, height)?;
+                Ok((img, miss))
+            };
+            let (image, mut missing) = render_idx(index)?;
+            let secondary = if let Some(target_name) = transition_to_scene {
+                let idx2 = find_index(Some(target_name))?;
+                let (img2, miss2) = render_idx(idx2)?;
+                for m in miss2 {
+                    if !missing.contains(&m) {
+                        missing.push(m);
+                    }
+                }
+                Some(img2)
+            } else if layout == "studio_mode" {
+                let idx2 = if show.scenes.len() > 1 {
+                    (index + 1) % show.scenes.len()
+                } else {
+                    index
+                };
+                let (img2, _) = render_idx(idx2)?;
+                Some(img2)
+            } else {
+                None
+            };
+            let panels = if layout == "multiview" {
+                let mut list = Vec::with_capacity(show.scenes.len());
+                for idx in 0..show.scenes.len() {
+                    let (panel, _) = render_idx(idx)?;
+                    list.push(panel);
+                }
+                list
+            } else {
+                Vec::new()
+            };
+            (
+                show.name,
+                scene.name.clone(),
+                scene.sources.len(),
+                image,
+                secondary,
+                panels,
+                missing,
+            )
         };
-        let scene = show.scenes.get(index).ok_or("The show holds no scenes")?;
-        let (image, missing) = surface::compose(
+
+    // Assemble final output frame(s) based on layout, transition, and frame count.
+    let mut rendered_frames: Vec<Surface> = Vec::with_capacity(frame_count);
+    if layout == "multiview" {
+        let mv = compose_layout_canvas(&work, "multiview", &multiview_panels, width, height)?;
+        rendered_frames.push(mv);
+    } else if layout == "studio_mode" {
+        let preview = secondary_image.as_ref().unwrap_or(&primary_image);
+        let panels = [
+            Surface::from_pixels(&work, preview.width, preview.height, preview.pixels.clone())?,
+            Surface::from_pixels(
+                &work,
+                primary_image.width,
+                primary_image.height,
+                primary_image.pixels.clone(),
+            )?,
+        ];
+        let sm = compose_layout_canvas(&work, "studio_mode", &panels, width, height)?;
+        rendered_frames.push(sm);
+    } else if let Some(ref target_img) = secondary_image {
+        if frame_count <= 1 {
+            let t = transition_progress.unwrap_or(0.5);
+            rendered_frames.push(blend_surface_transition(
+                &work,
+                &primary_image,
+                target_img,
+                &transition_kind,
+                t,
+            )?);
+        } else {
+            let denom = (frame_count - 1).max(1) as f32;
+            for f in 0..frame_count {
+                work.check()?;
+                let t = transition_progress.unwrap_or_else(|| f as f32 / denom);
+                rendered_frames.push(blend_surface_transition(
+                    &work,
+                    &primary_image,
+                    target_img,
+                    &transition_kind,
+                    t,
+                )?);
+            }
+        }
+    } else {
+        rendered_frames.push(primary_image);
+    }
+
+    let canvas_bytes = std::mem::size_of_val(rendered_frames[0].pixels.as_slice());
+    let encode_receipt = if let Some(ref vopts) = video_opts {
+        let mut frame_refs: Vec<&[[f32; 4]]> = Vec::with_capacity(frame_count);
+        for f in 0..frame_count {
+            let surf = rendered_frames
+                .get(f)
+                .unwrap_or_else(|| rendered_frames.last().expect("at least one frame"));
+            frame_refs.push(surf.pixels.as_slice());
+        }
+        Some(publish_video(
             &work,
-            &show.scenes,
-            index,
+            output,
+            format,
             width,
             height,
-            transparent,
-            |s| {
-                sources
-                    .get(&s.id)
-                    .map(|entry| source_frame(&work, entry, width, height, &s.id))
-                    .transpose()
-            },
-        )?;
-        (
-            show.name,
-            scene.name.clone(),
-            scene.sources.len(),
-            image,
-            missing,
-        )
+            &frame_refs,
+            vopts,
+        )?)
+    } else {
+        publish(&work, output, format, depth, transparent, &rendered_frames[0])?;
+        None
     };
-    image.resize(&work, width, height)?;
-    publish(&work, output, format, depth, transparent, &image)?;
-    Ok(json!({
-        "action":"render","show":title,"scene":name,"output":output,
-        "format":format.name(),"width":image.width,"height":image.height,"bit_depth":depth,
-        "transparent":transparent,"layers":layers,"sources_supplied":sources.len(),
-        "partial":!missing.is_empty(),"sources_without_frames":missing,
-        "compute":{"engine":"cpu","workers":work.workers(),"precision":"f32",
-            "canvas_bytes":std::mem::size_of_val(image.pixels.as_slice()),"device_transfer_bytes":0}
-    }))
+
+    let compute_report = work.compute_report(canvas_bytes).to_json();
+    let mut response = json!({
+        "action": "render",
+        "show": title,
+        "scene": name,
+        "output": output,
+        "format": format.name(),
+        "layout": layout,
+        "width": width,
+        "height": height,
+        "bit_depth": depth,
+        "transparent": transparent,
+        "frames": frame_count,
+        "layers": layers,
+        "sources_supplied": sources.len(),
+        "partial": !missing.is_empty(),
+        "sources_without_frames": missing,
+        "compute": compute_report,
+    });
+    if let Some(enc) = encode_receipt {
+        response["encode"] = enc.to_json();
+    }
+    Ok(response)
 }
 
 struct Staging(PathBuf);
@@ -393,6 +1057,70 @@ impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn publish_video(
+    work: &Render,
+    output: &Path,
+    format: Format,
+    width: u32,
+    height: u32,
+    frames: &[&[[f32; 4]]],
+    options: &CompositorVideoEncodeOptions,
+) -> R<CompositorEncodeReceipt> {
+    work.check()?;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("Video dimensions overflow")?;
+    let scratch = pixel_count
+        .checked_mul(64)
+        .and_then(|n| n.checked_add(1 << 20))
+        .ok_or("Encoder workspace overflow")?;
+    let _memory = WorkingSet::reserve(scratch)?;
+    let mut headroom = Vec::<u8>::new();
+    headroom
+        .try_reserve_exact(scratch)
+        .map_err(|e| format!("Cannot allocate video workspace: {e}"))?;
+    drop(headroom);
+
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let path = output.with_file_name(format!(
+        ".render-{:032x}.{}",
+        u128::from_ne_bytes(nonce),
+        format.name()
+    ));
+    let file = File::create_new(&path).map_err(|e| format!("Cannot stage render: {e}"))?;
+    let stage = Staging(path);
+    let receipt = encode_compositor_video(
+        &stage.0,
+        file,
+        format,
+        width,
+        height,
+        frames,
+        options,
+        &|| work.check(),
+    )?;
+    // Open a fresh writable handle after Mp4Writer & optional audio resync
+    // finish (Windows FlushFileBuffers requires GENERIC_WRITE on the handle).
+    let flush = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&stage.0)
+        .map_err(|e| format!("Cannot flush render: {e}"))?;
+    flush
+        .sync_all()
+        .map_err(|e| format!("Cannot flush render: {e}"))?;
+    drop(flush);
+    work.check()?;
+    publish_media(&stage.0, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without replacement: {e}",
+            output.display()
+        )
+    })?;
+    Ok(receipt)
 }
 
 fn publish(
@@ -415,7 +1143,7 @@ fn publish(
             .len()
             .checked_mul(16)
             .and_then(|n| n.checked_add(8192)),
-        Format::Mp4 => image
+        Format::Mp4 | Format::Mov => image
             .pixels
             .len()
             .checked_mul(64)
@@ -423,14 +1151,6 @@ fn publish(
     }
     .ok_or("Encoder workspace overflow")?;
     let _memory = WorkingSet::reserve(scratch)?;
-    if format == Format::Mp4 {
-        // The video encoder allocates separate reconstruction planes. Probe
-        // address-space headroom as well as physical memory before entering it.
-        // Release the probe before allocating the actual planes.
-        let mut headroom = Vec::<u8>::new();
-        headroom.try_reserve_exact(scratch)
-            .map_err(|e| format!("Cannot allocate video workspace: {e}"))?;
-    }
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
     let path = output.with_file_name(format!(
@@ -456,8 +1176,6 @@ fn publish(
         .map_err(|e| format!("Cannot flush render: {e}"))?;
     drop(sync);
     work.check()?;
-    // Both publication primitives reject a competing writer or alias that
-    // appeared after preflight. Moving also works on removable Windows media.
     publish_media(&stage.0, output).map_err(|e| {
         format!(
             "Cannot publish {} without replacement: {e}",
@@ -482,9 +1200,33 @@ fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str)
         .ok_or_else(|| format!("Invalid source {id}"))?;
     match (obj.get("color"), path_field(obj, "image")?) {
         (Some(Value::String(text)), None) => Surface::new(work, width, height, hex(text)?),
-        (None, Some(path)) => ppm(work, path),
+        (None, Some(path)) => load_source_image(work, path),
         _ => Err(format!("Source {id} needs exactly one colour or image")),
     }
+}
+
+/// Load a source image in binary P6 PPM (8/16-bit), PNG (8/16-bit full precision),
+/// or uncompressed BMP (24/32-bit), detected from its file signature.
+fn load_source_image(work: &Render, path: &Path) -> R<Surface> {
+    work.check()?;
+    let mut head = [0u8; 8];
+    let n = {
+        let mut f = File::open(path).map_err(|e| format!("Cannot read source image: {e}"))?;
+        f.read(&mut head)
+            .map_err(|e| format!("Cannot read source image: {e}"))?
+    };
+    if n >= 8 && head == *b"\x89PNG\r\n\x1a\n" {
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read PNG source: {e}"))?;
+        let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32(&bytes)?;
+        return Surface::from_pixels(work, w, h, pixels);
+    }
+    if n >= 2 && &head[..2] == b"BM" {
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read BMP source: {e}"))?;
+        let (w, h, pixels) =
+            disc_library::studio_compositor::image_io::decode_bmp_rgba_f32(&bytes, path)?;
+        return Surface::from_pixels(work, w, h, pixels);
+    }
+    ppm(work, path)
 }
 
 fn hex(text: &str) -> R<Pixel> {
@@ -821,5 +1563,73 @@ mod tests {
         // Fill mode also reaches the canvas unchanged in geometry.
         let fill = FitMode::Fill;
         assert_eq!(fill, FitMode::Fill);
+    }
+
+    #[test]
+    fn live_16bit_composition_preserves_10bit_p010_shades_without_8bit_collapse() {
+        use super::super::encoder::EncoderProfile;
+        use crate::hw_encoder_tuning::{PixelFormat, RateControlMode, RateProfile, VideoCodec};
+
+        let mut scene = Scene::new("HDR10", 8, 8);
+        scene.layers.push(Layer::full_canvas(
+            "Left",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "high_a".into(),
+            },
+            4,
+            8,
+        ));
+        let mut right = Layer::full_canvas(
+            "Right",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "high_b".into(),
+            },
+            4,
+            8,
+        );
+        right.transform.x = 4;
+        scene.layers.push(right);
+
+        // Two adjacent 10-bit neutral shades (32799 and 32863 in 16-bit) that
+        // BOTH collapse to the exact same 8-bit value 128 when truncated.
+        let shade_a: [u16; 4] = [32_799, 32_799, 32_799, 65_535];
+        let shade_b: [u16; 4] = [32_863, 32_863, 32_863, 65_535];
+        let frame_a = Frame::from_rgba16(4, 8, 0, vec![shade_a; 32]).unwrap();
+        let frame_b = Frame::from_rgba16(4, 8, 0, vec![shade_b; 32]).unwrap();
+        assert_eq!(frame_a.pixel(0, 0), frame_b.pixel(0, 0), "8-bit BGRA collapses both shades");
+
+        let mut resolver = FixedResolver::new();
+        resolver.serve("high_a", frame_a);
+        resolver.serve("high_b", frame_b);
+        let canvas = render_scene(&scene, 10, &mut resolve_fixed(&mut resolver)).unwrap();
+
+        // 16-bit plane survives composition intact.
+        let high = canvas.rgba16.as_ref().expect("live render retains 16-bit plane");
+        assert_eq!(high[0][0], 32_799);
+        assert_eq!(high[4][0], 32_863);
+
+        // Direct 16-bit -> 10-bit P010 encoder picture keeps distinct 10-bit Y codewords.
+        let profile = EncoderProfile {
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            bit_depth: 10,
+            rate: RateProfile::for_bitrate(20_000, RateControlMode::VariableBitrate),
+            lookahead_frames: 4,
+            hardware: true,
+            keyframe_interval_frames: 60,
+        };
+        let mut p010 = Vec::new();
+        profile
+            .prepare_picture_rgba16(high, 8, 8, &mut p010)
+            .unwrap();
+        let y_left = u16::from_le_bytes([p010[0], p010[1]]) >> 6;
+        let y_right = u16::from_le_bytes([p010[8], p010[9]]) >> 6;
+        assert_ne!(
+            y_left, y_right,
+            "10-bit P010 luma must distinguish shades {y_left} vs {y_right}"
+        );
+        assert_eq!(y_right, y_left + 1);
     }
 }

@@ -1157,7 +1157,16 @@ fn validate_strict_operation_fields(
             let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
             let allowed: &[&str] = match action {
                 "status" => &["action"],
-                "render" => &["action", "show", "show_file", "scene", "output", "sources", "sources_file", "width", "height", "transparent", "bit_depth", "cancel_file"],
+                "render" => &[
+                    "action", "show", "show_file", "scene", "output", "sources", "sources_file",
+                    "width", "height", "transparent", "bit_depth", "cancel_file",
+                    "accelerator", "layout", "transition", "transition_to_scene",
+                    "transition_progress", "frames", "fps", "fps_num", "fps_den", "cfr",
+                    "codec", "rate_control", "passes", "bitrate_kbps", "max_bitrate_kbps",
+                    "qp", "crf", "keyframe_interval", "b_frames", "profile", "color_space",
+                    "full_range", "audio_source", "audio_tracks", "audio_bitrate_kbps",
+                    "audio_resync",
+                ],
                 other => return Err(format!("Unknown studio_compositor action {other}")),
             };
             for (key, value) in fields {
@@ -1165,17 +1174,45 @@ fn validate_strict_operation_fields(
                     return Err(format!("Unknown studio_compositor field {key:?} for {action}"));
                 }
                 match key.as_str() {
-                    "width" | "height" if !value.as_u64().is_some_and(|n| n > 0 && n <= u32::MAX as u64) =>
-                        return Err(format!("studio_compositor.{key} must be a positive 32-bit integer")),
+                    "width" | "height" | "frames" | "fps" | "fps_num" | "fps_den"
+                    | "bitrate_kbps" | "max_bitrate_kbps" | "keyframe_interval"
+                    | "audio_bitrate_kbps"
+                        if !value.as_u64().is_some_and(|n| n > 0 && n <= u32::MAX as u64) =>
+                    {
+                        return Err(format!("studio_compositor.{key} must be a positive 32-bit integer"));
+                    }
                     "bit_depth" if !matches!(value.as_u64(), Some(8 | 16)) =>
                         return Err("studio_compositor.bit_depth must be 8 or 16".into()),
-                    "transparent" if !value.is_boolean() =>
-                        return Err("studio_compositor.transparent must be a boolean".into()),
-                    "show_file" | "sources_file" | "output" | "cancel_file" if !value.as_str().is_some_and(|s| !s.trim().is_empty()) =>
-                        return Err(format!("studio_compositor.{key} must be a nonblank path")),
-                    "scene" if !value.is_string() => return Err("studio_compositor.scene must be text".into()),
-                    "show" if !value.is_object() && !value.is_string() => return Err("studio_compositor.show must be an object or JSON text".into()),
-                    "sources" if !value.is_object() => return Err("studio_compositor.sources must be an object".into()),
+                    "passes" if !matches!(value.as_u64(), Some(1 | 2)) =>
+                        return Err("studio_compositor.passes must be 1 or 2".into()),
+                    "qp" | "crf" if !value.as_u64().is_some_and(|n| n <= 51) =>
+                        return Err(format!("studio_compositor.{key} must be an integer from 0 to 51")),
+                    "b_frames" if !value.as_u64().is_some_and(|n| n <= 3) =>
+                        return Err("studio_compositor.b_frames must be an integer from 0 to 3".into()),
+                    "transparent" | "cfr" | "full_range" if !value.is_boolean() =>
+                        return Err(format!("studio_compositor.{key} must be a boolean")),
+                    "show_file" | "sources_file" | "output" | "cancel_file" | "audio_source"
+                        if !value.as_str().is_some_and(|s| !s.trim().is_empty()) =>
+                    {
+                        return Err(format!("studio_compositor.{key} must be a nonblank path"));
+                    }
+                    "scene" | "transition_to_scene" | "accelerator" | "layout" | "transition"
+                    | "codec" | "rate_control" | "profile" | "color_space"
+                        if !value.is_string() =>
+                    {
+                        return Err(format!("studio_compositor.{key} must be text"));
+                    }
+                    "transition_progress"
+                        if !value.as_f64().is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v)) =>
+                    {
+                        return Err("studio_compositor.transition_progress must be a number from 0 to 1".into());
+                    }
+                    "show" if !value.is_object() && !value.is_string() =>
+                        return Err("studio_compositor.show must be an object or JSON text".into()),
+                    "sources" | "audio_resync" if !value.is_object() =>
+                        return Err(format!("studio_compositor.{key} must be an object")),
+                    "audio_tracks" if !value.is_array() =>
+                        return Err("studio_compositor.audio_tracks must be an array".into()),
                     _ => {}
                 }
             }
@@ -5034,23 +5071,65 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
 }
 
 pub(crate) fn studio_compositor_input_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("action".into(), json!({"type": "string", "enum": ["status", "render"]}));
+    props.insert("show".into(), json!({"type": ["object", "string"]}));
+    props.insert("show_file".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("scene".into(), json!({"type": "string"}));
+    props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("sources".into(), json!({"type": "object"}));
+    props.insert("sources_file".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("width".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("height".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("transparent".into(), json!({"type": "boolean"}));
+    props.insert("bit_depth".into(), json!({"type": "integer", "enum": [8, 16]}));
+    props.insert("cancel_file".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("accelerator".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("layout".into(), json!({"type": "string", "enum": ["program", "studio_mode", "multiview"]}));
+    props.insert("transition".into(), json!({"type": "string", "enum": ["cut", "fade", "swipe", "slide", "luma_wipe"]}));
+    props.insert("transition_to_scene".into(), json!({"type": "string"}));
+    props.insert("transition_progress".into(), json!({"type": "number", "minimum": 0.0, "maximum": 1.0}));
+    props.insert("frames".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("fps".into(), json!({"type": "integer", "minimum": 1, "maximum": 240}));
+    props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("cfr".into(), json!({"type": "boolean"}));
+    props.insert("codec".into(), json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra"]}));
+    props.insert("rate_control".into(), json!({"type": "string", "enum": ["vbr", "cbr", "cqp", "crf", "lossless"]}));
+    props.insert("passes".into(), json!({"type": "integer", "enum": [1, 2]}));
+    props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("max_bitrate_kbps".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("qp".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+    props.insert("crf".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+    props.insert("keyframe_interval".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    props.insert("b_frames".into(), json!({"type": "integer", "minimum": 0, "maximum": 3}));
+    props.insert("profile".into(), json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]}));
+    props.insert("color_space".into(), json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]}));
+    props.insert("full_range".into(), json!({"type": "boolean"}));
+    props.insert("audio_source".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("audio_tracks".into(), json!({"type": "array", "items": {"type": "object"}}));
+    props.insert("audio_bitrate_kbps".into(), json!({"type": "integer", "minimum": 64, "maximum": 512}));
+    props.insert(
+        "audio_resync".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "offset_ms": {"type": "integer"},
+                "video_speed_ratio": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+                "reference_audio": {"type": "string", "minLength": 1}
+            }
+        }),
+    );
+    let status_forbidden: Vec<Value> = props
+        .keys()
+        .filter(|k| k.as_str() != "action")
+        .map(|k| json!({"required": [k]}))
+        .collect();
     let direct = json!({
         "type": "object",
         "additionalProperties": false,
-        "properties": {
-            "action": {"type": "string", "enum": ["status", "render"]},
-            "show": {"type": ["object", "string"]},
-            "show_file": {"type": "string", "minLength": 1},
-            "scene": {"type": "string"},
-            "output": {"type": "string", "minLength": 1},
-            "sources": {"type": "object"},
-            "sources_file": {"type": "string", "minLength": 1},
-            "width": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
-            "height": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
-            "transparent": {"type": "boolean"},
-            "bit_depth": {"type": "integer", "enum": [8, 16]},
-            "cancel_file": {"type": "string", "minLength": 1}
-        },
+        "properties": Value::Object(props),
         "allOf": [{
             "if": {"properties": {"action": {"const": "render"}}, "required": ["action"]},
             "then": {"required": ["output"], "oneOf": [
@@ -5058,12 +5137,7 @@ pub(crate) fn studio_compositor_input_schema() -> Value {
                 {"required": ["show_file"], "not": {"required": ["show"]}}
             ], "not": {"required": ["sources", "sources_file"]}},
             "else": {"properties": {"action": {"const": "status"}},
-                "not": {"anyOf": [
-                    {"required": ["show"]}, {"required": ["show_file"]}, {"required": ["scene"]},
-                    {"required": ["output"]}, {"required": ["sources"]}, {"required": ["sources_file"]},
-                    {"required": ["width"]}, {"required": ["height"]}, {"required": ["transparent"]},
-                    {"required": ["bit_depth"]}, {"required": ["cancel_file"]}
-                ]}}
+                "not": {"anyOf": status_forbidden}}
         }]
     });
     // Expose the same field definitions to flat tool consumers and to clients
@@ -5504,7 +5578,26 @@ fn operation_defaults_inner(
         reject_unknown_fields(
             &Value::Object(values.clone()),
             "studio_compositor",
-            &["show_file", "sources_file", "width", "height"],
+            &[
+                "show_file",
+                "sources_file",
+                "width",
+                "height",
+                "codec",
+                "rate_control",
+                "passes",
+                "bitrate_kbps",
+                "max_bitrate_kbps",
+                "qp",
+                "crf",
+                "fps",
+                "fps_num",
+                "fps_den",
+                "cfr",
+                "profile",
+                "color_space",
+                "accelerator",
+            ],
         )?;
         for key in ["show_file", "sources_file"] {
             if let Some(value) = values.get(key) {
@@ -5513,10 +5606,34 @@ fn operation_defaults_inner(
                 }
             }
         }
-        for key in ["width", "height"] {
+        for key in ["width", "height", "bitrate_kbps", "max_bitrate_kbps", "fps", "fps_num", "fps_den"] {
             if let Some(value) = values.get(key) {
                 if !value.as_u64().is_some_and(|size| size > 0 && size <= u32::MAX as u64) {
                     return Err(format!("studio_compositor.{key} must be a positive 32-bit integer"));
+                }
+            }
+        }
+        if let Some(value) = values.get("passes") {
+            if !matches!(value.as_u64(), Some(1 | 2)) {
+                return Err("studio_compositor.passes must be 1 or 2".into());
+            }
+        }
+        for key in ["qp", "crf"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_u64().is_some_and(|q| q <= 51) {
+                    return Err(format!("studio_compositor.{key} must be an integer from 0 to 51"));
+                }
+            }
+        }
+        if let Some(value) = values.get("cfr") {
+            if !value.is_boolean() {
+                return Err("studio_compositor.cfr must be a boolean".into());
+            }
+        }
+        for key in ["codec", "rate_control", "profile", "color_space", "accelerator"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(format!("studio_compositor.{key} must be a nonblank string"));
                 }
             }
         }

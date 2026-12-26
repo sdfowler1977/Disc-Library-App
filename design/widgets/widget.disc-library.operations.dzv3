@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:111a8a7663d62422ebc375c000706a66d920efe14fad21c9ef5527ee2458cfdb",
+  "content_digest": "sha256:073fc5592ebb32ec9b990167e46b7fe345261d14763b0ad19c3b1cad962b1660",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -122,6 +122,6 @@
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
     },
-    "studio_compositor": {"label":"Studio compositor","actions":["status","render"],"fields":["show_file:path","scene:text","output:path","sources_file:path","width:uint","height:uint"]}
+    "studio_compositor": {"label":"Studio compositor","actions":["status","render"],"fields":["show_file:path","scene:text","output:path","sources_file:path","width:uint","height:uint","frames:uint","fps:uint","cfr:bool","codec:choice:h264|h264_intra|hevc|hevc_intra","rate_control:choice:vbr|cbr|cqp|crf|lossless","passes:uint","bitrate_kbps:uint","max_bitrate_kbps:uint","qp:uint","profile:choice:baseline|main|high|mezzanine","color_space:choice:bt709|bt601|bt2020_pq|bt2020_hlg","layout:choice:program|studio_mode|multiview","transition:choice:cut|fade|swipe|slide|luma_wipe","transition_to_scene:text","audio_source:path","accelerator:choice:auto|cpu|gpu|npu"]}
   }
 }

@@ -3899,6 +3899,27 @@ fn operation_result_lines(
                     resp["scene"].as_str().unwrap_or("—"),
                     resp["width"].as_u64().unwrap_or(0), resp["height"].as_u64().unwrap_or(0),
                     resp["layers"].as_u64().unwrap_or(0)));
+                if let Some(enc) = resp.get("encode").and_then(OperationValue::as_object) {
+                    push_wrapped(&mut lines, format!(
+                        "Encode: {} {} ({}-pass)  ·  {}/{} fps CFR={}  ·  {} frame(s)",
+                        enc.get("codec").and_then(OperationValue::as_str).unwrap_or("h264"),
+                        enc.get("rate_control").and_then(OperationValue::as_str).unwrap_or("vbr"),
+                        enc.get("passes").and_then(OperationValue::as_u64).unwrap_or(1),
+                        enc.get("fps_num").and_then(OperationValue::as_u64).unwrap_or(30),
+                        enc.get("fps_den").and_then(OperationValue::as_u64).unwrap_or(1),
+                        enc.get("cfr").and_then(OperationValue::as_bool).unwrap_or(true),
+                        enc.get("frames_encoded").and_then(OperationValue::as_u64).unwrap_or(1),
+                    ));
+                }
+                if let Some(comp) = resp.get("compute").and_then(OperationValue::as_object) {
+                    push_wrapped(&mut lines, format!(
+                        "Compute: {} ({})  ·  {} / {} workers",
+                        comp.get("engine").and_then(OperationValue::as_str).unwrap_or("cpu"),
+                        comp.get("cpu_isa").and_then(OperationValue::as_str).unwrap_or("scalar"),
+                        comp.get("workers").and_then(OperationValue::as_u64).unwrap_or(1),
+                        comp.get("worker_budget").and_then(OperationValue::as_u64).unwrap_or(1),
+                    ));
+                }
                 if let Some(missing) = resp["sources_without_frames"].as_array() {
                     push_wrapped(&mut lines, format!("Missing source frames: {}", missing.len()));
                     for source in missing.iter().take(3) {

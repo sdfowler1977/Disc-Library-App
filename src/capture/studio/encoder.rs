@@ -98,6 +98,48 @@ impl EncoderProfile {
         }
         Ok(())
     }
+
+    /// Prepare an encoder input picture directly from 16-bit straight RGBA
+    /// samples (`width * height` entries in `0..=65535`).
+    ///
+    /// When the negotiated profile is 10-bit (`P010`), this converts directly
+    /// from 16-bit RGBA into 10-bit BT.709 P010 without ever truncating to
+    /// 8-bit BGRA/NV12.
+    pub fn prepare_picture_rgba16(
+        &self,
+        rgba16: &[[u16; 4]],
+        width: u32,
+        height: u32,
+        into: &mut Vec<u8>,
+    ) -> R<()> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != expected {
+            return Err(format!(
+                "the 16-bit composited picture holds {} pixels, expected {expected} for {width}x{height}",
+                rgba16.len()
+            ));
+        }
+        if self.bit_depth >= 10 {
+            let p010_len = expected
+                .checked_mul(3)
+                .ok_or("P010 buffer length overflow")?;
+            into.resize(p010_len, 0);
+            crate::capture::rgba16_to_p010(rgba16, width as usize, height as usize, into);
+            Ok(())
+        } else {
+            let mut bgra = Vec::with_capacity(expected * 4);
+            for &[r, g, b, a] in rgba16 {
+                let to8 = |v: u16| ((u32::from(v) * 255 + 32_767) / 65_535) as u8;
+                bgra.extend_from_slice(&[to8(b), to8(g), to8(r), to8(a)]);
+            }
+            let nv12_len = expected * 3 / 2;
+            into.resize(nv12_len, 0);
+            crate::capture::bgra_to_nv12(&bgra, width as usize, height as usize, into);
+            Ok(())
+        }
+    }
 }
 
 /// Every change the studio's negotiation had to make.
@@ -575,6 +617,12 @@ impl Packetizer {
 pub trait PacketSink {
     /// Accept one packet.
     fn write_packet(&mut self, packet: &Packet) -> R<()>;
+    /// Accept a video packet paired with full 16-bit straight RGBA samples so
+    /// 10-bit/HDR encoders bypass 8-bit BGRA truncation. Sinks that only accept
+    /// 8-bit or encoded bytes fall through to `write_packet`.
+    fn write_video_packet_16bit(&mut self, packet: &Packet, _rgba16: &[[u16; 4]]) -> R<()> {
+        self.write_packet(packet)
+    }
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
     /// Ask the next encoded picture to be a keyframe, where the sink encodes.

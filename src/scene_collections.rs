@@ -1103,9 +1103,10 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
         })
     );
     let tmp = path.with_file_name(unique);
-    fs::write(&tmp, text)
+    let mut file = fs::File::create(&tmp)
+        .map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
         .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
-    let file = fs::File::open(&tmp).map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
     file.sync_all()
         .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
     drop(file);
