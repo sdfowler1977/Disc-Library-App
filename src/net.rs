@@ -175,6 +175,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
@@ -217,6 +218,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                         "float" => json!({"type":"number"}),
                         "bool" => json!({"type":"boolean"}),
                         "secret" => json!({"type":"string","writeOnly":true}),
+                        "object" => json!({"type":"object"}),
                         "list" => json!({"type":"array","items":{"type":"object"}}),
                         "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                         _ => json!({"type":"string"}),
@@ -389,13 +391,17 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 .get("minItems")
                 .and_then(V::as_u64)
                 .is_none_or(|min| arr.len() >= min as usize);
+            let max_items_ok = d
+                .get("maxItems")
+                .and_then(V::as_u64)
+                .is_none_or(|max| arr.len() <= max as usize);
             let items_ok = match d.get("items") {
                 Some(item_schema) if item_schema.is_object() => {
                     arr.iter().all(|elem| matches_schema_prop(item_schema, elem))
                 }
                 _ => true,
             };
-            min_items_ok && items_ok
+            min_items_ok && max_items_ok && items_ok
         }),
         Some("object") => v.as_object().is_some_and(|obj| {
             let req_ok = d
@@ -557,7 +563,15 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         // File operations accept either their native argument object or a
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
+            // The audio track splitter carries its own `input` field - the
+            // audio file it reads - so the envelope rule would refuse the
+            // direct form this operation is named by. Every other operation
+            // has no `input` field of its own, so `input` there is always
+            // the envelope and must stand alone.
+            if key == "input"
+                && k != "audio_track_splitter"
+                && (args.len() != 1 || !(v.is_string() || v.is_object()))
+            {
                 return Err("Use either input or direct operation arguments".into());
             }
             continue;
@@ -566,6 +580,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
+        if k == "audio_track_splitter" && key == "input" {
+            let is_envelope = v.is_object()
+                || v.as_str()
+                    .is_some_and(|s| s.trim_start().starts_with('{'));
+            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+        }
         if matches!(
             k,
             "network_delivery"
@@ -771,6 +793,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "streaming_outputs"
                             | "live_chapter_markers"
                             | "scene_collections"
+                            | "audio_track_splitter"
                             | "audio_loudness"
                             | "audio_mastering"
                             | "audio_route"

@@ -1323,6 +1323,47 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "audio_track_splitter" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio track splitter action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "analyze" => &[
+                    "action",
+                    "input",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                ],
+                "split" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "output_format",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                    "name_template",
+                    "write_tags",
+                    "track_sheet",
+                ],
+                "tag" => &["action", "input", "output", "write_tags", "tags"],
+                "status" => &["action"],
+                other => return Err(format!("Unknown audio track splitter action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -4896,6 +4937,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "metadata_tag_editor"
+            | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5243,6 +5285,9 @@ fn operation_defaults_inner(
     if name == "drive_watch" {
         validate_drive_watch_input(&Value::Object(values.clone()))?;
     }
+    if name == "audio_track_splitter" {
+        crate::audio_track_splitter::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5408,6 +5453,19 @@ fn operation_defaults_inner(
 /// and the Settings tab editor).
 pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
     operation_defaults_inner(name, text, true).map(|_| ())
+}
+
+/// Validate a dotted operation setting key (such as
+/// `audio_track_splitter.<field>`) against the same saved-default rules
+/// enforced on whole-JSON operation defaults.
+pub(crate) fn validate_dotted_operation_setting(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if let Some(field) = key.strip_prefix("audio_track_splitter.") {
+        crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    Ok(())
 }
 
 fn merge_widget_state_layer(
@@ -5579,6 +5637,7 @@ fn operation_input_with_saved(
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
+            | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5644,7 +5703,7 @@ fn operation_input_with_saved(
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if matches!(name, "scene_collections" | "metadata_tag_editor") {
+        } else if matches!(name, "scene_collections" | "metadata_tag_editor" | "audio_track_splitter") {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -5669,14 +5728,18 @@ fn operation_input_with_saved(
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "restore_presets"
+                | "audio_track_splitter"
         ) {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else if name == "memory_budget" {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            } else if name == "restore_presets" {
-                &[
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "restore_presets" => &[
                     "default_preset",
                     "target_height",
                     "ai_refine",
@@ -5685,14 +5748,17 @@ fn operation_input_with_saved(
                     "height",
                     "target",
                     "ask",
-                ]
-            } else {
-                &["directory"]
+                ],
+                "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                _ => &["directory"],
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
                     return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
                 }
+            }
+            if name == "audio_track_splitter" {
+                crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5722,6 +5788,7 @@ fn operation_input_with_saved(
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "captions" => Some("captions."),
@@ -5784,6 +5851,8 @@ fn operation_input_with_saved(
                     let value = settings_registry::parse_text_value(descriptor.kind, &raw)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     settings_registry::validate_descriptor_value(descriptor, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
@@ -6205,6 +6274,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "audio_track_splitter" => {
+            sync_memory_budget_settings()?;
+            crate::audio_track_splitter::operation(&x)
+        }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
@@ -7687,6 +7760,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 validate_operation_defaults(row.key, &defaults)?;
             }
+            validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }

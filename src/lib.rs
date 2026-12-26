@@ -32,6 +32,7 @@ pub mod metadata_tag_editor;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod audio_track_splitter;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
