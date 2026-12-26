@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:43b4d5e346c89eb8b4db4621f8506295a6e160f33f57f43ce87da22737b6f69a",
+  "content_digest": "sha256:d87739de2f3cea7e460976d866cd763775ed0fe3ecda4969d98e2e292b775ab3",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -84,7 +84,7 @@
       "fields": ["input:path", "output_dir:path", "output:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff", "name_template:text", "write_tags:bool", "track_sheet:bool", "silence_threshold_db:float", "min_silence_seconds:float", "detect_fades:bool", "padding_ms:uint", "manual_splits:list:seconds.float", "tags:object"]
     },
     "vhs_calibration": {"label":"Tape calibration","fields":["source:path","output:path","size:text","levels:choice:legal|full","setup:float","border:bool","chroma:bool","delay_limit:uint","reference:text","crop_border:bool"]},
-    "vhs_restore": {"label":"Tape restoration","fields":["source:path","output:path","size:text","field_order:choice:auto|frames|top_field_first|bottom_field_first","deinterlace:choice:none|bob|blend|adaptive","motion:float","luma:float","chroma:float","temporal:float","tracking:float","jitter_limit:uint","head_switch:text","chroma_alignment:bool","hum:text","hum_harmonics:uint","hiss:float","clicks:bool","click_threshold:float","dc:bool","workers:uint","tune:path"]},
+    "vhs_restore": {"label":"Tape restoration","fields":["source:path","output:path","size:text","field_order:choice:auto|frames|top_field_first|bottom_field_first","deinterlace:choice:none|bob|blend|adaptive","motion:float","luma:float","chroma:float","temporal:float","tracking:float","jitter_limit:uint","head_switch:text","chroma_alignment:bool","tbc:bool","hum:text","hum_harmonics:uint","hiss:float","wow_flutter:float","clicks:bool","click_threshold:float","dc:bool","workers:uint","tune:path"]},
     "legacy_intake": {"label":"Legacy intake","fields":["source:path","sources:text"]},
     "restore_presets": {
       "label": "Restoration presets",

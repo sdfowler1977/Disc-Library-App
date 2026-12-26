@@ -13,7 +13,7 @@ mod dv;
 mod smacker;
 #[path = "../../src/legacy_footage"]
 mod hevc_root {
-    pub mod hevc;
+    pub(crate) mod hevc;
 }
 pub(crate) use hevc_root::hevc;
 

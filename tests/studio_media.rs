@@ -15,8 +15,10 @@ use std::{
 };
 
 struct Work(PathBuf);
+static WORK_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 impl Work {
     fn new() -> Self {
+        let seq = WORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -24,7 +26,7 @@ impl Work {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("tmp")
-            .join(format!("studio-media-{}-{stamp}", std::process::id()));
+            .join(format!("studio-media-{}-{seq}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
         settings[9] = "true";

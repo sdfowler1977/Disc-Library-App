@@ -2536,9 +2536,11 @@ mod ui_tests {
             "restore:vhs:field:jitter_limit",
             "restore:vhs:field:workers",
             "restore:vhs:field:tune",
+            "restore:vhs:option:tbc:on",
         ] {
             assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
         }
+        a.action("restore:vhs:option:tbc:on").unwrap();
         a.restore.vhs_motion_text = 10.0f64.to_string();
         a.restore.vhs_luma_text = 0.4f64.to_string();
         a.restore.vhs_chroma_text = 0.5f64.to_string();
@@ -2557,6 +2559,7 @@ mod ui_tests {
             "restore:vhs:field:hum",
             "restore:vhs:option:hum_harmonics:3",
             "restore:vhs:field:hiss",
+            "restore:vhs:field:wow_flutter",
             "restore:vhs:field:click_threshold",
             "restore:vhs:option:clicks:on",
             "restore:vhs:option:dc:on",
@@ -2567,6 +2570,7 @@ mod ui_tests {
         a.action("restore:vhs:option:hum_harmonics:3").unwrap();
         a.restore.vhs_hiss_text = 0.35f64.to_string();
         a.restore.vhs_click_threshold_text = 4.5f64.to_string();
+        a.restore.vhs_wow_flutter_text = 0.4f64.to_string();
         a.restore.vhs_head_switch_text = "4".into();
 
         let tuned_out = data.path.join("gui_tuned.mp4");
@@ -2575,7 +2579,9 @@ mod ui_tests {
         assert!(
             a.restore.vhs_result.contains("advisor contributed")
                 && a.restore.vhs.settings().picture.jitter_limit == 12
-                && a.restore.vhs.settings().sound.hum_harmonics == 3,
+                && a.restore.vhs.settings().sound.hum_harmonics == 3
+                && a.restore.vhs.settings().picture.tbc
+                && (a.restore.vhs.settings().sound.wow_flutter - 0.4).abs() < 1e-9,
             "Deep picture/sound/tune settings must take effect: {}",
             a.restore.vhs_result
         );

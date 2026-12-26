@@ -353,23 +353,82 @@ fn luma_code(r: f64, g: f64, b: f64) -> u8 {
 
 // ---------------------------------------------------------------- measurement
 
+/// Measure usable logical CPU parallelism for bounded calibration work,
+/// clamped to the independent work unit count to avoid oversubscription.
+fn calibration_workers(units: usize, override_workers: Option<usize>) -> usize {
+    let max_units = units.max(1);
+    let cores = override_workers
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .max(1);
+    cores.min(max_units)
+}
+
+/// Run `work(first_row, last_row)` over disjoint row bands `[first_row, last_row)`
+/// concurrently across up to `workers` threads, returning band results in exact
+/// row order so callers reduce deterministically.
+fn banded_rows<T: Send>(
+    rows: usize,
+    workers: usize,
+    work: &(dyn Fn(usize, usize) -> T + Sync),
+) -> R<Vec<T>> {
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let active = workers.clamp(1, rows);
+    if active <= 1 {
+        return Ok(vec![work(0, rows)]);
+    }
+    let chunk = rows.div_ceil(active);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(active);
+        let mut first = 0usize;
+        while first < rows {
+            let last = (first + chunk).min(rows);
+            handles.push(scope.spawn(move || work(first, last)));
+            first = last;
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            results.push(
+                handle
+                    .join()
+                    .map_err(|_| "Calibration worker panicked".to_string())?,
+            );
+        }
+        Ok(results)
+    })
+}
+
 /// Row energy: the mean absolute horizontal difference of every line, the
 /// measure the border detector compares a band against. Head-switching
 /// noise is wide-band, so its lines carry far more of it than picture
 /// content does.
-fn row_energy(picture: &Picture) -> Vec<f64> {
+fn row_energy_banded(picture: &Picture, workers: usize) -> R<Vec<f64>> {
     let w = picture.width;
     let h = picture.height;
-    let mut out = vec![0f64; h];
-    for y in 0..h {
-        let mut sum = 0f64;
-        let row = y * w;
-        for x in 0..w - 1 {
-            sum += (picture.luma[row + x + 1] as f64 - picture.luma[row + x] as f64).abs();
+    let denom = (w - 1) as f64;
+    let bands = banded_rows(h, workers, &|first, last| {
+        let mut partial = Vec::with_capacity(last - first);
+        for y in first..last {
+            let mut sum = 0f64;
+            let row = y * w;
+            for x in 0..w - 1 {
+                sum += (picture.luma[row + x + 1] as f64 - picture.luma[row + x] as f64).abs();
+            }
+            partial.push(sum / denom);
         }
-        out[y] = sum / (w - 1) as f64;
+        partial
+    })?;
+    let mut out = Vec::with_capacity(h);
+    for band in bands {
+        out.extend(band);
     }
-    out
+    Ok(out)
 }
 
 /// Scan inward from one edge while the lines stay above the threshold, up
@@ -485,17 +544,91 @@ fn percentile_value(hist: &[u64; 256], total: u64, percentile: f64) -> f64 {
     255.0
 }
 
+/// Run `work` over disjoint banded chunks of the pictures concurrently across
+/// up to `workers` threads. Every worker is spawned before joining so picture
+/// bands execute in parallel, and partial results come back in picture order
+/// so the caller's reduction is deterministic.
+fn banded<T: Send>(
+    pictures: &[Picture],
+    workers: usize,
+    work: &(dyn Fn(&[Picture]) -> T + Sync),
+) -> R<Vec<T>> {
+    let count = pictures.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let active = workers.clamp(1, count);
+    if active <= 1 {
+        return Ok(vec![work(pictures)]);
+    }
+    let chunk_size = count.div_ceil(active);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = pictures
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || work(chunk)))
+            .collect();
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            results.push(
+                handle
+                    .join()
+                    .map_err(|_| "Calibration worker panicked".to_string())?,
+            );
+        }
+        Ok(results)
+    })
+}
+
 /// Measure the black and white anchors of the luma distribution and the
 /// linear correction that restores them to the signal convention: the
 /// measured black maps onto the convention's black level and the measured
 /// white onto the convention's reference white.
-fn measure_levels(pictures: &[Picture], settings: &Settings) -> R<LevelReport> {
+fn measure_levels(
+    pictures: &[Picture],
+    settings: &Settings,
+    workers: usize,
+) -> R<LevelReport> {
+    // Exact integer histograms commute across bands, so picture-banded and
+    // row-banded execution (including single-picture input) yield identical
+    // counts regardless of worker count.
     let mut hist = [0u64; 256];
     let mut total = 0u64;
-    for picture in pictures {
-        for &v in &picture.luma {
-            hist[v as usize] += 1;
-            total += 1;
+    if pictures.len() >= workers && workers > 1 {
+        let bands = banded(pictures, workers, &|chunk| {
+            let mut local = [0u64; 256];
+            let mut count = 0u64;
+            for picture in chunk {
+                for &v in &picture.luma {
+                    local[v as usize] += 1;
+                    count += 1;
+                }
+            }
+            (local, count)
+        })?;
+        for (band_hist, band_total) in bands {
+            for (slot, &count) in band_hist.iter().enumerate() {
+                hist[slot] += count;
+            }
+            total += band_total;
+        }
+    } else {
+        for picture in pictures {
+            let w = picture.width;
+            let bands = banded_rows(picture.height, workers, &|first, last| {
+                let mut local = [0u64; 256];
+                let mut count = 0u64;
+                for &v in &picture.luma[first * w..last * w] {
+                    local[v as usize] += 1;
+                    count += 1;
+                }
+                (local, count)
+            })?;
+            for (band_hist, band_total) in bands {
+                for (slot, &count) in band_hist.iter().enumerate() {
+                    hist[slot] += count;
+                }
+                total += band_total;
+            }
         }
     }
     if total == 0 {
@@ -526,23 +659,99 @@ fn measure_levels(pictures: &[Picture], settings: &Settings) -> R<LevelReport> {
 }
 
 /// Measure the mean drift of the chroma planes from neutral.
-fn measure_chroma_dc(pictures: &[Picture]) -> (f64, f64) {
-    let mut cb_sum = 0f64;
-    let mut cr_sum = 0f64;
-    let mut samples = 0f64;
-    for picture in pictures {
-        for &v in &picture.cb {
-            cb_sum += v as f64;
-            samples += 1.0;
+fn measure_chroma_dc(pictures: &[Picture], workers: usize) -> R<(f64, f64)> {
+    // Exact integer plane sums accumulate across picture or row bands, so
+    // single-picture and multi-picture runs produce identical drifts for any
+    // worker count.
+    let mut cb_sum = 0u64;
+    let mut cr_sum = 0u64;
+    let mut samples = 0u64;
+    if pictures.len() >= workers && workers > 1 {
+        let bands = banded(pictures, workers, &|chunk| {
+            let mut local_cb = 0u64;
+            let mut local_cr = 0u64;
+            let mut local_n = 0u64;
+            for picture in chunk {
+                for &v in &picture.cb {
+                    local_cb += v as u64;
+                    local_n += 1;
+                }
+                for &v in &picture.cr {
+                    local_cr += v as u64;
+                }
+            }
+            (local_cb, local_cr, local_n)
+        })?;
+        for (band_cb, band_cr, band_samples) in bands {
+            cb_sum += band_cb;
+            cr_sum += band_cr;
+            samples += band_samples;
         }
-        for &v in &picture.cr {
-            cr_sum += v as f64;
+    } else {
+        for picture in pictures {
+            let cw = picture.chroma_width();
+            let ch = picture.chroma_height();
+            let bands = banded_rows(ch, workers, &|first, last| {
+                let mut local_cb = 0u64;
+                let mut local_cr = 0u64;
+                let mut local_n = 0u64;
+                for &v in &picture.cb[first * cw..last * cw] {
+                    local_cb += v as u64;
+                    local_n += 1;
+                }
+                for &v in &picture.cr[first * cw..last * cw] {
+                    local_cr += v as u64;
+                }
+                (local_cb, local_cr, local_n)
+            })?;
+            for (band_cb, band_cr, band_samples) in bands {
+                cb_sum += band_cb;
+                cr_sum += band_cr;
+                samples += band_samples;
+            }
         }
     }
-    if samples == 0.0 {
-        return (0.0, 0.0);
+    if samples == 0 {
+        return Ok((0.0, 0.0));
     }
-    (cb_sum / samples - 128.0, cr_sum / samples - 128.0)
+    let denom = samples as f64;
+    Ok((cb_sum as f64 / denom - 128.0, cr_sum as f64 / denom - 128.0))
+}
+
+/// Accumulate circular phase sums over chroma row `cy` of `picture` against
+/// `reference`. Reducing per-row sums in strict `(picture, row)` order makes
+/// floating-point accumulation bit-identical across any worker count.
+fn chroma_phase_row(
+    picture: &Picture,
+    reference: &Picture,
+    cy: usize,
+    settings: &Settings,
+) -> (f64, f64, f64, usize) {
+    let cw = picture.chroma_width();
+    let mut sin_sum = 0f64;
+    let mut cos_sum = 0f64;
+    let mut weight = 0f64;
+    let mut samples = 0usize;
+    let row = cy * cw;
+    for cx in 0..cw {
+        let i = row + cx;
+        let u = picture.cb[i] as f64 - 128.0;
+        let v = picture.cr[i] as f64 - 128.0;
+        let ru = reference.cb[i] as f64 - 128.0;
+        let rv = reference.cr[i] as f64 - 128.0;
+        let m = u.hypot(v);
+        let rm = ru.hypot(rv);
+        if m < settings.phase_min_magnitude || rm < settings.phase_min_magnitude {
+            continue;
+        }
+        let w = m.min(rm);
+        let theta = v.atan2(u) - rv.atan2(ru);
+        sin_sum += w * theta.sin();
+        cos_sum += w * theta.cos();
+        weight += w;
+        samples += 1;
+    }
+    (sin_sum, cos_sum, weight, samples)
 }
 
 /// Measure the chroma phase error against a reference picture. Every pixel
@@ -554,37 +763,61 @@ fn measure_chroma_phase(
     pictures: &[Picture],
     reference: &Picture,
     settings: &Settings,
-) -> (f64, bool, usize) {
+    workers: usize,
+) -> R<(f64, bool, usize)> {
+    // Per-row partial sums are reduced sequentially in `(picture, row)` order
+    // so single-picture and multi-picture runs are deterministic and
+    // bit-identical across worker counts.
     let mut sin_sum = 0f64;
     let mut cos_sum = 0f64;
     let mut weight = 0f64;
     let mut samples = 0usize;
-    for picture in pictures {
-        for cy in 0..picture.chroma_height() {
-            for cx in 0..picture.chroma_width() {
-                let i = picture.chroma_index(cx, cy);
-                let u = picture.cb[i] as f64 - 128.0;
-                let v = picture.cr[i] as f64 - 128.0;
-                let ru = reference.cb[i] as f64 - 128.0;
-                let rv = reference.cr[i] as f64 - 128.0;
-                let m = u.hypot(v);
-                let rm = ru.hypot(rv);
-                if m < settings.phase_min_magnitude || rm < settings.phase_min_magnitude {
-                    continue;
+    if pictures.len() >= workers && workers > 1 {
+        let bands = banded(pictures, workers, &|chunk| {
+            let mut per_pic = Vec::with_capacity(chunk.len());
+            for picture in chunk {
+                let mut rows = Vec::with_capacity(picture.chroma_height());
+                for cy in 0..picture.chroma_height() {
+                    rows.push(chroma_phase_row(picture, reference, cy, settings));
                 }
-                let w = m.min(rm);
-                let theta = v.atan2(u) - rv.atan2(ru);
-                sin_sum += w * theta.sin();
-                cos_sum += w * theta.cos();
-                weight += w;
-                samples += 1;
+                per_pic.push(rows);
+            }
+            per_pic
+        })?;
+        for band in bands {
+            for rows in band {
+                for (row_sin, row_cos, row_weight, row_samples) in rows {
+                    sin_sum += row_sin;
+                    cos_sum += row_cos;
+                    weight += row_weight;
+                    samples += row_samples;
+                }
+            }
+        }
+    } else {
+        for picture in pictures {
+            let ch = picture.chroma_height();
+            let bands = banded_rows(ch, workers, &|first, last| {
+                let mut rows = Vec::with_capacity(last - first);
+                for cy in first..last {
+                    rows.push(chroma_phase_row(picture, reference, cy, settings));
+                }
+                rows
+            })?;
+            for rows in bands {
+                for (row_sin, row_cos, row_weight, row_samples) in rows {
+                    sin_sum += row_sin;
+                    cos_sum += row_cos;
+                    weight += row_weight;
+                    samples += row_samples;
+                }
             }
         }
     }
     if samples < settings.phase_min_samples || weight <= 0.0 {
-        return (0.0, false, samples);
+        return Ok((0.0, false, samples));
     }
-    (sin_sum.atan2(cos_sum).to_degrees(), true, samples)
+    Ok((sin_sum.atan2(cos_sum).to_degrees(), true, samples))
 }
 
 /// Measure the horizontal delay between the chroma detail and the luma
@@ -593,45 +826,119 @@ fn measure_chroma_phase(
 /// capture; the shift that maximises the normalised correlation is refined
 /// to subpixel accuracy by a parabola through the peak, clamped to half a
 /// sample. Positive means the chroma detail lags the luma detail.
-fn measure_chroma_delay(pictures: &[Picture], settings: &Settings) -> (f64, f64) {
+fn measure_chroma_delay(
+    pictures: &[Picture],
+    settings: &Settings,
+    workers: usize,
+) -> R<(f64, f64)> {
     let cw = pictures[0].chroma_width();
     let ch = pictures[0].chroma_height();
     if cw < 4 || ch < 2 {
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     }
     let n = cw - 1;
-    let mut y_detail = vec![0f64; n];
-    let mut c_detail = vec![0f64; n];
-    let mut c_total = 0f64;
-    for picture in pictures {
-        let w = picture.width;
-        let h = picture.height;
-        let mut grad = vec![0f64; w - 1];
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w - 1 {
-                grad[x] +=
-                    (picture.luma[row + x + 1] as f64 - picture.luma[row + x] as f64).abs();
+    // Exact integer column gradient sums accumulate across picture or row
+    // bands, so single-picture and multi-picture runs are bit-identical for
+    // any worker count.
+    let mut y_detail_u = vec![0u64; n];
+    let mut c_detail_u = vec![0u64; n];
+    let mut c_total_u = 0u64;
+    if pictures.len() >= workers && workers > 1 {
+        let bands = banded(pictures, workers, &|chunk| {
+            let mut local_y = vec![0u64; n];
+            let mut local_c = vec![0u64; n];
+            let mut local_total = 0u64;
+            for picture in chunk {
+                let w = picture.width;
+                let h = picture.height;
+                let mut grad = vec![0u64; w - 1];
+                for y in 0..h {
+                    let row = y * w;
+                    for x in 0..w - 1 {
+                        grad[x] += (picture.luma[row + x + 1] as i32
+                            - picture.luma[row + x] as i32)
+                            .unsigned_abs() as u64;
+                    }
+                }
+                for cx in 0..n {
+                    local_y[cx] += grad[2 * cx] + grad[2 * cx + 1];
+                }
+                for cy in 0..ch {
+                    let row = cy * cw;
+                    for cx in 0..n {
+                        let d = (picture.cb[row + cx + 1] as i32 - picture.cb[row + cx] as i32)
+                            .unsigned_abs() as u64
+                            + (picture.cr[row + cx + 1] as i32 - picture.cr[row + cx] as i32)
+                                .unsigned_abs() as u64;
+                        local_c[cx] += d;
+                        local_total += d;
+                    }
+                }
             }
+            (local_y, local_c, local_total)
+        })?;
+        for (band_y, band_c, band_total) in bands {
+            for cx in 0..n {
+                y_detail_u[cx] += band_y[cx];
+                c_detail_u[cx] += band_c[cx];
+            }
+            c_total_u += band_total;
         }
-        for cx in 0..cw - 1 {
-            y_detail[cx] += grad[2 * cx] + grad[2 * cx + 1];
-        }
-        for cy in 0..ch {
-            for cx in 0..cw - 1 {
-                let i = picture.chroma_index(cx, cy);
-                let j = picture.chroma_index(cx + 1, cy);
-                let d = (picture.cb[j] as f64 - picture.cb[i] as f64).abs()
-                    + (picture.cr[j] as f64 - picture.cr[i] as f64).abs();
-                c_detail[cx] += d;
-                c_total += d;
+    } else {
+        for picture in pictures {
+            let w = picture.width;
+            let h = picture.height;
+            let luma_bands = banded_rows(h, workers, &|first, last| {
+                let mut grad = vec![0u64; w - 1];
+                for y in first..last {
+                    let row = y * w;
+                    for x in 0..w - 1 {
+                        grad[x] += (picture.luma[row + x + 1] as i32
+                            - picture.luma[row + x] as i32)
+                            .unsigned_abs() as u64;
+                    }
+                }
+                let mut local_y = vec![0u64; n];
+                for cx in 0..n {
+                    local_y[cx] = grad[2 * cx] + grad[2 * cx + 1];
+                }
+                local_y
+            })?;
+            for band_y in luma_bands {
+                for cx in 0..n {
+                    y_detail_u[cx] += band_y[cx];
+                }
+            }
+            let chroma_bands = banded_rows(ch, workers, &|first, last| {
+                let mut local_c = vec![0u64; n];
+                let mut local_total = 0u64;
+                for cy in first..last {
+                    let row = cy * cw;
+                    for cx in 0..n {
+                        let d = (picture.cb[row + cx + 1] as i32 - picture.cb[row + cx] as i32)
+                            .unsigned_abs() as u64
+                            + (picture.cr[row + cx + 1] as i32 - picture.cr[row + cx] as i32)
+                                .unsigned_abs() as u64;
+                        local_c[cx] += d;
+                        local_total += d;
+                    }
+                }
+                (local_c, local_total)
+            })?;
+            for (band_c, band_total) in chroma_bands {
+                for cx in 0..n {
+                    c_detail_u[cx] += band_c[cx];
+                }
+                c_total_u += band_total;
             }
         }
     }
-    if c_total <= 0.0 {
+    if c_total_u == 0 {
         // A neutral chroma carries no detail to align.
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     }
+    let y_detail: Vec<f64> = y_detail_u.into_iter().map(|v| v as f64).collect();
+    let c_detail: Vec<f64> = c_detail_u.into_iter().map(|v| v as f64).collect();
     let limit = settings.chroma_delay_limit.min(n.saturating_sub(1).max(1));
     let slots = 2 * limit + 1;
     let mut curve = vec![0f64; slots];
@@ -674,7 +981,7 @@ fn measure_chroma_delay(pictures: &[Picture], settings: &Settings) -> (f64, f64)
             delay -= offset;
         }
     }
-    (delay, confidence)
+    Ok((delay, confidence))
 }
 
 /// Measure the head-switching border, the black and white levels and the
@@ -685,6 +992,15 @@ pub fn measure(
     pictures: &[Picture],
     settings: &Settings,
     reference: Option<&Picture>,
+) -> R<Calibration> {
+    measure_with_workers(pictures, settings, reference, None)
+}
+
+fn measure_with_workers(
+    pictures: &[Picture],
+    settings: &Settings,
+    reference: Option<&Picture>,
+    override_workers: Option<usize>,
 ) -> R<Calibration> {
     settings.validate()?;
     let Some(first) = pictures.first() else {
@@ -700,8 +1016,27 @@ pub fn measure(
             return Err("The reference picture must share the capture geometry".into());
         }
     }
+    let workers = calibration_workers(first.height.max(pictures.len()), override_workers);
     let border = if settings.border {
-        let profiles: Vec<Vec<f64>> = pictures.iter().map(row_energy).collect();
+        let profiles: Vec<Vec<f64>> = if pictures.len() >= workers && workers > 1 {
+            let bands = banded(pictures, workers, &|chunk| {
+                chunk
+                    .iter()
+                    .map(|p| row_energy_banded(p, 1))
+                    .collect::<R<Vec<Vec<f64>>>>()
+            })?;
+            let mut out = Vec::with_capacity(pictures.len());
+            for band in bands {
+                out.extend(band?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(pictures.len());
+            for picture in pictures {
+                out.push(row_energy_banded(picture, workers)?);
+            }
+            out
+        };
         detect_border(&profiles, settings)
     } else {
         BorderReport::default()
@@ -709,10 +1044,18 @@ pub fn measure(
     // Measure levels, chroma delay, phase, and drift inside the active picture
     // rows (excluding any detected head-switching border noise).
     let cropped_storage: Option<Vec<Picture>> = if border.found {
-        pictures
-            .iter()
-            .map(|p| crop_border(p, &border))
-            .collect::<R<Vec<Picture>>>()
+        let bands = banded(pictures, workers, &|chunk| {
+            chunk
+                .iter()
+                .map(|p| crop_border(p, &border))
+                .collect::<Vec<R<Picture>>>()
+        })?;
+        // A picture the crop refuses leaves the whole crop set aside, the
+        // same fallback a serial pass takes.
+        bands
+            .into_iter()
+            .flatten()
+            .collect::<Result<Vec<Picture>, String>>()
             .ok()
     } else {
         None
@@ -728,37 +1071,61 @@ pub fn measure(
     } else {
         reference
     };
-    let levels = measure_levels(active_pictures, settings)?;
+    let levels = measure_levels(active_pictures, settings, workers)?;
     let (delay_samples, delay_confidence) = if settings.chroma_delay {
-        measure_chroma_delay(active_pictures, settings)
+        measure_chroma_delay(active_pictures, settings, workers)?
     } else {
         (0.0, 0.0)
     };
     let (cb_drift, cr_drift) = if settings.chroma_dc {
         if delay_samples.abs() > 1e-6 {
-            let aligned: Vec<Picture> = active_pictures
-                .iter()
-                .map(|p| {
+            let aligned: Vec<Picture> = if active_pictures.len() >= workers && workers > 1 {
+                let bands = banded(active_pictures, workers, &|chunk| {
+                    chunk
+                        .iter()
+                        .map(|p| {
+                            let cw = p.chroma_width();
+                            Ok(Picture {
+                                width: p.width,
+                                height: p.height,
+                                luma: Vec::new(),
+                                cb: shift_chroma_banded(&p.cb, cw, delay_samples, 1)?,
+                                cr: shift_chroma_banded(&p.cr, cw, delay_samples, 1)?,
+                            })
+                        })
+                        .collect::<R<Vec<Picture>>>()
+                })?;
+                let mut out = Vec::with_capacity(active_pictures.len());
+                for band in bands {
+                    out.extend(band?);
+                }
+                out
+            } else {
+                let mut out = Vec::with_capacity(active_pictures.len());
+                for p in active_pictures {
                     let cw = p.chroma_width();
-                    Picture {
+                    out.push(Picture {
                         width: p.width,
                         height: p.height,
                         luma: Vec::new(),
-                        cb: shift_chroma(&p.cb, cw, delay_samples),
-                        cr: shift_chroma(&p.cr, cw, delay_samples),
-                    }
-                })
-                .collect();
-            measure_chroma_dc(&aligned)
+                        cb: shift_chroma_banded(&p.cb, cw, delay_samples, workers)?,
+                        cr: shift_chroma_banded(&p.cr, cw, delay_samples, workers)?,
+                    });
+                }
+                out
+            };
+            measure_chroma_dc(&aligned, workers)?
         } else {
-            measure_chroma_dc(active_pictures)
+            measure_chroma_dc(active_pictures, workers)?
         }
     } else {
         (0.0, 0.0)
     };
     let (phase_error_deg, phase_locked, phase_samples) = if settings.chroma_phase {
         match active_reference {
-            Some(reference) => measure_chroma_phase(active_pictures, reference, settings),
+            Some(reference) => {
+                measure_chroma_phase(active_pictures, reference, settings, workers)?
+            }
             None => (0.0, false, 0),
         }
     } else {
@@ -852,22 +1219,39 @@ pub fn crop_border(picture: &Picture, border: &BorderReport) -> R<Picture> {
 /// Shift one chroma plane horizontally by a subpixel delay: the output
 /// sample at column x is the input sample at column x + delay, by linear
 /// interpolation, with the edge values replicated at the borders.
+#[cfg(test)]
 fn shift_chroma(plane: &[u8], width: usize, delay: f64) -> Vec<u8> {
-    let mut out = vec![0u8; plane.len()];
+    shift_chroma_banded(plane, width, delay, 1).expect("single-worker chroma shift")
+}
+
+fn shift_chroma_banded(plane: &[u8], width: usize, delay: f64, workers: usize) -> R<Vec<u8>> {
+    if plane.is_empty() || width == 0 {
+        return Ok(Vec::new());
+    }
     let height = plane.len() / width;
     let last = (width - 1) as f64;
-    for y in 0..height {
-        for x in 0..width {
-            let source = (x as f64 + delay).clamp(0.0, last);
-            let left = source.floor() as usize;
-            let right = (left + 1).min(width - 1);
-            let blend = source - source.floor();
-            let value = plane[y * width + left] as f64 * (1.0 - blend)
-                + plane[y * width + right] as f64 * blend;
-            out[y * width + x] = value.round().clamp(0.0, 255.0) as u8;
+    let bands = banded_rows(height, workers, &|first, last_row| {
+        let mut partial = vec![0u8; (last_row - first) * width];
+        for y in first..last_row {
+            let dst_row = (y - first) * width;
+            let src_row = y * width;
+            for x in 0..width {
+                let source = (x as f64 + delay).clamp(0.0, last);
+                let left = source.floor() as usize;
+                let right = (left + 1).min(width - 1);
+                let blend = source - source.floor();
+                let value = plane[src_row + left] as f64 * (1.0 - blend)
+                    + plane[src_row + right] as f64 * blend;
+                partial[dst_row + x] = value.round().clamp(0.0, 255.0) as u8;
+            }
         }
+        partial
+    })?;
+    let mut out = Vec::with_capacity(plane.len());
+    for band in bands {
+        out.extend_from_slice(&band);
     }
-    out
+    Ok(out)
 }
 
 /// Apply the calibration to one picture: crop the border when asked, then
@@ -876,72 +1260,102 @@ fn shift_chroma(plane: &[u8], width: usize, delay: f64) -> Vec<u8> {
 /// amplitude with the luma so the saturation stays where the recording put
 /// it.
 pub fn apply(picture: &Picture, calibration: &Calibration, crop: bool) -> R<Picture> {
-    let mut out = if crop && calibration.border.found {
+    let workers = calibration_workers(picture.height, None);
+    apply_with_workers(picture, calibration, crop, workers)
+}
+
+fn apply_with_workers(
+    picture: &Picture,
+    calibration: &Calibration,
+    crop: bool,
+    workers: usize,
+) -> R<Picture> {
+    let base = if crop && calibration.border.found {
         crop_border(picture, &calibration.border)?
     } else {
         picture.clone()
     };
     let slope = calibration.levels.slope;
     let intercept = calibration.levels.intercept;
-    for v in out.luma.iter_mut() {
-        *v = (slope * *v as f64 + intercept).round().clamp(0.0, 255.0) as u8;
+    let w = base.width;
+    let h = base.height;
+    let luma_bands = banded_rows(h, workers, &|first, last| {
+        let mut partial = Vec::with_capacity((last - first) * w);
+        for &v in &base.luma[first * w..last * w] {
+            partial.push((slope * v as f64 + intercept).round().clamp(0.0, 255.0) as u8);
+        }
+        partial
+    })?;
+    let mut luma = Vec::with_capacity(base.luma.len());
+    for band in luma_bands {
+        luma.extend_from_slice(&band);
     }
     let phase = calibration.chroma.phase_error_deg.to_radians();
     let (cos_phase, sin_phase) = (phase.cos(), phase.sin());
     let cb_drift = calibration.chroma.cb_drift;
     let cr_drift = calibration.chroma.cr_drift;
     let delay = calibration.chroma.delay_samples;
-    let cw = out.chroma_width();
-    let ch = out.chroma_height();
-    let cb = shift_chroma(&out.cb, cw, delay);
-    let cr = shift_chroma(&out.cr, cw, delay);
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let i = cy * cw + cx;
-            let u = cb[i] as f64 - 128.0 - cb_drift;
-            let v = cr[i] as f64 - 128.0 - cr_drift;
-            // Rotate the phase error back out.
-            let ru = u * cos_phase + v * sin_phase;
-            let rv = -u * sin_phase + v * cos_phase;
-            out.cb[i] = (128.0 + ru * slope).round().clamp(0.0, 255.0) as u8;
-            out.cr[i] = (128.0 + rv * slope).round().clamp(0.0, 255.0) as u8;
+    let cw = base.chroma_width();
+    let ch = base.chroma_height();
+    let cb_shifted = shift_chroma_banded(&base.cb, cw, delay, workers)?;
+    let cr_shifted = shift_chroma_banded(&base.cr, cw, delay, workers)?;
+    let chroma_bands = banded_rows(ch, workers, &|first, last| {
+        let len = (last - first) * cw;
+        let mut cb_part = Vec::with_capacity(len);
+        let mut cr_part = Vec::with_capacity(len);
+        for cy in first..last {
+            let row = cy * cw;
+            for cx in 0..cw {
+                let i = row + cx;
+                let u = cb_shifted[i] as f64 - 128.0 - cb_drift;
+                let v = cr_shifted[i] as f64 - 128.0 - cr_drift;
+                let ru = u * cos_phase + v * sin_phase;
+                let rv = -u * sin_phase + v * cos_phase;
+                cb_part.push((128.0 + ru * slope).round().clamp(0.0, 255.0) as u8);
+                cr_part.push((128.0 + rv * slope).round().clamp(0.0, 255.0) as u8);
+            }
         }
+        (cb_part, cr_part)
+    })?;
+    let mut cb = Vec::with_capacity(base.cb.len());
+    let mut cr = Vec::with_capacity(base.cr.len());
+    for (cb_part, cr_part) in chroma_bands {
+        cb.extend_from_slice(&cb_part);
+        cr.extend_from_slice(&cr_part);
     }
-    Ok(out)
+    Ok(Picture {
+        width: w,
+        height: h,
+        luma,
+        cb,
+        cr,
+    })
 }
 
 pub fn apply_all(pictures: &[Picture], calibration: &Calibration, crop: bool) -> R<Vec<Picture>> {
-    let count = pictures.len();
-    if count <= 1 {
-        return pictures.iter().map(|p| apply(p, calibration, crop)).collect();
+    if pictures.is_empty() {
+        return Ok(Vec::new());
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .clamp(1, count);
-    if workers <= 1 {
-        return pictures.iter().map(|p| apply(p, calibration, crop)).collect();
+    let workers = calibration_workers(pictures[0].height.max(pictures.len()), None);
+    if pictures.len() >= workers && workers > 1 {
+        let bands = banded(pictures, workers, &|chunk| {
+            chunk
+                .iter()
+                .map(|p| apply_with_workers(p, calibration, crop, 1))
+                .collect::<R<Vec<Picture>>>()
+        })?;
+        let mut out = Vec::with_capacity(pictures.len());
+        for band in bands {
+            out.extend(band?);
+        }
+        Ok(out)
+    } else {
+        let mut out = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            out.push(apply_with_workers(picture, calibration, crop, workers)?);
+        }
+        Ok(out)
     }
-    let chunk_size = count.div_ceil(workers);
-    let results: Vec<R<Vec<Picture>>> = std::thread::scope(|scope| {
-        pictures
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || chunk.iter().map(|p| apply(p, calibration, crop)).collect())
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| "Calibration worker panicked".to_string())?
-            })
-            .collect()
-    });
-    let mut out = Vec::with_capacity(count);
-    for res in results {
-        out.extend(res?);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -2316,5 +2730,90 @@ mod tests {
         assert!(validate_defaults(&serde_json::json!({"setup": 101.0})).is_err());
         let _ = std::fs::remove_file(&in_path);
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn single_and_multi_picture_calibration_run_multicore_and_match_serial_bit_for_bit() {
+        let reference = bars(128, 96);
+        let mut single = banded(128, 96, 4, 6, 31);
+        let delayed = delayed_picture(128, 96, 1.5);
+        single.cb = delayed.cb;
+        single.cr = delayed.cr;
+        for v in single.cb.iter_mut() {
+            *v = v.saturating_add(5);
+        }
+
+        let serial_one = measure_with_workers(
+            std::slice::from_ref(&single),
+            &Settings::default(),
+            Some(&reference),
+            Some(1),
+        )
+        .expect("serial single-picture calibration");
+        let parallel_one =
+            measure_one(&single, &Settings::default(), Some(&reference)).expect("parallel one");
+        assert_eq!(
+            serial_one, parallel_one,
+            "single-picture multicore calibration must match single-worker calibration bit-for-bit"
+        );
+        let serial_applied = apply_with_workers(&single, &serial_one, true, 1).expect("serial apply");
+        let parallel_applied = apply(&single, &parallel_one, true).expect("parallel apply");
+        assert_eq!(serial_applied.luma, parallel_applied.luma);
+        assert_eq!(serial_applied.cb, parallel_applied.cb);
+        assert_eq!(serial_applied.cr, parallel_applied.cr);
+
+        // Prove single-picture row-banding actually distributes rows across
+        // multiple concurrent worker threads on a multicore host.
+        let expected_workers = calibration_workers(single.height, None);
+        if expected_workers > 1 {
+            let barrier = std::sync::Barrier::new(expected_workers);
+            let thread_ids = banded_rows(single.height, expected_workers, &|_, _| {
+                barrier.wait();
+                std::thread::current().id()
+            })
+            .expect("banded_rows concurrent execution");
+            let unique: std::collections::HashSet<_> = thread_ids.into_iter().collect();
+            assert_eq!(
+                unique.len(),
+                expected_workers,
+                "single-picture calibration must execute concurrently across {expected_workers} distinct worker threads"
+            );
+        }
+
+        // Prove multi-picture calibration executes picture bands concurrently
+        // (not serially spawn-then-join) and matches single-worker bit-for-bit.
+        let multi: Vec<Picture> = (0..4)
+            .map(|i| {
+                let mut pic = banded(128, 96, 4, 6, 40 + i as u64);
+                let d = delayed_picture(128, 96, 1.5);
+                pic.cb = d.cb;
+                pic.cr = d.cr;
+                pic
+            })
+            .collect();
+        let serial_multi =
+            measure_with_workers(&multi, &Settings::default(), Some(&reference), Some(1))
+                .expect("serial multi-picture calibration");
+        let parallel_multi =
+            measure(&multi, &Settings::default(), Some(&reference)).expect("parallel multi");
+        assert_eq!(
+            serial_multi, parallel_multi,
+            "multi-picture multicore calibration must match single-worker calibration bit-for-bit"
+        );
+        let multi_workers = calibration_workers(multi.len(), None);
+        if multi_workers > 1 {
+            let barrier = std::sync::Barrier::new(multi_workers);
+            let thread_ids = super::banded(&multi, multi_workers, &|_| {
+                barrier.wait();
+                std::thread::current().id()
+            })
+            .expect("banded concurrent picture execution");
+            let unique: std::collections::HashSet<_> = thread_ids.into_iter().collect();
+            assert_eq!(
+                unique.len(),
+                multi_workers,
+                "multi-picture banded must execute concurrently across {multi_workers} threads"
+            );
+        }
     }
 }
