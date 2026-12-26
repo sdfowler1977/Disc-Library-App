@@ -4,7 +4,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver},
         Arc, Mutex,
     },
@@ -2480,6 +2480,7 @@ impl Studio {
                 ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
             }
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_switched",
@@ -2551,6 +2552,7 @@ impl Studio {
             st.scenes.scenes.push(scene);
             st.scenes.active = st.scenes.scenes.len() - 1;
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_created",
@@ -2613,6 +2615,7 @@ impl Studio {
                 canvas.1,
             ));
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             if index == st.scenes.active {
                 st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
             }
@@ -4571,6 +4574,12 @@ pub struct State {
     bind: String,
     /// Port chosen for the headless server (--serve [port] or the Connections Serve button).
     bind_port: Option<u16>,
+    /// Live per-endpoint bitmask shared with the running HTTP listener so toggling
+    /// MCP / ACP / A2A routes updates in place without tearing down the socket.
+    endpoints: Arc<AtomicU8>,
+    bound_host: Option<std::net::Ipv4Addr>,
+    bound_configured_port: Option<u16>,
+    bound_advertise: bool,
 }
 #[derive(Default)]
 struct Desktop {
@@ -4879,12 +4888,25 @@ impl State {
     pub fn changed(&self) -> Option<Config> {
         self.shared.changed.lock().unwrap().take()
     }
-    pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
+    /// Updates the shared configuration and job channel without stopping or
+    /// restarting the live listener.
+    pub fn set_config(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) {
         *self.shared.tx.lock().unwrap() = Some(tx);
         *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
+    }
+    pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
+        self.set_config(cfg, tx);
         self.set(cfg.mcp)
     }
     pub fn set(&mut self, on: bool) -> String {
+        self.set_endpoints(on, false, false)
+    }
+    /// Applies per-endpoint enablement (MCP, ACP, A2A) to the serve listener.
+    ///
+    /// When the listener is already running with the same host, configured port,
+    /// and discovery setting, the endpoint bitmask is updated in place without
+    /// dropping or rebinding the TCP socket.
+    pub fn set_endpoints(&mut self, mcp: bool, acp: bool, a2a: bool) -> String {
         let cfg = self
             .shared
             .cfg
@@ -4892,59 +4914,118 @@ impl State {
             .unwrap()
             .clone()
             .unwrap_or_else(Config::load);
-        if !on {
+        let mut mask = 0u8;
+        if mcp {
+            mask |= net::ENDPOINT_MCP;
+        }
+        if acp {
+            mask |= net::ENDPOINT_ACP;
+        }
+        if a2a {
+            mask |= net::ENDPOINT_A2A;
+        }
+        if mask == 0 {
+            self.endpoints.store(0, Ordering::Relaxed);
             self.server = None;
             self.bind.clear();
             self.key.clear();
+            self.bound_host = None;
+            self.bound_configured_port = None;
+            self.bound_advertise = false;
             return "Off   /   Enable MCP and apply to start".into();
         }
         let ip = if cfg.share {
             match net::overlay() {
                 Some(i) => Some(i),
                 None => {
+                    self.endpoints.store(0, Ordering::Relaxed);
                     self.server = None;
-                    return "Tailscale unavailable. Disable remote access and retry.".into();
+                    self.bind.clear();
+                    self.bound_host = None;
+                    self.bound_configured_port = None;
+                    self.bound_advertise = false;
+                    return "Private network unavailable. Disable remote access and retry.".into();
                 }
             }
         } else {
             None
         };
         let host = ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-        let requested_port = if cfg!(test) {
-            0
-        } else {
-            self.bind_port.unwrap_or(18767)
+        let configured_port = self
+            .bind_port
+            .or_else(|| crate::overrides::resolve_serve_port(&cfg.extra).value);
+        let requested_port = match configured_port {
+            Some(port) => port,
+            None if cfg!(test) => 0,
+            None => crate::serve_controls::SERVE_PORT,
         };
-        if requested_port != 0 {
-            let address = format!("http://{host}:{requested_port}/mcp");
-            let tag = format!("{address} {}", cfg.advertise);
-            if self.server.is_some() && self.bind == tag {
+        let primary_path = if mcp {
+            "/mcp"
+        } else if acp {
+            "/acp"
+        } else {
+            "/a2a"
+        };
+        if let Some(server) = self.server.as_ref() {
+            let port_matches = if requested_port != 0 {
+                server.port() == requested_port
+            } else {
+                self.bound_configured_port.is_none()
+            };
+            if self.bound_host == Some(host)
+                && self.bound_configured_port == configured_port
+                && self.bound_advertise == cfg.advertise
+                && port_matches
+            {
+                self.endpoints.store(mask, Ordering::Relaxed);
+                let address = format!("http://{host}:{}{primary_path}", server.port());
+                self.bind = format!("{address} {}", cfg.advertise);
                 return address;
             }
         }
         self.server = None;
+        self.bound_host = None;
+        self.bound_configured_port = None;
+        self.bound_advertise = false;
+        self.endpoints.store(mask, Ordering::Relaxed);
         if let Err(e) = fs::create_dir_all(home()) {
+            self.bind.clear();
             return e.to_string();
         }
         match net::secret(&home().join("harness-v2.key")).and_then(|key| {
             self.key = key;
-            net::listen(
+            net::listen_with_endpoints(
                 self.shared.clone(),
                 &self.key,
                 requested_port,
                 ip,
                 cfg.advertise && cfg.share,
+                self.endpoints.clone(),
             )
         }) {
             Ok(s) => {
-                let address = format!("http://{host}:{}/mcp", s.port());
+                let address = format!("http://{host}:{}{primary_path}", s.port());
                 let tag = format!("{address} {}", cfg.advertise);
                 self.server = Some(s);
                 self.bind = tag;
+                self.bound_host = Some(host);
+                self.bound_configured_port = configured_port;
+                self.bound_advertise = cfg.advertise;
                 address
             }
-            Err(e) => format!("MCP unavailable. {e}"),
+            Err(e) => {
+                self.bind.clear();
+                format!("MCP unavailable. {e}")
+            }
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn bound_port(&self) -> Option<u16> {
+        self.server.as_ref().map(net::Server::port)
+    }
+    #[cfg(test)]
+    pub(crate) fn endpoint_mask(&self) -> u8 {
+        self.endpoints.load(Ordering::Relaxed)
     }
 }
 fn inspect(p: &Path) -> R<V> {
@@ -5249,7 +5330,8 @@ impl Desktop {
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
-                    "directory": {"type": "string"}
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -5271,6 +5353,44 @@ impl Desktop {
                     "kernel": {"type": "string"},
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
+                });
+            } else if name == "output_projector" {
+                // The bounds a projector request carries are the bounds the
+                // host and the renderer impose: a window edge is the edge
+                // the renderer draws, and a monitor index names one of the
+                // displays this host reports.
+                let edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+                let monitor = disc_library::projector_limits::live_display_count()
+                    .saturating_sub(1) as i64;
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["targets", "open", "render_frame", "configure", "close", "close_all", "status"]},
+                    "mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
+                    "source": {"type": "string"},
+                    "monitor": {"type": ["string", "integer"]},
+                    "style": {"type": "string", "enum": ["borderless", "exclusive"]},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "height": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "always_on_top": {"type": "boolean"},
+                    "hide_cursor": {"type": "boolean"},
+                    "save_on_exit": {"type": "boolean"},
+                    "resizable": {"type": "boolean"},
+                    "aspect_locked": {"type": "boolean"},
+                    "projector": {"type": "string"},
+                    "source_path": {"type": "string"},
+                    "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "safe_guides": {"type": "boolean"},
+                    "badge": {"type": "string", "minLength": 0, "maxLength": disc_library::projector_limits::MAX_BADGE_LEN},
+                    "default_mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
+                    "default_monitor": {"type": "integer", "minimum": 0, "maximum": monitor},
+                    "default_window_width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "default_window_height": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "save_projectors_on_exit": {"type": "boolean"},
+                    "preserve_aspect_ratio": {"type": "boolean"}
                 });
             } else if name == "restore_presets" {
                 let containers = crate::restore_presets::containers();
@@ -6114,6 +6234,7 @@ impl App for Desktop {
                     | "ab_compare"
                     | "workload_scheduler"
                     | "accel_kernels"
+                    | "output_projector"
                     | "layout_scaling"
                     | "vhs_calibration"
                     | "vhs_restore"
@@ -6170,6 +6291,7 @@ impl App for Desktop {
                         "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"
+                            | "output_projector"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"
@@ -7174,11 +7296,13 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     println!("{}", s.address());
     let mut sync=Instant::now();
-    loop {
+    while !disc_os_ffi::fs::shutdown_requested() {
         if sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
@@ -7192,6 +7316,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    Ok(())
 }
 
 fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
