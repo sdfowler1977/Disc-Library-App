@@ -98,18 +98,6 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 }
 
 pub fn cli(a: &[String]) -> R<String> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-        .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
     a = capture_cli_overrides(&a)?;
@@ -130,7 +118,23 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
-        let result = crate::engine_cli::operation(name, &input)?;
+        let run = || crate::engine_cli::operation(name, &input);
+        // The GNU startup thread on x86 Windows uses extended x87 precision.
+        // Run loudness analysis with the same binary64 math environment as
+        // the server and parallel track workers, including single-track files.
+        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
+            && name == "audio_loudness"
+        {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, run)
+                    .map_err(|e| format!("Start loudness worker: {e}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })?
+        } else {
+            run()?
+        };
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;

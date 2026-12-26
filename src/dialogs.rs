@@ -3722,6 +3722,23 @@ impl App {
         }
     }
 
+    fn stream_stop_status(receipt: &serde_json::Value) -> String {
+        let frames = receipt["frames"].as_u64().unwrap_or(0);
+        let mut status = format!("Stream stopped ({frames} frames).");
+        for result in [receipt, &receipt["recording_stopped"]] {
+            if let Some(warnings) = result["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    status.push(' ');
+                    status.push_str(warning);
+                }
+            }
+            if let Some(path) = result["chapters_sidecar"].as_str() {
+                status.push_str(&format!(" Chapters saved to {path}."));
+            }
+        }
+        status
+    }
+
     fn stop_real_stream(&mut self) {
         match self.mcp.studio_stream_stop() {
             Ok(val) => {
@@ -3732,8 +3749,7 @@ impl App {
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
-                let frames = val["frames"].as_u64().unwrap_or(0);
-                self.status = format!("Stream stopped ({frames} frames).");
+                self.status = Self::stream_stop_status(&val);
             }
             Err(e) => {
                 if self.capture_studio.streaming() {

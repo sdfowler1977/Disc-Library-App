@@ -129,7 +129,14 @@ impl LiveServer {
             })
             .trim()
             .to_owned();
-        Self { port, key, child }
+        let server = Self { port, key, child };
+        // Exercise the recorder and container writers with a deterministic
+        // source independent of the host's desktop size and display session.
+        server.ok(
+            "scene_new",
+            json!({"name": format!("Chapters {port}"), "width": 160, "height": 90}),
+        );
+        server
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
@@ -656,6 +663,7 @@ fn a_hotkey_profile_stroke_adds_a_marker_and_splits_the_recording() {
         json!({"path": profile.to_str().unwrap()}),
     );
     server.ok("capture_start", json!({"name": "hotkey-run"}));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
     std::thread::sleep(Duration::from_millis(1100));
 
     let pressed = server.ok(
@@ -834,6 +842,7 @@ fn a_killed_recording_keeps_its_markers_and_is_listed_for_recovery() {
     let scratch = Scratch::new("crash");
     let server = LiveServer::start(scratch.path());
     server.ok("capture_start", json!({"name": "doomed-run"}));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
     std::thread::sleep(Duration::from_millis(1100));
     server.ok(
         "live_chapter_markers",

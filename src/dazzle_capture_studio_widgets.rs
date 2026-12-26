@@ -1126,9 +1126,8 @@ fn load_shipped(
     }
 }
 
-/// Validates both shipped declarations on disk (or embedded fallback when no
-/// on-disk widget directory is shipped beside a relocated binary), the proof
-/// the product runs before CLI, `--serve`, or GUI startup proceeds.
+/// Inspect both shipped declarations, using the embedded copies for a
+/// standalone binary. This diagnostic is independent of live widget commands.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,
@@ -3122,7 +3121,8 @@ fn run_operation(
     extra_playbooks: &[String],
     allow_live: bool,
 ) -> Result<Value, String> {
-    validate_shipped_declarations().map_err(|e| e.to_string())?;
+    // The runtime consumes the requested state and commands. Optional design
+    // documents are inspected separately by validate_shipped_declarations.
     let (mut studio, mut pad) = states_from_document(input)?;
     studio.sync_live_state(
         live.recording,

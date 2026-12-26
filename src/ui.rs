@@ -256,7 +256,11 @@ impl App {
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+            .or_else(|error| {
+                eprintln!("Using the built-in monitor picker. {error}");
+                crate::dazzle_monitor_picker::validate()
+            })
+            .map_err(|e| format!("The built-in monitor picker is invalid. {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
@@ -415,7 +419,10 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.reload_audio_mastering_target();
-        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
+        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+            a.status = error;
+            Default::default()
+        });
         a.pro_preview_scene = init_scenes
             .iter()
             .enumerate()
@@ -3087,6 +3094,50 @@ mod ui_tests {
     }
 
     #[test]
+    fn stream_stop_status_includes_chapter_results_for_both_outputs() {
+        let status = App::stream_stop_status(&serde_json::json!({
+            "frames": 120,
+            "warnings": ["Stream chapter write failed."],
+            "recording_stopped": {"chapters_sidecar": "show.chapters.json"}
+        }));
+        assert!(status.contains("120 frames"));
+        assert!(status.contains("Stream chapter write failed."));
+        assert!(status.contains("show.chapters.json"));
+    }
+
+    #[test]
+    fn unreadable_scenes_leave_desktop_and_studio_controls_available() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-scene-recovery");
+        let path = data.path.join("capture-scenes");
+        std::fs::write(&path, "not json at all").unwrap();
+        crate::engine_cli::operation(
+            "scene_collections",
+            r#"{"action":"create","name":"Standby"}"#,
+        ).unwrap();
+        let mut app = App::try_new(start(true)).expect("launch with unreadable scenes");
+        let error = app.mcp.studio_scenes_snapshot().unwrap_err();
+        assert!(error.contains("unreadable JSON"), "{error}");
+        assert_eq!(app.status, error);
+        assert!(!app.mcp.studio_audio_snapshot().1.is_empty());
+        assert!(app.mcp.studio_solo_tracks_snapshot().is_empty());
+        assert!(app.mcp.studio_live_telemetry().4.is_none());
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.status, error);
+        assert!(app.hits.iter().any(|hit| hit.action == "pro:collection_next"));
+        assert!(app.action("pro:scene_add").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json at all");
+        app.action("pro:collection_next").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 1);
+        app.action("pro:scene_add").unwrap();
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 2);
+    }
+
+    #[test]
     fn unified_pro_studio_mode_switch_and_layouts_e2e() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("unified-pro-studio-e2e");
@@ -3166,10 +3217,10 @@ mod ui_tests {
             );
         }
 
-        let before_scenes = app.mcp.studio_scenes_snapshot().0.len();
+        let before_scenes = app.mcp.studio_scenes_snapshot().unwrap().0.len();
         app.action("pro:scene_add").unwrap();
         assert!(
-            app.mcp.studio_scenes_snapshot().0.len() > before_scenes,
+            app.mcp.studio_scenes_snapshot().unwrap().0.len() > before_scenes,
             "pro:scene_add must add a scene"
         );
         app.action("pro:transition_exec").unwrap();

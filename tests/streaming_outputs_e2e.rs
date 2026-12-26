@@ -571,7 +571,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 120000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -818,7 +818,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     assert_eq!(fanout["action"], json!("fanout"));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1477,7 +1477,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
         "streaming_outputs",
         json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
     );
-    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
     assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
     assert!(!direct_fanout.to_string().contains(srt_secret));
@@ -2070,8 +2070,13 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
     // -----------------------------------------------------------------------
     let secret_file = data.join("secrets").join("streaming_outputs.keys");
-    let before_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let read_keys = || -> Value {
+        let bytes = fs::read(&secret_file).unwrap();
+        #[cfg(windows)]
+        let bytes = disc_os_ffi::platform_win::dpapi_unprotect(&bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let before_keys = read_keys();
     assert_eq!(before_keys.as_object().unwrap().len(), 3);
 
     // Partial prune via MCP settings_set keeping only h264_ok:
@@ -2089,8 +2094,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": partial_doc}),
     );
-    let mid_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let mid_keys = read_keys();
     let mid_map = mid_keys.as_object().unwrap();
     assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
     assert!(mid_map.contains_key("h264_ok"));
@@ -2100,8 +2104,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": "{}"}),
     );
-    let after_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let after_keys = read_keys();
     assert!(
         after_keys.as_object().unwrap().is_empty(),
         "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"

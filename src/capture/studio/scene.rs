@@ -199,7 +199,8 @@ impl SceneSet {
     pub fn save_to(&self, path: &std::path::Path) -> R<()> {
         let text = serde_json::to_string_pretty(&self.to_json())
             .map_err(|e| format!("Could not serialise the scenes: {e}"))?;
-        std::fs::write(path, text).map_err(|e| format!("Could not save the scene file: {e}"))
+        disc_library::scene_collections::write_atomic(path, &text)
+            .map_err(|e| format!("Could not save the scene file: {e}"))
     }
 
     pub fn to_json(&self) -> Value {

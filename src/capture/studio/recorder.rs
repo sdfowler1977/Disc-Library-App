@@ -1470,6 +1470,14 @@ struct AudioMixDspState {
     gate_gain: f64,
     /// The compressor's current gain reduction in decibels (0 transparent).
     comp_gain_db: f64,
+    hp_prev_in: [f64; 2],
+    hp_prev_out: [f64; 2],
+    program_limiter: LimiterState,
+    stream_limiter: LimiterState,
+}
+
+#[derive(Default)]
+struct LimiterState {
     /// The limiter's delay line: the stereo frames queued for output, holding
     /// exactly the configured lookahead of the signal. Each frame carries the
     /// sequence number it entered the line with.
@@ -1483,8 +1491,6 @@ struct AudioMixDspState {
     limiter_seq: u64,
     /// The limiter's current gain reduction in decibels (0 transparent).
     limiter_gain_db: f64,
-    hp_prev_in: [f64; 2],
-    hp_prev_out: [f64; 2],
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -1764,8 +1770,6 @@ fn mix_scene_audio(
             };
             if include_in_stream {
                 add_to(&mut stream_samples, &mic_audio, mic_gain)?;
-            } else if stream_samples.len() < mic_audio.samples.len() {
-                stream_samples.resize(mic_audio.samples.len(), 0.0);
             }
         }
         next_scene_track_id = 3;
@@ -1792,8 +1796,6 @@ fn mix_scene_audio(
             };
             if include_in_stream {
                 add_to(&mut stream_samples, &audio, tr_gain)?;
-            } else if stream_samples.len() < audio.samples.len() {
-                stream_samples.resize(audio.samples.len(), 0.0);
             }
         }
     }
@@ -1815,6 +1817,11 @@ fn mix_scene_audio(
     for v in &mut samples {
         *v *= master;
     }
+    if need_separate_stream {
+        // Advance both delay lines on the program clock even when the selected
+        // source supplies a shorter block or falls silent.
+        stream_samples.resize(samples.len(), 0.0);
+    }
     for v in &mut stream_samples {
         *v *= master;
     }
@@ -1834,7 +1841,7 @@ fn mix_scene_audio(
         } else if peak_norm >= dsp.noise_gate_open_lin {
             dsp_state.gate_open = true;
         }
-        // The gate gain moves toward its target one sample at a time over the
+        // The gate gain moves toward its target one stereo frame at a time over the
         // configured attack (`audio.attack_ms`) when opening and release
         // (`audio.release_ms`) when closing, so those settings shape the gate
         // instead of a hard cut.
@@ -1844,13 +1851,12 @@ fn mix_scene_audio(
         } else {
             one_pole_coefficient(dsp.release_ms)
         };
-        let step = (target - dsp_state.gate_gain) * coefficient;
-        for s in &mut samples {
-            dsp_state.gate_gain += step;
-            *s *= dsp_state.gate_gain;
-        }
-        if (target - dsp_state.gate_gain).abs() < 1e-4 {
-            dsp_state.gate_gain = target;
+        for pair in samples.chunks_exact_mut(2) {
+            dsp_state.gate_gain = (dsp_state.gate_gain
+                + (target - dsp_state.gate_gain) * coefficient)
+                .clamp(0.0, 1.0);
+            pair[0] *= dsp_state.gate_gain;
+            pair[1] *= dsp_state.gate_gain;
         }
     }
     if dsp.eq_enabled {
@@ -1875,8 +1881,8 @@ fn mix_scene_audio(
         // (`audio.release_ms`), so those settings shape the compressor.
         let attack = one_pole_coefficient(dsp.attack_ms);
         let release = one_pole_coefficient(dsp.release_ms);
-        for s in &mut samples {
-            let av = s.abs();
+        for pair in samples.chunks_exact_mut(2) {
+            let av = pair[0].abs().max(pair[1].abs());
             let target_db = if av > thresh && thresh > 0.0 {
                 20.0 * ((thresh + (av - thresh) * inv_ratio) / av).log10()
             } else {
@@ -1888,7 +1894,9 @@ fn mix_scene_audio(
                 release
             };
             dsp_state.comp_gain_db += (target_db - dsp_state.comp_gain_db) * coefficient;
-            *s *= 10.0f64.powf(dsp_state.comp_gain_db / 20.0);
+            let gain = 10.0f64.powf(dsp_state.comp_gain_db / 20.0);
+            pair[0] *= gain;
+            pair[1] *= gain;
         }
     }
     // The limiter is a lookahead peak limiter: `audio.lookahead_ms` gives the
@@ -1896,10 +1904,11 @@ fn mix_scene_audio(
     // `audio.release_ms` shape how the gain moves, and `audio.ceiling_db` sets
     // the maximum peak. The brickwall clamp below stays as the output safety
     // net at the same ceiling.
-    if dsp.limiter_enabled && !samples.is_empty() {
-        limit_samples_with_lookahead(&mut samples, dsp_state, dsp);
-    }
     let ceiling = if dsp.limiter_enabled {
+        limit_samples_with_lookahead(&mut samples, &mut dsp_state.program_limiter, dsp);
+        if need_separate_stream {
+            limit_samples_with_lookahead(&mut stream_samples, &mut dsp_state.stream_limiter, dsp);
+        }
         limiter_ceiling(dsp.ceiling_db)
     } else {
         f64::from(i16::MAX)
@@ -1931,9 +1940,9 @@ fn mix_scene_audio(
     })
 }
 
-/// The one-pole smoothing coefficient for one sample at 48 kHz for a time
+/// The one-pole smoothing coefficient for one stereo frame at 48 kHz for a time
 /// constant given in milliseconds. The live audio chain runs at 48 kHz, so 48
-/// samples make up one millisecond.
+/// frames make up one millisecond.
 fn one_pole_coefficient(time_ms: f64) -> f64 {
     1.0 - (-1.0 / (time_ms.max(0.01) * 48.0)).exp()
 }
@@ -1954,14 +1963,14 @@ fn limiter_ceiling(ceiling_db: f64) -> f64 {
 /// limiter runs continuously across blocks.
 fn limit_samples_with_lookahead(
     samples: &mut [f64],
-    dsp_state: &mut AudioMixDspState,
+    dsp_state: &mut LimiterState,
     dsp: &AudioMixDspConfig,
 ) {
     let ceiling_lin = limiter_ceiling(dsp.ceiling_db);
     let lookahead_frames = (dsp.lookahead_ms.max(0.0) * 48.0).round() as usize;
     let attack = one_pole_coefficient(dsp.attack_ms);
     let release = one_pole_coefficient(dsp.release_ms);
-    let move_gain = |state: &mut AudioMixDspState, peak: f64| -> f64 {
+    let move_gain = |state: &mut LimiterState, peak: f64| -> f64 {
         let target_db = if peak > ceiling_lin {
             20.0 * (ceiling_lin / peak).log10()
         } else {
@@ -1977,6 +1986,8 @@ fn limit_samples_with_lookahead(
     };
     if lookahead_frames == 0 {
         // No lookahead: an instantaneous peak limiter with the same envelope.
+        dsp_state.limiter_delay.clear();
+        dsp_state.limiter_peaks.clear();
         for pair in samples.chunks_exact_mut(2) {
             let peak = pair[0].abs().max(pair[1].abs());
             let gain = move_gain(dsp_state, peak);
@@ -2028,7 +2039,7 @@ fn limit_samples_with_lookahead(
 /// candidate the new peak dominates can never be the window's loudest frame
 /// while the new frame is queued, so it leaves the list; the front of the
 /// list is always the loudest frame the delay line currently holds.
-fn push_peak_candidate(state: &mut AudioMixDspState, peak: f64, seq: u64) {
+fn push_peak_candidate(state: &mut LimiterState, peak: f64, seq: u64) {
     while matches!(state.limiter_peaks.back(), Some(&(dominated, _)) if dominated <= peak) {
         state.limiter_peaks.pop_back();
     }
@@ -2039,7 +2050,7 @@ fn push_peak_candidate(state: &mut AudioMixDspState, peak: f64, seq: u64) {
 /// Sequence numbers are handed out in the order frames enter the line, so
 /// every candidate at or behind the last frame that left is no longer in the
 /// window.
-fn drop_peak_candidates_from(state: &mut AudioMixDspState, last_left: u64) {
+fn drop_peak_candidates_from(state: &mut LimiterState, last_left: u64) {
     while matches!(state.limiter_peaks.front(), Some(&(_, seq)) if seq <= last_left) {
         state.limiter_peaks.pop_front();
     }
@@ -4352,6 +4363,114 @@ mod tests {
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
     }
 
+    fn stereo_block(pair: [i16; 2], frames: usize) -> AudioChunk {
+        AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: pair.repeat(frames),
+        }
+    }
+
+    #[test]
+    fn gate_tracks_the_bounded_stereo_envelope_across_blocks() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.noise_gate_enabled = true;
+        dsp.limiter_enabled = false;
+        for (attack, release) in [(1.0, 10.0), (80.0, 250.0)] {
+            dsp.attack_ms = attack;
+            dsp.release_ms = release;
+            let mut state = AudioMixDspState::default();
+            for block in 0..24 {
+                let open = block % 4 < 2;
+                let input = if open { 16000 } else { 128 };
+                let target = if open { 1.0 } else { 0.0 };
+                let tau = 48.0 * if open { attack } else { release };
+                let start = state.gate_gain;
+                let mixed = mix_scene_audio(
+                    &mut session, block * 21, None, Some(stereo_block([input, -input], 1024)),
+                    &Default::default(), &Default::default(), &dsp, &mut state,
+                ).unwrap();
+                assert_eq!(state.gate_open, open);
+                let expected = |n: usize| target + (start - target) * (-(n as f64) / tau).exp();
+                let samples = mixed.program.unwrap().samples;
+                for (i, pair) in samples.chunks_exact(2).enumerate() {
+                    assert!((0..=input).contains(&pair[0]));
+                    assert_eq!(pair[1], -pair[0]);
+                    assert_eq!(pair[0], (f64::from(input) * expected(i + 1)).round() as i16);
+                }
+                assert!((0.0..=1.0).contains(&state.gate_gain));
+                assert!((state.gate_gain - expected(1024)).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn compressor_links_panned_channels_at_the_frame_rate() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.compressor_enabled = true;
+        dsp.limiter_enabled = false;
+        dsp.compressor_thresh_lin = 0.25;
+        dsp.compressor_ratio = 4.0;
+        dsp.attack_ms = 2.0;
+        dsp.release_ms = 10.0;
+        // 16384 compresses to 8192 + (16384 - 8192) / 4 at steady state.
+        let reduction = 20.0 * (10240.0_f64 / 16384.0).log10();
+        for loud in [[16384, -2048], [-2048, 16384]] {
+            let mut state = AudioMixDspState::default();
+            for (pair, frames, target) in [(loud, 96, reduction), ([1024, -512], 480, 0.0)] {
+                let start = state.comp_gain_db;
+                let mixed = mix_scene_audio(
+                    &mut session, 0, None, Some(stereo_block(pair, frames)),
+                    &Default::default(), &Default::default(), &dsp, &mut state,
+                ).unwrap();
+                for (i, output) in mixed.program.unwrap().samples.chunks_exact(2).enumerate() {
+                    let elapsed = (i + 1) as f64 / frames as f64;
+                    let db = target + (start - target) * (-elapsed).exp();
+                    let gain = 10.0_f64.powf(db / 20.0);
+                    assert_eq!(output, pair.map(|s| (f64::from(s) * gain).round() as i16));
+                }
+                let expected = target + (start - target) * (-1.0_f64).exp();
+                assert!((state.comp_gain_db - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_and_vod_limit_their_own_mix_across_blocks() {
+        let mut session = session();
+        for vod in [false, true] {
+            let mut dsp = AudioMixDspConfig::from_registry(None);
+            dsp.stream_audio_track = if vod { 1 } else { 2 };
+            dsp.vod_track_enabled = vod;
+            dsp.ceiling_db = -20.0;
+            dsp.lookahead_ms = 5.0;
+            let mut state = AudioMixDspState::default();
+            // Opposite inputs cancel in program. Only one reaches the stream.
+            for block in 0..2 {
+                let mixed = mix_scene_audio(
+                    &mut session, block * 5,
+                    Some(stereo_block(if block == 0 { [20000, -10000] } else { [0, 0] }, 240)),
+                    (block == 0).then(|| stereo_block([-20000, 10000], 240)),
+                    &Default::default(), &Default::default(), &dsp, &mut state,
+                ).unwrap();
+                assert_eq!(mixed.program.unwrap().samples, vec![0; 480]);
+                let stream = mixed.stream_override.unwrap().samples;
+                if block == 0 {
+                    assert_eq!(stream, vec![0; 480]);
+                } else {
+                    let sign = if vod { 1 } else { -1 };
+                    for pair in stream.chunks_exact(2) {
+                        assert_eq!(pair[0] * sign, 3276);
+                        // A hard clamp would flatten both channels at the ceiling.
+                        assert!((1637..=1660).contains(&(-pair[1] * sign)));
+                    }
+                }
+            }
+        }
+    }
+
     /// Mix one loud 1 kHz tone through the live chain with the given
     /// `audio.ceiling_db` and `audio.lookahead_ms` and return the loudest
     /// output sample. The gate and compressor stay off (the `None` registry
@@ -4466,6 +4585,7 @@ mod tests {
                 10.0f64.powf(*gain_db / 20.0)
             };
             if lookahead_frames == 0 {
+                self.delay.clear();
                 for pair in samples.chunks_exact_mut(2) {
                     let peak = pair[0].abs().max(pair[1].abs());
                     let gain = move_gain(&mut self.gain_db, peak);
@@ -4509,14 +4629,19 @@ mod tests {
                 (t * 0.017).sin() * 18_000.0 + (t * 0.31).sin() * 9_000.0
             })
             .collect();
-        let mut fast_state = AudioMixDspState::default();
+        let mut fast_state = LimiterState::default();
         let mut scan_state = WholeWindowScanLimiter::default();
-        for &lookahead_ms in &[1.0_f64, 5.0, 40.0, 100.0, 250.0, 2.0] {
+        for &lookahead_ms in &[1.0_f64, 5.0, 0.0, 5.0, 40.0, 100.0, 250.0, 0.0, 2.0] {
             let mut dsp = AudioMixDspConfig::from_registry(None);
             dsp.lookahead_ms = lookahead_ms;
+            dsp.ceiling_db = -12.0;
             let mut fast_samples = signal.clone();
             let mut scan_samples = signal.clone();
             limit_samples_with_lookahead(&mut fast_samples, &mut fast_state, &dsp);
+            if lookahead_ms == 0.0 {
+                assert!(fast_state.limiter_delay.is_empty());
+                assert!(fast_state.limiter_peaks.is_empty());
+            }
             scan_state.run(&mut scan_samples, &dsp);
             assert_eq!(
                 fast_samples, scan_samples,
