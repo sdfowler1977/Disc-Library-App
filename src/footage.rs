@@ -9,18 +9,13 @@ use crate::media_pipeline::{
     mpeg2::Mpeg2Reader,
     ps::{EsKind, PsDemuxer},
     source::{self, SourceKind},
-    types::{MediaTags, MemoryPolicy},
+    types::MediaTags,
 };
 use std::path::Path;
 use crate::media_pipeline::transport;
 
 fn active_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, false)
+    crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled())
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +27,7 @@ pub struct Clip {
     pub audio: Vec<Soundtrack>,
 }
 
-fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
+pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     let pcm = ac3::decode_pcm(bytes)?;
     let frames = pcm.planes.first().map_or(0, Vec::len);
     let mut samples = Vec::with_capacity(frames * pcm.channels);
@@ -44,10 +39,42 @@ fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     Ok(Soundtrack::new(pcm.sample_rate, pcm.channels, samples))
 }
 
-fn pcm_from_mp2(bytes: &[u8]) -> Result<Soundtrack, String> {
+pub(crate) fn pcm_from_mp2(bytes: &[u8]) -> Result<Soundtrack, String> {
     let offset = skip_id3v2_prefix(bytes);
-    let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes[offset..])?;
-    Ok(Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples))
+    if let Ok(pcm) = crate::media_pipeline::mp2::decode_pcm(&bytes[offset..]) {
+        return Ok(Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples));
+    }
+    let tr = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(bytes)?;
+    Ok(Soundtrack::new(tr.sample_rate, tr.channels, tr.samples))
+}
+
+pub(crate) fn read_mp4_track_contiguous(
+    file: &mut std::fs::File,
+    track: &mp4::Mp4Track,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let total: usize = track.sizes.iter().map(|&s| s as usize).sum();
+    let mut out = vec![0u8; total];
+    let mut dst = 0usize;
+    let mut i = 0usize;
+    let n = track.sizes.len().min(track.offsets.len());
+    while i < n {
+        let start_off = track.offsets[i];
+        let mut span_len = track.sizes[i] as usize;
+        let mut j = i + 1;
+        while j < n && track.offsets[j] == start_off + span_len as u64 {
+            span_len += track.sizes[j] as usize;
+            j += 1;
+        }
+        file.seek(SeekFrom::Start(start_off))
+            .map_err(|e| format!("Cannot seek media track: {e}"))?;
+        file.read_exact(&mut out[dst..dst + span_len])
+            .map_err(|e| format!("Cannot read media track: {e}"))?;
+        dst += span_len;
+        i = j;
+    }
+    out.truncate(dst);
+    Ok(out)
 }
 
 fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
@@ -294,6 +321,52 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                 usize::from(channels),
                 pcm,
             )
+        } else if track.codec == "alac" {
+            let mut samples = Vec::with_capacity(track.sizes.len());
+            for index in 0..track.sizes.len() {
+                samples.push(mp4::read_sample(&mut file, track, index)?);
+            }
+            let decoded = disc_library::audio_codecs::alac::decode_alac_packets(
+                &track.alac_cookie,
+                &samples,
+            )?;
+            Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+        } else if matches!(
+            track.codec.as_str(),
+            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+        ) {
+            let raw = read_mp4_track_contiguous(&mut file, track)?;
+            let ch = usize::from(track.channels.max(1));
+            let rate = track.sample_rate.max(1);
+            let pcm: Vec<f32> = match track.codec.as_str() {
+                "sowt" => raw
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .collect(),
+                "twos" | "lpcm" => raw
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0)
+                    .collect(),
+                "in24" => raw
+                    .chunks_exact(3)
+                    .map(|c| {
+                        let v = ((i32::from(c[0]) << 24)
+                            | (i32::from(c[1]) << 16)
+                            | (i32::from(c[2]) << 8))
+                            >> 8;
+                        (f64::from(v) / 8_388_608.0) as f32
+                    })
+                    .collect(),
+                "in32" => raw
+                    .chunks_exact(4)
+                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
+                    .collect(),
+                _ => raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            };
+            Soundtrack::new(rate, ch, pcm)
         } else {
             return Err(format!(
                 "Audio codec {} is not decodable; sound cannot be preserved",
@@ -384,7 +457,7 @@ pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedA
     Ok(Some(result))
 }
 
-fn skip_id3v2_prefix(data: &[u8]) -> usize {
+pub(crate) fn skip_id3v2_prefix(data: &[u8]) -> usize {
     if data.len() >= 10
         && &data[..3] == b"ID3"
         && data[6] < 0x80
@@ -404,7 +477,7 @@ fn skip_id3v2_prefix(data: &[u8]) -> usize {
     }
 }
 
-fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
+pub(crate) fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
     let mut offset = skip_id3v2_prefix(data);
     let mut samples = Vec::new();
     let mut format = None;
@@ -632,6 +705,57 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             audio: vec![crate::audio_mastering::read_wave(path)?],
         });
     }
+    if length >= 12
+        && &header[..4] == b"FORM"
+        && (&header[8..12] == b"AIFF" || &header[8..12] == b"AIFC")
+    {
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let tr = disc_library::audio_codecs::aiff::decode_aiff(&raw)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![s],
+        });
+    }
+    if length >= 4 && &header[..4] == b"fLaC" {
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let tr = disc_library::audio_codecs::flac::decode_flac(&raw)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![s],
+        });
+    }
+    if length >= 4 && &header[..4] == b"OggS" {
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let decoded = disc_library::audio_codecs::ogg::decode_ogg(&raw)?;
+        let audio = decoded
+            .into_iter()
+            .map(|tr| {
+                let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+                s.language = tr.language;
+                s.name = tr.name;
+                s
+            })
+            .collect();
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio,
+        });
+    }
     if length >= 7 && header[0] == 0xff && header[1] & 0xf0 == 0xf0 && header[1] & 0x06 == 0 {
         return read_adts(path);
     }
@@ -660,9 +784,38 @@ pub fn read(path: &Path) -> Result<Clip, String> {
                 audio: vec![pcm_from_mp2(&data)?],
             });
         }
+        let tr = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&data)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![s],
+        });
+    }
+    if length >= 4
+        && header[0] == 0xff
+        && (header[1] & 0xe0) == 0xe0
+        && (header[1] & 0x06) == 0x02
+    {
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let tr = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&raw)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![s],
+        });
     }
     if path.extension().is_some_and(|ext| {
-        ["mov", "m4v", "m4a", "3gp", "3g2"]
+        ["mov", "m4v", "m4a", "m4b", "alac", "3gp", "3g2"]
             .iter()
             .any(|alias| ext.eq_ignore_ascii_case(alias))
     }) && mp4::read_tracks(path).is_ok()
@@ -1137,6 +1290,7 @@ impl MovieSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_pipeline::types::MemoryPolicy;
 
     #[test]
     fn raw_hevc_signature_requires_ordered_parameter_sets() {

@@ -66,6 +66,9 @@ const BITS: G = g(0xf2deb57f40fa4764aa33ed4f2d1ff669);
 const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
 const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 const MF_SINK_WRITER_D3D_MANAGER: G = g(0xec822da2e1e94b29a0d8563c719f5269);
+const GUID_NULL: G = g(0);
+const IID_ICODECAPI: G = g(0x901db4c731ce41a285dc8fa0bf41b8da);
+const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: G = g(0x398c1b988353475a9ef28f265d260345);
 const IID_ID3D10_MULTITHREAD: G = g(0x9b7e4e00342c4106a19f4f2704f689f0);
 const IID_IMF2DBUFFER: G = g(0x7dc9d5f99ed944ec9bbf0600bb589fbb);
 const VID: G = kind(0x73646976);
@@ -1928,6 +1931,54 @@ impl Mp4SinkWriter {
             )?;
         }
         Ok(())
+    }
+    /// Request an immediate IDR keyframe on the video encoder MFT via
+    /// `IMFSinkWriter::GetServiceForStream(..., IID_ICODECAPI)` and
+    /// `CODECAPI_AVEncVideoForceKeyFrame`.
+    pub fn request_keyframe(&self) -> bool {
+        if self.writer.0.is_null() {
+            return false;
+        }
+        let mut api = Com::default();
+        // SAFETY: slot 12 on IMFSinkWriter is GetServiceForStream.
+        let hr = vcall!(
+            self.writer,
+            12,
+            u32 => self.v_stream,
+            *const G => &GUID_NULL,
+            *const G => &IID_ICODECAPI,
+            *mut P => &mut api.0
+        );
+        if hr < 0 || api.0.is_null() {
+            return false;
+        }
+        #[repr(C)]
+        struct Variant {
+            vt: u16,
+            w1: u16,
+            w2: u16,
+            w3: u16,
+            val: u64,
+            #[cfg(target_pointer_width = "64")]
+            pad: u64,
+        }
+        let val = Variant {
+            vt: 19, // VT_UI4
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: 1,
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        };
+        // SAFETY: slot 9 on ICodecAPI is SetValue(const GUID*, VARIANT*).
+        let set_hr = vcall!(
+            api,
+            9,
+            *const G => &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+            *const Variant => &val
+        );
+        set_hr >= 0
     }
     pub fn finalize(&self) -> R<()> {
         ck(vcall!(self.writer, 11), "Finalize capture MP4")

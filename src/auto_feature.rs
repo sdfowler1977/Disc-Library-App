@@ -50,6 +50,9 @@ fn auto_feature(all: &[serde_json::Value], unknown: Option<u64>) -> Option<i32> 
     } else {
         best
     };
+    if menu_pair(all).is_none() && crate::series::has_secondary_program(all, pick) {
+        return None;
+    }
     let marks = pick["start_ms"].as_array()?;
     let duration = pick["expected_ms"].as_u64()?;
     if marks.len() < 3

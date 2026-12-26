@@ -292,6 +292,22 @@ impl Recorder {
     /// before the first sample is offered, so a recording that never reaches
     /// a fragment still leaves a file whose header a player can read.
     pub fn create(path: &Path, tracks: &[Track]) -> Result<Recorder, String> {
+        let states = Self::validate_tracks(tracks)?;
+        let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::finish_create(path, file, states)
+    }
+
+    /// Start a new crash-safe recording backed by an already opened file handle.
+    pub fn create_with_file(
+        path: &Path,
+        file: File,
+        tracks: &[Track],
+    ) -> Result<Self, String> {
+        let states = Self::validate_tracks(tracks)?;
+        Self::finish_create(path, file, states)
+    }
+
+    fn validate_tracks(tracks: &[Track]) -> Result<Vec<TrackState>, String> {
         if tracks.is_empty() {
             return Err("a recording needs at least one track".into());
         }
@@ -304,13 +320,23 @@ impl Recorder {
                 return Err(format!("track {index} carries no sample entry"));
             }
             states.push(TrackState {
-                shape: shape_of(track, index as u32 + 1,
-                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun")),
+                shape: shape_of(
+                    track,
+                    index as u32 + 1,
+                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun"),
+                ),
                 decoded: 0,
                 pending: Vec::new(),
             });
         }
-        let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(states)
+    }
+
+    fn finish_create(
+        path: &Path,
+        file: File,
+        states: Vec<TrackState>,
+    ) -> Result<Self, String> {
         let mut recorder = Recorder {
             path: path.to_path_buf(),
             file,
@@ -318,8 +344,7 @@ impl Recorder {
             payload: Vec::new(),
             sequence: 1,
         };
-        let header = build_ftyp();
-        let mut header = header;
+        let mut header = build_ftyp();
         header.extend_from_slice(&build_moov(&recorder.tracks, None, &[], false));
         write_durable(&mut recorder.file, &header)?;
         Ok(recorder)
@@ -1344,8 +1369,60 @@ fn remux(
     // so it is the part the playback-only rule is proved against.
     metadata::verify_clean_metadata(&header)?;
 
-    let mut target =
-        File::create(temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to recover symbolic link {}",
+                path.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(temporary) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to write through symbolic link {}",
+                temporary.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            std::fs::remove_file(temporary)
+                .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "temporary recovery path {} is not a regular file",
+                temporary.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", temporary.display())),
+    }
+    let mut temp_opts = std::fs::OpenOptions::new();
+    temp_opts.write(true).create_new(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        temp_opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        temp_opts.custom_flags(0o100000);
+        #[cfg(target_os = "macos")]
+        temp_opts.custom_flags(0x0100);
+    }
+    let mut target = temp_opts
+        .open(temporary)
+        .map_err(|e| format!("{}: {e}", temporary.display()))?;
     target
         .write_all(&header)
         .map_err(|e| format!("the write failed: {e}"))?;
