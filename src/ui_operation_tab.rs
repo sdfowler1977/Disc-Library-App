@@ -8292,6 +8292,16 @@ mod operation_tests {
         if let Some(path) = std::env::var_os("DISC_REMAP_PANEL_SNAPSHOT") {
             fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
         }
+        app.action("op:preview").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.viewport.stats().published == 0 {
+            app.poll();
+            assert!(app.prev_error.is_empty() && Instant::now() < deadline,
+                "Retimed preview failed {}", app.prev_error);
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.action("close").unwrap();
+        assert!(app.page == Page::Operations);
 
         let before = fs::read(&output).unwrap();
         execute(&mut app, &mut canvas);

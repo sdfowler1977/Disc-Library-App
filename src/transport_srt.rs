@@ -3663,6 +3663,20 @@ impl SocketLink {
     /// they are produced. The wait ends when the timeout the caller states
     /// has passed; the messages that arrived before then are returned.
     pub fn receive(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        self.receive_batch(timeout, ReceivePhase::Active)
+    }
+
+    /// Listen for duplicate end packets after a complete, synced file was
+    /// acknowledged. The sender can close as soon as it receives that ACK.
+    pub fn receive_after_file_ack(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        self.receive_batch(timeout, ReceivePhase::FileAcknowledged)
+    }
+
+    fn receive_batch(
+        &mut self,
+        timeout: Duration,
+        phase: ReceivePhase,
+    ) -> R<Vec<ReassembledMessage>> {
         let deadline = Instant::now() + timeout;
         let mut messages = Vec::new();
         loop {
@@ -3696,6 +3710,7 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => {}
+                Err(error) if phase.peer_finished(&error) => return Ok(messages),
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
@@ -3764,5 +3779,30 @@ fn now_us() -> u64 {
 /// failed.
 fn wait_expired(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+#[derive(Clone, Copy)]
+enum ReceivePhase {
+    Active,
+    FileAcknowledged,
+}
+
+impl ReceivePhase {
+    fn peer_finished(self, error: &std::io::Error) -> bool {
+        // Winsock reports a late UDP packet to a closed port on the next
+        // recv_from. Only the optional final confirmation may be absent.
+        cfg!(windows)
+            && matches!(self, Self::FileAcknowledged)
+            && error.kind() == ErrorKind::ConnectionReset
+    }
+}
+
+#[test]
+fn only_a_finished_file_can_tolerate_a_late_windows_udp_reset() {
+    let reset = std::io::Error::from(ErrorKind::ConnectionReset);
+    assert!(!ReceivePhase::Active.peer_finished(&reset));
+    assert_eq!(ReceivePhase::FileAcknowledged.peer_finished(&reset), cfg!(windows));
+    let failed = std::io::Error::from(ErrorKind::PermissionDenied);
+    assert!(!ReceivePhase::FileAcknowledged.peer_finished(&failed));
 }
 
