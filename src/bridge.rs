@@ -7442,6 +7442,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     for url in s.addresses() {

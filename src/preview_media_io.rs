@@ -578,6 +578,19 @@ pub fn checked_byte_buffer(len: usize, resident: usize) -> Result<Vec<u8>, Strin
     Ok(bytes)
 }
 
+/// Read an entire file into memory ONLY after verifying its size against the active
+/// R16 resident memory ceiling (Standard = 50% usable RAM, Performance, YOLO).
+pub fn read_file_within_budget(path: &Path, resident_bytes: usize) -> Result<Vec<u8>, String> {
+    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    let len = usize::try_from(meta.len())
+        .map_err(|_| format!("{}: file is too large for memory", path.display()))?;
+    let mut bytes = checked_byte_buffer(len, resident_bytes)?;
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    Ok(bytes)
+}
+
 /// Check R16 memory budget before allocating a `u16` RGBA buffer.
 pub fn checked_u16_buffer(samples: usize, resident_bytes: usize) -> Result<Vec<u16>, String> {
     let byte_len = samples
@@ -634,38 +647,45 @@ pub fn read_source_frame(
             b"P1" | b"P2" | b"P3" | b"P4" | b"P5" | b"PF" | b"Pf"
         )
     {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, res);
     }
     if head_len >= 2 && &magic[..2] == b"BM" {
         return read_bmp(path, resident_bytes);
     }
     if head_len >= 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_jpeg_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_jpeg_bytes(&bytes, res);
     }
     if head_len >= 4
         && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
             || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
     {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_tiff_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_tiff_bytes(&bytes, res);
     }
     if head_len >= 4 && &magic[0..4] == b"qoif" {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_qoi_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_qoi_bytes(&bytes, res);
     }
     if head_len >= 6 && (&magic[0..6] == b"GIF87a" || &magic[0..6] == b"GIF89a") {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_gif_bytes(&bytes, selector, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_gif_bytes(&bytes, selector, res);
     }
     if head_len >= 4 && (&magic[0..4] == b"SDPX" || &magic[0..4] == b"XPDS") {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_dpx_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_dpx_bytes(&bytes, res);
     }
     if head_len >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_webp_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_webp_bytes(&bytes, res);
     }
 
     // Specialized video / broadcast / VHS container magic signatures.
@@ -686,12 +706,12 @@ pub fn read_source_frame(
     }
     // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
     if head_len >= 8 && &magic[4..8] == b"icpf" {
-        let bytes = std::fs::read(path).map_err(io_error)?;
+        let bytes = read_file_within_budget(path, resident_bytes)?;
         let dec = crate::mezzanine_codecs::decode_prores_frame(&bytes)?;
         return mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-        let bytes = std::fs::read(path).map_err(io_error)?;
+        let bytes = read_file_within_budget(path, resident_bytes)?;
         let dec = crate::mezzanine_codecs::decode_dnx_frame(&bytes)?;
         return mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0);
     }
@@ -709,8 +729,9 @@ pub fn read_source_frame(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
     {
-        let bytes = std::fs::read(path).map_err(io_error)?;
-        return crate::preview_stills::decode_tga_bytes(&bytes, resident_bytes);
+        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        return crate::preview_stills::decode_tga_bytes(&bytes, res);
     }
     // Last-resort OS media reader fallback for other OS-supported video formats (WMV/ASF/etc.).
     if let Ok(frame) = crate::preview_av_codecs::decode_via_os_media_reader(
@@ -1257,8 +1278,18 @@ fn read_mp4_frame(
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "vp09" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            match crate::preview_av_codecs::decode_vp9_packet_pure_rust(&sample, resident_bytes) {
+            let start_idx = video
+                .sync_samples
+                .iter()
+                .filter_map(|&s| s.checked_sub(1).map(|z| z as usize))
+                .filter(|&s| s <= target_decode_idx)
+                .max()
+                .unwrap_or(0);
+            let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
+            for idx in start_idx..=target_decode_idx {
+                gop.push(mp4::read_sample(&mut file, video, idx)?);
+            }
+            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, resident_bytes) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1291,9 +1322,19 @@ fn read_mp4_frame(
             }
         }
         "av01" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            match crate::preview_av_codecs::decode_av1_packet_pure_rust(
-                &sample,
+            let start_idx = video
+                .sync_samples
+                .iter()
+                .filter_map(|&s| s.checked_sub(1).map(|z| z as usize))
+                .filter(|&s| s <= target_decode_idx)
+                .max()
+                .unwrap_or(0);
+            let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
+            for idx in start_idx..=target_decode_idx {
+                gop.push(mp4::read_sample(&mut file, video, idx)?);
+            }
+            match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
+                &gop,
                 &video.avcc_record,
                 resident_bytes,
             ) {
@@ -1432,10 +1473,15 @@ fn read_mkv_frame(
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "V_VP9" => {
-            match crate::preview_av_codecs::decode_vp9_packet_pure_rust(
-                &track.packets[target_idx].data,
-                resident_bytes,
-            ) {
+            let start_idx = track.packets[..=target_idx]
+                .iter()
+                .rposition(|p| p.keyframe)
+                .unwrap_or(0);
+            let gop: Vec<Vec<u8>> = track.packets[start_idx..=target_idx]
+                .iter()
+                .map(|p| p.data.clone())
+                .collect();
+            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, resident_bytes) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1468,8 +1514,16 @@ fn read_mkv_frame(
             }
         }
         "V_AV1" => {
-            match crate::preview_av_codecs::decode_av1_packet_pure_rust(
-                &track.packets[target_idx].data,
+            let start_idx = track.packets[..=target_idx]
+                .iter()
+                .rposition(|p| p.keyframe)
+                .unwrap_or(0);
+            let gop: Vec<Vec<u8>> = track.packets[start_idx..=target_idx]
+                .iter()
+                .map(|p| p.data.clone())
+                .collect();
+            match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
+                &gop,
                 &track.codec_private,
                 resident_bytes,
             ) {
@@ -1655,7 +1709,7 @@ fn read_mpeg2_frame(
         }
         bytes
     } else {
-        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?
+        read_file_within_budget(path, resident_bytes)?
     };
 
     let mut decoder = Mpeg2Reader::new();
@@ -1719,7 +1773,7 @@ fn read_transport_frame(
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = read_file_within_budget(path, resident_bytes)?;
     let tracks = transport::demux(&bytes)?;
     let video_track = tracks
         .into_iter()

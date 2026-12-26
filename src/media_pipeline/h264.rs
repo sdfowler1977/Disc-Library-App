@@ -479,12 +479,15 @@ pub enum EncoderPreference {
 /// Rate-control mode for owned video encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControlMode {
-    /// Variable bitrate with 1-second VBV window.
+    /// Variable bitrate with 4-second VBV window and optional 1-second max-bitrate ceiling.
     Vbr,
-    /// Constant bitrate with tighter VBV window.
+    /// Constant bitrate with tight 1-second VBV window.
     Cbr,
     /// Constant quantizer (fixed QP 0..=51; IDR uses qp.saturating_sub(2)).
     Cqp { qp: u8 },
+    /// Constant Rate Factor: perceptual quality target (0..=51) that dynamically adapts
+    /// frame QP to spatial texture complexity and temporal motion, with optional VBV maxrate cap.
+    Crf { crf: u8 },
 }
 
 /// Full encoder configuration driven by 0.4.41 settings (no hardcoded quality/bitrate).
@@ -1521,8 +1524,7 @@ fn write_cavlc_block(bw: &mut BitWriter, nc: i32, coeffs: &[i32]) -> usize {
     total_coeffs
 }
 
-/// VBV-style rate controller choosing slice QP to hit target bitrate_kbps at fps
-/// (or fixed QP when RateControlMode::Cqp is selected).
+/// VBV-style rate controller choosing slice QP across VBR, CBR, CQP, and CRF modes.
 #[derive(Debug, Clone)]
 pub struct RateController {
     pub target_bitrate_kbps: u32,
@@ -1539,6 +1541,10 @@ pub struct RateController {
     peak_vbv_max_bits: i64,
     pass2_qp_hint: Option<u8>,
     pass2_target_bits: Option<u64>,
+    crf_qp_offset: i32,
+    vbv_retry_qp: Option<u8>,
+    window_bits: VecDeque<u64>,
+    peak_window_kbps: u32,
     total_bits: u64,
     total_frames: u64,
 }
@@ -1568,6 +1574,7 @@ impl RateController {
         };
         let initial_qp = match mode {
             RateControlMode::Cqp { qp } => qp.min(51),
+            RateControlMode::Crf { crf } => crf.min(51),
             _ => {
                 let raw = if kbps >= 20_000 {
                     12
@@ -1602,6 +1609,10 @@ impl RateController {
             peak_vbv_max_bits: peak_vbv_max,
             pass2_qp_hint: None,
             pass2_target_bits: None,
+            crf_qp_offset: 0,
+            vbv_retry_qp: None,
+            window_bits: VecDeque::with_capacity(f as usize + 1),
+            peak_window_kbps: 0,
             total_bits: 0,
             total_frames: 0,
         }
@@ -1614,7 +1625,60 @@ impl RateController {
         self.pass2_target_bits = target_bits;
     }
 
+    /// Supply spatial texture energy and temporal motion MAD for Constant Rate Factor
+    /// perceptual QP adaptation (distinct from fixed-quantizer CQP).
+    pub fn set_crf_frame_metrics(&mut self, spatial_energy: f64, temporal_mad: f64, is_idr: bool) {
+        let spatial_std = spatial_energy.max(0.0).sqrt();
+        // Combine spatial texture energy and temporal motion with perceptual masking:
+        // calm static scenes receive lower QP for crisp reference quality, while high-motion
+        // or dense high-frequency scenes raise QP to hold perceptual quality constant.
+        let combined = (spatial_std + 1.45 * temporal_mad.max(0.0)).max(0.5);
+        let ref_complexity = 18.0f64;
+        let qcomp = 0.60f64;
+        let qscale_mult = (combined / ref_complexity).powf(1.0 - qcomp);
+        let mut delta = (6.0 * qscale_mult.log2()).round() as i32;
+        if !is_idr && temporal_mad > 10.0 {
+            let motion_mask = ((temporal_mad - 10.0) / 12.0).clamp(0.0, 4.0).round() as i32;
+            delta += motion_mask;
+        } else if spatial_std < 4.0 && temporal_mad < 2.0 {
+            delta = delta.min(-2);
+        }
+        self.crf_qp_offset = delta.clamp(-6, 10);
+    }
+
+    /// Compute the active sliding 1-second bitrate (kbps) after the most recent frame.
+    pub fn current_window_bitrate_kbps(&self) -> u32 {
+        if self.window_bits.is_empty() {
+            return 0;
+        }
+        let sum: u64 = self.window_bits.iter().sum();
+        let bps = (sum * u64::from(self.fps.max(1))) / (self.window_bits.len() as u64);
+        (bps / 1000) as u32
+    }
+
+    /// Highest measured 1-second sliding-window bitrate (kbps) over the stream so far.
+    pub fn peak_1s_bitrate_kbps(&self) -> u32 {
+        self.peak_window_kbps
+    }
+
+    fn peak_vbv_bump(&self) -> i32 {
+        if self.peak_vbv_max_bits <= 0 {
+            return 0;
+        }
+        let peak_pct = (self.peak_vbv_bits * 100) / self.peak_vbv_max_bits.max(1);
+        if peak_pct > 85 {
+            4
+        } else if peak_pct > 65 {
+            2
+        } else {
+            0
+        }
+    }
+
     pub fn select_qp(&self, is_idr: bool) -> u8 {
+        if let Some(retry) = self.vbv_retry_qp {
+            return retry.min(51);
+        }
         match self.mode {
             RateControlMode::Cqp { qp } => {
                 if is_idr {
@@ -1623,21 +1687,16 @@ impl RateController {
                     qp.min(51)
                 }
             }
+            RateControlMode::Crf { crf } => {
+                let idr_adj = if is_idr { -2 } else { 0 };
+                let peak_bump = self.peak_vbv_bump();
+                let raw = i32::from(crf.min(51)) + self.crf_qp_offset + idr_adj + peak_bump;
+                raw.clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8
+            }
             _ => {
                 if let Some(hint) = self.pass2_qp_hint {
                     // Combine Pass 2 complexity-derived QP with live VBV peak-rate pressure.
-                    let peak_bump = if self.peak_vbv_max_bits > 0 {
-                        let peak_pct = (self.peak_vbv_bits * 100) / self.peak_vbv_max_bits.max(1);
-                        if peak_pct > 85 {
-                            3
-                        } else if peak_pct > 65 {
-                            1
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
+                    let peak_bump = self.peak_vbv_bump().max(0) as u8;
                     let base = if is_idr {
                         hint.saturating_sub(2)
                     } else {
@@ -1656,9 +1715,40 @@ impl RateController {
     pub fn update_after_frame(&mut self, frame_bits: u64) {
         self.total_bits += frame_bits;
         self.total_frames += 1;
+        let win_cap = self.fps.max(1) as usize;
+        if self.window_bits.len() >= win_cap {
+            self.window_bits.pop_front();
+        }
+        self.window_bits.push_back(frame_bits);
+        let cur_win_kbps = self.current_window_bitrate_kbps();
+        self.peak_window_kbps = self.peak_window_kbps.max(cur_win_kbps);
+
         if matches!(self.mode, RateControlMode::Cqp { .. }) {
             return;
         }
+        // Enforce VBR/CRF `max_bitrate_kbps` ceiling via a 1-second peak leaky bucket.
+        let mut max_rate_dqp = 0i32;
+        if let Some(max_kbps) = self.max_bitrate_kbps.filter(|&m| m > 0) {
+            let effective_max = if matches!(self.mode, RateControlMode::Crf { .. }) {
+                max_kbps
+            } else {
+                max_kbps.max(self.target_bitrate_kbps)
+            };
+            let max_frame_bits = (i64::from(effective_max) * 1000) / i64::from(self.fps);
+            self.peak_vbv_bits = (self.peak_vbv_bits + frame_bits as i64 - max_frame_bits)
+                .clamp(0, (i64::from(effective_max) * 1000).max(1));
+            let peak_pct =
+                (self.peak_vbv_bits * 100) / (i64::from(effective_max) * 1000).max(1);
+            if frame_bits as i64 > max_frame_bits * 3 / 2 || peak_pct > 85 {
+                max_rate_dqp = 3;
+            } else if frame_bits as i64 > max_frame_bits || peak_pct > 65 {
+                max_rate_dqp = 1;
+            }
+        }
+        if matches!(self.mode, RateControlMode::Crf { .. }) {
+            return;
+        }
+
         let default_target_bits = (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps);
         let target_frame_bits = self
             .pass2_target_bits
@@ -1666,21 +1756,6 @@ impl RateController {
             .unwrap_or(default_target_bits);
         self.vbv_buffer_bits = (self.vbv_buffer_bits + frame_bits as i64 - target_frame_bits)
             .clamp(0, self.vbv_max_bits);
-
-        // Enforce Premiere-style VBR `max_bitrate_kbps` ceiling via a 1-second peak leaky bucket.
-        let mut max_rate_dqp = 0i32;
-        if let Some(max_kbps) = self.max_bitrate_kbps.filter(|&m| m > 0) {
-            let max_frame_bits =
-                (i64::from(max_kbps.max(self.target_bitrate_kbps)) * 1000) / i64::from(self.fps);
-            self.peak_vbv_bits = (self.peak_vbv_bits + frame_bits as i64 - max_frame_bits)
-                .clamp(0, self.peak_vbv_max_bits.max(1));
-            let peak_pct = (self.peak_vbv_bits * 100) / self.peak_vbv_max_bits.max(1);
-            if frame_bits as i64 > max_frame_bits * 3 / 2 || peak_pct > 85 {
-                max_rate_dqp = 3;
-            } else if frame_bits as i64 > max_frame_bits || peak_pct > 65 {
-                max_rate_dqp = 1;
-            }
-        }
 
         // Smooth ABR/VBR controller with anti-windup: prevents dark/fade scenes from slamming QP to qp_min
         // and prevents single scene cuts from spiking QP to 48-51 (which wrecks MSE-weighted PSNR).
@@ -2137,11 +2212,144 @@ impl RealH264Encoder {
             || (self.frames_since_idr >= self.keyframe_interval)
     }
 
-    /// Code one picture.
-    ///
-    /// The kind of the picture says what it is predicted from and whether it
-    /// is kept as a reference for the pictures that follow it.
+    /// Fast sampled luma spatial variance for Constant Rate Factor complexity scoring.
+    fn compute_spatial_variance(&self, y: &[u8]) -> f64 {
+        let w = self.width;
+        let h = self.height;
+        if w < 4 || h < 4 || y.len() < w * h {
+            return 0.0;
+        }
+        let mut var_sum = 0.0f64;
+        let mut blocks = 0u64;
+        let step_y = (h / 16).clamp(1, 4) * 4;
+        let step_x = (w / 16).clamp(1, 4) * 4;
+        let mut r = 0usize;
+        while r + 4 <= h {
+            let mut c = 0usize;
+            while c + 4 <= w {
+                let mut sum = 0u64;
+                let mut sq = 0u64;
+                for dr in 0..4 {
+                    let row = &y[(r + dr) * w + c..(r + dr) * w + c + 4];
+                    for &px in row {
+                        let v = u64::from(px);
+                        sum += v;
+                        sq += v * v;
+                    }
+                }
+                let mean = sum as f64 / 16.0;
+                var_sum += ((sq as f64 / 16.0) - mean * mean).max(0.0);
+                blocks += 1;
+                c += step_x;
+            }
+            r += step_y;
+        }
+        if blocks == 0 {
+            0.0
+        } else {
+            var_sum / (blocks as f64)
+        }
+    }
+
+    /// Code one picture, applying CRF perceptual complexity calibration and strict
+    /// 1-second sliding-window VBV `max_bitrate_kbps` ceiling enforcement when configured.
     fn encode_picture_slice(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        kind: PictureKind,
+        is_idr: bool,
+    ) -> (CompressedFrame, ExecReceipt) {
+        if matches!(self.rate_ctrl.mode, RateControlMode::Crf { .. }) {
+            let spatial_var = self.compute_spatial_variance(y);
+            let temporal_mad = if is_idr {
+                0.0
+            } else {
+                self.compute_temporal_mad(y)
+            };
+            self.rate_ctrl
+                .set_crf_frame_metrics(spatial_var, temporal_mad, is_idr);
+        }
+
+        let max_kbps = self
+            .rate_ctrl
+            .max_bitrate_kbps
+            .filter(|&m| m > 0 && !matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. }));
+
+        let Some(cap_kbps) = max_kbps else {
+            return self.encode_picture_slice_once(topo, y, u, v, pts_us, kind, is_idr);
+        };
+
+        let effective_cap = if matches!(self.rate_ctrl.mode, RateControlMode::Crf { .. }) {
+            cap_kbps
+        } else {
+            cap_kbps.max(self.rate_ctrl.target_bitrate_kbps)
+        };
+
+        // Snapshot DPB and rate-control state so VBV-strict retries keep local reconstruction
+        // bit-exact and drift-free against compliant decoders.
+        let snap_rate = self.rate_ctrl.clone();
+        let snap_frame_num = self.frame_num;
+        let snap_frame_count = self.frame_count;
+        let snap_idr_pic_id = self.idr_pic_id;
+        let snap_frames_since_idr = self.frames_since_idr;
+        let snap_has_ref = self.has_ref;
+        let snap_has_prev_ref = self.has_prev_ref;
+        let snap_pictures_coded = self.pictures_coded;
+        let snap_display_index = self.display_index;
+        let snap_poc_base = self.poc_base;
+        let snap_recon_y = self.recon_y.clone();
+        let snap_recon_u = self.recon_u.clone();
+        let snap_recon_v = self.recon_v.clone();
+        let snap_prev_recon_y = self.prev_recon_y.clone();
+        let snap_prev_recon_u = self.prev_recon_u.clone();
+        let snap_prev_recon_v = self.prev_recon_v.clone();
+
+        let (mut frame, mut receipt) =
+            self.encode_picture_slice_once(topo, y, u, v, pts_us, kind, is_idr);
+
+        let mut attempts = 0u8;
+        while self.rate_ctrl.current_window_bitrate_kbps() > effective_cap
+            && frame.qp_used < 51
+            && attempts < 6
+        {
+            attempts += 1;
+            let cur_win = self.rate_ctrl.current_window_bitrate_kbps().max(1);
+            let ratio = f64::from(cur_win) / f64::from(effective_cap.max(1));
+            let step = (6.0 * ratio.log2()).ceil().clamp(2.0, 12.0) as u8;
+            let retry_qp = frame.qp_used.saturating_add(step).min(51);
+
+            self.rate_ctrl = snap_rate.clone();
+            self.frame_num = snap_frame_num;
+            self.frame_count = snap_frame_count;
+            self.idr_pic_id = snap_idr_pic_id;
+            self.frames_since_idr = snap_frames_since_idr;
+            self.has_ref = snap_has_ref;
+            self.has_prev_ref = snap_has_prev_ref;
+            self.pictures_coded = snap_pictures_coded;
+            self.display_index = snap_display_index;
+            self.poc_base = snap_poc_base;
+            self.recon_y.copy_from_slice(&snap_recon_y);
+            self.recon_u.copy_from_slice(&snap_recon_u);
+            self.recon_v.copy_from_slice(&snap_recon_v);
+            self.prev_recon_y.copy_from_slice(&snap_prev_recon_y);
+            self.prev_recon_u.copy_from_slice(&snap_prev_recon_u);
+            self.prev_recon_v.copy_from_slice(&snap_prev_recon_v);
+
+            self.rate_ctrl.vbv_retry_qp = Some(retry_qp);
+            let next = self.encode_picture_slice_once(topo, y, u, v, pts_us, kind, is_idr);
+            self.rate_ctrl.vbv_retry_qp = None;
+            frame = next.0;
+            receipt = next.1;
+        }
+        self.rate_ctrl.vbv_retry_qp = None;
+        (frame, receipt)
+    }
+
+    fn encode_picture_slice_once(
         &mut self,
         topo: &ComputeTopology,
         y: &[u8],

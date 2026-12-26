@@ -4,7 +4,7 @@
 //!
 //! Used both by the preview viewport decoder (`preview_media_io`) for full
 //! 10/12/16-bit ingest inspection and by the recording/conversion pipeline
-//! (`container_recording`) for Premiere Pro edit-ready mezzanine output.
+//! (`container_recording`) for edit-ready mezzanine output.
 //!
 //! 100% pure Rust, zero `unsafe`, zero external libraries or binaries (R1).
 

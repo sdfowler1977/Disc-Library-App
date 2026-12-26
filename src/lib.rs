@@ -110,6 +110,10 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vp9.rs"]
+    pub mod vp9;
+    #[path = "av1.rs"]
+    pub mod av1;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};

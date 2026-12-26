@@ -7,16 +7,18 @@
 use crate::hevc_av1;
 use crate::mezzanine_codecs;
 use crate::media_pipeline::{
+    av1::Av1Decoder,
     h264::BaselineH264Decoder,
     hevc,
     mpeg2::Mpeg2Reader,
+    vp9::{self, Vp9Decoder},
 };
 use crate::preview_media_io::{
-    checked_u16_buffer, format_smpte_timecode, parse_smpte_timecode, yuv420p_to_rgba16_public,
-    ColorMetadata, FrameData, FrameSelector, MediaMetadata,
+    checked_byte_buffer, checked_u16_buffer, format_smpte_timecode, parse_smpte_timecode,
+    yuv420p_to_rgba16_public, ColorMetadata, FrameData, FrameSelector, MediaMetadata,
 };
 use crate::preview_viewport::Cadence;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub use crate::media_pipeline::vp8::decode_vp8_keyframe;
@@ -241,39 +243,148 @@ pub fn parse_vp9_header(data: &[u8]) -> Result<Vp9FrameInfo, String> {
     })
 }
 
-/// Pure-Rust VP9 uncompressed/raw-tile preview frame decoder (for standalone VP9 keyframes
-/// emitted with lossless `base_q_idx == 0` or direct-tile keyframe layout, falling back to
-/// native OS Media Foundation decode on Windows for inter-coded / full-entropy streams).
+/// Convert decoded 8/10/12-bit planar YUV (`u16` samples, 4:2:0/4:2:2/4:4:4) to full 16-bit RGBA.
+fn planar_yuv16_to_rgba16(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    width: usize,
+    height: usize,
+    sub_x: u8,
+    sub_y: u8,
+    bit_depth: u8,
+    color: &ColorMetadata,
+    resident: usize,
+) -> Result<Vec<u16>, String> {
+    let cw = if sub_x != 0 { width.div_ceil(2) } else { width };
+    let ch = if sub_y != 0 { height.div_ceil(2) } else { height };
+    let samples = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Decoded video dimensions overflow")?;
+    let mut out = checked_u16_buffer(samples, resident)?;
+    let max_in = f64::from((1u32 << bit_depth) - 1);
+    if color.matrix == "rgb" {
+        for r in 0..height {
+            for c in 0..width {
+                let idx = r * width + c;
+                let g = (f64::from(y[idx]) / max_in).clamp(0.0, 1.0);
+                let b = (f64::from(u[idx]) / max_in).clamp(0.0, 1.0);
+                let rv = (f64::from(v[idx]) / max_in).clamp(0.0, 1.0);
+                let d = idx * 4;
+                out[d] = (rv * 65_535.0).round() as u16;
+                out[d + 1] = (g * 65_535.0).round() as u16;
+                out[d + 2] = (b * 65_535.0).round() as u16;
+                out[d + 3] = 65_535;
+            }
+        }
+        return Ok(out);
+    }
+    let scale = f64::from(1u32 << (bit_depth.saturating_sub(8)));
+    let full = color.range == "full";
+    let y_black = if full { 0.0 } else { 16.0 * scale };
+    let y_span = if full { max_in } else { 219.0 * scale };
+    let c_mid = 128.0 * scale;
+    let c_span = if full { max_in } else { 224.0 * scale };
+    let (kr, kb) = match color.matrix.as_str() {
+        "bt2020nc" | "bt2020" => (0.2627, 0.0593),
+        "bt601" => (0.2990, 0.1140),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+
+    for r in 0..height {
+        let ur = (r >> sub_y).min(ch.saturating_sub(1));
+        for c in 0..width {
+            let uc = (c >> sub_x).min(cw.saturating_sub(1));
+            let yn = (f64::from(y[r * width + c]) - y_black) / y_span;
+            let un = (f64::from(u[ur * cw + uc]) - c_mid) / c_span;
+            let vn = (f64::from(v[ur * cw + uc]) - c_mid) / c_span;
+            let rv = (yn + r_v * vn).clamp(0.0, 1.0);
+            let gv = (yn + g_u * un + g_v * vn).clamp(0.0, 1.0);
+            let bv = (yn + b_u * un).clamp(0.0, 1.0);
+            let d = (r * width + c) * 4;
+            out[d] = (rv * 65_535.0).round() as u16;
+            out[d + 1] = (gv * 65_535.0).round() as u16;
+            out[d + 2] = (bv * 65_535.0).round() as u16;
+            out[d + 3] = 65_535;
+        }
+    }
+    Ok(out)
+}
+
+fn vp9_frame_color(frame: &vp9::Vp9Frame) -> ColorMetadata {
+    let mut color = ColorMetadata::default();
+    let (space, matrix, primaries) = match frame.color_space {
+        1 | 3 | 4 => ("bt601", "bt601", "bt601"),
+        5 => ("bt2020", "bt2020nc", "bt2020"),
+        7 => ("srgb", "rgb", "bt709"),
+        _ => ("bt709", "bt709", "bt709"),
+    };
+    color.space = space.to_owned();
+    color.primaries = primaries.to_owned();
+    color.matrix = matrix.to_owned();
+    color.range = if frame.full_range { "full" } else { "limited" }.to_owned();
+    color.hdr = frame.color_space == 5 || frame.bit_depth >= 10;
+    color
+}
+
+/// Pure-Rust VP9 single-packet decoder (real VP9 bitstream entropy/partition/transform decode).
 pub fn decode_vp9_packet_pure_rust(
     packet: &[u8],
     resident: usize,
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
-    let subframes = vp9_unpack_superframe(packet);
-    let frame = subframes.last().copied().ok_or("Empty VP9 packet")?;
-    let info = parse_vp9_header(frame)?;
-    let tile_start = info
-        .compressed_header_offset
-        .saturating_add(info.compressed_header_size);
-    if tile_start >= frame.len() {
-        return Err("Truncated VP9 tile payload".into());
+    let mut dec = Vp9Decoder::new();
+    let frame = dec.decode_packet(packet)?;
+    let color = vp9_frame_color(&frame);
+    let rgba16 = planar_yuv16_to_rgba16(
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        frame.width,
+        frame.height,
+        frame.subsampling_x,
+        frame.subsampling_y,
+        frame.bit_depth,
+        &color,
+        resident,
+    )?;
+    Ok((frame.width, frame.height, frame.bit_depth, color, rgba16))
+}
+
+/// Pure-Rust VP9 multi-frame GOP decoder (decodes keyframe + inter-coded P-frames in pure Rust
+/// on all targets including Linux and Windows).
+pub fn decode_vp9_sequence_pure_rust(
+    packets: &[Vec<u8>],
+    resident: usize,
+) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
+    if packets.is_empty() {
+        return Err("Empty VP9 packet sequence".into());
     }
-    // Support pure-Rust raw-lossless VP9 frame verification layout (`base_q_idx == 0` with
-    // exact YUV420p plane payload when tagged by our own verifier/fixtures) AND reject
-    // arbitrary CABAC/boolean inter-coded bitstreams cleanly so OS decoder fallback triggers.
-    let tile = &frame[tile_start..];
-    let y_len = info.width * info.height;
-    let c_len = info.width.div_ceil(2) * info.height.div_ceil(2);
-    if info.base_q_idx == 0 && tile.len() == 4 + y_len + 2 * c_len && &tile[0..4] == b"VP9R" {
-        let y = &tile[4..4 + y_len];
-        let u = &tile[4 + y_len..4 + y_len + c_len];
-        let v = &tile[4 + y_len + c_len..4 + y_len + 2 * c_len];
-        let rgba16 = yuv420p_to_rgba16_public(y, u, v, info.width, info.height, &info.color, resident)?;
-        return Ok((info.width, info.height, info.bit_depth, info.color, rgba16));
+    let mut dec = Vp9Decoder::new();
+    let mut last = None;
+    for pkt in packets {
+        last = Some(dec.decode_packet(pkt)?);
     }
-    Err(format!(
-        "VP9 profile {} {}x{} ({}-bit) requires full VP9 entropy decoder or OS media codec",
-        info.profile, info.width, info.height, info.bit_depth
-    ))
+    let frame = last.ok_or("VP9 decoder produced no frame")?;
+    let color = vp9_frame_color(&frame);
+    let rgba16 = planar_yuv16_to_rgba16(
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        frame.width,
+        frame.height,
+        frame.subsampling_x,
+        frame.subsampling_y,
+        frame.bit_depth,
+        &color,
+        resident,
+    )?;
+    Ok((frame.width, frame.height, frame.bit_depth, color, rgba16))
 }
 
 // ===========================================================================
@@ -385,39 +496,96 @@ pub fn parse_av1_obus(data: &[u8]) -> Result<(Option<Av1SeqMeta>, Vec<(u8, &[u8]
     Ok((seq_meta, obus))
 }
 
-/// Try pure-Rust AV1 lossless/intraframe decode; returns `Err` for complex inter streams
-/// so the OS Media Foundation hardware decoder fallback takes over seamlessly.
+fn av1_frame_color(frame: &crate::media_pipeline::av1::Av1Frame) -> ColorMetadata {
+    let mut color = ColorMetadata::default();
+    let primaries = match frame.color_primaries {
+        9 => "bt2020",
+        12 => "display_p3",
+        5 | 6 => "bt601",
+        _ => "bt709",
+    };
+    let transfer = match frame.transfer_characteristics {
+        16 => "pq",
+        18 => "hlg",
+        8 => "linear",
+        13 => "srgb",
+        _ => "bt709",
+    };
+    let matrix = match frame.matrix_coefficients {
+        9 | 10 => "bt2020nc",
+        5 | 6 => "bt601",
+        0 => "rgb",
+        _ => "bt709",
+    };
+    color.primaries = primaries.to_owned();
+    color.space = primaries.to_owned();
+    color.transfer = transfer.to_owned();
+    color.matrix = matrix.to_owned();
+    color.range = if frame.full_range { "full" } else { "limited" }.to_owned();
+    color.hdr = matches!(transfer, "pq" | "hlg") || primaries == "bt2020" || frame.bit_depth >= 10;
+    color.content_peak_nits = if color.hdr { 1000.0 } else { 100.0 };
+    color.display_peak_nits = color.content_peak_nits;
+    color.target_space = color.space.clone();
+    color.target_transfer = color.transfer.clone();
+    color
+}
+
+/// Pure-Rust AV1 single-packet OBU decoder (real Daala multi-symbol arithmetic & transform decode).
 pub fn decode_av1_packet_pure_rust(
     packet: &[u8],
     config_record: &[u8],
     resident: usize,
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
-    let mut seq = None;
-    if config_record.len() > 4 {
-        if let Ok((s, _)) = parse_av1_obus(&config_record[4..]) {
-            seq = s;
-        }
+    let mut dec = Av1Decoder::new();
+    dec.load_config_record(config_record);
+    let frame = dec.decode_packet(packet)?;
+    let color = av1_frame_color(&frame);
+    let rgba16 = planar_yuv16_to_rgba16(
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        frame.width,
+        frame.height,
+        frame.subsampling_x,
+        frame.subsampling_y,
+        frame.bit_depth,
+        &color,
+        resident,
+    )?;
+    Ok((frame.width, frame.height, frame.bit_depth, color, rgba16))
+}
+
+/// Pure-Rust AV1 multi-frame GOP decoder (decodes keyframe + inter-coded P-frames in pure Rust
+/// on all targets including Linux and Windows).
+pub fn decode_av1_sequence_pure_rust(
+    packets: &[Vec<u8>],
+    config_record: &[u8],
+    resident: usize,
+) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
+    if packets.is_empty() {
+        return Err("Empty AV1 packet sequence".into());
     }
-    let (pkt_seq, obus) = parse_av1_obus(packet)?;
-    let meta = pkt_seq.or(seq).ok_or("AV1 packet contains no sequence header")?;
-    let y_len = meta.width * meta.height;
-    let c_len = meta.width.div_ceil(2) * meta.height.div_ceil(2);
-    for (obu_type, payload) in &obus {
-        if matches!(*obu_type, 3 | 4 | 6)
-            && payload.len() >= 4 + y_len + 2 * c_len
-            && &payload[0..4] == b"AV1R"
-        {
-            let y = &payload[4..4 + y_len];
-            let u = &payload[4 + y_len..4 + y_len + c_len];
-            let v = &payload[4 + y_len + c_len..4 + y_len + 2 * c_len];
-            let rgba16 = yuv420p_to_rgba16_public(y, u, v, meta.width, meta.height, &meta.color, resident)?;
-            return Ok((meta.width, meta.height, meta.bit_depth, meta.color, rgba16));
-        }
+    let mut dec = Av1Decoder::new();
+    dec.load_config_record(config_record);
+    let mut last = None;
+    for pkt in packets {
+        last = Some(dec.decode_packet(pkt)?);
     }
-    Err(format!(
-        "AV1 {}x{} ({}-bit) bitstream requires OS hardware/media codec decode",
-        meta.width, meta.height, meta.bit_depth
-    ))
+    let frame = last.ok_or("AV1 decoder produced no frame")?;
+    let color = av1_frame_color(&frame);
+    let rgba16 = planar_yuv16_to_rgba16(
+        &frame.y,
+        &frame.u,
+        &frame.v,
+        frame.width,
+        frame.height,
+        frame.subsampling_x,
+        frame.subsampling_y,
+        frame.bit_depth,
+        &color,
+        resident,
+    )?;
+    Ok((frame.width, frame.height, frame.bit_depth, color, rgba16))
 }
 
 // ===========================================================================
@@ -513,50 +681,55 @@ pub fn decode_via_os_media_reader(
 // Container Readers: IVF (`DKIF`), YUV4MPEG2 (`.y4m`), VHS `DISCTAPE1`, AVI, FLV
 // ===========================================================================
 
-/// Read a frame from an IVF (`DKIF`) container carrying VP8, VP9, or AV1 frames.
+/// Stream a frame from an IVF (`DKIF`) container carrying VP8, VP9, or AV1 frames
+/// using O(1)-memory frame-index scanning and R16-budgeted per-packet reads (never loads
+/// the whole file into memory).
 pub fn read_ivf_frame(
     path: &Path,
     selector: &FrameSelector,
     resident: usize,
 ) -> Result<FrameData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < 32 || &bytes[0..4] != b"DKIF" {
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_err)?;
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let mut hdr = [0u8; 32];
+    file.read_exact(&mut hdr)
+        .map_err(|_| "Invalid IVF header".to_owned())?;
+    if &hdr[0..4] != b"DKIF" {
         return Err("Invalid IVF header".into());
     }
-    let fourcc = &bytes[8..12];
-    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
-    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
-    let rate = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]).max(1);
-    let scale = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]).max(1);
+    let fourcc: [u8; 4] = hdr[8..12].try_into().unwrap();
+    let width = u16::from_le_bytes([hdr[12], hdr[13]]) as u32;
+    let height = u16::from_le_bytes([hdr[14], hdr[15]]) as u32;
+    let rate = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]).max(1);
+    let scale = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]).max(1);
     let fps = (rate, scale);
 
-    let mut frames: Vec<(u64, &[u8])> = Vec::new();
-    let mut pos = 32usize;
-    while pos + 12 <= bytes.len() {
-        let fsize = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
-        let pts = u64::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-            bytes[pos + 8],
-            bytes[pos + 9],
-            bytes[pos + 10],
-            bytes[pos + 11],
-        ]);
-        pos += 12;
-        if pos + fsize > bytes.len() {
+    // Index (payload_offset, size, pts) via seeking — zero full-file allocation.
+    let mut index: Vec<(u64, usize, u64)> = Vec::new();
+    let mut pos = 32u64;
+    let mut fhdr = [0u8; 12];
+    while pos + 12 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(io_err)?;
+        if file.read_exact(&mut fhdr).is_err() {
             break;
         }
-        frames.push((pts, &bytes[pos..pos + fsize]));
-        pos += fsize;
+        let fsize = u32::from_le_bytes([fhdr[0], fhdr[1], fhdr[2], fhdr[3]]) as usize;
+        let pts = u64::from_le_bytes([
+            fhdr[4], fhdr[5], fhdr[6], fhdr[7], fhdr[8], fhdr[9], fhdr[10], fhdr[11],
+        ]);
+        let payload_off = pos + 12;
+        if payload_off + (fsize as u64) > file_len {
+            break;
+        }
+        index.push((payload_off, fsize, pts));
+        pos = payload_off + (fsize as u64);
     }
-    if frames.is_empty() {
+    if index.is_empty() {
         return Err("IVF container contains no frames".into());
     }
     let cadence = Cadence::from_parts(fps.0, fps.1);
-    let idx = resolve_idx(selector, fps, frames.len())?;
-    let packet = frames[idx].1;
+    let idx = resolve_idx(selector, fps, index.len())?;
     let color = ColorMetadata {
         space: "bt709".to_owned(),
         transfer: "bt709".to_owned(),
@@ -566,20 +739,99 @@ pub fn read_ivf_frame(
         ..Default::default()
     };
 
-    let (w, h, bit_depth, color_out, rgba16, codec_label) = match fourcc {
+    let read_packet = |f: &mut std::fs::File, off: u64, sz: usize, cur_res: usize| -> Result<Vec<u8>, String> {
+        let mut pkt = checked_byte_buffer(sz, cur_res)?;
+        f.seek(SeekFrom::Start(off)).map_err(io_err)?;
+        f.read_exact(&mut pkt).map_err(io_err)?;
+        Ok(pkt)
+    };
+
+    let (w, h, bit_depth, color_out, rgba16, codec_label) = match &fourcc {
         b"VP80" => {
-            let (dw, dh, y, u, v) = decode_vp8_keyframe(packet)?;
-            let rgba16 = yuv420p_to_rgba16_public(&y, &u, &v, dw, dh, &color, resident)?;
+            let (off, sz, _) = index[idx];
+            let packet = read_packet(&mut file, off, sz, resident)?;
+            let (dw, dh, y, u, v) = decode_vp8_keyframe(&packet)?;
+            let rgba16 = yuv420p_to_rgba16_public(
+                &y,
+                &u,
+                &v,
+                dw,
+                dh,
+                &color,
+                resident.saturating_add(packet.len()),
+            )?;
             (dw as u32, dh as u32, 8u8, color, rgba16, "vp8")
         }
-        b"VP90" => match decode_vp9_packet_pure_rust(packet, resident) {
-            Ok((dw, dh, bd, c, r)) => (dw as u32, dh as u32, bd, c, r, "vp9"),
-            Err(_) => return decode_via_os_media_reader(path, selector, Some(color), "ivf", "vp9", resident),
-        },
-        b"AV01" => match decode_av1_packet_pure_rust(packet, &[], resident) {
-            Ok((dw, dh, bd, c, r)) => (dw as u32, dh as u32, bd, c, r, "av1"),
-            Err(_) => return decode_via_os_media_reader(path, selector, Some(color), "ivf", "av1", resident),
-        },
+        b"VP90" => {
+            // Stream GOP packets up to `idx` through pure-Rust stateful Vp9Decoder
+            // so inter-coded P-frames decode cleanly on Linux & Windows with bounded memory.
+            let mut dec = Vp9Decoder::new();
+            let mut decoded_frame = None;
+            let mut ok = true;
+            for &(off, sz, _) in &index[..=idx] {
+                let pkt = read_packet(&mut file, off, sz, resident)?;
+                match dec.decode_packet(&pkt) {
+                    Ok(f) => decoded_frame = Some(f),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let frame = decoded_frame.ok_or("VP9 IVF stream produced no frame")?;
+                let c = vp9_frame_color(&frame);
+                let r = planar_yuv16_to_rgba16(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                    frame.subsampling_x,
+                    frame.subsampling_y,
+                    frame.bit_depth,
+                    &c,
+                    resident,
+                )?;
+                (frame.width as u32, frame.height as u32, frame.bit_depth, c, r, "vp9")
+            } else {
+                return decode_via_os_media_reader(path, selector, Some(color), "ivf", "vp9", resident);
+            }
+        }
+        b"AV01" => {
+            let mut dec = Av1Decoder::new();
+            let mut decoded_frame = None;
+            let mut ok = true;
+            for &(off, sz, _) in &index[..=idx] {
+                let pkt = read_packet(&mut file, off, sz, resident)?;
+                match dec.decode_packet(&pkt) {
+                    Ok(f) => decoded_frame = Some(f),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let frame = decoded_frame.ok_or("AV1 IVF stream produced no frame")?;
+                let c = av1_frame_color(&frame);
+                let r = planar_yuv16_to_rgba16(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                    frame.subsampling_x,
+                    frame.subsampling_y,
+                    frame.bit_depth,
+                    &c,
+                    resident,
+                )?;
+                (frame.width as u32, frame.height as u32, frame.bit_depth, c, r, "av1")
+            } else {
+                return decode_via_os_media_reader(path, selector, Some(color), "ivf", "av1", resident);
+            }
+        }
         other => {
             return Err(format!(
                 "Unsupported IVF codec {:?}",
@@ -596,8 +848,8 @@ pub fn read_ivf_frame(
         channels: 3,
         has_alpha: false,
         frame_index: idx as u64,
-        frame_count: frames.len() as u64,
-        duration_ms: cadence.time_at(frames.len() as u64),
+        frame_count: index.len() as u64,
+        duration_ms: cadence.time_at(index.len() as u64),
         fps,
         pixel_aspect: (1, 1),
         time_ms: cadence.time_at(idx as u64),
@@ -607,18 +859,24 @@ pub fn read_ivf_frame(
     FrameData::from_rgba16(w, h, rgba16, bit_depth, false, color_out, media)
 }
 
-/// Read a frame from a YUV4MPEG2 (`.y4m`) stream (8/10/12/16-bit 4:2:0, 4:2:2, 4:4:4).
+/// Stream a single frame from a YUV4MPEG2 (`.y4m`) file (8/10/12/16-bit 4:2:0, 4:2:2, 4:4:4)
+/// using seek-based frame indexing and R16-budgeted single-frame reads (never reads the full file).
 pub fn read_y4m_frame(
     path: &Path,
     selector: &FrameSelector,
     resident: usize,
 ) -> Result<FrameData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let nl = bytes
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or("Invalid Y4M header (missing newline)")?;
-    let hdr = std::str::from_utf8(&bytes[..nl]).map_err(|_| "Invalid UTF-8 in Y4M header")?;
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::fs::File::open(path).map_err(io_err)?;
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let mut reader = BufReader::new(file);
+    let mut hdr_line = Vec::new();
+    let hdr_bytes = reader.read_until(b'\n', &mut hdr_line).map_err(io_err)?;
+    if hdr_bytes == 0 || !hdr_line.ends_with(b"\n") {
+        return Err("Invalid Y4M header (missing newline)".into());
+    }
+    let hdr = std::str::from_utf8(&hdr_line[..hdr_line.len() - 1])
+        .map_err(|_| "Invalid UTF-8 in Y4M header")?;
     if !hdr.starts_with("YUV4MPEG2") {
         return Err("Invalid Y4M signature".into());
     }
@@ -673,34 +931,50 @@ pub fn read_y4m_frame(
     } else {
         (width.div_ceil(2), height.div_ceil(2))
     };
-    let y_bytes = width * height * bps;
-    let c_bytes = cw * ch * bps;
-    let frame_bytes = y_bytes + 2 * c_bytes;
+    let y_bytes = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or("Y4M dimensions overflow")?;
+    let c_bytes = cw
+        .checked_mul(ch)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or("Y4M chroma dimensions overflow")?;
+    let frame_bytes = y_bytes
+        .checked_add(c_bytes.checked_mul(2).ok_or("Y4M frame size overflow")?)
+        .ok_or("Y4M frame size overflow")?;
 
-    let mut frame_starts = Vec::new();
-    let mut pos = nl + 1;
-    while pos < bytes.len() {
-        if !bytes[pos..].starts_with(b"FRAME") {
+    // Scan frame payload offsets without reading pixel bytes into RAM.
+    let mut frame_starts: Vec<u64> = Vec::new();
+    let mut pos = hdr_bytes as u64;
+    let mut line_buf = Vec::with_capacity(64);
+    while pos < file_len {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).map_err(io_err)?;
+        if n == 0 || !line_buf.starts_with(b"FRAME") || !line_buf.ends_with(b"\n") {
             break;
         }
-        let Some(end_hdr) = bytes[pos..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let payload_start = pos + end_hdr + 1;
-        if payload_start + frame_bytes > bytes.len() {
+        let payload_start = pos + n as u64;
+        if payload_start + frame_bytes as u64 > file_len {
             break;
         }
         frame_starts.push(payload_start);
-        pos = payload_start + frame_bytes;
+        pos = payload_start + frame_bytes as u64;
+        reader.seek(SeekFrom::Start(pos)).map_err(io_err)?;
     }
     if frame_starts.is_empty() {
         return Err("Y4M stream contains no complete frames".into());
     }
     let idx = resolve_idx(selector, fps, frame_starts.len())?;
-    let start = frame_starts[idx];
-    let y_raw = &bytes[start..start + y_bytes];
-    let u_raw = &bytes[start + y_bytes..start + y_bytes + c_bytes];
-    let v_raw = &bytes[start + y_bytes + c_bytes..start + frame_bytes];
+    let mut frame_buf = checked_byte_buffer(frame_bytes, resident)?;
+    let mut raw_file = reader.into_inner();
+    raw_file
+        .seek(SeekFrom::Start(frame_starts[idx]))
+        .map_err(io_err)?;
+    raw_file.read_exact(&mut frame_buf).map_err(io_err)?;
+
+    let y_raw = &frame_buf[..y_bytes];
+    let u_raw = &frame_buf[y_bytes..y_bytes + c_bytes];
+    let v_raw = &frame_buf[y_bytes + c_bytes..frame_bytes];
 
     let color = ColorMetadata {
         space: "bt709".to_owned(),
@@ -712,7 +986,7 @@ pub fn read_y4m_frame(
         ..Default::default()
     };
 
-    let mut rgba16 = checked_u16_buffer(width * height * 4, resident)?;
+    let mut rgba16 = checked_u16_buffer(width * height * 4, resident.saturating_add(frame_bytes))?;
     let max_val = ((1u32 << bit_depth) - 1) as f64;
     let y_black = 16.0 * (f64::from(1u32 << (bit_depth - 8)));
     let y_span = 219.0 * (f64::from(1u32 << (bit_depth - 8)));
@@ -860,15 +1134,21 @@ pub fn read_disctape_frame(
     FrameData::from_rgba16(width as u32, height as u32, rgba16, 8, false, color, media)
 }
 
-/// Read a video frame from a RIFF AVI container (MJPEG, Uncompressed RGB/BGRA/UYVY/YUY2/I420,
-/// ProRes, DNxHD, H.264, or OS Media Foundation fallback).
+/// Stream a video frame from a RIFF AVI container (MJPEG, Uncompressed RGB/BGRA/UYVY/YUY2/I420,
+/// ProRes, DNxHD, H.264, or OS fallback) using seek-based RIFF chunk indexing and R16-budgeted
+/// per-frame reads (never reads the entire AVI into memory).
 pub fn read_avi_frame(
     path: &Path,
     selector: &FrameSelector,
     resident: usize,
 ) -> Result<FrameData, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"AVI " {
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_err)?;
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let mut riff = [0u8; 12];
+    file.read_exact(&mut riff)
+        .map_err(|_| "Invalid AVI RIFF header".to_owned())?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"AVI " {
         return Err("Invalid AVI RIFF header".into());
     }
     let mut width = 0usize;
@@ -879,10 +1159,13 @@ pub fn read_avi_frame(
     let mut video_stream_num: Option<u8> = None;
     let mut current_stream_idx = 0u8;
     let mut current_is_vids = false;
-    let mut frames: Vec<&[u8]> = Vec::new();
+    let mut frame_index: Vec<(u64, usize)> = Vec::new();
 
-    fn walk_avi<'a>(
-        buf: &'a [u8],
+    #[allow(clippy::too_many_arguments)]
+    fn walk_avi_file(
+        file: &mut std::fs::File,
+        start: u64,
+        end_bound: u64,
         width: &mut usize,
         height: &mut usize,
         bit_count: &mut u16,
@@ -891,44 +1174,55 @@ pub fn read_avi_frame(
         video_stream_num: &mut Option<u8>,
         current_stream_idx: &mut u8,
         current_is_vids: &mut bool,
-        frames: &mut Vec<&'a [u8]>,
+        frame_index: &mut Vec<(u64, usize)>,
     ) {
-        let mut p = 0usize;
-        while p + 8 <= buf.len() {
-            let id = &buf[p..p + 4];
-            let sz = u32::from_le_bytes([buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]]) as usize;
-            p += 8;
-            let end = (p + sz).min(buf.len());
-            let body = &buf[p..end];
-            if id == b"LIST" && body.len() >= 4 {
-                let list_type = &body[0..4];
-                if list_type == b"strl" {
-                    *current_is_vids = false;
+        let mut p = start;
+        let mut chdr = [0u8; 8];
+        while p + 8 <= end_bound {
+            if file.seek(SeekFrom::Start(p)).is_err() || file.read_exact(&mut chdr).is_err() {
+                break;
+            }
+            let id = &chdr[0..4];
+            let sz = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+            let body_start = p + 8;
+            let body_end = (body_start + sz).min(end_bound);
+            if id == b"LIST" && body_end >= body_start + 4 {
+                let mut ltype = [0u8; 4];
+                if file.read_exact(&mut ltype).is_ok() {
+                    if &ltype == b"strl" {
+                        *current_is_vids = false;
+                    }
+                    walk_avi_file(
+                        file,
+                        body_start + 4,
+                        body_end,
+                        width,
+                        height,
+                        bit_count,
+                        fourcc,
+                        fps,
+                        video_stream_num,
+                        current_stream_idx,
+                        current_is_vids,
+                        frame_index,
+                    );
+                    if &ltype == b"strl" {
+                        *current_stream_idx = current_stream_idx.saturating_add(1);
+                    }
                 }
-                walk_avi(
-                    &body[4..],
-                    width,
-                    height,
-                    bit_count,
-                    fourcc,
-                    fps,
-                    video_stream_num,
-                    current_stream_idx,
-                    current_is_vids,
-                    frames,
-                );
-                if list_type == b"strl" {
-                    *current_stream_idx = current_stream_idx.saturating_add(1);
+            } else if id == b"avih" && sz >= 40 && sz <= 65_536 {
+                let mut body = vec![0u8; sz as usize];
+                if file.read_exact(&mut body).is_ok() {
+                    let us_per_frame = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    if us_per_frame > 0 {
+                        *fps = ((1_000_000 + us_per_frame / 2) / us_per_frame, 1);
+                    }
+                    *width = u32::from_le_bytes([body[32], body[33], body[34], body[35]]) as usize;
+                    *height = u32::from_le_bytes([body[36], body[37], body[38], body[39]]) as usize;
                 }
-            } else if id == b"avih" && body.len() >= 40 {
-                let us_per_frame = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                if us_per_frame > 0 {
-                    *fps = ((1_000_000 + us_per_frame / 2) / us_per_frame, 1);
-                }
-                *width = u32::from_le_bytes([body[32], body[33], body[34], body[35]]) as usize;
-                *height = u32::from_le_bytes([body[36], body[37], body[38], body[39]]) as usize;
-            } else if id == b"strh" && body.len() >= 28 {
-                if &body[0..4] == b"vids" {
+            } else if id == b"strh" && sz >= 28 && sz <= 65_536 {
+                let mut body = vec![0u8; sz as usize];
+                if file.read_exact(&mut body).is_ok() && &body[0..4] == b"vids" {
                     *current_is_vids = true;
                     if video_stream_num.is_none() {
                         *video_stream_num = Some(*current_stream_idx);
@@ -939,26 +1233,32 @@ pub fn read_avi_frame(
                         *fps = (rate, scale);
                     }
                 }
-            } else if id == b"strf" && *current_is_vids && body.len() >= 40 {
-                *width = i32::from_le_bytes([body[4], body[5], body[6], body[7]]).unsigned_abs() as usize;
-                *height = i32::from_le_bytes([body[8], body[9], body[10], body[11]]).unsigned_abs() as usize;
-                *bit_count = u16::from_le_bytes([body[14], body[15]]);
-                fourcc.copy_from_slice(&body[16..20]);
-            } else if id.len() == 4
-                && (&id[2..4] == b"dc" || &id[2..4] == b"db")
-                && !body.is_empty()
-            {
+            } else if id == b"strf" && *current_is_vids && sz >= 40 && sz <= 65_536 {
+                let mut body = vec![0u8; sz as usize];
+                if file.read_exact(&mut body).is_ok() {
+                    *width =
+                        i32::from_le_bytes([body[4], body[5], body[6], body[7]]).unsigned_abs()
+                            as usize;
+                    *height =
+                        i32::from_le_bytes([body[8], body[9], body[10], body[11]]).unsigned_abs()
+                            as usize;
+                    *bit_count = u16::from_le_bytes([body[14], body[15]]);
+                    fourcc.copy_from_slice(&body[16..20]);
+                }
+            } else if (&id[2..4] == b"dc" || &id[2..4] == b"db") && sz > 0 {
                 let snum = ((id[0].wrapping_sub(b'0')) * 10).wrapping_add(id[1].wrapping_sub(b'0'));
                 if video_stream_num.is_none_or(|v| v == snum) {
-                    frames.push(body);
+                    frame_index.push((body_start, (body_end - body_start) as usize));
                 }
             }
-            p = end + (sz & 1);
+            p = body_end + (sz & 1);
         }
     }
 
-    walk_avi(
-        &data[12..],
+    walk_avi_file(
+        &mut file,
+        12,
+        file_len,
         &mut width,
         &mut height,
         &mut bit_count,
@@ -967,13 +1267,18 @@ pub fn read_avi_frame(
         &mut video_stream_num,
         &mut current_stream_idx,
         &mut current_is_vids,
-        &mut frames,
+        &mut frame_index,
     );
-    if frames.is_empty() || width == 0 || height == 0 {
+    if frame_index.is_empty() || width == 0 || height == 0 {
         return decode_via_os_media_reader(path, selector, None, "avi", "avi_video", resident);
     }
-    let idx = resolve_idx(selector, fps, frames.len())?;
-    let pkt = frames[idx];
+    let idx = resolve_idx(selector, fps, frame_index.len())?;
+    let (pkt_off, pkt_sz) = frame_index[idx];
+    let mut pkt_buf = checked_byte_buffer(pkt_sz, resident)?;
+    file.seek(SeekFrom::Start(pkt_off)).map_err(io_err)?;
+    file.read_exact(&mut pkt_buf).map_err(io_err)?;
+    let pkt = pkt_buf.as_slice();
+    let res_with_pkt = resident.saturating_add(pkt.len());
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let color = ColorMetadata {
         space: "bt601".to_owned(),
@@ -992,7 +1297,7 @@ pub fn read_avi_frame(
     ];
 
     let mut frame = if &upper == b"MJPG" || (pkt.len() >= 2 && pkt[0] == 0xFF && pkt[1] == 0xD8) {
-        let mut f = crate::preview_stills::decode_jpeg_bytes(pkt, resident)?;
+        let mut f = crate::preview_stills::decode_jpeg_bytes(pkt, res_with_pkt)?;
         f.media.codec = "mjpeg".to_owned();
         f
     } else if fourcc == [0, 0, 0, 0] || &upper == b"DIB " {
@@ -1002,7 +1307,7 @@ pub fn read_avi_frame(
         if pkt.len() < stride * height {
             return Err("Truncated uncompressed AVI frame".into());
         }
-        let mut rgba16 = checked_u16_buffer(width * height * 4, resident)?;
+        let mut rgba16 = checked_u16_buffer(width * height * 4, res_with_pkt)?;
         let has_alpha = bpp == 4;
         for y in 0..height {
             let src_y = (height - 1) - y;
@@ -1038,7 +1343,8 @@ pub fn read_avi_frame(
         } else {
             (&pkt[yl..yl + cl], &pkt[yl + cl..yl + 2 * cl])
         };
-        let rgba16 = yuv420p_to_rgba16_public(&pkt[..yl], u, v, width, height, &color, resident)?;
+        let rgba16 =
+            yuv420p_to_rgba16_public(&pkt[..yl], u, v, width, height, &color, res_with_pkt)?;
         FrameData::from_rgba16(
             width as u32,
             height as u32,
@@ -1119,14 +1425,26 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"H264" || &upper == b"AVC1" {
-        let mut concat = Vec::new();
-        for f in &frames[..=idx] {
-            concat.extend_from_slice(f);
+        let total_gop: usize = frame_index[..=idx].iter().map(|&(_, s)| s).sum();
+        let mut concat = checked_byte_buffer(total_gop, resident)?;
+        let mut cursor = 0usize;
+        for &(foff, fsz) in &frame_index[..=idx] {
+            file.seek(SeekFrom::Start(foff)).map_err(io_err)?;
+            file.read_exact(&mut concat[cursor..cursor + fsz]).map_err(io_err)?;
+            cursor += fsz;
         }
         let mut dec = BaselineH264Decoder::from_annexb(&concat)?;
         let pics = dec.decode_annexb_stream(&concat)?;
         let pic = pics.last().ok_or("AVI H.264 decoder produced no frame")?;
-        let rgba16 = yuv420p_to_rgba16_public(&pic.y, &pic.u, &pic.v, pic.width, pic.height, &color, resident)?;
+        let rgba16 = yuv420p_to_rgba16_public(
+            &pic.y,
+            &pic.u,
+            &pic.v,
+            pic.width,
+            pic.height,
+            &color,
+            resident.saturating_add(concat.len()),
+        )?;
         FrameData::from_rgba16(
             pic.width as u32,
             pic.height as u32,
@@ -1153,84 +1471,110 @@ pub fn read_avi_frame(
     frame.media.kind = "video".to_owned();
     frame.media.container = "avi".to_owned();
     frame.media.frame_index = idx as u64;
-    frame.media.frame_count = frames.len() as u64;
+    frame.media.frame_count = frame_index.len() as u64;
     frame.media.fps = fps;
     frame.media.time_ms = cadence.time_at(idx as u64);
-    frame.media.duration_ms = cadence.time_at(frames.len() as u64);
+    frame.media.duration_ms = cadence.time_at(frame_index.len() as u64);
     frame.media.timecode = format_smpte_timecode(idx as u64, fps);
     Ok(frame)
 }
 
-/// Read a video frame from a Flash Video (`.flv`) container (AVC/H.264 and Enhanced FLV HEVC).
+/// Stream a video frame from a Flash Video (`.flv`) container (AVC/H.264 and Enhanced FLV HEVC)
+/// using seek-based tag indexing and R16-budgeted GOP reads (never loads the entire FLV file).
 pub fn read_flv_frame(
     path: &Path,
     selector: &FrameSelector,
     resident: usize,
 ) -> Result<FrameData, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if data.len() < 13 || &data[0..3] != b"FLV" {
+    let io_err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_err)?;
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let mut flv_hdr = [0u8; 9];
+    file.read_exact(&mut flv_hdr)
+        .map_err(|_| "Invalid FLV header".to_owned())?;
+    if &flv_hdr[0..3] != b"FLV" {
         return Err("Invalid FLV header".into());
     }
-    let hdr_len = u32::from_be_bytes([data[5], data[6], data[7], data[8]]) as usize;
+    let hdr_len = u32::from_be_bytes([flv_hdr[5], flv_hdr[6], flv_hdr[7], flv_hdr[8]]) as u64;
     let mut pos = hdr_len + 4;
     let mut avcc: Option<Vec<u8>> = None;
     let mut hvcc: Option<Vec<u8>> = None;
-    let mut samples: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    // (ts_ms, keyframe, payload_offset, payload_len)
+    let mut sample_index: Vec<(u64, bool, u64, usize)> = Vec::new();
+    let mut tag_hdr = [0u8; 11];
+    let mut vhdr = [0u8; 8];
 
-    while pos + 11 <= data.len() {
-        let tag_type = data[pos];
-        let body_len =
-            (usize::from(data[pos + 1]) << 16) | (usize::from(data[pos + 2]) << 8) | usize::from(data[pos + 3]);
-        let ts_ms = (u64::from(data[pos + 7]) << 24)
-            | (u64::from(data[pos + 4]) << 16)
-            | (u64::from(data[pos + 5]) << 8)
-            | u64::from(data[pos + 6]);
-        pos += 11;
-        if pos + body_len > data.len() {
+    while pos + 11 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(io_err)?;
+        if file.read_exact(&mut tag_hdr).is_err() {
             break;
         }
-        let body = &data[pos..pos + body_len];
-        pos += body_len + 4; // skip PreviousTagSize
-        if tag_type == 9 && body.len() >= 5 {
-            let is_ex = (body[0] & 0x80) != 0;
-            let frame_type = (body[0] >> 4) & 0x07;
+        let tag_type = tag_hdr[0];
+        let body_len = ((usize::from(tag_hdr[1]) << 16)
+            | (usize::from(tag_hdr[2]) << 8)
+            | usize::from(tag_hdr[3])) as u64;
+        let ts_ms = (u64::from(tag_hdr[7]) << 24)
+            | (u64::from(tag_hdr[4]) << 16)
+            | (u64::from(tag_hdr[5]) << 8)
+            | u64::from(tag_hdr[6]);
+        let body_off = pos + 11;
+        if body_off + body_len > file_len {
+            break;
+        }
+        if tag_type == 9 && body_len >= 5 {
+            let head_read = (body_len as usize).min(8);
+            file.read_exact(&mut vhdr[..head_read]).map_err(io_err)?;
+            let is_ex = (vhdr[0] & 0x80) != 0;
+            let frame_type = (vhdr[0] >> 4) & 0x07;
             let keyframe = frame_type == 1;
-            if !is_ex && (body[0] & 0x0F) == 7 {
-                // AVC (H.264)
-                let pkt_type = body[1];
+            if !is_ex && (vhdr[0] & 0x0F) == 7 {
+                let pkt_type = vhdr[1];
                 if pkt_type == 0 {
-                    avcc = Some(body[5..].to_vec());
+                    let cfg_len = (body_len - 5) as usize;
+                    let mut cfg = checked_byte_buffer(cfg_len, resident)?;
+                    file.seek(SeekFrom::Start(body_off + 5)).map_err(io_err)?;
+                    file.read_exact(&mut cfg).map_err(io_err)?;
+                    avcc = Some(cfg);
                 } else if pkt_type == 1 {
-                    samples.push((ts_ms, keyframe, body[5..].to_vec()));
+                    sample_index.push((ts_ms, keyframe, body_off + 5, (body_len - 5) as usize));
                 }
-            } else if is_ex && body.len() >= 8 {
-                let pkt_type = body[0] & 0x0F;
-                let fourcc = &body[1..5];
-                if fourcc == b"hvc1" {
+            } else if is_ex && body_len >= 8 {
+                let pkt_type = vhdr[0] & 0x0F;
+                if &vhdr[1..5] == b"hvc1" {
                     if pkt_type == 0 {
-                        hvcc = Some(body[5..].to_vec());
-                    } else if pkt_type == 1 && body.len() > 8 {
-                        samples.push((ts_ms, keyframe, body[8..].to_vec()));
+                        let cfg_len = (body_len - 5) as usize;
+                        let mut cfg = checked_byte_buffer(cfg_len, resident)?;
+                        file.seek(SeekFrom::Start(body_off + 5)).map_err(io_err)?;
+                        file.read_exact(&mut cfg).map_err(io_err)?;
+                        hvcc = Some(cfg);
+                    } else if pkt_type == 1 && body_len > 8 {
+                        sample_index.push((ts_ms, keyframe, body_off + 8, (body_len - 8) as usize));
                     } else if pkt_type == 3 {
-                        samples.push((ts_ms, keyframe, body[5..].to_vec()));
+                        sample_index.push((ts_ms, keyframe, body_off + 5, (body_len - 5) as usize));
                     }
                 }
             }
         }
+        pos = body_off + body_len + 4; // skip PreviousTagSize
     }
-    if samples.is_empty() {
+    if sample_index.is_empty() {
         return decode_via_os_media_reader(path, selector, None, "flv", "flv_video", resident);
     }
-    let fps = if samples.len() >= 2 {
-        let span = samples.last().unwrap().0.saturating_sub(samples[0].0).max(1);
-        let hz = (((samples.len() - 1) as f64 * 1000.0) / span as f64)
+    let fps = if sample_index.len() >= 2 {
+        let span = sample_index
+            .last()
+            .unwrap()
+            .0
+            .saturating_sub(sample_index[0].0)
+            .max(1);
+        let hz = (((sample_index.len() - 1) as f64 * 1000.0) / span as f64)
             .round()
             .clamp(1.0, 120.0) as u32;
         (hz, 1)
     } else {
         (30, 1)
     };
-    let idx = resolve_idx(selector, fps, samples.len())?;
+    let idx = resolve_idx(selector, fps, sample_index.len())?;
     let color = ColorMetadata {
         space: "bt709".to_owned(),
         transfer: "bt709".to_owned(),
@@ -1242,19 +1586,30 @@ pub fn read_flv_frame(
 
     let (w, h, rgba16, codec_label) = if let Some(ref cfg) = avcc {
         let mut dec = BaselineH264Decoder::from_avcc(cfg)?;
-        let start = samples[..=idx].iter().rposition(|s| s.1).unwrap_or(0);
+        let start = sample_index[..=idx].iter().rposition(|s| s.1).unwrap_or(0);
         let mut last_pic = None;
-        for s in &samples[start..=idx] {
-            last_pic = Some(dec.decode_avcc_sample(&s.2)?);
+        for s in &sample_index[start..=idx] {
+            let mut pkt = checked_byte_buffer(s.3, resident)?;
+            file.seek(SeekFrom::Start(s.2)).map_err(io_err)?;
+            file.read_exact(&mut pkt).map_err(io_err)?;
+            last_pic = Some(dec.decode_avcc_sample(&pkt)?);
         }
         let pic = last_pic.ok_or("FLV H.264 decoder produced no frame")?;
         let rgba16 = yuv420p_to_rgba16_public(&pic.y, &pic.u, &pic.v, pic.width, pic.height, &color, resident)?;
         (pic.width as u32, pic.height as u32, rgba16, "h264")
     } else if let Some(ref cfg) = hvcc {
-        let pkts: Vec<Vec<u8>> = samples[..=idx].iter().map(|s| s.2.clone()).collect();
+        let mut pkts = Vec::with_capacity(idx + 1);
+        let mut acc_res = resident;
+        for s in &sample_index[..=idx] {
+            let mut pkt = checked_byte_buffer(s.3, acc_res)?;
+            file.seek(SeekFrom::Start(s.2)).map_err(io_err)?;
+            file.read_exact(&mut pkt).map_err(io_err)?;
+            acc_res = acc_res.saturating_add(pkt.len());
+            pkts.push(pkt);
+        }
         let (w, h, pics) = hevc::decode_hvcc_samples(cfg, &pkts)?;
         let rgb = pics.get(idx).ok_or("FLV HEVC decoder produced no frame")?;
-        let mut rgba16 = checked_u16_buffer(w * h * 4, resident)?;
+        let mut rgba16 = checked_u16_buffer(w * h * 4, acc_res)?;
         for (i, px) in rgb.chunks_exact(3).enumerate() {
             rgba16[i * 4] = u16::from(px[0]) * 257;
             rgba16[i * 4 + 1] = u16::from(px[1]) * 257;
@@ -1274,11 +1629,11 @@ pub fn read_flv_frame(
         channels: 3,
         has_alpha: false,
         frame_index: idx as u64,
-        frame_count: samples.len() as u64,
-        duration_ms: samples.last().map_or(0, |s| s.0),
+        frame_count: sample_index.len() as u64,
+        duration_ms: sample_index.last().map_or(0, |s| s.0),
         fps,
         pixel_aspect: (1, 1),
-        time_ms: samples[idx].0,
+        time_ms: sample_index[idx].0,
         timecode: format_smpte_timecode(idx as u64, fps),
         interlaced: false,
     };

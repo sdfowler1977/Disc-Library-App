@@ -83,8 +83,8 @@ const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
 const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
 const RC_VARIABLE: u32 = 0x01;
 const RC_CONSTANT: u32 = 0x02;
-// H.264 High profile (profile_idc 100): the profile an editor takes without
-// a transcode, so a capture records into a Premiere-safe stream.
+// H.264 High profile (profile_idc 100): the baseline profile an NLE edits without
+// a transcode, so a capture records into an ingest-ready stream.
 const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
@@ -1559,7 +1559,7 @@ pub struct AudioProcessInfo {
 }
 
 /// Enumerate visible desktop windows with their owning Win32 process IDs
-/// (deduplicated by PID) for OBS-style Application Audio Capture selection.
+/// (deduplicated by PID) for per-application audio capture selection.
 pub fn enumerate_audio_processes() -> Vec<AudioProcessInfo> {
     unsafe extern "system" fn cb(w: H, p: isize) -> i32 {
         if IsWindowVisible(w) == 0 {

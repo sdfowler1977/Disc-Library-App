@@ -203,7 +203,7 @@ impl RecordingVideoCodec {
     }
 }
 
-/// Summary report emitted when real Premiere-style VBR 2-pass encoding completes.
+/// Summary report emitted when real VBR 2-pass encoding completes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TwoPassReport {
     pub mode: String,
@@ -216,12 +216,13 @@ pub struct TwoPassReport {
     pub target_bitrate_kbps: u32,
     pub max_bitrate_kbps: Option<u32>,
     pub achieved_bitrate_kbps: u32,
+    pub peak_1s_bitrate_kbps: u32,
     pub total_video_bytes: u64,
     pub per_frame_bytes: Vec<usize>,
     pub per_frame_qp: Vec<u8>,
 }
 
-/// Live or mixed audio source bound to a container audio track (OBS-style per-source
+/// Live or mixed audio source bound to a container audio track (per-source
 /// multi-track audio routing including per-application WASAPI/PipeWire isolation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioTrackSource {
@@ -712,11 +713,13 @@ impl ContainerEncodeOptions {
         if let Ok(SettingValue::Int(mb)) = reg.get("compute.memory_budget_mb") {
             self.memory_budget_mb = mb.max(0) as u64;
         }
-        // Per-application audio isolation & OBS-style multi-track source routing (Tracks 2..=6).
+        // Per-application audio isolation & multi-track source routing (Tracks 2..=6).
+        // Each track can target its own independent application PID/name/mode, falling back
+        // to the global `audio.app_capture_*` defaults only when per-track settings are unset.
         let app_enabled = reg.get_bool("audio.app_capture_enabled").unwrap_or(false);
-        let app_pid = reg.get_int("audio.app_capture_pid").unwrap_or(0).max(0) as u32;
-        let app_name = reg.get_text("audio.app_capture_name").unwrap_or_default();
-        let app_include_tree = reg
+        let global_app_pid = reg.get_int("audio.app_capture_pid").unwrap_or(0).max(0) as u32;
+        let global_app_name = reg.get_text("audio.app_capture_name").unwrap_or_default();
+        let global_app_include_tree = reg
             .get_text("audio.app_capture_mode")
             .map(|m| m != "exclude_tree")
             .unwrap_or(true);
@@ -729,21 +732,62 @@ impl ContainerEncodeOptions {
             .or_else(|| self.audio_format.map(|(_, c)| c))
             .unwrap_or(2)
             .clamp(1, 6);
-        let track_keys = [
-            ("audio.track_2_source", "Track 2"),
-            ("audio.track_3_source", "Track 3"),
-            ("audio.track_4_source", "Track 4"),
-            ("audio.track_5_source", "Track 5"),
-            ("audio.track_6_source", "Track 6"),
+        let track_specs = [
+            (
+                "audio.track_2_source",
+                "audio.track_2_app_pid",
+                "audio.track_2_app_name",
+                "audio.track_2_app_mode",
+                "Track 2",
+            ),
+            (
+                "audio.track_3_source",
+                "audio.track_3_app_pid",
+                "audio.track_3_app_name",
+                "audio.track_3_app_mode",
+                "Track 3",
+            ),
+            (
+                "audio.track_4_source",
+                "audio.track_4_app_pid",
+                "audio.track_4_app_name",
+                "audio.track_4_app_mode",
+                "Track 4",
+            ),
+            (
+                "audio.track_5_source",
+                "audio.track_5_app_pid",
+                "audio.track_5_app_name",
+                "audio.track_5_app_mode",
+                "Track 5",
+            ),
+            (
+                "audio.track_6_source",
+                "audio.track_6_app_pid",
+                "audio.track_6_app_name",
+                "audio.track_6_app_mode",
+                "Track 6",
+            ),
         ];
         if self.extra_audio_tracks.is_empty() {
             let mut added_app_track = false;
-            for &(key, label) in &track_keys {
-                if !is_explicit(key) && !(app_enabled && key == "audio.track_4_source") {
+            for &(key, pid_key, name_key, mode_key, label) in &track_specs {
+                let has_per_track_app = is_explicit(pid_key)
+                    || is_explicit(name_key)
+                    || is_explicit(mode_key);
+                if !is_explicit(key)
+                    && !has_per_track_app
+                    && !(app_enabled && key == "audio.track_4_source")
+                {
                     continue;
                 }
-                let Ok(src_kind) = reg.get_text(key) else {
-                    continue;
+                let src_kind = if has_per_track_app && !is_explicit(key) {
+                    "application".to_owned()
+                } else {
+                    match reg.get_text(key) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    }
                 };
                 let source = match src_kind.as_str() {
                     "disabled" => continue,
@@ -751,10 +795,28 @@ impl ContainerEncodeOptions {
                     "microphone" => AudioTrackSource::Microphone,
                     "application" => {
                         added_app_track = true;
+                        let track_pid = reg.get_int(pid_key).unwrap_or(0).max(0) as u32;
+                        let pid = if track_pid > 0 {
+                            track_pid
+                        } else {
+                            global_app_pid
+                        };
+                        let track_name = reg.get_text(name_key).unwrap_or_default();
+                        let name = if !track_name.trim().is_empty() {
+                            track_name
+                        } else {
+                            global_app_name.clone()
+                        };
+                        let include_tree = match reg.get_text(mode_key).unwrap_or_default().as_str()
+                        {
+                            "include_tree" => true,
+                            "exclude_tree" => false,
+                            _ => global_app_include_tree,
+                        };
                         AudioTrackSource::ApplicationPid {
-                            pid: app_pid,
-                            name: app_name.clone(),
-                            include_tree: app_include_tree,
+                            pid,
+                            name,
+                            include_tree,
                         }
                     }
                     "input_device" => {
@@ -786,10 +848,10 @@ impl ContainerEncodeOptions {
                 });
             }
             if app_enabled && !added_app_track {
-                let name = if app_name.trim().is_empty() {
-                    format!("App Audio (PID {app_pid})")
+                let name = if global_app_name.trim().is_empty() {
+                    format!("App Audio (PID {global_app_pid})")
                 } else {
-                    app_name.trim().to_owned()
+                    global_app_name.trim().to_owned()
                 };
                 self.extra_audio_tracks.push(ExtraAudioTrackConfig {
                     name,
@@ -797,9 +859,9 @@ impl ContainerEncodeOptions {
                     sample_rate: track_rate,
                     channels: track_ch,
                     source: AudioTrackSource::ApplicationPid {
-                        pid: app_pid,
-                        name: app_name,
-                        include_tree: app_include_tree,
+                        pid: global_app_pid,
+                        name: global_app_name,
+                        include_tree: global_app_include_tree,
                     },
                 });
             }
@@ -1345,7 +1407,7 @@ fn flac_crc16(data: &[u8]) -> u16 {
 }
 
 // ---------------------------------------------------------------------------
-// Real Premiere-Style VBR 2-Pass Analysis & Global Bit Allocation
+// Real VBR 2-Pass Analysis & Global Bit Allocation
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -1493,7 +1555,7 @@ impl TwoPassSpool {
         Ok(())
     }
 
-    /// Global Premiere-style 2-pass bit allocation using power-law complexity weighting,
+    /// Global 2-pass VBR bit allocation using power-law complexity weighting,
     /// IDR scene-cut placement, and VBV `max_bitrate_kbps` leaky-bucket clamping.
     fn compute_pass2_plan(
         &self,
@@ -1642,6 +1704,285 @@ enum AudioCoder {
     Vorbis(VorbisStreamEncoder),
 }
 
+/// Telemetry snapshot for continuous live capture audio drift resynchronization.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioResyncStats {
+    pub anchors_observed: usize,
+    pub measured_drift_ppm: f64,
+    pub active_resample_ratio: f64,
+    pub max_abs_sync_error_ms: f64,
+    pub final_sync_error_ms: f64,
+    pub resync_adjustments: u64,
+}
+
+/// Continuous live-capture audio clock drift tracker and phase-continuous fractional
+/// resampler backed by [`crate::audio_loudness::DriftTracker`].
+///
+/// Tracks the incoming hardware audio clock against the recording's video reference
+/// PTS over long captures, smoothly compensating crystal skew (ppm drift) without
+/// clicks or zero-gap glitches and clamping severe hardware stalls cleanly.
+struct LiveAudioResync {
+    input_rate: u32,
+    output_rate: u32,
+    channels: usize,
+    initial_offset_frames: f64,
+    baseline_interleave_frames: Option<f64>,
+    raw_anchors: std::collections::VecDeque<(i64, i64)>,
+    last_video_pts_us: u64,
+    last_anchor_video_us: u64,
+    total_input_frames: u64,
+    total_output_frames: u64,
+    phase: f64,
+    prev_frame: Vec<f32>,
+    has_prev: bool,
+    active_ratio: f64,
+    measured_drift_ppm: f64,
+    anchors_observed: usize,
+    max_abs_sync_error_ms: f64,
+    final_sync_error_ms: f64,
+    resync_adjustments: u64,
+}
+
+/// Robust Theil-Sen median-slope clock-drift estimator over `(audio_90khz, video_90khz)`
+/// anchor pairs (matching the 90 kHz drift model in `audio_loudness.rs`).
+///
+/// Returns `(rate_ticks_per_second, resample_ratio)` where a fast audio clock yields
+/// `rate > 0` and `resample_ratio = 1.0 - rate / 90_000.0 < 1.0`.
+fn estimate_theil_sen_clock_drift(anchors: &std::collections::VecDeque<(i64, i64)>) -> (f64, f64) {
+    const CLOCK_HZ: f64 = 90_000.0;
+    if anchors.len() < 2 {
+        return (0.0, 1.0);
+    }
+    let first_video = anchors.front().map(|&(_, v)| v).unwrap_or(0);
+    let points: Vec<(f64, f64)> = anchors
+        .iter()
+        .map(|&(a, v)| ((v - first_video) as f64 / CLOCK_HZ, (a - v) as f64))
+        .collect();
+    let count = points.len();
+    let mut slopes = Vec::with_capacity(count * (count - 1) / 2);
+    for i in 0..count {
+        let (t0, o0) = points[i];
+        for &(t1, o1) in &points[(i + 1)..] {
+            if (t1 - t0).abs() > 1e-9 {
+                slopes.push((o1 - o0) / (t1 - t0));
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return (0.0, 1.0);
+    }
+    slopes.sort_by(|a, b| a.total_cmp(b));
+    let mid = slopes.len() / 2;
+    let rate = if slopes.len() % 2 == 1 {
+        slopes[mid]
+    } else {
+        0.5 * (slopes[mid - 1] + slopes[mid])
+    };
+    (rate, 1.0 - rate / CLOCK_HZ)
+}
+
+impl LiveAudioResync {
+    fn new(input_rate: u32, output_rate: u32, channels: usize, offset_ms: i64) -> Self {
+        let out_r = output_rate.max(1);
+        Self {
+            input_rate: input_rate.max(1),
+            output_rate: out_r,
+            channels: channels.max(1),
+            initial_offset_frames: (offset_ms as f64) * f64::from(out_r) / 1000.0,
+            baseline_interleave_frames: None,
+            raw_anchors: std::collections::VecDeque::with_capacity(40),
+            last_video_pts_us: 0,
+            last_anchor_video_us: 0,
+            total_input_frames: 0,
+            total_output_frames: 0,
+            phase: 0.0,
+            prev_frame: vec![0.0; channels.max(1)],
+            has_prev: false,
+            active_ratio: 1.0,
+            measured_drift_ppm: 0.0,
+            anchors_observed: 0,
+            max_abs_sync_error_ms: 0.0,
+            final_sync_error_ms: 0.0,
+            resync_adjustments: 0,
+        }
+    }
+
+    fn stats(&self) -> LiveAudioResyncStats {
+        LiveAudioResyncStats {
+            anchors_observed: self.anchors_observed,
+            measured_drift_ppm: self.measured_drift_ppm,
+            active_resample_ratio: self.active_ratio,
+            max_abs_sync_error_ms: self.max_abs_sync_error_ms,
+            final_sync_error_ms: self.final_sync_error_ms,
+            resync_adjustments: self.resync_adjustments,
+        }
+    }
+
+    fn process_block(
+        &mut self,
+        mapped: &[f32],
+        video_pts_us: Option<u64>,
+    ) -> Vec<f32> {
+        let ch = self.channels;
+        let in_frames = mapped.len() / ch;
+        if in_frames == 0 {
+            return Vec::new();
+        }
+        self.total_input_frames += in_frames as u64;
+        let base_ratio = f64::from(self.output_rate) / f64::from(self.input_rate);
+        let mut drift_ratio = 1.0f64;
+        let mut hard_pad_frames = 0usize;
+        let mut hard_drop_frames = 0usize;
+
+        if let Some(v_us) = video_pts_us {
+            if v_us > self.last_video_pts_us {
+                self.last_video_pts_us = v_us;
+                // Record a bounded rolling window of 90 kHz clock anchors (~every >= 60 ms)
+                // into DriftTracker so long captures stay O(1) CPU/memory.
+                if self.anchors_observed == 0
+                    || v_us.saturating_sub(self.last_anchor_video_us) >= 60_000
+                {
+                    let audio_ticks = ((self.total_input_frames as f64) * 90_000.0
+                        / f64::from(self.input_rate))
+                        .round() as i64;
+                    let video_ticks = ((v_us as f64) * 0.09).round() as i64;
+                    if self.raw_anchors.len() >= 32 {
+                        self.raw_anchors.pop_front();
+                    }
+                    self.raw_anchors.push_back((audio_ticks, video_ticks));
+                    self.last_anchor_video_us = v_us;
+                    self.anchors_observed += 1;
+                }
+
+                let mut tracker_ratio = 1.0f64;
+                if self.raw_anchors.len() >= 2 {
+                    let (rate_ticks_per_sec, ratio) =
+                        estimate_theil_sen_clock_drift(&self.raw_anchors);
+                    self.measured_drift_ppm = rate_ticks_per_sec * 1_000_000.0 / 90_000.0;
+                    tracker_ratio = ratio.clamp(0.98, 1.02);
+                }
+
+                // Continuous proportional phase servo against video timeline, preserving
+                // any initial sub-100ms audio/video framing interleaving lead/lag.
+                let video_frames = (v_us as f64) * f64::from(self.output_rate) / 1_000_000.0;
+                if self.baseline_interleave_frames.is_none() {
+                    let max_interleave = f64::from(self.output_rate) * 0.10;
+                    let expected_nominal = video_frames + self.initial_offset_frames;
+                    let actual_nominal =
+                        (self.total_output_frames as f64) + (in_frames as f64) * base_ratio;
+                    let lead =
+                        (actual_nominal - expected_nominal).clamp(-max_interleave, max_interleave);
+                    self.baseline_interleave_frames = Some(lead);
+                }
+                let target_out = video_frames
+                    + self.initial_offset_frames
+                    + self.baseline_interleave_frames.unwrap_or(0.0);
+                let projected_out =
+                    (self.total_output_frames as f64) + (in_frames as f64) * base_ratio * tracker_ratio;
+                let err_frames = target_out - projected_out;
+                let err_ms = err_frames * 1000.0 / f64::from(self.output_rate);
+                self.final_sync_error_ms = err_ms;
+                self.max_abs_sync_error_ms = self.max_abs_sync_error_ms.max(err_ms.abs());
+
+                if err_ms.abs() > 180.0 && self.anchors_observed >= 4 {
+                    // Severe capture stall / discontinuity: bounded step resync to within 25 ms.
+                    let max_step = (self.output_rate as usize) / 2;
+                    if err_frames > 0.0 {
+                        hard_pad_frames = (err_frames.round() as usize).min(max_step);
+                    } else {
+                        hard_drop_frames = ((-err_frames).round() as usize).min(in_frames / 2);
+                    }
+                    self.resync_adjustments += 1;
+                    drift_ratio = tracker_ratio;
+                } else if err_ms.abs() > 1.5 || (tracker_ratio - 1.0).abs() > 1e-6 {
+                    let servo_gain = (err_frames / (f64::from(self.output_rate) * 0.25))
+                        .clamp(-0.02, 0.02);
+                    drift_ratio = (tracker_ratio * (1.0 + servo_gain)).clamp(0.98, 1.02);
+                    if (drift_ratio - 1.0).abs() > 1e-6 {
+                        self.resync_adjustments += 1;
+                    }
+                }
+            }
+        }
+
+        self.active_ratio = drift_ratio;
+        let slice = if hard_drop_frames > 0 && hard_drop_frames < in_frames {
+            &mapped[hard_drop_frames * ch..]
+        } else {
+            mapped
+        };
+        let eff_in_frames = slice.len() / ch;
+        let total_ratio = base_ratio * drift_ratio;
+
+        // Fast bit-exact passthrough when clocks are locked and rates match.
+        if (total_ratio - 1.0).abs() < 1e-7
+            && self.phase.abs() < 1e-7
+            && hard_pad_frames == 0
+        {
+            if let Some(last) = slice.chunks_exact(ch).last() {
+                self.prev_frame.copy_from_slice(last);
+                self.has_prev = true;
+            }
+            self.total_output_frames += eff_in_frames as u64;
+            return slice.to_vec();
+        }
+
+        // Phase-continuous linear interpolation resampler across block boundaries.
+        let step = 1.0 / total_ratio.max(0.05);
+        let est_out = ((eff_in_frames as f64) * total_ratio).ceil() as usize + hard_pad_frames + 4;
+        let mut out = Vec::with_capacity(est_out * ch);
+        if hard_pad_frames > 0 {
+            out.resize(hard_pad_frames * ch, 0.0f32);
+        }
+        let mut pos = self.phase;
+        let limit = eff_in_frames as f64;
+        while pos < limit {
+            let idx = pos.floor() as isize;
+            let frac = pos - (idx as f64);
+            for c in 0..ch {
+                let s0 = if idx < 0 {
+                    if self.has_prev {
+                        self.prev_frame[c]
+                    } else {
+                        slice[c]
+                    }
+                } else {
+                    slice[(idx as usize) * ch + c]
+                };
+                let next_idx = (idx + 1) as usize;
+                let s1 = if next_idx < eff_in_frames {
+                    slice[next_idx * ch + c]
+                } else {
+                    slice[(eff_in_frames - 1) * ch + c]
+                };
+                let v = f64::from(s0) * (1.0 - frac) + f64::from(s1) * frac;
+                out.push(v.clamp(-1.0, 1.0) as f32);
+            }
+            pos += step;
+        }
+        self.phase = pos - limit;
+        if let Some(last) = slice.chunks_exact(ch).last() {
+            self.prev_frame.copy_from_slice(last);
+            self.has_prev = true;
+        }
+        let produced_frames = out.len() / ch;
+        self.total_output_frames += produced_frames as u64;
+
+        // Recompute post-block residual sync error for truthful diagnostics.
+        if let Some(v_us) = video_pts_us {
+            if v_us > 0 {
+                let target_out = ((v_us as f64) * f64::from(self.output_rate) / 1_000_000.0)
+                    + self.initial_offset_frames
+                    + self.baseline_interleave_frames.unwrap_or(0.0);
+                let residual_ms = (target_out - self.total_output_frames as f64) * 1000.0
+                    / f64::from(self.output_rate);
+                self.final_sync_error_ms = residual_ms;
+            }
+        }
+        out
+    }
+}
+
 struct ExtraAudioTrackState {
     name: String,
     language: [u8; 3],
@@ -1650,9 +1991,7 @@ struct ExtraAudioTrackState {
     input_channels: usize,
     audio_channels: usize,
     coder: AudioCoder,
-    last_input: Vec<f32>,
-    input_frames: u64,
-    output_frames: u64,
+    resync: LiveAudioResync,
     samples_emitted: u64,
 }
 
@@ -1693,16 +2032,14 @@ pub struct ContainerMediaSink {
     audio_channels: usize,
     sync_prepend_frames: usize,
     sync_drop_frames: usize,
-    last_input: Vec<f32>,
-    input_frames: u64,
-    output_frames: u64,
+    audio_resync: LiveAudioResync,
     audio_samples_emitted: u64,
     vfr_durations: Vec<u32>,
     vfr_total_us: u64,
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
     force_keyframe_next: bool,
-    /// Optional real Premiere-style VBR 2-pass analysis spool (active when `output.multipass`
+    /// Optional real VBR 2-pass analysis spool (active when `output.multipass`
     /// is `quarter_res` or `full_res` on single-segment H.264).
     two_pass: Option<TwoPassSpool>,
     last_two_pass_yuv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
@@ -1862,8 +2199,11 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
@@ -2136,9 +2476,7 @@ impl ContainerMediaSink {
                     input_channels: extra.channels,
                     audio_channels: ex_channels,
                     coder,
-                    last_input: Vec::new(),
-                    input_frames: 0,
-                    output_frames: 0,
+                    resync: LiveAudioResync::new(extra.sample_rate, ex_rate, ex_channels, 0),
                     samples_emitted: 0,
                 });
             }
@@ -2195,6 +2533,12 @@ impl ContainerMediaSink {
             None
         };
 
+        let audio_resync = LiveAudioResync::new(
+            input_rate.max(1),
+            output_rate.max(1),
+            audio_channels.max(1),
+            options.audio_sync_offset_ms,
+        );
         Ok(Self {
             base_path: path.to_path_buf(),
             segment_index: 1,
@@ -2213,9 +2557,7 @@ impl ContainerMediaSink {
             audio_channels,
             sync_prepend_frames,
             sync_drop_frames,
-            last_input: Vec::new(),
-            input_frames: 0,
-            output_frames: 0,
+            audio_resync,
             audio_samples_emitted: 0,
             vfr_durations: Vec::new(),
             vfr_total_us: 0,
@@ -3113,8 +3455,41 @@ impl ContainerMediaSink {
         Ok(())
     }
 
-    /// Encode and mux interleaved `f32` (`-1.0..=1.0`) audio samples.
+    /// Current recorded video timeline position in microseconds.
+    pub fn current_video_pts_us(&self) -> u64 {
+        if !self.options.cfr && self.vfr_total_us > 0 {
+            self.vfr_total_us
+        } else {
+            let num = u128::from(self.options.fps.0.max(1));
+            let den = u128::from(self.options.fps.1.max(1));
+            ((u128::from(self.frame_index) * 1_000_000 * den) / num) as u64
+        }
+    }
+
+    /// Snapshot of continuous primary audio clock drift tracking and resync telemetry.
+    pub fn audio_resync_stats(&self) -> LiveAudioResyncStats {
+        self.audio_resync.stats()
+    }
+
+    /// Snapshot of continuous audio clock drift tracking for a secondary track.
+    pub fn extra_audio_resync_stats(&self, extra_index: usize) -> Option<LiveAudioResyncStats> {
+        self.extra_audio.get(extra_index).map(|t| t.resync.stats())
+    }
+
+    /// Encode and mux interleaved `f32` (`-1.0..=1.0`) audio samples, applying
+    /// continuous live drift correction against the current video timeline PTS.
     pub fn push_audio(&mut self, samples: &[f32]) -> R<()> {
+        let v_us = self.current_video_pts_us();
+        self.push_audio_internal(samples, (v_us > 0).then_some(v_us))
+    }
+
+    /// Encode and mux interleaved `f32` audio samples synced to an explicit
+    /// live capture video reference timestamp (microseconds).
+    pub fn push_audio_with_video_pts(&mut self, samples: &[f32], reference_video_us: u64) -> R<()> {
+        self.push_audio_internal(samples, (reference_video_us > 0).then_some(reference_video_us))
+    }
+
+    fn push_audio_internal(&mut self, samples: &[f32], video_pts_us: Option<u64>) -> R<()> {
         if self.audio_coder.is_none() || self.audio_channels == 0 || self.input_channels == 0 {
             return Ok(());
         }
@@ -3125,7 +3500,7 @@ impl ContainerMediaSink {
             return Err("Audio samples are not channel-aligned".into());
         }
 
-        // Apply negative `audio.sync_offset_ms` by dropping leading input frames.
+        // Apply initial negative `audio.sync_offset_ms` by dropping leading input frames.
         let mut slice = samples;
         if self.sync_drop_frames > 0 {
             let total_in_frames = slice.len() / self.input_channels;
@@ -3172,40 +3547,16 @@ impl ContainerMediaSink {
             remapped
         };
 
-        let mut resampled_f32: Vec<f32> = if self.input_rate == self.output_rate {
-            mapped
-        } else {
-            let mut converted = Vec::new();
-            for frame in mapped.chunks_exact(self.audio_channels) {
-                let index = u128::from(self.input_frames);
-                while u128::from(self.output_frames) * u128::from(self.input_rate)
-                    <= index * u128::from(self.output_rate)
-                {
-                    let phase = u128::from(self.output_frames) * u128::from(self.input_rate);
-                    let fraction = if self.input_frames == 0 {
-                        1.0
-                    } else {
-                        (phase - (index - 1) * u128::from(self.output_rate)) as f64
-                            / f64::from(self.output_rate)
-                    };
-                    for ch in 0..self.audio_channels {
-                        let prev = self.last_input.get(ch).copied().unwrap_or(frame[ch]);
-                        let val = f64::from(prev) * (1.0 - fraction) + f64::from(frame[ch]) * fraction;
-                        converted.push(val.clamp(-1.0, 1.0) as f32);
-                    }
-                    self.output_frames += 1;
-                }
-                self.last_input.clear();
-                self.last_input.extend_from_slice(frame);
-                self.input_frames += 1;
-            }
-            converted
-        };
-
-        // Apply positive `audio.sync_offset_ms` by prepending exact silence frames once.
-        if self.sync_prepend_frames > 0 {
-            let mut with_delay = vec![0.0f32; self.sync_prepend_frames * self.audio_channels];
+        // Apply positive `audio.sync_offset_ms` by prepending exact silence frames once
+        // and accounting for them in the continuous drift controller's output frame count.
+        let prepend = self.sync_prepend_frames;
+        if prepend > 0 {
             self.sync_prepend_frames = 0;
+            self.audio_resync.total_output_frames += prepend as u64;
+        }
+        let mut resampled_f32 = self.audio_resync.process_block(&mapped, video_pts_us);
+        if prepend > 0 {
+            let mut with_delay = vec![0.0f32; prepend * self.audio_channels];
             with_delay.extend_from_slice(&resampled_f32);
             resampled_f32 = with_delay;
         }
@@ -3216,6 +3567,13 @@ impl ContainerMediaSink {
 
     /// Encode and mux interleaved little-endian `i16` PCM audio bytes.
     pub fn push_audio_i16_le(&mut self, bytes: &[u8]) -> R<()> {
+        let v_us = self.current_video_pts_us();
+        self.push_audio_i16_le_with_pts(bytes, v_us)
+    }
+
+    /// Encode and mux interleaved little-endian `i16` PCM audio bytes synced to
+    /// an explicit live capture video reference timestamp (microseconds).
+    pub fn push_audio_i16_le_with_pts(&mut self, bytes: &[u8], reference_video_us: u64) -> R<()> {
         if self.audio_coder.is_none() || bytes.len() < 2 {
             return Ok(());
         }
@@ -3228,7 +3586,10 @@ impl ContainerMediaSink {
         if aligned == 0 {
             return Ok(());
         }
-        self.push_audio(&f32_samples[..aligned])
+        self.push_audio_internal(
+            &f32_samples[..aligned],
+            (reference_video_us > 0).then_some(reference_video_us),
+        )
     }
 
     fn encode_audio_packets(&mut self, samples: &[f32], finish: bool) -> Vec<(Vec<u8>, u32)> {
@@ -3238,9 +3599,20 @@ impl ContainerMediaSink {
         encode_audio_coder_packets(coder, self.audio_channels, samples, finish)
     }
 
-    /// Encode and mux interleaved `f32` (`-1.0..=1.0`) audio samples for a
-    /// secondary audio track declared in `options.extra_audio_tracks`.
+    /// Encode and mux interleaved `i16` PCM audio bytes for a secondary audio track.
     pub fn push_extra_audio_i16_le(&mut self, extra_index: usize, bytes: &[u8]) -> R<()> {
+        let v_us = self.current_video_pts_us();
+        self.push_extra_audio_i16_le_with_pts(extra_index, bytes, v_us)
+    }
+
+    /// Encode and mux interleaved `i16` PCM audio bytes for a secondary track synced
+    /// to an explicit live capture video reference timestamp (microseconds).
+    pub fn push_extra_audio_i16_le_with_pts(
+        &mut self,
+        extra_index: usize,
+        bytes: &[u8],
+        reference_video_us: u64,
+    ) -> R<()> {
         let Some(track) = self.extra_audio.get(extra_index) else {
             return Ok(());
         };
@@ -3256,10 +3628,24 @@ impl ContainerMediaSink {
         if aligned == 0 {
             return Ok(());
         }
-        self.push_extra_audio(extra_index, &f32_samples[..aligned])
+        self.push_extra_audio_internal(
+            extra_index,
+            &f32_samples[..aligned],
+            (reference_video_us > 0).then_some(reference_video_us),
+        )
     }
 
     pub fn push_extra_audio(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        let v_us = self.current_video_pts_us();
+        self.push_extra_audio_internal(extra_index, samples, (v_us > 0).then_some(v_us))
+    }
+
+    fn push_extra_audio_internal(
+        &mut self,
+        extra_index: usize,
+        samples: &[f32],
+        video_pts_us: Option<u64>,
+    ) -> R<()> {
         let Some(track) = self.extra_audio.get_mut(extra_index) else {
             return Ok(());
         };
@@ -3297,36 +3683,7 @@ impl ContainerMediaSink {
             }
             remapped
         };
-        let resampled_f32: Vec<f32> = if track.input_rate == track.output_rate {
-            mapped
-        } else {
-            let mut converted = Vec::new();
-            for frame in mapped.chunks_exact(track.audio_channels) {
-                let index = u128::from(track.input_frames);
-                while u128::from(track.output_frames) * u128::from(track.input_rate)
-                    <= index * u128::from(track.output_rate)
-                {
-                    let phase = u128::from(track.output_frames) * u128::from(track.input_rate);
-                    let fraction = if track.input_frames == 0 {
-                        1.0
-                    } else {
-                        (phase - (index - 1) * u128::from(track.output_rate)) as f64
-                            / f64::from(track.output_rate)
-                    };
-                    for ch in 0..track.audio_channels {
-                        let prev = track.last_input.get(ch).copied().unwrap_or(frame[ch]);
-                        let val =
-                            f64::from(prev) * (1.0 - fraction) + f64::from(frame[ch]) * fraction;
-                        converted.push(val.clamp(-1.0, 1.0) as f32);
-                    }
-                    track.output_frames += 1;
-                }
-                track.last_input.clear();
-                track.last_input.extend_from_slice(frame);
-                track.input_frames += 1;
-            }
-            converted
-        };
+        let resampled_f32 = track.resync.process_block(&mapped, video_pts_us);
         let packets =
             encode_audio_coder_packets(&mut track.coder, track.audio_channels, &resampled_f32, false);
         self.write_encoded_extra_audio_packets(extra_index, packets)
@@ -3542,6 +3899,25 @@ impl ContainerMediaSink {
             } else {
                 0
             };
+            let fps_win = ((f64::from(self.options.fps.0.max(1))
+                / f64::from(self.options.fps.1.max(1)))
+            .round() as usize)
+                .max(1);
+            let mut peak_1s_bitrate_kbps = 0u32;
+            let mut win_sum_bytes = 0usize;
+            for i in 0..per_frame_bytes.len() {
+                win_sum_bytes += per_frame_bytes[i];
+                if i >= fps_win {
+                    win_sum_bytes -= per_frame_bytes[i - fps_win];
+                }
+                let win_frames = (i + 1).min(fps_win);
+                let win_sec = (win_frames as f64) * f64::from(self.options.fps.1.max(1))
+                    / f64::from(self.options.fps.0.max(1));
+                if win_sec > 0.0 {
+                    let win_kbps = ((win_sum_bytes as f64 * 8.0) / (win_sec * 1000.0)).round() as u32;
+                    peak_1s_bitrate_kbps = peak_1s_bitrate_kbps.max(win_kbps);
+                }
+            }
             two_pass_report = Some(TwoPassReport {
                 mode,
                 frames_analyzed: plans.len(),
@@ -3553,6 +3929,7 @@ impl ContainerMediaSink {
                 target_bitrate_kbps: self.options.video_bitrate_kbps,
                 max_bitrate_kbps: self.options.max_bitrate_kbps,
                 achieved_bitrate_kbps,
+                peak_1s_bitrate_kbps,
                 total_video_bytes,
                 per_frame_bytes,
                 per_frame_qp,
@@ -6346,6 +6723,30 @@ mod tests {
                 complex_qp < static_qp,
                 "{mode}: complex frames (QP {complex_qp:.1}) must receive lower QP than static frames (QP {static_qp:.1})"
             );
+            assert!(
+                report.peak_1s_bitrate_kbps <= 650,
+                "{mode}: measured 1s sliding-window peak bitrate ({} kbps) must stay within max_bitrate_kbps (650)",
+                report.peak_1s_bitrate_kbps
+            );
+
+            // Independent ISO/IEC 14496-12 & 14496-10 box + CFR stts + avcC + peak-bitrate verifier.
+            let mp4_bytes = std::fs::read(&out).unwrap();
+            let mp4_spec = verify_isobmff_ingest_conformance(&mp4_bytes, 64, 48, true);
+            assert!(
+                mp4_spec.video_fourcc == "avc1" && mp4_spec.has_avcc_sps_pps,
+                "{mode}: MP4 must carry valid ISO/IEC 14496-10 avcC SPS/PPS: {mp4_spec:?}"
+            );
+            assert!(
+                mp4_spec.cfr_stts_entries == 1,
+                "{mode}: CFR export must carry single-entry constant stts, got {}",
+                mp4_spec.cfr_stts_entries
+            );
+            assert_eq!(mp4_spec.video_samples, 16);
+            assert!(
+                mp4_spec.measured_peak_1s_kbps <= 650,
+                "{mode}: independent container sample-size peak ({} kbps) exceeded max_bitrate_kbps 650",
+                mp4_spec.measured_peak_1s_kbps
+            );
 
             let audit = crate::output_audit::audit_file(&out).unwrap();
             assert!(audit.clean, "2-pass {mode} MP4 must audit clean: {:?}", audit.findings);
@@ -6413,6 +6814,30 @@ mod tests {
                 "{file_name} must contain codec marker {:?}",
                 std::str::from_utf8(marker)
             );
+            if container == RecordingContainer::QuickTime {
+                let qt = verify_isobmff_ingest_conformance(&bytes, 64, 48, true);
+                assert_eq!(
+                    qt.video_fourcc.as_bytes(),
+                    marker,
+                    "{file_name}: QuickTime stsd fourcc mismatch"
+                );
+                assert_eq!(qt.cfr_stts_entries, 1, "{file_name}: QuickTime must carry CFR stts");
+                assert_eq!(qt.video_samples, 4, "{file_name}: QuickTime sample count");
+                assert!(qt.has_pcm_audio, "{file_name}: QuickTime mezzanine must carry PCM audio");
+                if codec_name.starts_with("prores") {
+                    assert!(
+                        qt.verified_prores_icpf_frames == 4,
+                        "{file_name}: every QuickTime ProRes sample must pass SMPTE RDD 36 icpf header check (got {})",
+                        qt.verified_prores_icpf_frames
+                    );
+                } else {
+                    assert!(
+                        qt.verified_dnx_vc3_frames == 4,
+                        "{file_name}: every QuickTime DNxHR sample must pass SMPTE ST 2019 VC-3 header check (got {})",
+                        qt.verified_dnx_vc3_frames
+                    );
+                }
+            }
             let audit = crate::output_audit::audit_file(&out).unwrap();
             assert!(audit.clean, "{file_name} must audit clean: {:?}", audit.findings);
 
@@ -6432,6 +6857,342 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[derive(Debug, Default)]
+    struct IsobmffConformance {
+        video_fourcc: String,
+        has_avcc_sps_pps: bool,
+        has_pcm_audio: bool,
+        cfr_stts_entries: u32,
+        video_samples: usize,
+        measured_peak_1s_kbps: u32,
+        verified_prores_icpf_frames: usize,
+        verified_dnx_vc3_frames: usize,
+    }
+
+    /// Independent ISO/IEC 14496-12 / QuickTime / ISO/IEC 14496-10 / SMPTE RDD 36 /
+    /// SMPTE ST 2019 container and elementary-frame verifier operating directly on
+    /// raw container bytes without calling the product's preview decoder.
+    fn verify_isobmff_ingest_conformance(
+        bytes: &[u8],
+        expect_w: u16,
+        expect_h: u16,
+        require_cfr: bool,
+    ) -> IsobmffConformance {
+        fn parse_box_header(buf: &[u8], pos: usize) -> Option<([u8; 4], usize, usize)> {
+            if pos + 8 > buf.len() {
+                return None;
+            }
+            let sz32 =
+                u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let tag: [u8; 4] = buf[pos + 4..pos + 8].try_into().ok()?;
+            let (hdr_len, end) = if sz32 == 0 {
+                (8, buf.len())
+            } else if sz32 == 1 {
+                if pos + 16 > buf.len() {
+                    return None;
+                }
+                let sz64 = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().ok()?) as usize;
+                if sz64 < 16 || pos.saturating_add(sz64) > buf.len() {
+                    return None;
+                }
+                (16, pos + sz64)
+            } else if sz32 < 8 || pos.saturating_add(sz32) > buf.len() {
+                return None;
+            } else {
+                (8, pos + sz32)
+            };
+            Some((tag, pos + hdr_len, end))
+        }
+        fn find_box<'a>(buf: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+            let mut pos = 0usize;
+            while let Some((box_tag, payload_start, end)) = parse_box_header(buf, pos) {
+                if &box_tag == tag {
+                    return Some(&buf[payload_start..end]);
+                }
+                pos = end;
+            }
+            None
+        }
+        fn iter_boxes<'a>(buf: &'a [u8]) -> Vec<([u8; 4], &'a [u8])> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while let Some((box_tag, payload_start, end)) = parse_box_header(buf, pos) {
+                out.push((box_tag, &buf[payload_start..end]));
+                pos = end;
+            }
+            out
+        }
+
+        let mut res = IsobmffConformance::default();
+        assert!(find_box(bytes, b"ftyp").is_some(), "missing ftyp box");
+        let moov = find_box(bytes, b"moov").expect("missing moov box");
+        assert!(find_box(bytes, b"mdat").is_some(), "missing mdat box");
+
+        for (tag, body) in iter_boxes(moov) {
+            if &tag != b"trak" {
+                continue;
+            }
+            let Some(mdia) = find_box(body, b"mdia") else {
+                continue;
+            };
+            let Some(hdlr) = find_box(mdia, b"hdlr") else {
+                continue;
+            };
+            if hdlr.len() < 12 {
+                continue;
+            }
+            let handler = &hdlr[8..12];
+            let Some(minf) = find_box(mdia, b"minf") else {
+                continue;
+            };
+            let Some(stbl) = find_box(minf, b"stbl") else {
+                continue;
+            };
+            let Some(stsd) = find_box(stbl, b"stsd") else {
+                continue;
+            };
+            if stsd.len() < 16 {
+                continue;
+            }
+            let entry_sz = u32::from_be_bytes([stsd[8], stsd[9], stsd[10], stsd[11]]) as usize;
+            let entry_end = (8 + entry_sz).min(stsd.len());
+            let entry_fourcc = String::from_utf8_lossy(&stsd[12..16]).into_owned();
+            if handler == b"soun" {
+                if matches!(
+                    entry_fourcc.as_str(),
+                    "in24" | "sowt" | "twos" | "lpcm" | "in32"
+                ) {
+                    res.has_pcm_audio = true;
+                }
+                continue;
+            }
+            if handler != b"vide" {
+                continue;
+            }
+            res.video_fourcc = entry_fourcc.clone();
+            // VisualSampleEntry: 8-byte header + 24 bytes before width/height (bytes 32..36 from entry start)
+            if entry_end >= 44 {
+                let w = u16::from_be_bytes([stsd[8 + 32], stsd[8 + 33]]);
+                let h = u16::from_be_bytes([stsd[8 + 34], stsd[8 + 35]]);
+                assert_eq!((w, h), (expect_w, expect_h), "stsd visual dimensions mismatch");
+                if entry_fourcc == "avc1" && entry_end > 8 + 86 {
+                    let sub = &stsd[8 + 86..entry_end];
+                    if let Some(avcc) = find_box(sub, b"avcC") {
+                        // ISO/IEC 14496-15 avcC: version==1, num_sps>=1, valid SPS/PPS lengths.
+                        if avcc.len() >= 8 && avcc[0] == 1 && (avcc[5] & 0x1F) >= 1 {
+                            let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+                            if 8 + sps_len + 3 <= avcc.len() && (avcc[8] & 0x1F) == 7 {
+                                let pps_cnt = avcc[8 + sps_len];
+                                let pps_len = u16::from_be_bytes([
+                                    avcc[8 + sps_len + 1],
+                                    avcc[8 + sps_len + 2],
+                                ]) as usize;
+                                if pps_cnt >= 1
+                                    && 8 + sps_len + 3 + pps_len <= avcc.len()
+                                    && (avcc[8 + sps_len + 3] & 0x1F) == 8
+                                {
+                                    res.has_avcc_sps_pps = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mdhd = find_box(mdia, b"mdhd").expect("missing mdhd");
+            let timescale = if mdhd[0] == 1 {
+                u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]])
+            } else {
+                u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]])
+            };
+            let stts = find_box(stbl, b"stts").expect("missing stts");
+            let stts_cnt = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]);
+            res.cfr_stts_entries = stts_cnt;
+            let sample_delta = if stts_cnt >= 1 && stts.len() >= 16 {
+                u32::from_be_bytes([stts[12], stts[13], stts[14], stts[15]]).max(1)
+            } else {
+                1
+            };
+            if require_cfr {
+                assert_eq!(stts_cnt, 1, "CFR track must have exactly 1 stts entry");
+            }
+            let stsz = find_box(stbl, b"stsz").expect("missing stsz");
+            let sample_count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+            res.video_samples = sample_count;
+            let mut sizes = Vec::with_capacity(sample_count);
+            for i in 0..sample_count {
+                let off = 12 + i * 4;
+                sizes.push(u32::from_be_bytes([
+                    stsz[off],
+                    stsz[off + 1],
+                    stsz[off + 2],
+                    stsz[off + 3],
+                ]) as usize);
+            }
+            let fps = (f64::from(timescale.max(1)) / f64::from(sample_delta)).max(1.0);
+            let win = fps.round().max(1.0) as usize;
+            let mut sum = 0usize;
+            for i in 0..sizes.len() {
+                sum += sizes[i];
+                if i >= win {
+                    sum -= sizes[i - win];
+                }
+                let n = (i + 1).min(win);
+                let sec = (n as f64) / fps;
+                let kbps = ((sum as f64 * 8.0) / (sec * 1000.0)).round() as u32;
+                res.measured_peak_1s_kbps = res.measured_peak_1s_kbps.max(kbps);
+            }
+            // Locate sample offsets via stco/co64 and validate ProRes RDD 36 / DNxHR VC-3 frame headers.
+            let mut chunk_offsets: Vec<usize> = Vec::new();
+            if let Some(stco) = find_box(stbl, b"stco") {
+                let cnt = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+                for i in 0..cnt {
+                    let o = 8 + i * 4;
+                    chunk_offsets.push(u32::from_be_bytes([
+                        stco[o],
+                        stco[o + 1],
+                        stco[o + 2],
+                        stco[o + 3],
+                    ]) as usize);
+                }
+            } else if let Some(co64) = find_box(stbl, b"co64") {
+                let cnt = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+                for i in 0..cnt {
+                    let o = 8 + i * 8;
+                    chunk_offsets.push(u64::from_be_bytes([
+                        co64[o],
+                        co64[o + 1],
+                        co64[o + 2],
+                        co64[o + 3],
+                        co64[o + 4],
+                        co64[o + 5],
+                        co64[o + 6],
+                        co64[o + 7],
+                    ]) as usize);
+                }
+            }
+            // When 1 sample per chunk or single chunk containing all samples:
+            let mut sample_offsets = Vec::with_capacity(sample_count);
+            if chunk_offsets.len() == sample_count {
+                sample_offsets.extend_from_slice(&chunk_offsets);
+            } else if let Some(&base) = chunk_offsets.first() {
+                let mut cur = base;
+                for &s in &sizes {
+                    sample_offsets.push(cur);
+                    cur += s;
+                }
+            }
+            for (&off, &sz) in sample_offsets.iter().zip(sizes.iter()) {
+                if off + sz > bytes.len() {
+                    continue;
+                }
+                let pkt = &bytes[off..off + sz];
+                if matches!(
+                    entry_fourcc.as_str(),
+                    "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
+                ) {
+                    // SMPTE RDD 36: frame_size (4 BE), 'icpf' (4), header_size (2 BE >= 20),
+                    // version (2 BE), creator (4), width (2 BE), height (2 BE).
+                    if pkt.len() >= 28 && &pkt[4..8] == b"icpf" {
+                        let fsz = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) as usize;
+                        let hsz = u16::from_be_bytes([pkt[8], pkt[9]]) as usize;
+                        let pw = u16::from_be_bytes([pkt[16], pkt[17]]);
+                        let ph = u16::from_be_bytes([pkt[18], pkt[19]]);
+                        if fsz == pkt.len() && hsz >= 20 && pw == expect_w && ph == expect_h {
+                            res.verified_prores_icpf_frames += 1;
+                        }
+                    }
+                } else if entry_fourcc == "AVdn" {
+                    // SMPTE ST 2019 (VC-3): 5-byte prefix 00 00 02 80 01, height at [24..26], width at [26..28].
+                    if pkt.len() >= 44 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
+                        let ph = u16::from_be_bytes([pkt[24], pkt[25]]);
+                        let pw = u16::from_be_bytes([pkt[26], pkt[27]]);
+                        if pw == expect_w && ph == expect_h {
+                            res.verified_dnx_vc3_frames += 1;
+                        }
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    #[test]
+    fn crf_is_distinct_from_cqp_and_adapts_qp_to_complexity_and_vbv_maxrate() {
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+        use crate::media_pipeline::types::MemoryPolicy;
+
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+
+        let make_cfg = |mode: RateControlMode, max_br: Option<u32>| {
+            let mut cfg = H264EncoderConfig::new(w, h, 30, 800);
+            cfg.rate_control = mode;
+            cfg.max_bitrate_kbps = max_br;
+            cfg.keyframe_interval = 60;
+            cfg
+        };
+
+        let mut cqp_enc = RealH264Encoder::with_config(make_cfg(RateControlMode::Cqp { qp: 22 }, None));
+        let mut crf_enc = RealH264Encoder::with_config(make_cfg(RateControlMode::Crf { crf: 22 }, None));
+        let mut crf_capped = RealH264Encoder::with_config(make_cfg(
+            RateControlMode::Crf { crf: 18 },
+            Some(320),
+        ));
+
+        let mut cqp_qps = Vec::new();
+        let mut crf_qps = Vec::new();
+        let mut capped_bits = Vec::new();
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+
+        for i in 0..16u64 {
+            let y: Vec<u8> = if i < 6 {
+                // Calm static scene
+                vec![120u8; w * h]
+            } else {
+                // High-contrast rapid moving texture
+                let mut buf = vec![0u8; w * h];
+                for r in 0..h {
+                    for c in 0..w {
+                        let hi = ((c + (i as usize) * 7) / 2 + (r + (i as usize) * 5) / 2) % 2 == 0;
+                        buf[r * w + c] = if hi { 235 } else { 20 };
+                    }
+                }
+                buf
+            };
+            let (f_cqp, _) = cqp_enc.encode_yuv420p(&topo, &y, &u, &v, i * 33_333, i == 0);
+            let (f_crf, _) = crf_enc.encode_yuv420p(&topo, &y, &u, &v, i * 33_333, i == 0);
+            let (f_cap, _) = crf_capped.encode_yuv420p(&topo, &y, &u, &v, i * 33_333, i == 0);
+            cqp_qps.push(f_cqp.qp_used);
+            crf_qps.push(f_crf.qp_used);
+            capped_bits.push((f_cap.avcc_sample.len() as u64) * 8);
+        }
+
+        // CQP must hold every non-IDR frame at the exact fixed quantizer 22 (and IDR at 20 = qp - 2).
+        assert!(
+            cqp_qps.iter().enumerate().all(|(i, &q)| if i % 12 == 0 { q == 20 } else { q == 22 }),
+            "CQP must lock IDR frames to QP 20 and every P-frame to QP 22, got {cqp_qps:?}"
+        );
+        // CRF must adapt QP dynamically: calm frames get lower QP than fast high-contrast motion.
+        let calm_crf_avg: f64 = crf_qps[1..6].iter().map(|&q| f64::from(q)).sum::<f64>() / 5.0;
+        let motion_crf_avg: f64 = crf_qps[7..16].iter().map(|&q| f64::from(q)).sum::<f64>() / 9.0;
+        assert!(
+            motion_crf_avg > calm_crf_avg + 2.0,
+            "CRF must adapt QP by spatiotemporal complexity (calm={calm_crf_avg:.1}, motion={motion_crf_avg:.1}, qps={crf_qps:?})"
+        );
+        assert_ne!(
+            crf_qps, cqp_qps,
+            "CRF must produce a distinct QP profile from fixed CQP"
+        );
+        // CRF with VBV max_bitrate_kbps cap must hold peak sliding-window bitrate <= 320 kbps.
+        assert!(
+            crf_capped.rate_ctrl.peak_1s_bitrate_kbps() <= 320,
+            "CRF with VBV maxrate 320 kbps must stay within ceiling (got {} kbps)",
+            crf_capped.rate_ctrl.peak_1s_bitrate_kbps()
+        );
+    }
+
     #[test]
     fn per_source_multi_track_audio_routes_desktop_mic_and_app_pid_independently() {
         let dir = std::env::temp_dir().join(format!(
@@ -6445,7 +7206,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let out = dir.join("multi_source_obs.mkv");
+        let out = dir.join("multi_source_tracks.mkv");
         let mut opts = ContainerEncodeOptions::basic_default(
             RecordingContainer::Matroska,
             64,
@@ -6494,6 +7255,178 @@ mod tests {
         let audit = crate::output_audit::audit_file(&out).unwrap();
         assert!(audit.clean, "multi-source MKV must audit clean: {:?}", audit.findings);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_track_application_audio_selects_distinct_applications_per_track() {
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+
+        let mut reg = SettingsRegistry::new();
+        reg.set(
+            "audio.track_2_source",
+            SettingValue::Text("application".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_2_app_pid",
+            SettingValue::Int(1111),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_2_app_name",
+            SettingValue::Text("Game Engine".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_2_app_mode",
+            SettingValue::Text("include_tree".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+
+        reg.set(
+            "audio.track_3_source",
+            SettingValue::Text("application".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_3_app_pid",
+            SettingValue::Int(2222),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_3_app_name",
+            SettingValue::Text("Voice Chat".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_3_app_mode",
+            SettingValue::Text("exclude_tree".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+
+        reg.set(
+            "audio.track_4_source",
+            SettingValue::Text("application".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_4_app_pid",
+            SettingValue::Int(3333),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        reg.set(
+            "audio.track_4_app_name",
+            SettingValue::Text("Music Player".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.apply_registry(&reg).unwrap();
+        assert_eq!(opts.extra_audio_tracks.len(), 3);
+        assert_eq!(
+            opts.extra_audio_tracks[0].source,
+            AudioTrackSource::ApplicationPid {
+                pid: 1111,
+                name: "Game Engine".to_owned(),
+                include_tree: true,
+            }
+        );
+        assert_eq!(
+            opts.extra_audio_tracks[1].source,
+            AudioTrackSource::ApplicationPid {
+                pid: 2222,
+                name: "Voice Chat".to_owned(),
+                include_tree: false,
+            }
+        );
+        assert_eq!(
+            opts.extra_audio_tracks[2].source,
+            AudioTrackSource::ApplicationPid {
+                pid: 3333,
+                name: "Music Player".to_owned(),
+                include_tree: true,
+            }
+        );
+    }
+
+    #[test]
+    fn live_capture_audio_resync_continuously_corrects_drifting_clock() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-live-resync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out = dir.join("drifting_capture.mov");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::QuickTime,
+            64,
+            48,
+            (30, 1),
+            600,
+            Some((48_000, 2)),
+        );
+        opts.audio_codec = RecordingAudioCodec::Pcm;
+        opts.audio_bit_depth = 16;
+
+        let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+        let bgra = test_frame_bgra(64, 48, 0);
+        // Simulate 10 seconds (300 frames @ 30 fps) with a +5000 ppm fast audio crystal:
+        // hardware produces 1608 samples per 33.33ms video frame instead of 1600.
+        // Without ongoing drift correction, 300 * 8 = 2400 extra frames (+50 ms) would accumulate.
+        let drifted_block = test_tone_f32(1608, 2);
+        for f in 1..=300u64 {
+            sink.push_bgra(&bgra).unwrap();
+            let v_pts_us = (f * 1_000_000) / 30;
+            sink.push_audio_with_video_pts(&drifted_block, v_pts_us)
+                .unwrap();
+        }
+        let stats = sink.audio_resync_stats();
+        assert!(
+            stats.anchors_observed >= 20,
+            "continuous resync must observe ongoing clock anchors, got {:?}",
+            stats
+        );
+        assert!(
+            (stats.measured_drift_ppm - 5000.0).abs() < 400.0,
+            "drift tracker must accurately measure ~+5000 ppm audio skew, got {:?}",
+            stats
+        );
+        assert!(
+            stats.resync_adjustments >= 50,
+            "continuous resync must actively resample drifting audio blocks, got {:?}",
+            stats
+        );
+        assert!(
+            stats.final_sync_error_ms.abs() < 4.0,
+            "continuous resync must hold final A/V sync error within 4 ms (vs 50 ms uncorrected), got {:?}",
+            stats
+        );
+        sink.finish().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

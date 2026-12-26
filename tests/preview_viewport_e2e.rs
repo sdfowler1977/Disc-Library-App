@@ -1202,6 +1202,178 @@ fn mismatched_dimensions_align_and_accelerators_report_measured_execution() {
 }
 
 #[test]
+fn pure_rust_vp9_and_av1_keyframes_and_inter_frames_preview_without_private_markers() {
+    use disc_library::media_pipeline::{av1, vp9};
+
+    let root = workspace("vp9-av1-inter");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    let (w, h) = (32usize, 16usize);
+    let cw = w / 2;
+    let ch = h / 2;
+    let y0 = vec![70u8; w * h];
+    let u0 = vec![128u8; cw * ch];
+    let v0 = vec![128u8; cw * ch];
+    let y1 = vec![200u8; w * h];
+    let u1 = vec![128u8; cw * ch];
+    let v1 = vec![128u8; cw * ch];
+
+    let write_ivf = |path: &Path, fourcc: &[u8; 4], packets: &[Vec<u8>]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DKIF");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(w as u16).to_le_bytes());
+        out.extend_from_slice(&(h as u16).to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for (pts, pkt) in packets.iter().enumerate() {
+            out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(pts as u64).to_le_bytes());
+            out.extend_from_slice(pkt);
+        }
+        fs::write(path, out).expect("write IVF");
+    };
+
+    // 1. Real VP9 keyframe + inter-coded P-frame (no VP9R marker anywhere)
+    let vp9_kf = vp9::encode_vp9_frame(w, h, &y0, &u0, &v0, 20, None).unwrap();
+    let mut vp9_dec = vp9::Vp9Decoder::new();
+    let vp9_ref0 = vp9_dec.decode_packet(&vp9_kf).unwrap();
+    let vp9_pf = vp9::encode_vp9_frame(w, h, &y1, &u1, &v1, 20, Some(&vp9_ref0)).unwrap();
+    assert!(!vp9_kf.windows(4).any(|s| s == b"VP9R"));
+    assert!(!vp9_pf.windows(4).any(|s| s == b"VP9R"));
+
+    let vp9_ivf = root.join("real_vp9.ivf");
+    write_ivf(&vp9_ivf, b"VP90", &[vp9_kf, vp9_pf]);
+
+    let vp9_f0 = operation(
+        &data,
+        json!({"action": "inspect", "source": vp9_ivf, "frame": 0, "include_scopes": true}),
+    );
+    let vp9_f1 = operation(
+        &data,
+        json!({"action": "inspect", "source": vp9_ivf, "frame": 1, "include_scopes": true}),
+    );
+    assert_eq!(vp9_f0["media"]["codec"], "vp9");
+    assert_eq!(vp9_f1["media"]["codec"], "vp9");
+    assert_eq!(vp9_f1["media"]["frame_count"], 2);
+    let ire_vp9_0 = vp9_f0["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    let ire_vp9_1 = vp9_f1["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        ire_vp9_1 > ire_vp9_0 + 40.0,
+        "VP9 inter P-frame luma must brighten vs keyframe (f0={ire_vp9_0:.1}, f1={ire_vp9_1:.1})"
+    );
+
+    // 2. Real AV1 keyframe + inter-coded P-frame (no AV1R marker anywhere)
+    let av1_kf = av1::encode_av1_frame_packet(w, h, &y0, &u0, &v0, 20, None, true).unwrap();
+    let mut av1_dec = av1::Av1Decoder::new();
+    let av1_ref0 = av1_dec.decode_packet(&av1_kf).unwrap();
+    let av1_pf =
+        av1::encode_av1_frame_packet(w, h, &y1, &u1, &v1, 20, Some(&av1_ref0), false).unwrap();
+    assert!(!av1_kf.windows(4).any(|s| s == b"AV1R"));
+    assert!(!av1_pf.windows(4).any(|s| s == b"AV1R"));
+
+    let av1_ivf = root.join("real_av1.ivf");
+    write_ivf(&av1_ivf, b"AV01", &[av1_kf, av1_pf]);
+
+    let av1_f0 = operation(
+        &data,
+        json!({"action": "inspect", "source": av1_ivf, "frame": 0, "include_scopes": true}),
+    );
+    let av1_f1 = operation(
+        &data,
+        json!({"action": "inspect", "source": av1_ivf, "frame": 1, "include_scopes": true}),
+    );
+    assert_eq!(av1_f0["media"]["codec"], "av1");
+    assert_eq!(av1_f1["media"]["codec"], "av1");
+    assert_eq!(av1_f1["media"]["frame_count"], 2);
+    let ire_av1_0 = av1_f0["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    let ire_av1_1 = av1_f1["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        ire_av1_1 > ire_av1_0 + 40.0,
+        "AV1 inter P-frame luma must brighten vs keyframe (f0={ire_av1_0:.1}, f1={ire_av1_1:.1})"
+    );
+}
+
+#[test]
+fn preview_readers_enforce_standard_memory_ceiling_and_stream_large_y4m_within_budget() {
+    let root = workspace("r16-preview-budget");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // Configure a tight Standard mode ceiling (128 KiB) via CLI settings.
+    let _ = run_cli(
+        &data,
+        &["--settings-set", "memory_budget.mode=standard"],
+    );
+    let _ = run_cli(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=131072"],
+    );
+
+    // 1. A 256 KiB P5 PGM still image exceeds the 128 KiB Standard ceiling and MUST
+    //    fail cleanly BEFORE loading the entire file into RAM.
+    let big_pgm = root.join("oversized.pgm");
+    let mut pgm = b"P5\n512 512\n255\n".to_vec();
+    pgm.resize(pgm.len() + 512 * 512, 128);
+    fs::write(&big_pgm, &pgm).unwrap();
+    let out = run_cli(
+        &data,
+        &[
+            "--preview-viewport",
+            &json!({"action": "inspect", "source": big_pgm}).to_string(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "oversized still image must be refused under 128 KiB Standard ceiling"
+    );
+    let err_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        err_text.contains("memory budget"),
+        "refusal must cite R16 memory budget, got: {err_text}"
+    );
+
+    // 2. A 240 KiB multi-frame Y4M video (80 frames of 64x32 = 3072 B/frame) exceeds the
+    //    128 KiB ceiling as a whole file, yet MUST stream and preview frame 60 cleanly
+    //    because read_y4m_frame seeks instead of reading the entire file!
+    let big_y4m = root.join("streamed_80f.y4m");
+    let mut y4m = b"YUV4MPEG2 W64 H32 F24:1 Ip A1:1 C420\n".to_vec();
+    for f in 0..80u8 {
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend(std::iter::repeat_n(40u8.saturating_add(f * 2), 64 * 32));
+        y4m.extend(std::iter::repeat_n(128u8, 32 * 16 * 2));
+    }
+    assert!(y4m.len() > 240_000, "Y4M fixture must exceed 128 KiB ceiling");
+    fs::write(&big_y4m, &y4m).unwrap();
+    let streamed = operation(
+        &data,
+        json!({"action": "inspect", "source": big_y4m, "frame": 60}),
+    );
+    assert_eq!(streamed["media"]["container"], "y4m");
+    assert_eq!(streamed["media"]["frame_count"], 80);
+    assert_eq!(streamed["media"]["frame_index"], 60);
+    assert_eq!(streamed["picture"]["width"], 64);
+    assert_eq!(streamed["picture"]["height"], 32);
+}
+
+#[test]
 fn temp_workspace_cleans_up_on_drop() {
     let dir_path = {
         let ws = workspace("cleanup-check");

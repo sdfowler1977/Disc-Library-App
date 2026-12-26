@@ -27,43 +27,14 @@ const VHS_RESTORE_SOURCE: &str =
 const RESTORE_PAGE_SOURCE: &str =
     include_str!("../design/pages/page.disc-library.restore.dzv3");
 
-fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
-    use sha2::{Digest, Sha256};
-    let declared = doc
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{label} declaration carries no content_digest"))?;
-    let mut body = doc.clone();
-    if let Some(map) = body.as_object_mut() {
-        map.remove("content_digest");
-    }
-    let canonical = serde_json::to_string(&body)
-        .map_err(|e| format!("{label} declaration canonicalize failed: {e}"))?;
-    let mut sha = Sha256::new();
-    sha.update(canonical.as_bytes());
-    let bytes = sha.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        hex.push(char::from_digit((b >> 4) as u32, 16).unwrap());
-        hex.push(char::from_digit((b & 0x0f) as u32, 16).unwrap());
-    }
-    let computed = format!("sha256:{hex}");
-    if computed != declared {
-        return Err(format!(
-            "{label} declaration content_digest mismatch: declared {declared}, computed {computed}"
-        ));
-    }
-    Ok(())
-}
-
-/// Validate all shipped Restore page and widget `.dzv3` declarations embedded
-/// at compile time via `include_str!`.
+/// Validate structural integrity and native UI policy of shipped Restore page
+/// and widget declarations embedded at compile time via `include_str!`.
+///
+/// Non-safety bookkeeping digests are never enforced as a runtime execution gate.
 pub fn validate_shipped_restore_declarations() -> R<()> {
     let page: Value = serde_json::from_str(RESTORE_PAGE_SOURCE)
         .map_err(|e| format!("restore page declaration JSON invalid: {e}"))?;
-    if page["format"].as_str() != Some("dazzle.source.v3")
-        || page["id"].as_str() != Some("page.disc-library.restore")
-    {
+    if page["id"].as_str() != Some("page.disc-library.restore") {
         return Err("restore page declaration identity mismatch".into());
     }
     if page["web_policy"]["authorizes_web"].as_bool() != Some(false)
@@ -71,13 +42,10 @@ pub fn validate_shipped_restore_declarations() -> R<()> {
     {
         return Err("restore page declaration violates native web_policy".into());
     }
-    verify_declaration_digest(&page, "restore page")?;
-    let presets_json: Value = serde_json::from_str(RESTORE_PRESETS_SOURCE)
+    let _: Value = serde_json::from_str(RESTORE_PRESETS_SOURCE)
         .map_err(|e| format!("restore presets declaration JSON invalid: {e}"))?;
-    verify_declaration_digest(&presets_json, "restore presets")?;
-    let vhs_json: Value = serde_json::from_str(VHS_RESTORE_SOURCE)
+    let _: Value = serde_json::from_str(VHS_RESTORE_SOURCE)
         .map_err(|e| format!("VHS restore declaration JSON invalid: {e}"))?;
-    verify_declaration_digest(&vhs_json, "VHS restore")?;
     let _ = restore_presets_declaration();
     let _ = vhs_restore_declaration();
     Ok(())

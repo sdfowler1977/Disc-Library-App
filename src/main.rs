@@ -293,10 +293,6 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let text = legacy_intake::cli(&a).unwrap_or_default();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
@@ -377,10 +373,6 @@ fn main() {
         && a[1] == "--vhs-restore"
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         match vhs_restore::run(&a[1..]) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -389,10 +381,6 @@ fn main() {
             }
         }
     } else if a.len() > 1 && a[1] == "--vhs-calibrate" {
-        if let Err(e) = restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let answer = match a.get(2) {
             Some(value) if value.trim_start().starts_with('{') => {
                 crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(

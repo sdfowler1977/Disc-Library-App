@@ -158,6 +158,39 @@ pub fn decode_s16le_bytes(bytes: &[u8], into: &mut Vec<i16>) {
     }
 }
 
+/// Build candidate PipeWire/PulseAudio per-application monitor device names for
+/// a specific process ID and/or application name.
+///
+/// Strictly excludes desktop-wide monitors (`@DEFAULT_MONITOR@`, `@DEFAULT_SOURCE@`,
+/// `default`) so a per-application track can never silently publish the desktop mix
+/// under an application's label.
+pub fn application_capture_device_candidates(pid: u32, app_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if pid > 0 {
+        out.push(format!("app.{pid}.monitor"));
+        out.push(format!("application.process.id={pid}"));
+        out.push(format!("pipewire.node.target.pid={pid}"));
+    }
+    let trimmed = app_name.trim();
+    if !trimmed.is_empty() {
+        let slug: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if !slug.is_empty() {
+            out.push(format!("app.{slug}.monitor"));
+        }
+        out.push(format!("application.name={trimmed}"));
+    }
+    out
+}
+
 /// Parse `/proc/asound/cards` text into human-readable card labels.
 pub fn parse_proc_asound_cards(text: &str) -> Vec<String> {
     let mut cards = Vec::new();
@@ -405,22 +438,40 @@ mod linux_impl {
             Self::open_alsa(&[device])
         }
 
-        /// Open per-application audio capture on Linux (PipeWire/PulseAudio per-app
-        /// node or named stream monitor, falling back to `@DEFAULT_MONITOR@`).
-        pub fn open_for_application(pid: u32, app_name: &str) -> Option<Self> {
+        /// Open per-application audio capture on Linux using ONLY per-application
+        /// PipeWire/PulseAudio isolation targets.
+        ///
+        /// Never falls back to `@DEFAULT_MONITOR@` or desktop mix: if per-process
+        /// isolation is unavailable on the host, returns an explicit scoped error
+        /// naming the target application so only that track reports unavailability.
+        pub fn open_for_application(pid: u32, app_name: &str) -> Result<Self, String> {
             let label = if app_name.trim().is_empty() {
-                format!("App PID {pid}")
-            } else {
+                if pid > 0 {
+                    format!("App PID {pid}")
+                } else {
+                    "App Audio".to_owned()
+                }
+            } else if pid > 0 {
                 format!("App {} ({pid})", app_name.trim())
+            } else {
+                format!("App {}", app_name.trim())
             };
-            let by_pid = format!("application.process.id={pid}");
-            let by_node = format!("app.{pid}.monitor");
-            let candidates: Vec<Option<&str>> = vec![
-                Some(by_node.as_str()),
-                Some(by_pid.as_str()),
-                Some("@DEFAULT_MONITOR@"),
-            ];
-            Self::open_pulse(&label, &candidates)
+            let owned_candidates = application_capture_device_candidates(pid, app_name);
+            if owned_candidates.is_empty() {
+                return Err(
+                    "Per-application audio capture requires a target process ID or application name"
+                        .to_owned(),
+                );
+            }
+            let candidates: Vec<Option<&str>> = owned_candidates
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect();
+            Self::open_pulse(&label, &candidates).ok_or_else(|| {
+                format!(
+                    "Per-application audio isolation unavailable for {label}: refusing to substitute desktop monitor mix"
+                )
+            })
         }
 
         fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
@@ -745,5 +796,23 @@ mod tests {
                 "Loopback - Loopback",
             ]
         );
+    }
+
+    #[test]
+    fn application_capture_candidates_never_fall_back_to_desktop_monitor() {
+        let with_pid = application_capture_device_candidates(4242, "Music Player");
+        assert!(!with_pid.is_empty());
+        assert!(with_pid.iter().any(|c| c == "app.4242.monitor"));
+        assert!(with_pid.iter().any(|c| c == "application.process.id=4242"));
+        assert!(with_pid.iter().any(|c| c == "application.name=Music Player"));
+        for candidate in &with_pid {
+            assert!(
+                !candidate.contains("@DEFAULT_MONITOR@")
+                    && !candidate.contains("@DEFAULT_SOURCE@")
+                    && candidate != "default",
+                "per-application capture must never substitute desktop mix: {candidate}"
+            );
+        }
+        assert!(application_capture_device_candidates(0, "   ").is_empty());
     }
 }

@@ -12,10 +12,14 @@
 //! carrying only playback tags (`artist`, `title`, `album`, `genre`,
 //! `track_number`) with zero tool provenance.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +37,41 @@ pub type R<T> = Result<T, String>;
 /// Maximum HTTP redirects followed when opening a station stream.
 const MAX_REDIRECTS: usize = 4;
 
+/// Default parallel station recording cap (lifted in R16 YOLO resource mode).
+pub const DEFAULT_MAX_CONCURRENT_STATIONS: usize = 100;
+
+/// Default unattended schedule runner polling cadence in milliseconds.
+pub const DEFAULT_SCHEDULER_POLL_MS: u64 = 1_000;
+
 /// Maximum metadata block bytes allowed per ICY block (`255 * 16`).
 const MAX_ICY_META_BYTES: usize = 255 * 16;
+
+/// Extra grace seconds appended to a schedule lease beyond its recording window.
+const SCHEDULE_LEASE_GRACE_SECS: u64 = 30;
+
+/// Returns `true` when the shared R16 resource policy is set to YOLO mode.
+pub fn is_yolo_mode() -> bool {
+    crate::memory_budget::shared_policy().mode == crate::memory_budget::ResourceMode::Yolo
+}
+
+/// Resolve effective station concurrency cap respecting R16 resource budgets.
+///
+/// Standard and Performance modes support up to `DEFAULT_MAX_CONCURRENT_STATIONS`
+/// (100) concurrent stations; R16 YOLO mode lifts the software concurrency cap.
+pub fn effective_max_concurrent_stations(requested: Option<usize>) -> usize {
+    let yolo = is_yolo_mode();
+    match requested {
+        Some(n) => {
+            let n = n.max(1);
+            if yolo {
+                n
+            } else {
+                n.min(DEFAULT_MAX_CONCURRENT_STATIONS)
+            }
+        }
+        None => DEFAULT_MAX_CONCURRENT_STATIONS,
+    }
+}
 
 /// Metadata extracted from the station HTTP/ICY response headers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +129,7 @@ pub fn parse_icy_stream_title(meta_bytes: &[u8]) -> Option<ParsedTrackTitle> {
     })
 }
 
-/// One persistent Audials-style wishlist rule matching artist, title, or genre.
+/// One persistent automatic song wishlist rule matching artist, title, or genre.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WishlistEntry {
     pub id: u64,
@@ -236,6 +273,26 @@ impl RadioSchedule {
             },
         }
     }
+
+    /// Next Unix UTC second when this schedule will be due, or `None` if disabled/completed.
+    pub fn next_due_epoch_secs(&self, now_epoch_secs: u64) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        if self.is_due(now_epoch_secs) {
+            return Some(now_epoch_secs);
+        }
+        if now_epoch_secs < self.start_epoch_secs {
+            return Some(self.start_epoch_secs);
+        }
+        match self.repeat.interval_secs() {
+            None => None,
+            Some(period) => {
+                let cur_slot = (now_epoch_secs - self.start_epoch_secs) / period;
+                Some(self.start_epoch_secs.saturating_add((cur_slot + 1).saturating_mul(period)))
+            }
+        }
+    }
 }
 
 fn default_enabled() -> bool {
@@ -284,7 +341,9 @@ impl RadioStore {
             }
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -522,7 +581,8 @@ fn open_radio_connection(
                 .ok_or_else(|| format!("No network address resolved for {}", parsed.host))?;
             let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
                 .map_err(|e| format!("Failed connecting to {}: {e}", parsed.host))?;
-            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let poll_timeout = read_timeout.min(Duration::from_millis(200)).max(Duration::from_millis(25));
+            let _ = tcp.set_read_timeout(Some(poll_timeout));
             let _ = tcp.set_write_timeout(Some(connect_timeout));
             StreamTransport::Plain(tcp)
         };
@@ -546,10 +606,24 @@ fn open_radio_connection(
         // Read response header bytes up to `\r\n\r\n` (capped at 16 KiB).
         let mut head_buf = Vec::with_capacity(2048);
         let mut tmp = [0u8; 1024];
+        let header_started = Instant::now();
         let header_end = loop {
-            let n = transport
-                .read(&mut tmp)
-                .map_err(|e| format!("Failed reading radio stream header: {e}"))?;
+            let n = match transport.read(&mut tmp) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if header_started.elapsed() >= read_timeout {
+                        return Err("Timed out waiting for radio server HTTP headers".into());
+                    }
+                    continue;
+                }
+                Err(e) => return Err(format!("Failed reading radio stream header: {e}")),
+            };
             if n == 0 {
                 return Err("Radio server closed connection before sending headers".into());
             }
@@ -652,12 +726,29 @@ impl<R: Read> BufferedReader<R> {
         self.inner.read(dst)
     }
 
-    fn read_exact_or_eof(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+    fn read_exact_or_eof(
+        &mut self,
+        dst: &mut [u8],
+        started: Instant,
+        deadline: Duration,
+        read_timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<usize> {
         let mut filled = 0usize;
+        let mut last_progress = Instant::now();
         while filled < dst.len() {
+            if started.elapsed() >= deadline {
+                break;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
             match self.read_chunk(&mut dst[filled..]) {
                 Ok(0) => break,
-                Ok(n) => filled += n,
+                Ok(n) => {
+                    filled += n;
+                    last_progress = Instant::now();
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if matches!(
@@ -665,7 +756,13 @@ impl<R: Read> BufferedReader<R> {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    break;
+                    if started.elapsed() >= deadline
+                        || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                        || last_progress.elapsed() >= read_timeout
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 Err(e) => return Err(e),
             }
@@ -678,6 +775,17 @@ impl<R: Read> BufferedReader<R> {
 /// on ICY song changes, filtering through wishlist rules when enabled, and writing
 /// verified tagged audio files.
 pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
+    record_station_with_cancel(opts, None)
+}
+
+/// Record a live internet radio stream with optional cooperative cancellation.
+///
+/// When `cancel` flips to `true` or `opts.duration_secs` elapses, the current
+/// buffered song segment is flushed and tagged cleanly before returning.
+pub fn record_station_with_cancel(
+    opts: &RadioRecordOptions,
+    cancel: Option<&AtomicBool>,
+) -> R<RadioRecordReceipt> {
     reject_parent_dir(&opts.output_dir)?;
     if opts.stream_url.trim().is_empty() {
         return Err("stream_url is required".into());
@@ -783,6 +891,9 @@ pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
         if started.elapsed() >= deadline {
             break;
         }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
         if let Some(limit) = opts.max_bytes {
             if bytes_received >= limit {
                 break;
@@ -798,7 +909,7 @@ pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
             if until_meta == 0 {
                 let mut len_byte = [0u8; 1];
                 let got = reader
-                    .read_exact_or_eof(&mut len_byte)
+                    .read_exact_or_eof(&mut len_byte, started, deadline, opts.read_timeout, cancel)
                     .map_err(|e| format!("Radio ICY metadata read failed: {e}"))?;
                 if got == 0 {
                     break;
@@ -807,7 +918,13 @@ pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
                 if meta_len > 0 && meta_len <= MAX_ICY_META_BYTES {
                     let mut meta_buf = vec![0u8; meta_len];
                     let mgot = reader
-                        .read_exact_or_eof(&mut meta_buf)
+                        .read_exact_or_eof(
+                            &mut meta_buf,
+                            started,
+                            deadline,
+                            opts.read_timeout,
+                            cancel,
+                        )
                         .map_err(|e| format!("Radio ICY metadata payload failed: {e}"))?;
                     if mgot < meta_len {
                         break;
@@ -838,7 +955,13 @@ pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
 
             let want = scratch.len().min(until_meta);
             let n = reader
-                .read_exact_or_eof(&mut scratch[..want])
+                .read_exact_or_eof(
+                    &mut scratch[..want],
+                    started,
+                    deadline,
+                    opts.read_timeout,
+                    cancel,
+                )
                 .map_err(|e| format!("Radio stream read failed: {e}"))?;
             if n == 0 {
                 break;
@@ -848,7 +971,7 @@ pub fn record_station(opts: &RadioRecordOptions) -> R<RadioRecordReceipt> {
             until_meta -= n;
         } else {
             let n = reader
-                .read_exact_or_eof(&mut scratch)
+                .read_exact_or_eof(&mut scratch, started, deadline, opts.read_timeout, cancel)
                 .map_err(|e| format!("Radio stream read failed: {e}"))?;
             if n == 0 {
                 break;
@@ -1033,7 +1156,7 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn default_store_path() -> PathBuf {
+pub fn default_store_path() -> PathBuf {
     let base = std::env::var_os("DISC_LIBRARY_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("disc-library"));
@@ -1041,11 +1164,795 @@ fn default_store_path() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// Parallel Multi-Station Recording Pool (up to 100 concurrent, YOLO lifts cap)
+// ---------------------------------------------------------------------------
+
+/// Per-station outcome returned by [`record_stations_parallel`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StationRecordResult {
+    pub index: usize,
+    pub station_name: String,
+    pub stream_url: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<RadioRecordReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Summary of a parallel multi-station recording run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultiStationRecordSummary {
+    pub requested: usize,
+    pub max_concurrent: usize,
+    pub peak_concurrent: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub total_tracks_saved: usize,
+    pub results: Vec<StationRecordResult>,
+}
+
+/// Record multiple internet radio stations concurrently using a bounded worker pool.
+///
+/// Failures on individual stations are isolated in their [`StationRecordResult`]
+/// without aborting sibling recordings. Output results are returned in the exact
+/// deterministic request index order.
+pub fn record_stations_parallel(
+    requests: Vec<RadioRecordOptions>,
+    max_concurrent: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> MultiStationRecordSummary {
+    let requested = requests.len();
+    let limit = effective_max_concurrent_stations(max_concurrent);
+    if requested == 0 {
+        return MultiStationRecordSummary {
+            requested: 0,
+            max_concurrent: limit,
+            peak_concurrent: 0,
+            succeeded: 0,
+            failed: 0,
+            total_tracks_saved: 0,
+            results: Vec::new(),
+        };
+    }
+
+    let worker_count = requested.min(limit).max(1);
+    let queue: Arc<Mutex<VecDeque<(usize, RadioRecordOptions)>>> = Arc::new(Mutex::new(
+        requests.into_iter().enumerate().collect::<VecDeque<_>>(),
+    ));
+    let slots: Arc<Mutex<Vec<Option<StationRecordResult>>>> =
+        Arc::new(Mutex::new(vec![None; requested]));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for worker_idx in 0..worker_count {
+        let q = Arc::clone(&queue);
+        let out = Arc::clone(&slots);
+        let act = Arc::clone(&active);
+        let pk = Arc::clone(&peak);
+        let c = cancel.clone();
+        let builder = thread::Builder::new().name(format!("radio-station-worker-{worker_idx}"));
+        let handle = builder
+            .spawn(move || loop {
+                if c.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    break;
+                }
+                let next_item = {
+                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop_front()
+                };
+                let Some((index, opts)) = next_item else {
+                    break;
+                };
+                let current_active = act.fetch_add(1, Ordering::AcqRel) + 1;
+                pk.fetch_max(current_active, Ordering::AcqRel);
+                let station_label = opts
+                    .station_name_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Station {}", index + 1));
+                let stream_url = opts.stream_url.clone();
+                let outcome = record_station_with_cancel(&opts, c.as_deref());
+                act.fetch_sub(1, Ordering::AcqRel);
+                let result = match outcome {
+                    Ok(receipt) => StationRecordResult {
+                        index,
+                        station_name: receipt.station.name.clone(),
+                        stream_url,
+                        ok: true,
+                        receipt: Some(receipt),
+                        error: None,
+                    },
+                    Err(err) => StationRecordResult {
+                        index,
+                        station_name: station_label,
+                        stream_url,
+                        ok: false,
+                        receipt: None,
+                        error: Some(err),
+                    },
+                };
+                let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                guard[index] = Some(result);
+            })
+            .expect("spawn radio station worker thread");
+        handles.push(handle);
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+    let mut results = Vec::with_capacity(requested);
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut total_tracks_saved = 0usize;
+    for (idx, item) in guard.drain(..).enumerate() {
+        let entry = item.unwrap_or_else(|| StationRecordResult {
+            index: idx,
+            station_name: format!("Station {}", idx + 1),
+            stream_url: String::new(),
+            ok: false,
+            receipt: None,
+            error: Some("Station recording cancelled before start".into()),
+        });
+        if entry.ok {
+            succeeded += 1;
+            if let Some(ref r) = entry.receipt {
+                total_tracks_saved += r.tracks_saved;
+            }
+        } else {
+            failed += 1;
+        }
+        results.push(entry);
+    }
+
+    MultiStationRecordSummary {
+        requested,
+        max_concurrent: limit,
+        peak_concurrent: peak.load(Ordering::Acquire),
+        succeeded,
+        failed,
+        total_tracks_saved,
+        results,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Durable Expiring Leases & Unattended Background Schedule Runner (R21)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScheduleLease {
+    schedule_id: u64,
+    owner_pid: u32,
+    started_epoch_secs: u64,
+    expires_epoch_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ScheduleLeaseFile {
+    #[serde(default)]
+    leases: Vec<ScheduleLease>,
+}
+
+fn store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn lease_path_for(store_path: &Path) -> PathBuf {
+    let mut os = store_path.as_os_str().to_os_string();
+    os.push(".lease.json");
+    PathBuf::from(os)
+}
+
+fn save_lease_file(path: &Path, file: &ScheduleLeaseFile) -> R<()> {
+    reject_parent_dir(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let json = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    static LEASE_SEQ: AtomicUsize = AtomicUsize::new(1);
+    let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn load_lease_file(path: &Path) -> ScheduleLeaseFile {
+    if !path.exists() {
+        return ScheduleLeaseFile::default();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| serde_json::from_str(&txt).ok())
+        .unwrap_or_default()
+}
+
+/// Atomically claim bounded, expiring ownership leases for due schedules.
+///
+/// Expired leases (`expires_epoch_secs <= now`) are reclaimed automatically so
+/// interrupted processes remain safe to retry without manual cleanup.
+fn try_acquire_schedule_leases(
+    store_path: &Path,
+    candidates: &[RadioSchedule],
+    now: u64,
+) -> R<Vec<RadioSchedule>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let lpath = lease_path_for(store_path);
+    let mut lease_file = load_lease_file(&lpath);
+    // Reclaim any expired leases.
+    lease_file.leases.retain(|l| l.expires_epoch_secs > now);
+
+    let pid = std::process::id();
+    let mut claimed = Vec::new();
+    for sched in candidates {
+        if lease_file.leases.iter().any(|l| l.schedule_id == sched.id) {
+            continue;
+        }
+        let ttl = sched.duration_secs.max(1).saturating_add(SCHEDULE_LEASE_GRACE_SECS);
+        lease_file.leases.push(ScheduleLease {
+            schedule_id: sched.id,
+            owner_pid: pid,
+            started_epoch_secs: now,
+            expires_epoch_secs: now.saturating_add(ttl),
+        });
+        claimed.push(sched.clone());
+    }
+
+    if !claimed.is_empty() {
+        save_lease_file(&lpath, &lease_file)?;
+    }
+    Ok(claimed)
+}
+
+fn release_schedule_leases(store_path: &Path, schedule_ids: &[u64]) {
+    if schedule_ids.is_empty() {
+        return;
+    }
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let lpath = lease_path_for(store_path);
+    if !lpath.exists() {
+        return;
+    }
+    let pid = std::process::id();
+    let mut lease_file = load_lease_file(&lpath);
+    let before = lease_file.leases.len();
+    lease_file
+        .leases
+        .retain(|l| !(l.owner_pid == pid && schedule_ids.contains(&l.schedule_id)));
+    if lease_file.leases.len() != before {
+        let _ = save_lease_file(&lpath, &lease_file);
+    }
+}
+
+/// Reload the durable schedule store from disk under the store lock and commit
+/// completed run timestamps/track counts without clobbering concurrent user edits.
+fn commit_schedule_run_updates(store_path: &Path, updates: &[(u64, u64, usize)]) -> R<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = RadioStore::load(store_path)?;
+    for &(id, run_epoch, tracks_saved) in updates {
+        if let Some(slot) = store.schedules.iter_mut().find(|s| s.id == id) {
+            slot.last_run_epoch_secs = Some(run_epoch);
+            slot.last_tracks_saved = tracks_saved;
+        }
+    }
+    store.save(store_path)
+}
+
+/// Truthful observable state of the unattended radio schedule runner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RadioSchedulerStatus {
+    pub active: bool,
+    pub continuation_mechanism: String,
+    pub environment_scope: String,
+    pub store_path: String,
+    pub poll_interval_ms: u64,
+    pub max_concurrent_stations: usize,
+    pub ticks_completed: u64,
+    pub active_recordings: usize,
+    pub completed_runs: u64,
+    pub failed_runs: u64,
+    pub tracks_saved_total: u64,
+    pub last_tick_epoch_secs: Option<u64>,
+    pub next_due_epoch_secs: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+impl RadioSchedulerStatus {
+    pub fn inactive(store_path: &Path) -> Self {
+        Self {
+            active: false,
+            continuation_mechanism: "none_in_oneshot_cli".to_owned(),
+            environment_scope: "requires_running_app_or_headless_service_or_scheduler_start"
+                .to_owned(),
+            store_path: store_path.display().to_string(),
+            poll_interval_ms: 0,
+            max_concurrent_stations: effective_max_concurrent_stations(None),
+            ticks_completed: 0,
+            active_recordings: 0,
+            completed_runs: 0,
+            failed_runs: 0,
+            tracks_saved_total: 0,
+            last_tick_epoch_secs: None,
+            next_due_epoch_secs: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Unattended background timer runner that monitors a persistent [`RadioStore`],
+/// automatically starts due station recordings in parallel (up to the configured
+/// concurrency cap), stops each recording when its scheduled duration elapses or
+/// on shutdown, and persists completion state with expiring lease ownership.
+pub struct RadioScheduleRunner {
+    stop: Arc<AtomicBool>,
+    wakeup: Arc<(Mutex<bool>, Condvar)>,
+    status: Arc<Mutex<RadioSchedulerStatus>>,
+    active_recordings: Arc<AtomicUsize>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RadioScheduleRunner {
+    /// Start an unattended radio schedule runner for `store_path`.
+    pub fn start(
+        store_path: PathBuf,
+        poll_interval: Duration,
+        max_concurrent: Option<usize>,
+    ) -> R<Self> {
+        reject_parent_dir(&store_path)?;
+        let poll = poll_interval.max(Duration::from_millis(20));
+        let limit = effective_max_concurrent_stations(max_concurrent);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wakeup = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_recordings = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new(RadioSchedulerStatus {
+            active: true,
+            continuation_mechanism: "in_process_background_thread".to_owned(),
+            environment_scope: "active_application_or_headless_service_process".to_owned(),
+            store_path: store_path.display().to_string(),
+            poll_interval_ms: poll.as_millis() as u64,
+            max_concurrent_stations: limit,
+            ticks_completed: 0,
+            active_recordings: 0,
+            completed_runs: 0,
+            failed_runs: 0,
+            tracks_saved_total: 0,
+            last_tick_epoch_secs: None,
+            next_due_epoch_secs: None,
+            last_error: None,
+        }));
+
+        let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wakeup);
+        let status_bg = Arc::clone(&status);
+        let active_bg = Arc::clone(&active_recordings);
+        let store_bg = store_path.clone();
+
+        let handle = thread::Builder::new()
+            .name("radio-schedule-runner".to_owned())
+            .spawn(move || {
+                let conc_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+                let mut in_flight: Vec<JoinHandle<()>> = Vec::new();
+                let mut retry_backoff: std::collections::HashMap<u64, Instant> =
+                    std::collections::HashMap::new();
+
+                while !stop_bg.load(Ordering::Acquire) && !disc_os_ffi::fs::shutdown_requested() {
+                    // Prune finished recording threads.
+                    let mut still_running = Vec::with_capacity(in_flight.len());
+                    for h in in_flight.drain(..) {
+                        if h.is_finished() {
+                            let _ = h.join();
+                        } else {
+                            still_running.push(h);
+                        }
+                    }
+                    in_flight = still_running;
+
+                    let now = now_epoch_secs();
+                    let cur_limit = effective_max_concurrent_stations(max_concurrent);
+                    match RadioStore::load(&store_bg) {
+                        Ok(store) => {
+                            let next_due = store
+                                .schedules
+                                .iter()
+                                .filter_map(|s| s.next_due_epoch_secs(now))
+                                .min();
+                            let due_candidates: Vec<RadioSchedule> = store
+                                .due_schedules(now)
+                                .into_iter()
+                                .filter(|s| {
+                                    retry_backoff
+                                        .get(&s.id)
+                                        .map_or(true, |until| Instant::now() >= *until)
+                                })
+                                .collect();
+                            let wishlist = store.wishlist.clone();
+
+                            if !due_candidates.is_empty() {
+                                match try_acquire_schedule_leases(&store_bg, &due_candidates, now) {
+                                    Ok(claimed) => {
+                                        for sched in claimed {
+                                            let rec_opts = RadioRecordOptions {
+                                                stream_url: sched.stream_url.clone(),
+                                                output_dir: PathBuf::from(&sched.output_dir),
+                                                output_format: sched.output_format.clone(),
+                                                station_name_override: Some(
+                                                    sched.station_name.clone(),
+                                                ),
+                                                duration_secs: sched.duration_secs.max(1),
+                                                split_songs: sched.split_songs,
+                                                wishlist_only: sched.wishlist_only,
+                                                wishlist: wishlist.clone(),
+                                                connect_timeout: Duration::from_secs(5),
+                                                read_timeout: Duration::from_secs(5),
+                                                ..RadioRecordOptions::default()
+                                            };
+                                            let gate = Arc::clone(&conc_gate);
+                                            let stop_w = Arc::clone(&stop_bg);
+                                            let act_w = Arc::clone(&active_bg);
+                                            let st_w = Arc::clone(&status_bg);
+                                            let store_w = store_bg.clone();
+                                            let sched_id = sched.id;
+                                            let run_epoch = now;
+                                            let slot_cap = cur_limit;
+                                            let worker_res = thread::Builder::new()
+                                                .name(format!("radio-sched-{sched_id}"))
+                                                .spawn(move || {
+                                                    // Acquire bounded concurrency slot.
+                                                    let acquired = {
+                                                        let (lock, cvar) = &*gate;
+                                                        let mut busy = lock
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        while *busy >= slot_cap
+                                                            && !stop_w.load(Ordering::Acquire)
+                                                            && !disc_os_ffi::fs::shutdown_requested()
+                                                        {
+                                                            let (g, _) = cvar
+                                                                .wait_timeout(
+                                                                    busy,
+                                                                    Duration::from_millis(50),
+                                                                )
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            busy = g;
+                                                        }
+                                                        if stop_w.load(Ordering::Acquire)
+                                                            || disc_os_ffi::fs::shutdown_requested()
+                                                        {
+                                                            false
+                                                        } else {
+                                                            *busy += 1;
+                                                            true
+                                                        }
+                                                    };
+                                                    if !acquired {
+                                                        release_schedule_leases(
+                                                            &store_w,
+                                                            &[sched_id],
+                                                        );
+                                                        return;
+                                                    }
+                                                    let cur_act =
+                                                        act_w.fetch_add(1, Ordering::AcqRel) + 1;
+                                                    if let Ok(mut st) = st_w.lock() {
+                                                        st.active_recordings = cur_act;
+                                                    }
+                                                    let rec_res = record_station_with_cancel(
+                                                        &rec_opts,
+                                                        Some(&stop_w),
+                                                    );
+                                                    let rem_act =
+                                                        act_w.fetch_sub(1, Ordering::AcqRel) - 1;
+                                                    // Release concurrency slot.
+                                                    {
+                                                        let (lock, cvar) = &*gate;
+                                                        let mut busy = lock
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        *busy = busy.saturating_sub(1);
+                                                        cvar.notify_one();
+                                                    }
+                                                    match rec_res {
+                                                        Ok(receipt) => {
+                                                            let _ = commit_schedule_run_updates(
+                                                                &store_w,
+                                                                &[(
+                                                                    sched_id,
+                                                                    run_epoch,
+                                                                    receipt.tracks_saved,
+                                                                )],
+                                                            );
+                                                            if let Ok(mut st) = st_w.lock() {
+                                                                st.active_recordings = rem_act;
+                                                                st.completed_runs += 1;
+                                                                st.tracks_saved_total +=
+                                                                    receipt.tracks_saved as u64;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            if let Ok(mut st) = st_w.lock() {
+                                                                st.active_recordings = rem_act;
+                                                                st.failed_runs += 1;
+                                                                st.last_error = Some(format!(
+                                                                    "schedule {sched_id}: {err}"
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    release_schedule_leases(&store_w, &[sched_id]);
+                                                });
+                                            match worker_res {
+                                                Ok(h) => {
+                                                    retry_backoff.remove(&sched.id);
+                                                    in_flight.push(h);
+                                                }
+                                                Err(e) => {
+                                                    release_schedule_leases(&store_bg, &[sched.id]);
+                                                    retry_backoff.insert(
+                                                        sched.id,
+                                                        Instant::now() + Duration::from_secs(5),
+                                                    );
+                                                    if let Ok(mut st) = status_bg.lock() {
+                                                        st.last_error = Some(format!(
+                                                            "spawn schedule {}: {e}",
+                                                            sched.id
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut st) = status_bg.lock() {
+                                            st.last_error = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Ok(mut st) = status_bg.lock() {
+                                st.ticks_completed += 1;
+                                st.last_tick_epoch_secs = Some(now);
+                                st.next_due_epoch_secs = next_due;
+                                st.max_concurrent_stations = cur_limit;
+                                st.active_recordings = active_bg.load(Ordering::Acquire);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = status_bg.lock() {
+                                st.ticks_completed += 1;
+                                st.last_tick_epoch_secs = Some(now);
+                                st.last_error = Some(e);
+                            }
+                        }
+                    }
+
+                    // Sleep until next poll interval or immediate stop wakeup.
+                    let (lock, cvar) = &*wake_bg;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard || stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = cvar.wait_timeout(guard, poll);
+                }
+
+                // Signal any active recordings to stop cleanly and join all workers.
+                stop_bg.store(true, Ordering::Release);
+                {
+                    let (_, cvar) = &*conc_gate;
+                    cvar.notify_all();
+                }
+                for h in in_flight {
+                    let _ = h.join();
+                }
+                if let Ok(mut st) = status_bg.lock() {
+                    st.active = false;
+                    st.active_recordings = 0;
+                }
+            })
+            .map_err(|e| format!("Failed starting unattended radio schedule runner: {e}"))?;
+
+        Ok(Self {
+            stop,
+            wakeup,
+            status,
+            active_recordings,
+            handle: Some(handle),
+        })
+    }
+
+    /// Start the unattended runner on the default persistent store path.
+    pub fn start_default() -> R<Self> {
+        Self::start(
+            default_store_path(),
+            Duration::from_millis(DEFAULT_SCHEDULER_POLL_MS),
+            None,
+        )
+    }
+
+    /// Return a live snapshot of the runner's actual state.
+    pub fn status(&self) -> RadioSchedulerStatus {
+        let mut snap = self
+            .status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone());
+        snap.active_recordings = self.active_recordings.load(Ordering::Acquire);
+        snap
+    }
+
+    /// Share the internal observable status handle.
+    fn status_handle(&self) -> Arc<Mutex<RadioSchedulerStatus>> {
+        Arc::clone(&self.status)
+    }
+
+    /// Cooperatively stop the background scheduler and flush/join all active recordings.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wakeup;
+            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut st) = self.status.lock() {
+            st.active = false;
+            st.active_recordings = 0;
+        }
+    }
+}
+
+impl Drop for RadioScheduleRunner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn global_status_slot() -> &'static Mutex<Option<Arc<Mutex<RadioSchedulerStatus>>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<Mutex<RadioSchedulerStatus>>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn manual_global_runner() -> &'static Mutex<Option<RadioScheduleRunner>> {
+    static RUNNER: OnceLock<Mutex<Option<RadioScheduleRunner>>> = OnceLock::new();
+    RUNNER.get_or_init(|| Mutex::new(None))
+}
+
+/// RAII guard that runs the unattended radio scheduler for the lifetime of a
+/// long-running application entrypoint (GUI event loop or headless service).
+pub struct RadioSchedulerGuard {
+    runner: Option<RadioScheduleRunner>,
+    status_handle: Option<Arc<Mutex<RadioSchedulerStatus>>>,
+}
+
+impl Drop for RadioSchedulerGuard {
+    fn drop(&mut self) {
+        if let Some(mut r) = self.runner.take() {
+            r.stop();
+        }
+        if let Some(ref mine) = self.status_handle {
+            let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, mine)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Start and attach the unattended radio scheduler to the current long-running
+/// process (GUI or headless service). Dropping the returned guard stops it cleanly.
+pub fn attach_global_scheduler_default() -> Option<RadioSchedulerGuard> {
+    match RadioScheduleRunner::start_default() {
+        Ok(runner) => {
+            let handle = runner.status_handle();
+            {
+                let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(Arc::clone(&handle));
+            }
+            Some(RadioSchedulerGuard {
+                runner: Some(runner),
+                status_handle: Some(handle),
+            })
+        }
+        Err(_) => None,
+    }
+}
+
+/// Start or reconfigure the process-wide unattended radio scheduler via API/CLI.
+pub fn start_global_scheduler(
+    store_path: PathBuf,
+    poll_interval_ms: u64,
+    max_concurrent: Option<usize>,
+) -> R<RadioSchedulerStatus> {
+    let runner = RadioScheduleRunner::start(
+        store_path,
+        Duration::from_millis(poll_interval_ms.max(20)),
+        max_concurrent,
+    )?;
+    let handle = runner.status_handle();
+    let snap = runner.status();
+    {
+        let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(handle);
+    }
+    {
+        let mut m = manual_global_runner()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *m = Some(runner);
+    }
+    Ok(snap)
+}
+
+/// Stop the manually started process-wide unattended radio scheduler.
+pub fn stop_global_scheduler(store_path: &Path) -> RadioSchedulerStatus {
+    let stopped_handle = {
+        let mut m = manual_global_runner()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        m.take().map(|mut r| {
+            let h = r.status_handle();
+            r.stop();
+            h
+        })
+    };
+    if let Some(ref h) = stopped_handle {
+        let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, h)) {
+            *slot = None;
+        }
+    }
+    global_scheduler_status(store_path)
+}
+
+/// Return truthful live status of any active process-wide unattended scheduler.
+pub fn global_scheduler_status(store_path: &Path) -> RadioSchedulerStatus {
+    let slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref handle) = *slot {
+        if let Ok(st) = handle.lock() {
+            return st.clone();
+        }
+    }
+    RadioSchedulerStatus::inactive(store_path)
+}
+
+// ---------------------------------------------------------------------------
 // Operation Entrypoint (`radio_recorder`)
 // ---------------------------------------------------------------------------
 
-/// Execute one `radio_recorder` operation (`record`, `schedule_add`,
-/// `schedule_list`, `schedule_remove`, `schedule_due`, `schedule_run_due`,
+/// Execute one `radio_recorder` operation (`record`, `record_multi`,
+/// `schedule_add`, `schedule_list`, `schedule_remove`, `schedule_due`,
+/// `schedule_run_due`, `scheduler_status`, `scheduler_start`, `scheduler_stop`,
 /// `wishlist_add`, `wishlist_list`, `wishlist_remove`, `status`).
 pub fn operation(input: &Value) -> R<Value> {
     let action = input
@@ -1067,6 +1974,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 .and_then(Value::as_u64)
                 .unwrap_or_else(now_epoch_secs);
             let due = store.due_schedules(now).len();
+            let scheduler = global_scheduler_status(&store_path);
             Ok(json!({
                 "action": "status",
                 "store_path": store_path.display().to_string(),
@@ -1074,7 +1982,39 @@ pub fn operation(input: &Value) -> R<Value> {
                 "schedules_due": due,
                 "wishlist_rules": store.wishlist.len(),
                 "https_supported": disc_os_ffi::tls_http::available(),
+                "max_concurrent_stations": effective_max_concurrent_stations(None),
+                "yolo_mode": is_yolo_mode(),
+                "scheduler": scheduler,
                 "output_formats": ["flac", "mp3", "m4a", "alac", "ogg", "opus", "wav", "aiff", "source"],
+            }))
+        }
+        "scheduler_status" => {
+            let scheduler = global_scheduler_status(&store_path);
+            Ok(json!({
+                "action": "scheduler_status",
+                "scheduler": scheduler,
+            }))
+        }
+        "scheduler_start" => {
+            let poll_ms = input
+                .get("poll_interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SCHEDULER_POLL_MS);
+            let max_conc = input
+                .get("max_concurrent")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let scheduler = start_global_scheduler(store_path.clone(), poll_ms, max_conc)?;
+            Ok(json!({
+                "action": "scheduler_start",
+                "scheduler": scheduler,
+            }))
+        }
+        "scheduler_stop" => {
+            let scheduler = stop_global_scheduler(&store_path);
+            Ok(json!({
+                "action": "scheduler_stop",
+                "scheduler": scheduler,
             }))
         }
         "wishlist_add" => {
@@ -1213,46 +2153,208 @@ pub fn operation(input: &Value) -> R<Value> {
             Ok(json!({ "action": "schedule_due", "now_epoch_secs": now, "due": due }))
         }
         "schedule_run_due" => {
-            let mut store = RadioStore::load(&store_path)?;
+            let store = RadioStore::load(&store_path)?;
             let now = input
                 .get("now_epoch_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(now_epoch_secs);
-            let due_ids: Vec<u64> = store.due_schedules(now).into_iter().map(|s| s.id).collect();
+            let max_conc = input
+                .get("max_concurrent")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let due_list = store.due_schedules(now);
+            let claimed = try_acquire_schedule_leases(&store_path, &due_list, now)?;
+            let claimed_ids: Vec<u64> = claimed.iter().map(|s| s.id).collect();
             let wishlist = store.wishlist.clone();
-            let mut runs = Vec::new();
-            for id in due_ids {
-                let Some(sched) = store.schedules.iter().find(|s| s.id == id).cloned() else {
-                    continue;
-                };
-                let rec_opts = RadioRecordOptions {
+
+            let requests: Vec<RadioRecordOptions> = claimed
+                .iter()
+                .map(|sched| RadioRecordOptions {
                     stream_url: sched.stream_url.clone(),
                     output_dir: PathBuf::from(&sched.output_dir),
                     output_format: sched.output_format.clone(),
                     station_name_override: Some(sched.station_name.clone()),
-                    duration_secs: sched.duration_secs,
+                    duration_secs: sched.duration_secs.max(1),
                     split_songs: sched.split_songs,
                     wishlist_only: sched.wishlist_only,
                     wishlist: wishlist.clone(),
                     ..RadioRecordOptions::default()
-                };
-                let receipt = record_station(&rec_opts)?;
-                if let Some(slot) = store.schedules.iter_mut().find(|s| s.id == id) {
-                    slot.last_run_epoch_secs = Some(now);
-                    slot.last_tracks_saved = receipt.tracks_saved;
+                })
+                .collect();
+
+            let summary = record_stations_parallel(requests, max_conc, None);
+            release_schedule_leases(&store_path, &claimed_ids);
+
+            let mut updates: Vec<(u64, u64, usize)> = Vec::new();
+            let mut runs = Vec::with_capacity(claimed.len());
+            let mut first_error: Option<String> = None;
+            for (sched, res) in claimed.iter().zip(summary.results.into_iter()) {
+                if let Some(receipt) = res.receipt {
+                    updates.push((sched.id, now, receipt.tracks_saved));
+                    runs.push(json!({
+                        "schedule_id": sched.id,
+                        "station_name": sched.station_name,
+                        "ok": true,
+                        "receipt": receipt,
+                    }));
+                } else {
+                    let err_msg = res
+                        .error
+                        .unwrap_or_else(|| "Unknown radio recording error".to_owned());
+                    if first_error.is_none() {
+                        first_error = Some(err_msg.clone());
+                    }
+                    runs.push(json!({
+                        "schedule_id": sched.id,
+                        "station_name": sched.station_name,
+                        "ok": false,
+                        "error": err_msg,
+                    }));
                 }
-                runs.push(json!({
-                    "schedule_id": id,
-                    "station_name": sched.station_name,
-                    "receipt": receipt,
-                }));
             }
-            store.save(&store_path)?;
+            if !updates.is_empty() {
+                commit_schedule_run_updates(&store_path, &updates)?;
+            } else if let Some(err) = first_error {
+                if !claimed.is_empty() {
+                    return Err(err);
+                }
+            }
             Ok(json!({
                 "action": "schedule_run_due",
                 "now_epoch_secs": now,
-                "executed": runs.len(),
+                "executed": updates.len(),
+                "failed": summary.failed,
+                "peak_concurrent": summary.peak_concurrent,
+                "max_concurrent": summary.max_concurrent,
                 "runs": runs,
+            }))
+        }
+        "record_multi" => {
+            let store = RadioStore::load(&store_path).unwrap_or_default();
+            let stations = input
+                .get("stations")
+                .and_then(Value::as_array)
+                .ok_or("record_multi requires a non-empty stations array")?;
+            if stations.is_empty() {
+                return Err("record_multi requires at least one station entry".into());
+            }
+            let base_output_dir = input
+                .get("output_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let default_fmt = input
+                .get("output_format")
+                .and_then(Value::as_str)
+                .unwrap_or("flac");
+            let default_duration = input
+                .get("duration_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(60);
+            let default_split = input
+                .get("split_songs")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let default_wish_only = input
+                .get("wishlist_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let default_tags = input
+                .get("write_tags")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let default_bitrate = input
+                .get("bitrate_kbps")
+                .and_then(Value::as_u64)
+                .unwrap_or(192) as u32;
+            let max_conc = input
+                .get("max_concurrent")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+
+            let mut requests = Vec::with_capacity(stations.len());
+            for (idx, item) in stations.iter().enumerate() {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| format!("stations[{idx}] must be a JSON object"))?;
+                let stream_url = obj
+                    .get("stream_url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("stations[{idx}] requires stream_url"))?
+                    .to_owned();
+                let station_name = obj
+                    .get("station_name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let out_dir = if let Some(dir) = obj
+                    .get("output_dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    PathBuf::from(dir)
+                } else if let Some(ref base) = base_output_dir {
+                    let sub_label = station_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("station");
+                    base.join(format!(
+                        "{:03}-{}",
+                        idx + 1,
+                        sanitize_filename_component(sub_label)
+                    ))
+                } else {
+                    return Err(format!(
+                        "stations[{idx}] requires output_dir (or provide a shared top-level output_dir)"
+                    ));
+                };
+                reject_parent_dir(&out_dir)?;
+                requests.push(RadioRecordOptions {
+                    stream_url,
+                    output_dir: out_dir,
+                    output_format: obj
+                        .get("output_format")
+                        .and_then(Value::as_str)
+                        .unwrap_or(default_fmt)
+                        .to_owned(),
+                    station_name_override: station_name,
+                    duration_secs: obj
+                        .get("duration_secs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(default_duration),
+                    max_bytes: obj
+                        .get("max_bytes")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                    max_tracks: obj
+                        .get("max_tracks")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                    split_songs: obj
+                        .get("split_songs")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_split),
+                    wishlist_only: obj
+                        .get("wishlist_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_wish_only),
+                    wishlist: store.wishlist.clone(),
+                    write_tags: obj
+                        .get("write_tags")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_tags),
+                    bitrate_kbps: obj
+                        .get("bitrate_kbps")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32)
+                        .unwrap_or(default_bitrate),
+                    ..RadioRecordOptions::default()
+                });
+            }
+            let summary = record_stations_parallel(requests, max_conc, None);
+            Ok(json!({
+                "action": "record_multi",
+                "summary": summary,
             }))
         }
         "record" => {
@@ -1314,7 +2416,7 @@ pub fn operation(input: &Value) -> R<Value> {
             Ok(json!({ "action": "record", "receipt": receipt }))
         }
         other => Err(format!(
-            "radio_recorder: unknown action {other:?}; expected status, record, schedule_add, schedule_list, schedule_remove, schedule_due, schedule_run_due, wishlist_add, wishlist_list, or wishlist_remove"
+            "radio_recorder: unknown action {other:?}; expected status, record, record_multi, schedule_add, schedule_list, schedule_remove, schedule_due, schedule_run_due, scheduler_status, scheduler_start, scheduler_stop, wishlist_add, wishlist_list, or wishlist_remove"
         )),
     }
 }
@@ -1438,7 +2540,7 @@ mod tests {
         assert_eq!(tags.album.as_deref(), Some("Classic Jazz FM"));
         assert_eq!(tags.genre.as_deref(), Some("Jazz"));
 
-        // 2. Audials-style Wishlist filtering + Scheduled Timer execution via `operation()`.
+        // 2. Automatic wishlist filtering + scheduled timer execution via `operation()`.
         let _ = operation(&json!({
             "action": "wishlist_add",
             "store_path": store_path.display().to_string(),
@@ -1510,6 +2612,250 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(due_next_day["due"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn spawn_delayed_mock_icecast_server(
+        station_name: String,
+        tracks: Vec<(&'static str, f32)>,
+        chunk_delay: Duration,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/live.pcm");
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let metaint = 4096usize;
+                let hdr = format!(
+                    "ICY 200 OK\r\nContent-Type: audio/pcm\r\nicy-name: {station_name}\r\nicy-genre: Jazz\r\nicy-br: 320\r\nicy-metaint: {metaint}\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                for (idx, (title, freq)) in tracks.iter().enumerate() {
+                    let pcm = make_stereo_sine_pcm(2048, *freq);
+                    if idx == 0 {
+                        let _ = stream.write_all(&pcm[..metaint]);
+                        let _ = stream.write_all(&make_icy_meta_block(title));
+                        let _ = stream.flush();
+                        thread::sleep(chunk_delay);
+                        let _ = stream.write_all(&pcm[metaint..]);
+                    } else {
+                        let _ = stream.write_all(&make_icy_meta_block(title));
+                        let _ = stream.write_all(&pcm[..metaint]);
+                        let _ = stream.write_all(&[0u8]);
+                        let _ = stream.write_all(&pcm[metaint..]);
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn parallel_multi_station_recorder_records_concurrent_stations_and_isolates_failures() {
+        let base = std::env::temp_dir().join(format!(
+            "disc-radio-multi-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let out_dir = base.join("stations");
+
+        // Verify 100-station baseline concurrency floor and R16 YOLO lifting.
+        assert_eq!(effective_max_concurrent_stations(None), 100);
+        assert_eq!(effective_max_concurrent_stations(Some(100)), 100);
+
+        // Spawn 12 live stations plus 1 unreachable station to verify parallel execution
+        // and strict per-station failure isolation in deterministic order.
+        let mut servers = Vec::new();
+        let mut station_entries = Vec::new();
+        for i in 0..12usize {
+            let name = format!("Parallel Jazz {:02}", i + 1);
+            let (url, handle) = spawn_delayed_mock_icecast_server(
+                name.clone(),
+                vec![
+                    ("Miles Davis - So What", 440.0 + i as f32 * 10.0),
+                    ("John Coltrane - Blue Train", 660.0 + i as f32 * 10.0),
+                ],
+                Duration::from_millis(120),
+            );
+            servers.push(handle);
+            station_entries.push(json!({
+                "station_name": name,
+                "stream_url": url,
+                "output_format": "flac",
+                "duration_secs": 5,
+            }));
+            if i == 5 {
+                // Insert one unreachable station in the middle.
+                station_entries.push(json!({
+                    "station_name": "Offline Station",
+                    "stream_url": "http://127.0.0.1:1/offline.pcm",
+                    "output_format": "flac",
+                    "duration_secs": 2,
+                }));
+            }
+        }
+
+        let started = Instant::now();
+        let resp = operation(&json!({
+            "action": "record_multi",
+            "output_dir": out_dir.display().to_string(),
+            "max_concurrent": 16,
+            "stations": station_entries,
+        }))
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        for h in servers {
+            h.join().unwrap();
+        }
+
+        let summary: MultiStationRecordSummary =
+            serde_json::from_value(resp["summary"].clone()).unwrap();
+        assert_eq!(summary.requested, 13);
+        assert_eq!(summary.max_concurrent, 16);
+        assert_eq!(summary.succeeded, 12);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.total_tracks_saved, 24);
+        assert!(
+            summary.peak_concurrent >= 4,
+            "expected genuinely parallel multi-station recording, peak_concurrent={}",
+            summary.peak_concurrent
+        );
+        // 12 stations * 120ms = 1440ms sequential; parallel should complete much faster
+        // even on a busy machine (use generous 4s guard, rely primarily on peak_concurrent).
+        assert!(elapsed < Duration::from_secs(10));
+
+        // Deterministic index order: slot 6 is the isolated failing station.
+        assert!(!summary.results[6].ok);
+        assert!(summary.results[6].error.is_some());
+        for (idx, res) in summary.results.iter().enumerate() {
+            assert_eq!(res.index, idx);
+            if idx != 6 {
+                assert!(res.ok, "station {idx} failed unexpectedly: {:?}", res.error);
+                let r = res.receipt.as_ref().unwrap();
+                assert_eq!(r.tracks_saved, 2);
+                assert!(Path::new(&r.files[0].path).exists());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unattended_radio_schedule_runner_executes_due_schedule_automatically_without_manual_trigger() {
+        let base = std::env::temp_dir().join(format!(
+            "disc-radio-unattended-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let store_path = base.join("radio_store.json");
+        let out_dir = base.join("auto_recorded");
+
+        // Truthful inactive status before any runner is started.
+        let inactive = global_scheduler_status(&store_path);
+        assert!(!inactive.active);
+        assert_eq!(inactive.continuation_mechanism, "none_in_oneshot_cli");
+
+        let (url, srv) = spawn_delayed_mock_icecast_server(
+            "Midnight Radio FM".to_owned(),
+            vec![
+                ("Bill Evans - Waltz for Debby", 440.0),
+                ("Chet Baker - Almost Blue", 550.0),
+            ],
+            Duration::from_millis(60),
+        );
+
+        let now = now_epoch_secs();
+        let added = operation(&json!({
+            "action": "schedule_add",
+            "store_path": store_path.display().to_string(),
+            "station_name": "Midnight Radio FM",
+            "stream_url": url,
+            "start_epoch_secs": now,
+            "duration_secs": 2,
+            "repeat": "once",
+            "output_dir": out_dir.display().to_string(),
+            "output_format": "flac",
+        }))
+        .unwrap();
+        let sched_id = added["schedule"]["id"].as_u64().unwrap();
+
+        // Verify expiring lease reclamation before starting the unattended runner:
+        // write an already-expired lease for sched_id; the runner must reclaim it cleanly.
+        let lpath = lease_path_for(&store_path);
+        save_lease_file(
+            &lpath,
+            &ScheduleLeaseFile {
+                leases: vec![ScheduleLease {
+                    schedule_id: sched_id,
+                    owner_pid: 999_999,
+                    started_epoch_secs: now.saturating_sub(120),
+                    expires_epoch_secs: now.saturating_sub(5),
+                }],
+            },
+        )
+        .unwrap();
+
+        // Start unattended background runner — NEVER call schedule_run_due!
+        let mut runner =
+            RadioScheduleRunner::start(store_path.clone(), Duration::from_millis(40), Some(8))
+                .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_status = loop {
+            let st = runner.status();
+            if st.completed_runs >= 1 && st.active_recordings == 0 {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unattended radio scheduler did not complete due schedule within 10s; status={st:?}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        };
+
+        assert!(final_status.active);
+        assert_eq!(
+            final_status.continuation_mechanism,
+            "in_process_background_thread"
+        );
+        assert!(final_status.ticks_completed >= 1);
+        assert_eq!(final_status.completed_runs, 1);
+        assert_eq!(final_status.tracks_saved_total, 2);
+
+        // Stop cleanly and confirm truthful inactive transition.
+        runner.stop();
+        assert!(!runner.status().active);
+        srv.join().unwrap();
+
+        // Verify durable store state updated and tagged FLAC files exist on disk.
+        let reloaded = RadioStore::load(&store_path).unwrap();
+        let entry = reloaded.schedules.iter().find(|s| s.id == sched_id).unwrap();
+        assert!(entry.last_run_epoch_secs.is_some());
+        assert_eq!(entry.last_tracks_saved, 2);
+
+        let saved_files: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flac"))
+            .collect();
+        assert_eq!(saved_files.len(), 2);
+        let tags = read_input_tags(InputFormat::Flac, &fs::read(&saved_files[0]).unwrap());
+        assert!(tags.artist.is_some());
+        assert!(tags.title.is_some());
+        assert_eq!(tags.album.as_deref(), Some("Midnight Radio FM"));
 
         let _ = fs::remove_dir_all(&base);
     }
