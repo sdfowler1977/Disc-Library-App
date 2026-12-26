@@ -1961,12 +1961,14 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn hit_regions_and_settings() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dvd-menu-settings");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
         let w = start(true);
         let mut app = App::new(w);
-        app.edit.dest = std::env::temp_dir().to_string_lossy().to_string();
+        app.edit.dest = movies.display().to_string();
         app.edit.auto = false;
         for (width, height) in [(1200, 750), (920, 610), (1920, 1080), (1600, 1100)] {
             let mut c = Canvas::new(width, height);
@@ -2090,7 +2092,9 @@ mod ui_tests {
         app.selected = j.id.clone();
         j.phase = "Saved".into();
         j.name = "Recovered movie".into();
-        j.saved = home().join("recovered.mp4");
+        j.saved = movies.join("recovered.mp4");
+        // The library refresh prunes saved jobs whose delivered file is missing.
+        fs::write(&j.saved, b"recovered movie").unwrap();
         j.persist().unwrap();
         let mut active = vec![Job { id:j.id.clone(),phase:"Reading".into(),..Default::default() }];
         sync_saved(&mut active);
