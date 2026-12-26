@@ -1,6 +1,9 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audio_track_splitter;
+pub use disc_library::delivery_presets;
+
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
@@ -1181,6 +1184,238 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
 }
 
 #[test]
+fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
+    use std::collections::BTreeSet;
+
+    let allowlist: BTreeSet<&str> = audio_track_splitter::SAVED_DEFAULT_FIELDS
+        .iter()
+        .copied()
+        .collect();
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("audio_track_splitter."))
+        .collect();
+    assert_eq!(
+        registry_fields, allowlist,
+        "audio_track_splitter.* registry keys must match SAVED_DEFAULT_FIELDS"
+    );
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "audio_track_splitter")
+        .expect("audio_track_splitter registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    audio_track_splitter::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, allowlist,
+        "built-in audio_track_splitter defaults keys must match SAVED_DEFAULT_FIELDS"
+    );
+}
+
+#[test]
+fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_choices() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every OUTPUT_FORMAT_CHOICES value is accepted by OutputFormat::from_option and the registry.
+    for choice in audio_track_splitter::OUTPUT_FORMAT_CHOICES {
+        audio_track_splitter::stream::OutputFormat::from_option(choice)
+            .unwrap_or_else(|e| panic!("OUTPUT_FORMAT_CHOICES {choice:?} must parse: {e}"));
+        registry
+            .set_user(
+                "audio_track_splitter.output_format",
+                SettingValue::Text((*choice).to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept output_format={choice:?}: {e}"));
+    }
+
+    // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
+    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+        assert!(
+            audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
+            "{bad_fmt} is unsupported by OutputFormat::from_option"
+        );
+        assert!(
+            registry
+                .set_user(
+                    "audio_track_splitter.output_format",
+                    SettingValue::Text(bad_fmt.to_owned()),
+                )
+                .is_err(),
+            "set_user must refuse unsupported output_format {bad_fmt:?}"
+        );
+        let doc = json!({"overrides": {"audio_track_splitter.output_format": bad_fmt}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse unsupported output_format {bad_fmt:?}"
+        );
+    }
+
+    // Full -120..=0 dBFS range works for silence_threshold_db while EBU R128 SoundLevel stays -70..=0 dB.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-120.0),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(),
+        -120.0
+    );
+    assert!(
+        registry
+            .set_user("audio.target_lufs", SettingValue::Float(-70.1))
+            .is_err(),
+        "audio.target_lufs must keep EBU R128 -70 dB floor"
+    );
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-48.5),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.5),
+        )
+        .unwrap();
+    registry
+        .set_user("audio_track_splitter.padding_ms", SettingValue::Int(250))
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.output_format",
+            SettingValue::Text("flac".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:03} - {title}".to_owned()),
+        )
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(reloaded.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(reloaded.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(reloaded.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        reloaded.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+
+    // Invalid dotted values are refused by set_user, from_json, cli_dispatch, and rpc_dispatch.
+    let invalid_cases: Vec<(&str, SettingValue, Value, &str)> = vec![
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(50.0),
+            json!(50.0),
+            "50",
+        ),
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.0),
+            json!(0.0),
+            "0",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(20_000),
+            json!(20_000),
+            "20000",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(-5),
+            json!(-5),
+            "-5",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-150.0),
+            json!(-150.0),
+            "-150",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(1.0),
+            json!(1.0),
+            "1",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("mkv".to_owned()),
+            json!("mkv"),
+            "mkv",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("ac3".to_owned()),
+            json!("ac3"),
+            "ac3",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{bad}".to_owned()),
+            json!("{bad}"),
+            "{bad}",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index".to_owned()),
+            json!("{index"),
+            "{index",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:09}".to_owned()),
+            json!("{index:09}"),
+            "{index:09}",
+        ),
+    ];
+
+    for (key, typed, raw_json, cli_text) in invalid_cases {
+        assert!(
+            registry.set_user(key, typed).is_err(),
+            "set_user must refuse {key}={cli_text}"
+        );
+        let doc = json!({"overrides": {key: raw_json}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {key}={cli_text}"
+        );
+        let cli_args = vec!["--settings-set".to_owned(), format!("{key}={cli_text}")];
+        assert!(
+            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            "cli_dispatch must refuse {key}={cli_text}"
+        );
+        let rpc_req = json!({"method": "settings.set", "key": key, "value": raw_json}).to_string();
+        let rpc_resp: Value = serde_json::from_str(&rpc_dispatch(&mut registry, &rpc_req)).unwrap();
+        assert_eq!(
+            rpc_resp["ok"],
+            json!(false),
+            "rpc_dispatch must refuse {key}={cli_text}: {rpc_resp}"
+        );
+    }
+
+    // Previously saved valid values remained completely intact after all rejected writes.
+    assert_eq!(registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(registry.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(registry.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(registry.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        registry.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+}
+
+#[test]
 fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict() {
     // Loading studio.json when a previously saved custom default preset no
     // longer exists in restore-presets.json must not brick registry load,
@@ -1251,4 +1486,157 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
             "malformed restore_presets.default_preset must fail load: {bad_persisted}"
         );
     }
+}
+
+#[test]
+fn delivery_presets_defaults_and_dotted_settings_are_validated_across_registry_cli_and_rpc() {
+    let mut registry = SettingsRegistry::new();
+    let valid_catalog = delivery_presets::PresetCatalog::with_builtins()
+        .export_json()
+        .expect("export built-in catalog");
+    let valid_overrides = r#"["web-streaming.video.bitrate_bps=25000000","mezzanine.video.width=7680"]"#;
+    let valid_defaults = r#"{"duration_seconds":90,"overrides":["web-streaming.video.bitrate_bps=12000000"]}"#;
+
+    // Built-in defaults validate and audit cleanly.
+    assert!(
+        registry.audit().is_empty(),
+        "built-in registry must audit cleanly: {:?}",
+        registry.audit()
+    );
+    delivery_presets::validate_defaults_json(
+        &registry.get_text("delivery_presets").unwrap(),
+    )
+    .expect("built-in delivery_presets default must be valid");
+
+    // Valid values persist, audit cleanly, and round-trip through JSON.
+    registry
+        .set_user(
+            "delivery_presets",
+            SettingValue::Text(valid_defaults.to_owned()),
+        )
+        .expect("valid delivery_presets JSON accepted");
+    registry
+        .set_user(
+            "delivery_presets.catalog",
+            SettingValue::Text(valid_catalog.clone()),
+        )
+        .expect("valid delivery_presets.catalog accepted");
+    registry
+        .set_user(
+            "delivery_presets.overrides",
+            SettingValue::Text(valid_overrides.to_owned()),
+        )
+        .expect("valid delivery_presets.overrides accepted");
+    assert!(
+        registry.audit().is_empty(),
+        "valid delivery_presets settings must audit cleanly: {:?}",
+        registry.audit()
+    );
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string())
+        .expect("valid delivery_presets settings round-trip");
+    assert_eq!(reloaded.get_text("delivery_presets").unwrap(), valid_defaults);
+    assert_eq!(
+        reloaded.get_text("delivery_presets.catalog").unwrap(),
+        valid_catalog
+    );
+    assert_eq!(
+        reloaded.get_text("delivery_presets.overrides").unwrap(),
+        valid_overrides
+    );
+
+    // Invalid whole-JSON and dotted settings are refused across set_user,
+    // from_json, cli_dispatch, and rpc_dispatch without corrupting prior state.
+    let invalid_cases: Vec<(&str, &str)> = vec![
+        ("delivery_presets", r#"{"bogus":1}"#),
+        ("delivery_presets", r#"{"action":"list"}"#),
+        ("delivery_presets", r#"{"preset":"web-streaming"}"#),
+        ("delivery_presets", r#"{"duration_seconds":0}"#),
+        ("delivery_presets", r#"{"duration_seconds":-10}"#),
+        ("delivery_presets", r#"{"duration_seconds":"60"}"#),
+        ("delivery_presets", r#"{"duration_seconds":null}"#),
+        ("delivery_presets", r#"{"overrides":"not-json"}"#),
+        ("delivery_presets", r#"{"overrides":["web-streaming.bogus=1"]}"#),
+        ("delivery_presets", r#"{"catalog":"not-json"}"#),
+        ("delivery_presets", r#"not-json"#),
+        ("delivery_presets", r#"[]"#),
+        ("delivery_presets.catalog", "not-json"),
+        ("delivery_presets.catalog", "{}"),
+        (
+            "delivery_presets.catalog",
+            r#"{"format":"wrong-format","presets":[]}"#,
+        ),
+        (
+            "delivery_presets.catalog",
+            r#"{"format":"disc-delivery-presets","presets":[{"id":"bad"}]}"#,
+        ),
+        ("delivery_presets.overrides", "not-json"),
+        ("delivery_presets.overrides", "{}"),
+        ("delivery_presets.overrides", "[123]"),
+        ("delivery_presets.overrides", r#"["missing-dot-and-equals"]"#),
+        ("delivery_presets.overrides", r#"["web-streaming.video.width"]"#),
+        ("delivery_presets.overrides", r#"["bad id.video.width=1920"]"#),
+        ("delivery_presets.overrides", r#"["web-streaming.bogus=1"]"#),
+        (
+            "delivery_presets.overrides",
+            r#"["web-streaming.video.bitrate_bps=abc"]"#,
+        ),
+        ("delivery_presets.overrides", r#"["web-streaming.video.width=0"]"#),
+        (
+            "delivery_presets.overrides",
+            r#"["web-streaming.video.frame_rate=0/1"]"#,
+        ),
+        ("delivery_presets.overrides", r#"["web-streaming.target=vhs"]"#),
+    ];
+
+    for (key, bad_text) in invalid_cases {
+        assert!(
+            registry
+                .set_user(key, SettingValue::Text(bad_text.to_owned()))
+                .is_err(),
+            "set_user must refuse {key}={bad_text}"
+        );
+        let doc = json!({"overrides": {key: bad_text}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {key}={bad_text}"
+        );
+        let cli_args = vec!["--settings-set".to_owned(), format!("{key}={bad_text}")];
+        assert!(
+            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            "cli_dispatch must refuse {key}={bad_text}"
+        );
+        let rpc_req = json!({"method": "settings.set", "key": key, "value": bad_text}).to_string();
+        let rpc_resp: Value = serde_json::from_str(&rpc_dispatch(&mut registry, &rpc_req)).unwrap();
+        assert_eq!(
+            rpc_resp["ok"],
+            json!(false),
+            "rpc_dispatch must refuse {key}={bad_text}: {rpc_resp}"
+        );
+    }
+
+    // Previously saved valid values remained completely intact after all rejected writes.
+    assert_eq!(registry.get_text("delivery_presets").unwrap(), valid_defaults);
+    assert_eq!(
+        registry.get_text("delivery_presets.catalog").unwrap(),
+        valid_catalog
+    );
+    assert_eq!(
+        registry.get_text("delivery_presets.overrides").unwrap(),
+        valid_overrides
+    );
+
+    // Empty resets on catalog/overrides and "{}" on delivery_presets succeed cleanly.
+    registry
+        .set_user("delivery_presets.catalog", SettingValue::Text(String::new()))
+        .expect("empty delivery_presets.catalog reset accepted");
+    registry
+        .set_user(
+            "delivery_presets.overrides",
+            SettingValue::Text(String::new()),
+        )
+        .expect("empty delivery_presets.overrides reset accepted");
+    registry
+        .set_user("delivery_presets", SettingValue::Text("{}".to_owned()))
+        .expect("empty object delivery_presets reset accepted");
+    assert!(registry.audit().is_empty());
 }

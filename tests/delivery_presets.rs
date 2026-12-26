@@ -26,8 +26,9 @@ mod types;
 mod metadata;
 
 use delivery_presets::{
-    compatibility, estimate, request, AudioSpec, CompatibilityCheck, CompatibilityReport,
-    DeliveryPreset, DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec,
+    compatibility, estimate, request, validate_default_field, validate_defaults,
+    validate_defaults_json, AudioSpec, CompatibilityCheck, CompatibilityReport, DeliveryPreset,
+    DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec, SAVED_DEFAULT_FIELDS,
 };
 use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
@@ -942,4 +943,108 @@ fn the_request_refuses_an_unknown_action_and_a_missing_field() {
     assert_eq!(added["preset"]["id"], json!("mezzanine"));
     let err = request(&json!({"action": "add", "preset": "[1,2]"})).unwrap_err();
     assert!(err.contains("carries no object"), "{err}");
+}
+
+#[test]
+fn validate_defaults_and_default_field_reject_invalid_values_and_allow_resets() {
+    assert_eq!(
+        SAVED_DEFAULT_FIELDS,
+        &["catalog", "overrides", "duration_seconds"]
+    );
+    let catalog_json = PresetCatalog::with_builtins().export_json().unwrap();
+    let catalog_obj: Value = serde_json::from_str(&catalog_json).unwrap();
+
+    // Valid whole-JSON and dotted defaults pass (including blank clears and
+    // uncapped / custom-preset override tokens).
+    validate_defaults_json("{}").unwrap();
+    validate_defaults(
+        json!({
+            "catalog": "",
+            "overrides": "",
+            "duration_seconds": 90.5,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    validate_defaults(
+        json!({
+            "catalog": catalog_obj,
+            "overrides": ["optical-bluray.video.bitrate_bps=500000000"],
+            "duration_seconds": 60,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    for (field, value) in [
+        ("catalog", json!("")),
+        ("catalog", json!("   ")),
+        ("catalog", json!(catalog_json)),
+        ("overrides", json!("")),
+        ("overrides", json!("   ")),
+        ("overrides", json!("[]")),
+        (
+            "overrides",
+            json!(r#"["web-streaming.video.bitrate_bps=25000000","custom-id.video.width=7680"]"#),
+        ),
+        ("duration_seconds", json!(0.001)),
+        ("duration_seconds", json!(7200)),
+    ] {
+        validate_default_field(field, value.clone())
+            .unwrap_or_else(|e| panic!("valid field {field}={value} failed: {e}"));
+    }
+
+    // Invalid whole-JSON and dotted defaults are refused with delivery_presets context.
+    for bad_json in [
+        "not-json",
+        "[]",
+        r#"{"bogus":1}"#,
+        r#"{"action":"list"}"#,
+        r#"{"preset":"web-streaming"}"#,
+        r#"{"duration_seconds":0}"#,
+        r#"{"duration_seconds":-1}"#,
+        r#"{"duration_seconds":"60"}"#,
+        r#"{"catalog":null}"#,
+        r#"{"overrides":"not-json"}"#,
+        r#"{"catalog":"{\"format\":\"disc-delivery-presets\",\"presets\":[]}","overrides":["missing.video.width=1920"]}"#,
+    ] {
+        let err = validate_defaults_json(bad_json)
+            .expect_err(&format!("invalid defaults JSON {bad_json} must fail"));
+        assert!(err.contains("delivery_presets:"), "{err}");
+    }
+
+    for (field, value) in [
+        ("bogus", json!(1)),
+        ("action", json!("list")),
+        ("catalog", Value::Null),
+        ("catalog", json!(42)),
+        ("catalog", json!("not-json")),
+        ("catalog", json!("{}")),
+        ("catalog", json!(r#"{"format":"wrong","presets":[]}"#)),
+        ("overrides", Value::Null),
+        ("overrides", json!(42)),
+        ("overrides", json!("not-json")),
+        ("overrides", json!("{}")),
+        ("overrides", json!("[123]")),
+        ("overrides", json!(r#"["no-dot-or-eq"]"#)),
+        ("overrides", json!(r#"["web-streaming.bogus=1"]"#)),
+        ("overrides", json!(r#"["web-streaming.video.width=0"]"#)),
+        ("overrides", json!(r#"["web-streaming.video.bitrate_bps=abc"]"#)),
+        ("overrides", json!(r#"["web-streaming.video.frame_rate=30"]"#)),
+        ("overrides", json!(r#"["web-streaming.video.gop_seconds=-1"]"#)),
+        ("overrides", json!(r#"["web-streaming.target=unknown"]"#)),
+        ("overrides", json!(r#"["bad id.video.width=1920"]"#)),
+        ("duration_seconds", json!(0)),
+        ("duration_seconds", json!(-5.0)),
+        ("duration_seconds", json!("60")),
+        ("duration_seconds", Value::Null),
+    ] {
+        let err = validate_default_field(field, value.clone())
+            .expect_err(&format!("invalid field {field}={value} must fail"));
+        assert!(
+            err.contains("delivery_presets:"),
+            "expected delivery_presets prefix for {field}={value}: {err}"
+        );
+    }
 }

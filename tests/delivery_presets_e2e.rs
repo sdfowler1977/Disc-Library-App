@@ -764,6 +764,178 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
         json!({"action": "plan", "preset": "vod-upload-1080p", "duration_seconds": 60}),
     );
     assert_eq!(after_errors["estimate"]["total_bytes"], json!(62_880_000u64));
+
+    // Direct JSON-RPC method dispatch (`method: "delivery_presets"`) matches
+    // sibling closed-schema operations and enforces the same strict schema.
+    let direct_list = server.rpc("delivery_presets", json!({"action": "list"}));
+    assert_eq!(direct_list["format"], json!("disc-delivery-presets"));
+    assert_eq!(direct_list["count"], json!(10u64));
+    let direct_plan = server.rpc(
+        "delivery_presets",
+        json!({"action": "plan", "preset": "vod-upload-1080p", "duration_seconds": 60}),
+    );
+    assert_eq!(direct_plan["estimate"]["total_bytes"], json!(62_880_000u64));
+    let (bad_status, bad_rpc) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "delivery_presets",
+        "params": {"action": "list", "bogus": 1},
+    }));
+    assert_eq!(bad_status, 200);
+    assert_eq!(
+        bad_rpc["error"]["code"],
+        json!(-32602),
+        "direct JSON-RPC must dispatch delivery_presets and return -32602 for invalid params, not -32601: {bad_rpc}"
+    );
+    let after_direct_err = server.rpc("delivery_presets", json!({"action": "list"}));
+    assert_eq!(after_direct_err["count"], json!(10u64));
+}
+
+#[test]
+fn invalid_delivery_presets_settings_are_rejected_across_cli_and_mcp_without_poisoning_studio_json() {
+    let scratch = Scratch::new("settings-validation");
+    let data = scratch.data();
+
+    // Seed valid saved settings first so we prove rejected writes preserve
+    // prior valid studio.json state cleanly.
+    let valid_catalog = cli_ok(&data, &["--delivery-presets", r#"{"action":"export"}"#])["catalog"]
+        .as_str()
+        .expect("exported catalog")
+        .to_owned();
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            r#"delivery_presets={"duration_seconds":90}"#,
+        ],
+    );
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            r#"delivery_presets.overrides=["web-streaming.video.bitrate_bps=25000000"]"#,
+        ],
+    );
+    let good_studio_bytes = fs::read(data.join("studio.json")).expect("studio.json readable");
+
+    // Every invalid CLI --settings-set for delivery_presets,
+    // delivery_presets.catalog, and delivery_presets.overrides must fail and
+    // leave studio.json byte-for-byte unchanged.
+    for bad_assignment in [
+        r#"delivery_presets={"bogus":1}"#,
+        r#"delivery_presets={"action":"list"}"#,
+        r#"delivery_presets={"duration_seconds":0}"#,
+        r#"delivery_presets={"duration_seconds":-5}"#,
+        r#"delivery_presets={"duration_seconds":"60"}"#,
+        r#"delivery_presets={"overrides":"not-json"}"#,
+        r#"delivery_presets={"catalog":"not-json"}"#,
+        r#"delivery_presets=not-json"#,
+        r#"delivery_presets.overrides=not-json"#,
+        r#"delivery_presets.overrides={}"#,
+        r#"delivery_presets.overrides=[123]"#,
+        r#"delivery_presets.overrides=["not-a-token"]"#,
+        r#"delivery_presets.overrides=["web-streaming.bogus=1"]"#,
+        r#"delivery_presets.overrides=["web-streaming.video.width=0"]"#,
+        r#"delivery_presets.catalog=not-json"#,
+        r#"delivery_presets.catalog={}"#,
+        r#"delivery_presets.catalog={"format":"wrong","presets":[]}"#,
+    ] {
+        let err = cli_fails(&data, &["--settings-set", bad_assignment]);
+        assert!(
+            !err.is_empty(),
+            "CLI --settings-set must refuse {bad_assignment}"
+        );
+        assert_eq!(
+            fs::read(data.join("studio.json")).expect("studio.json readable"),
+            good_studio_bytes,
+            "refused CLI write {bad_assignment} must not mutate studio.json"
+        );
+    }
+
+    // Subsequent delivery_presets CLI operations still work cleanly with the
+    // untouched valid settings.
+    let listed = cli_ok(&data, &["--delivery-presets", r#"{"action":"list"}"#]);
+    assert_eq!(listed["count"], json!(9u64));
+    let planned = cli_ok(
+        &data,
+        &[
+            "--delivery-presets",
+            r#"{"action":"plan","preset":"web-streaming"}"#,
+        ],
+    );
+    assert_eq!(planned["estimate"]["duration_seconds"], json!(90.0));
+    assert_eq!(
+        planned["preset"]["video"]["bitrate_bps"],
+        json!(25_000_000u64)
+    );
+
+    // Live MCP `settings.set` and `settings_set` also reject invalid values
+    // before persisting while accepting valid values (including pretty catalog
+    // JSON) and empty clears.
+    let server = Server::start(&data);
+    for (key, bad_value) in [
+        ("delivery_presets", json!({"bogus": 1})),
+        ("delivery_presets", json!(r#"{"bogus":1}"#)),
+        ("delivery_presets", json!(r#"{"duration_seconds":0}"#)),
+        ("delivery_presets.overrides", json!("not-json")),
+        ("delivery_presets.overrides", json!(r#"["web-streaming.bogus=1"]"#)),
+        ("delivery_presets.catalog", json!("not-json")),
+        ("delivery_presets.catalog", json!("{}")),
+    ] {
+        let err = server.fails("settings_set", json!({"key": key, "value": bad_value}));
+        assert!(
+            !err.is_empty(),
+            "MCP tools/call settings_set must refuse {key}={bad_value}"
+        );
+        let (status, rpc_resp) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "settings.set",
+            "params": {"key": key, "value": bad_value},
+        }));
+        assert_eq!(status, 200);
+        assert!(
+            rpc_resp.get("error").is_some(),
+            "MCP direct settings.set must refuse {key}={bad_value}: {rpc_resp}"
+        );
+        assert_eq!(
+            fs::read(data.join("studio.json")).expect("studio.json readable"),
+            good_studio_bytes,
+            "refused MCP write {key}={bad_value} must not mutate studio.json"
+        );
+    }
+
+    // Valid MCP writes (including pretty-printed exported catalog JSON and
+    // empty clears) succeed cleanly and leave delivery_presets operational.
+    let set_catalog = server.call(
+        "settings_set",
+        json!({"key": "delivery_presets.catalog", "value": valid_catalog}),
+    );
+    assert_eq!(set_catalog["key"], json!("delivery_presets.catalog"));
+    let clear_catalog = server.rpc(
+        "settings.set",
+        json!({"key": "delivery_presets.catalog", "value": ""}),
+    );
+    assert_eq!(clear_catalog["value"], json!(""));
+    let clear_overrides = server.rpc(
+        "settings.set",
+        json!({"key": "delivery_presets.overrides", "value": ""}),
+    );
+    assert_eq!(clear_overrides["value"], json!(""));
+    let clear_defaults = server.rpc(
+        "settings.set",
+        json!({"key": "delivery_presets", "value": "{}"}),
+    );
+    assert_eq!(clear_defaults["value"], json!("{}"));
+
+    let after_mcp = server.rpc(
+        "delivery_presets",
+        json!({"action": "plan", "preset": "web-streaming", "duration_seconds": 60}),
+    );
+    assert_eq!(
+        after_mcp["preset"]["video"]["bitrate_bps"],
+        json!(8_000_000u64)
+    );
 }
 
 #[test]

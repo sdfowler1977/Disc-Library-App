@@ -176,6 +176,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
@@ -209,6 +210,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     "float" => json!({"type":"number"}),
                     "bool" => json!({"type":"boolean"}),
                     "secret" => json!({"type":"string","writeOnly":true}),
+                    "object" => json!({"type":"object"}),
                     "list" => json!({"type":"array","items":{"type":"object"}}),
                     "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                     _ => json!({"type":"string"}),
@@ -548,7 +550,15 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         // File operations accept either their native argument object or a
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
+            // The audio track splitter carries its own `input` field - the
+            // audio file it reads - so the envelope rule would refuse the
+            // direct form this operation is named by. Every other operation
+            // has no `input` field of its own, so `input` there is always
+            // the envelope and must stand alone.
+            if key == "input"
+                && k != "audio_track_splitter"
+                && (args.len() != 1 || !(v.is_string() || v.is_object()))
+            {
                 return Err("Use either input or direct operation arguments".into());
             }
             continue;
@@ -557,6 +567,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
+        if k == "audio_track_splitter" && key == "input" {
+            let is_envelope = v.is_object()
+                || v.as_str()
+                    .is_some_and(|s| s.trim_start().starts_with('{'));
+            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+        }
         if matches!(
             k,
             "network_delivery"
@@ -601,8 +619,18 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         } else if d.is_null() {
             return Err(format!("Unknown {k} field '{key}'"));
         }
-        let ok = if k == "delivery_presets"
-            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input")
+        let ok = if (k == "delivery_presets"
+            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input"))
+            || (matches!(k, "settings_set" | "settings.set")
+                && key == "value"
+                && matches!(
+                    args.get("key").and_then(V::as_str),
+                    Some(
+                        "delivery_presets"
+                            | "delivery_presets.catalog"
+                            | "delivery_presets.overrides"
+                    )
+                ))
         {
             let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
             let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
@@ -776,9 +804,11 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "delivery_presets"
                             | "streaming_outputs"
                             | "live_chapter_markers"
                             | "scene_collections"
+                            | "audio_track_splitter"
                             | "audio_loudness"
                             | "audio_mastering"
                             | "audio_route"

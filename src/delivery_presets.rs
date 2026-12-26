@@ -38,6 +38,12 @@ pub type R<T> = Result<T, String>;
 /// The readable format marker every delivery preset file carries.
 pub const FORMAT_MARKER: &str = "disc-delivery-presets";
 
+/// The fields that may be persisted as saved defaults for `delivery_presets`.
+/// Request-specific fields (`action`, `preset`, `file`, `output`, `overwrite`)
+/// belong to individual invocations and are rejected by both persistence
+/// validation and runtime default loading through this shared allowlist.
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &["catalog", "overrides", "duration_seconds"];
+
 /// Maximum catalog file size accepted by `import`, in bytes (16 MiB).
 pub const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1510,6 +1516,118 @@ fn override_tokens(value: &Value) -> R<Vec<String>> {
                 .ok_or_else(|| "An override token carries no text".to_owned())
         })
         .collect()
+}
+
+/// Validate one override token's syntax, preset identifier, field name, and
+/// field value without requiring the target preset identifier to exist in the
+/// built-in catalog (so overrides targeting custom runtime presets remain valid).
+fn validate_override_token(token: &str) -> R<()> {
+    let (id, rest) = token.split_once('.').ok_or_else(|| {
+        format!(
+            "The override {token:?} names no preset; an override carries the form <preset>.<field>=<value>."
+        )
+    })?;
+    let (field, value) = rest.split_once('=').ok_or_else(|| {
+        format!(
+            "The override {token:?} names no value; an override carries the form <preset>.<field>=<value>."
+        )
+    })?;
+    if id.is_empty()
+        || id
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '.' | '=' | ','))
+    {
+        return Err(format!(
+            "The override {token:?} carries an invalid preset identifier {id:?}."
+        ));
+    }
+    let mut probe = builtins()
+        .into_iter()
+        .next()
+        .expect("built-in delivery presets are non-empty");
+    probe.id = id.to_owned();
+    probe.apply_field(field, value)?;
+    probe.validate()
+}
+
+/// Validate one saved operation defaults map against the `delivery_presets`
+/// saved-defaults allowlist and value parsers.
+///
+/// Any key outside [`SAVED_DEFAULT_FIELDS`], any null value, any malformed
+/// catalog JSON, any malformed override token list or token, or any
+/// non-positive / non-finite `duration_seconds` is refused before it can be
+/// written to `studio.json` or break later runs. Empty/blank `catalog` and
+/// `overrides` strings remain valid reset-to-default values.
+pub fn validate_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    for (key, value) in values {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "delivery_presets: Unknown delivery_presets field {key:?}"
+            ));
+        }
+        if value.is_null() {
+            return Err(format!(
+                "delivery_presets: saved default `{key}` cannot be null"
+            ));
+        }
+    }
+    let parsed_catalog = match values.get("catalog") {
+        None => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => {
+            Some(PresetCatalog::from_json(text).map_err(|e| format!("delivery_presets: {e}"))?)
+        }
+        Some(Value::Object(_)) => {
+            let text = serde_json::to_string(&values["catalog"]).map_err(|e| {
+                format!("delivery_presets: The saved catalog cannot be encoded: {e}")
+            })?;
+            Some(PresetCatalog::from_json(&text).map_err(|e| format!("delivery_presets: {e}"))?)
+        }
+        Some(_) => {
+            return Err(
+                "delivery_presets: The saved catalog carries neither text nor an object".into(),
+            );
+        }
+    };
+    if let Some(overrides_val) = values.get("overrides") {
+        let tokens =
+            override_tokens(overrides_val).map_err(|e| format!("delivery_presets: {e}"))?;
+        for token in &tokens {
+            validate_override_token(token).map_err(|e| format!("delivery_presets: {e}"))?;
+        }
+        if let Some(mut catalog) = parsed_catalog {
+            catalog
+                .apply_overrides(&tokens)
+                .map_err(|e| format!("delivery_presets: {e}"))?;
+        }
+    }
+    if let Some(duration_val) = values.get("duration_seconds") {
+        match duration_val.as_f64() {
+            Some(d) if d.is_finite() && d > 0.0 => {}
+            _ => {
+                return Err(
+                    "delivery_presets: duration_seconds must be a positive finite number".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one saved `delivery_presets` whole-JSON defaults string.
+pub fn validate_defaults_json(text: &str) -> R<()> {
+    let values = serde_json::from_str::<serde_json::Map<String, Value>>(text)
+        .map_err(|e| format!("delivery_presets: {e}"))?;
+    validate_defaults(&values)
+}
+
+/// Validate one dotted `delivery_presets.<field>` setting value using the
+/// exact same [`validate_defaults`] rules enforced on whole-JSON saved
+/// defaults.
+pub fn validate_default_field(field: &str, value: Value) -> R<()> {
+    let mut single = serde_json::Map::new();
+    single.insert(field.to_owned(), value);
+    validate_defaults(&single)
 }
 
 /// The preset a request carries, as an object or as a JSON text holding one.
