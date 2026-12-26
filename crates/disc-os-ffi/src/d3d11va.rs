@@ -285,6 +285,12 @@ pub struct DecodeRequest {
     pub coded_height: u32,
     /// The part of the coded picture the container shows.
     pub crop: CropRect,
+    /// How many pictures the session holds at once.
+    ///
+    /// The picture being decoded and the pictures it refers to need a place
+    /// of their own, so the session keeps a pool of surfaces and the caller
+    /// says which one the picture is written into.
+    pub surface_count: u32,
 }
 
 impl DecodeRequest {
@@ -325,6 +331,9 @@ impl DecodeRequest {
         }
         if crop.left + crop.width > self.coded_width || crop.top + crop.height > self.coded_height {
             return Err("hardware decoder crop leaves the coded picture".into());
+        }
+        if self.surface_count == 0 || self.surface_count > 32 {
+            return Err("hardware decoder needs between one and thirty two surfaces".into());
         }
         Ok(())
     }
@@ -388,8 +397,14 @@ impl Decoder {
     ///
     /// The buffers carry the compressed data of one picture. A picture that
     /// carries no slice is not a picture, so the caller decides which
-    /// buffers make up one access unit.
-    pub fn decode(&mut self, buffers: &[DecoderBuffer<'_>]) -> Result<PlanarFrame, String> {
+    /// buffers make up one access unit. The surface names the place the
+    /// picture is written into, and the pictures the picture refers to keep
+    /// the surfaces they were written into.
+    pub fn decode(
+        &mut self,
+        surface: u32,
+        buffers: &[DecoderBuffer<'_>],
+    ) -> Result<PlanarFrame, String> {
         if buffers.is_empty() {
             return Err("hardware decoder needs at least one buffer".into());
         }
@@ -408,7 +423,7 @@ impl Decoder {
                 ));
             }
         }
-        self.inner.decode(buffers)
+        self.inner.decode(surface, buffers)
     }
 
     /// The request the session was opened for.
@@ -857,8 +872,8 @@ mod platform {
         device: Device,
         video_context: Object,
         decoder: Object,
-        view: Object,
-        surface: Object,
+        surfaces: Vec<Object>,
+        views: Vec<Object>,
         staging: Object,
     }
 
@@ -921,15 +936,6 @@ mod platform {
                 ));
             }
             let decoder = Object(decoder);
-            let surface = create_texture(
-                &device.device,
-                request.coded_width,
-                request.coded_height,
-                format,
-                D3D11_USAGE_DEFAULT,
-                D3D11_BIND_DECODER,
-                0,
-            )?;
             let staging = create_texture(
                 &device.device,
                 request.coded_width,
@@ -939,34 +945,49 @@ mod platform {
                 0,
                 D3D11_CPU_ACCESS_READ,
             )?;
-            let view_desc = OutputViewDesc {
-                decode_profile: profile.guid,
-                view_dimension: VDOV_DIMENSION_TEXTURE2D,
-                array_slice: 0,
-            };
-            let mut view = std::ptr::null_mut();
-            // SAFETY: the surface is a live decoder target and the out
-            // parameter points to a writable slot.
-            let hr = call!(
-                video_device,
-                7,
-                P => surface.0,
-                *const OutputViewDesc => &view_desc,
-                *mut P => &mut view
-            );
-            if hr < 0 || view.is_null() {
-                return Err(format!(
-                    "the adapter refused a decoder output view (Windows {:08x})",
-                    hr as u32
-                ));
+            let mut surfaces = Vec::with_capacity(request.surface_count as usize);
+            let mut views = Vec::with_capacity(request.surface_count as usize);
+            for slice in 0..request.surface_count {
+                let surface = create_texture(
+                    &device.device,
+                    request.coded_width,
+                    request.coded_height,
+                    format,
+                    D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_DECODER,
+                    0,
+                )?;
+                let view_desc = OutputViewDesc {
+                    decode_profile: profile.guid,
+                    view_dimension: VDOV_DIMENSION_TEXTURE2D,
+                    array_slice: slice,
+                };
+                let mut view = std::ptr::null_mut();
+                // SAFETY: the surface is a live decoder target and the out
+                // parameter points to a writable slot.
+                let hr = call!(
+                    video_device,
+                    7,
+                    P => surface.0,
+                    *const OutputViewDesc => &view_desc,
+                    *mut P => &mut view
+                );
+                if hr < 0 || view.is_null() {
+                    return Err(format!(
+                        "the adapter refused a decoder output view (Windows {:08x})",
+                        hr as u32
+                    ));
+                }
+                surfaces.push(surface);
+                views.push(Object(view));
             }
             Ok(Session {
                 request: *request,
                 device,
                 video_context,
                 decoder,
-                view: Object(view),
-                surface,
+                surfaces,
+                views,
                 staging,
             })
         }
@@ -975,8 +996,16 @@ mod platform {
             &self.request
         }
 
-        pub fn decode(&mut self, buffers: &[DecoderBuffer<'_>]) -> Result<PlanarFrame, String> {
-            self.begin_frame()?;
+        pub fn decode(
+            &mut self,
+            surface: u32,
+            buffers: &[DecoderBuffer<'_>],
+        ) -> Result<PlanarFrame, String> {
+            let index = surface as usize;
+            if index >= self.views.len() {
+                return Err("the hardware decoder has no such surface".into());
+            }
+            self.begin_frame(index)?;
             let mut descs = Vec::with_capacity(buffers.len());
             let mut submitted = false;
             let mut failure: Option<String> = None;
@@ -1071,10 +1100,10 @@ mod platform {
             if !submitted {
                 return Err("the adapter decoded no picture".into());
             }
-            self.read_back()
+            self.read_back(index)
         }
 
-        fn begin_frame(&mut self) -> Result<(), String> {
+        fn begin_frame(&mut self, surface: usize) -> Result<(), String> {
             for _ in 0..50 {
                 // SAFETY: the decoder and the output view are live objects
                 // and the key is absent.
@@ -1082,7 +1111,7 @@ mod platform {
                     self.video_context,
                     9,
                     P => self.decoder.0,
-                    P => self.view.0,
+                    P => self.views[surface].0,
                     u32 => 0,
                     CP => std::ptr::null()
                 );
@@ -1111,9 +1140,14 @@ mod platform {
             let _ = call!(self.video_context, 8, P => self.decoder.0, u32 => buffer_type);
         }
 
-        fn read_back(&mut self) -> Result<PlanarFrame, String> {
+        fn read_back(&mut self, surface: usize) -> Result<PlanarFrame, String> {
             // SAFETY: both surfaces are live and hold the same description.
-            call_void!(self.device.context, 47, P => self.staging.0, P => self.surface.0);
+            call_void!(
+                self.device.context,
+                47,
+                P => self.staging.0,
+                P => self.surfaces[surface].0
+            );
             let mut mapped = std::ptr::null_mut();
             let mut pitch = 0u32;
             // SAFETY: the staging surface is live and the out parameters point
@@ -1401,7 +1435,11 @@ mod platform {
             &self.request
         }
 
-        pub fn decode(&mut self, _buffers: &[DecoderBuffer<'_>]) -> Result<PlanarFrame, String> {
+        pub fn decode(
+            &mut self,
+            _surface: u32,
+            _buffers: &[DecoderBuffer<'_>],
+        ) -> Result<PlanarFrame, String> {
             Err("hardware video decoding is not available on this platform".into())
         }
     }
@@ -1468,6 +1506,7 @@ mod tests {
             coded_width: 1920,
             coded_height: 1088,
             crop: crop(1920, 1080),
+            surface_count: 4,
         };
         assert!(good.validate().is_ok());
 
@@ -1505,6 +1544,18 @@ mod tests {
             ..good
         };
         assert!(odd_crop.validate().is_err());
+
+        let no_surface = DecodeRequest {
+            surface_count: 0,
+            ..good
+        };
+        assert!(no_surface.validate().is_err());
+
+        let too_many_surfaces = DecodeRequest {
+            surface_count: 64,
+            ..good
+        };
+        assert!(too_many_surfaces.validate().is_err());
     }
 
     #[test]

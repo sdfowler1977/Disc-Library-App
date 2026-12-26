@@ -68,6 +68,8 @@ pub mod media_pipeline {
     pub mod h264_cabac;
     #[path = "h264_deblock.rs"]
     pub mod h264_deblock;
+    #[path = "hw_decode.rs"]
+    pub mod hw_decode;
     pub use crate::hevc_root::hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
@@ -101,6 +103,8 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "types.rs"]
     pub mod types;
+    #[path = "video_track.rs"]
+    pub mod video_track;
     #[path = "vorbis.rs"]
     pub mod vorbis;
     #[path = "vp8.rs"]

@@ -1127,7 +1127,7 @@ fn measure_delivery(
 ) -> R<QualityGuardReport> {
     let reference = source_pictures(source, kind, MEASURED_PICTURES)
         .ok_or("The delivery cannot be measured: the source carries no pictures")?;
-    let delivered = analysis::decode_video(output)?;
+    let delivered = crate::media_pipeline::video_track::decode_video(output)?;
     let width = delivered.width;
     let height = delivered.height;
     let count = reference.len().min(delivered.frames.len());

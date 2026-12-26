@@ -436,6 +436,48 @@ pub fn status() -> Value {
     report(c.as_ref(), SIGNAL.get())
 }
 
+/// The hardware video decoders the operating system offers and the decoder
+/// the product picks for each codec.
+fn video_decoders() -> Value {
+    use disc_library::media_pipeline::hw_decode::{self, DecoderChoice};
+    use disc_os_ffi::d3d11va::{BitDepth, VideoCodec};
+
+    let caps = hw_decode::capabilities();
+    let profiles: Vec<Value> = caps
+        .profiles
+        .iter()
+        .map(|profile| {
+            json!({
+                "codec": profile.profile.codec.label(),
+                "bit_depth": profile.profile.bit_depth.bits(),
+                "profile": profile.profile.label,
+                "nv12": profile.nv12,
+                "p010": profile.p010,
+            })
+        })
+        .collect();
+    let mut codecs = serde_json::Map::new();
+    for (label, codec) in [
+        ("h264", VideoCodec::H264),
+        ("hevc", VideoCodec::Hevc),
+        ("av1", VideoCodec::Av1),
+    ] {
+        let plan = hw_decode::plan(codec, BitDepth::Eight);
+        codecs.insert(
+            label.to_owned(),
+            json!({
+                "decoder": match plan.choice {
+                    DecoderChoice::Hardware => "hardware",
+                    DecoderChoice::Software => "software",
+                },
+                "reason": plan.reason,
+            }),
+        );
+    }
+    json!({"available":caps.available,"reason":caps.reason,"adapter":caps.adapter,
+        "feature_level":caps.feature_level,"profiles":profiles,"codecs":codecs})
+}
+
 fn report(
     c: Option<&disc_os_ffi::compute::Report>,
     s: Option<&disc_os_ffi::signal::Report>,
@@ -466,6 +508,7 @@ fn report(
     json!({"requested":options.accelerator,"selected":selected,"reason":reason,
         "configuration_error":guard.configuration_error,
         "devices":inventory(c,s),"device_operators":guard.last_operators,
+        "video_decode":video_decoders(),
         "npu_tiles":guard.last_backend_tiles.0,"gpu_tiles":guard.last_backend_tiles.1,
         "dsp_tiles":guard.last_backend_tiles.2,"cpu_tiles":guard.last_backend_tiles.3,
         "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| {

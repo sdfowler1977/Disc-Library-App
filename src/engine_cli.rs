@@ -2912,7 +2912,7 @@ const HDR_PEAK_NIT: f64 = 1000.0;
 fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Picture>> {
     match crate::scene_qc::pictures_of(path, limit) {
         Ok(pictures) if !pictures.is_empty() => Ok(pictures),
-        _ => crate::media_pipeline::analysis::decode_video(path)?
+        _ => crate::media_pipeline::video_track::decode_video(path)?
             .frames
             .into_iter()
             .take(limit)

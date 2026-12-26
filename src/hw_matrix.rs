@@ -294,6 +294,86 @@ fn probe_platform_encoders(quick: bool) -> Value {
     }
 }
 
+/// Probe the hardware video decoders the operating system offers and, when
+/// the adapter has one, decode a picture with it.
+fn probe_video_decoders() -> Value {
+    use crate::media_pipeline::hw_decode::{self, DecoderChoice};
+    use disc_os_ffi::d3d11va::{BitDepth, VideoCodec};
+
+    let caps = hw_decode::capabilities();
+    let profiles: Vec<Value> = caps
+        .profiles
+        .iter()
+        .map(|profile| {
+            json!({
+                "codec": profile.profile.codec.label(),
+                "bit_depth": profile.profile.bit_depth.bits(),
+                "profile": profile.profile.label,
+                "nv12": profile.nv12,
+                "p010": profile.p010,
+            })
+        })
+        .collect();
+    let plan = hw_decode::plan(VideoCodec::H264, BitDepth::Eight);
+    let live = if plan.choice != DecoderChoice::Hardware {
+        json!({"ok": false, "skipped": true, "reason": plan.reason})
+    } else {
+        smoke_verify_hardware_video_decode()
+    };
+    json!({
+        "available": caps.available,
+        "reason": caps.reason,
+        "adapter": caps.adapter,
+        "feature_level": caps.feature_level,
+        "profiles": profiles,
+        "h264_decoder": if plan.choice == DecoderChoice::Hardware { "hardware" } else { "software" },
+        "h264_decoder_reason": plan.reason,
+        "live_hw_decode": live,
+    })
+}
+
+/// Decode one picture with the operating system's hardware decoder.
+fn smoke_verify_hardware_video_decode() -> Value {
+    use crate::media_pipeline::h264::RealH264Encoder;
+    use crate::media_pipeline::hw_decode::HardwareH264;
+
+    let (w, h) = (128usize, 64usize);
+    let mut enc = RealH264Encoder::new(w, h, 30, 800);
+    let avcc = enc.avcc_record();
+    let y: Vec<u8> = (0..(w * h)).map(|i| ((i * 7) & 0xFF) as u8).collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let started = Instant::now();
+    let (frame, _) = enc.encode_yuv420p(
+        &crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        ),
+        &y,
+        &uv,
+        &uv,
+        0,
+        true,
+    );
+    let decoded = HardwareH264::from_avcc(&avcc)
+        .and_then(|mut dec| dec.decode_avcc_sample(&frame.avcc_sample));
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match decoded {
+        Ok(Some(pic)) => json!({
+            "ok": pic.width == w && pic.height == h,
+            "decoded_size": format!("{}x{}", pic.width, pic.height),
+            "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+        }),
+        Ok(None) => json!({
+            "ok": false,
+            "reason": "the hardware decoder returned no picture",
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "reason": e,
+        }),
+    }
+}
+
 /// Probe live display capture, OS audio, virtual camera, optical drives, and Blu-ray AACS.
 fn probe_io_and_peripherals() -> Value {
     let displays = crate::capture_select::list_displays();
@@ -481,6 +561,7 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
             "pure_rust_h264_smoke": h264_smoke,
             "pure_rust_aac_smoke": aac_smoke,
         },
+        "decoders": probe_video_decoders(),
         "peripherals": peripherals,
     }))
 }

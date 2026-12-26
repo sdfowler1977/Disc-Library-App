@@ -1328,7 +1328,7 @@ fn rbsp_to_ebsp(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
+pub(crate) fn ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
     if nal.is_empty() {
         return Vec::new();
     }
@@ -6972,9 +6972,9 @@ fn build_pps_nal(use_cabac: bool) -> Vec<u8> {
 // Owned H.264 Baseline Profile CAVLC Decoder (for self-verification & PSNR)
 // ============================================================================
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
+pub(crate) struct BitReader<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -7256,57 +7256,57 @@ fn read_scaling_list<const N: usize>(
 }
 
 #[derive(Debug, Clone)]
-struct SpsData {
-    sps_id: usize,
-    chroma_format_idc: u32,
-    frame_num_bits: u32,
-    poc_type: u32,
-    poc_lsb_bits: u32,
-    delta_pic_order_always_zero: bool,
-    offset_for_non_ref_pic: i32,
-    offset_for_top_to_bottom_field: i32,
-    poc_cycle_offsets: Vec<i32>,
-    max_num_ref_frames: usize,
-    mb_w: usize,
-    frame_mb_h: usize,
-    frame_mbs_only: bool,
-    mbaff: bool,
-    direct_8x8_inference: bool,
-    crop_x: usize,
-    crop_y: usize,
-    width: usize,
-    height: usize,
-    seq_scaling_present: bool,
-    scale4x4: [[u8; 16]; 6],
-    scale8x8: [[u8; 64]; 2],
-    cpb_dpb_delays_present: bool,
-    cpb_removal_delay_bits: u8,
-    dpb_output_delay_bits: u8,
-    pic_struct_present: bool,
+pub(crate) struct SpsData {
+    pub(crate) sps_id: usize,
+    pub(crate) chroma_format_idc: u32,
+    pub(crate) frame_num_bits: u32,
+    pub(crate) poc_type: u32,
+    pub(crate) poc_lsb_bits: u32,
+    pub(crate) delta_pic_order_always_zero: bool,
+    pub(crate) offset_for_non_ref_pic: i32,
+    pub(crate) offset_for_top_to_bottom_field: i32,
+    pub(crate) poc_cycle_offsets: Vec<i32>,
+    pub(crate) max_num_ref_frames: usize,
+    pub(crate) mb_w: usize,
+    pub(crate) frame_mb_h: usize,
+    pub(crate) frame_mbs_only: bool,
+    pub(crate) mbaff: bool,
+    pub(crate) direct_8x8_inference: bool,
+    pub(crate) crop_x: usize,
+    pub(crate) crop_y: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) seq_scaling_present: bool,
+    pub(crate) scale4x4: [[u8; 16]; 6],
+    pub(crate) scale8x8: [[u8; 64]; 2],
+    pub(crate) cpb_dpb_delays_present: bool,
+    pub(crate) cpb_removal_delay_bits: u8,
+    pub(crate) dpb_output_delay_bits: u8,
+    pub(crate) pic_struct_present: bool,
 }
 
 #[derive(Debug, Clone)]
-struct PpsData {
-    pps_id: usize,
-    sps_id: usize,
-    entropy_coding_mode: bool,
-    bottom_field_pic_order_present: bool,
-    num_ref_l0_default_minus1: u32,
-    num_ref_l1_default_minus1: u32,
-    weighted_pred: bool,
-    weighted_bipred_idc: u8,
-    pic_init_qp_minus26: i32,
-    chroma_qp_offset_u: i32,
-    chroma_qp_offset_v: i32,
-    deblock_control_present: bool,
-    constrained_intra_pred: bool,
-    redundant_pic_cnt_present: bool,
-    transform_8x8_mode: bool,
-    scale4x4: [[u8; 16]; 6],
-    scale8x8: [[u8; 64]; 2],
+pub(crate) struct PpsData {
+    pub(crate) pps_id: usize,
+    pub(crate) sps_id: usize,
+    pub(crate) entropy_coding_mode: bool,
+    pub(crate) bottom_field_pic_order_present: bool,
+    pub(crate) num_ref_l0_default_minus1: u32,
+    pub(crate) num_ref_l1_default_minus1: u32,
+    pub(crate) weighted_pred: bool,
+    pub(crate) weighted_bipred_idc: u8,
+    pub(crate) pic_init_qp_minus26: i32,
+    pub(crate) chroma_qp_offset_u: i32,
+    pub(crate) chroma_qp_offset_v: i32,
+    pub(crate) deblock_control_present: bool,
+    pub(crate) constrained_intra_pred: bool,
+    pub(crate) redundant_pic_cnt_present: bool,
+    pub(crate) transform_8x8_mode: bool,
+    pub(crate) scale4x4: [[u8; 16]; 6],
+    pub(crate) scale8x8: [[u8; 64]; 2],
 }
 
-fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
+pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     let mut br = BitReader::new(rbsp);
     let profile = br.read_bits(8)?;
     let _constraint = br.read_bits(8)?;
@@ -7599,7 +7599,7 @@ fn parse_sei_pic_struct(rbsp: &[u8], sps: &SpsData) -> Option<u8> {
     None
 }
 
-fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Result<PpsData, String> {
+pub(crate) fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Result<PpsData, String> {
     let stop = rbsp_stop_bit(rbsp);
     let mut br = BitReader::new(rbsp);
     let pps_id = br.read_ue()? as usize;
@@ -7746,22 +7746,22 @@ struct RefPic {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WeightEntry {
-    luma_weight: i32,
-    luma_offset: i32,
-    chroma_weight: [i32; 2],
-    chroma_offset: [i32; 2],
+pub(crate) struct WeightEntry {
+    pub(crate) luma_weight: i32,
+    pub(crate) luma_offset: i32,
+    pub(crate) chroma_weight: [i32; 2],
+    pub(crate) chroma_offset: [i32; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
-enum RplmOp {
+pub(crate) enum RplmOp {
     SubDiff(u32),
     AddDiff(u32),
     LongTerm(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum MmcoOp {
+pub(crate) enum MmcoOp {
     UnmarkShort(u32),
     UnmarkLong(u32),
     AssignLong { diff_minus1: u32, lt_idx: u32 },
@@ -7771,35 +7771,35 @@ enum MmcoOp {
 }
 
 #[derive(Debug, Clone)]
-struct SliceHeader {
-    first_mb: usize,
-    slice_type: u32,
-    pps_id: usize,
-    frame_num: i32,
-    field_pic: bool,
-    bottom_field: bool,
-    is_idr: bool,
-    nal_ref_idc: u8,
-    poc_lsb: u32,
-    delta_poc_bottom: i32,
-    delta_poc: [i32; 2],
-    direct_spatial: bool,
-    num_ref_l0: usize,
-    num_ref_l1: usize,
-    rplm_l0: Vec<RplmOp>,
-    rplm_l1: Vec<RplmOp>,
-    luma_log2_wd: u32,
-    chroma_log2_wd: u32,
-    has_explicit_weights: bool,
-    weights_l0: Vec<WeightEntry>,
-    weights_l1: Vec<WeightEntry>,
-    long_term_idr: bool,
-    mmco: Vec<MmcoOp>,
-    cabac_init_idc: u8,
-    slice_qp: u8,
-    deblock_idc: u32,
-    alpha_off: i32,
-    beta_off: i32,
+pub(crate) struct SliceHeader {
+    pub(crate) first_mb: usize,
+    pub(crate) slice_type: u32,
+    pub(crate) pps_id: usize,
+    pub(crate) frame_num: i32,
+    pub(crate) field_pic: bool,
+    pub(crate) bottom_field: bool,
+    pub(crate) is_idr: bool,
+    pub(crate) nal_ref_idc: u8,
+    pub(crate) poc_lsb: u32,
+    pub(crate) delta_poc_bottom: i32,
+    pub(crate) delta_poc: [i32; 2],
+    pub(crate) direct_spatial: bool,
+    pub(crate) num_ref_l0: usize,
+    pub(crate) num_ref_l1: usize,
+    pub(crate) rplm_l0: Vec<RplmOp>,
+    pub(crate) rplm_l1: Vec<RplmOp>,
+    pub(crate) luma_log2_wd: u32,
+    pub(crate) chroma_log2_wd: u32,
+    pub(crate) has_explicit_weights: bool,
+    pub(crate) weights_l0: Vec<WeightEntry>,
+    pub(crate) weights_l1: Vec<WeightEntry>,
+    pub(crate) long_term_idr: bool,
+    pub(crate) mmco: Vec<MmcoOp>,
+    pub(crate) cabac_init_idc: u8,
+    pub(crate) slice_qp: u8,
+    pub(crate) deblock_idc: u32,
+    pub(crate) alpha_off: i32,
+    pub(crate) beta_off: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7889,7 +7889,7 @@ fn read_weight_list(
     Ok(out)
 }
 
-fn parse_slice_header<'a>(
+pub(crate) fn parse_slice_header<'a>(
     rbsp: &'a [u8],
     is_idr: bool,
     nal_ref_idc: u8,
