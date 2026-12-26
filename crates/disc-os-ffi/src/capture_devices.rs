@@ -1056,12 +1056,16 @@ mod platform {
         crate::media_mf::g(0x8ac3587a_4ae7_42d8_99e0_0a6013eef90f);
     // MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID
     const AUDCAP_GUID: crate::media_mf::G =
-        crate::media_mf::g(0x14dd9a1c_7cff_41be_b1b9_ba1acecb571);
+        crate::media_mf::g(0x14dd9a1c_7cff_41be_b1b9_ba1ac6ecb571);
     // MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME
     const ATTR_FRIENDLY_NAME: crate::media_mf::G =
         crate::media_mf::g(0x60d0e559_52f8_4fa2_bbce_acdb34a8ec01);
 
-    fn enumerate_mf(kind: super::DeviceKind, source_type: crate::media_mf::G) -> Vec<super::CameraInfo> {
+    fn enumerate_mf(
+        kind: super::DeviceKind,
+        source_type: crate::media_mf::G,
+        mut visit: impl FnMut(&super::CameraInfo, P),
+    ) -> Vec<super::CameraInfo> {
         let mut found = Vec::new();
         // SAFETY: the session starts one COM apartment and Media Foundation for
         // this call and shuts both down on drop.
@@ -1115,6 +1119,9 @@ mod platform {
                     },
                     kind,
                 });
+                if let Some(device) = found.last() {
+                    visit(device, *activate);
+                }
                 // SAFETY: text was allocated by GetAllocatedString for this call.
                 unsafe { CoTaskMemFree(text) };
             }
@@ -1129,9 +1136,43 @@ mod platform {
 
     /// Enumerate cameras and microphones through Media Foundation.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
-        let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID);
-        found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID));
+        let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |_, _| {});
+        found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID, |_, _| {}));
         found
+    }
+
+    /// Activate only the selected device. Recheck its kind, index and friendly
+    /// name in case a USB device was disconnected after enumeration.
+    pub fn open_capture_device(device: &super::CameraInfo) -> Result<crate::media_mf::C, String> {
+        use crate::media_mf::{g, C, G};
+        const MEDIA_SOURCE: G = g(0x279a808d_aec7_40c8_9c6b_a6b492c78a66);
+        let subtype = match device.kind {
+            super::DeviceKind::Camera => VIDCAP_GUID,
+            super::DeviceKind::Microphone => AUDCAP_GUID,
+        };
+        let mut reader = Err(format!("{} is no longer connected", device.name));
+        enumerate_mf(device.kind, subtype, |candidate, activate| {
+            if candidate != device {
+                return;
+            }
+            let mut source: P = std::ptr::null_mut();
+            // SAFETY: IMFActivate::ActivateObject follows IMFAttributes at
+            // slot 33. The enumerator owns activate until this callback exits.
+            let hr = vcall!(activate, 33, *const G => &MEDIA_SOURCE, *mut P => &mut source);
+            if hr < 0 || source.is_null() {
+                reader = Err(format!("Cannot open {} ({hr:#x})", device.name));
+                return;
+            }
+            // SAFETY: ActivateObject returned an owned IMFMediaSource. Drop
+            // our reference after the reader takes its own, or shut down the
+            // unused source via IMFMediaSource::Shutdown if creation failed.
+            reader = unsafe { C::from_device(source) };
+            if reader.is_err() {
+                vcall!(source, 12);
+            }
+            vcall!(source, 2);
+        });
+        reader
     }
 }
 #[cfg(target_os = "linux")]
@@ -2478,6 +2519,9 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
         Err("no screen capture path on this platform".to_string())
     }
 }
+
+#[cfg(windows)]
+pub use platform::open_capture_device;
 
 /// Persistent screen capture session for multi-frame Linux X11 recordings.
 #[cfg(target_os = "linux")]

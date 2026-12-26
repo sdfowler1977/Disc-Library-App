@@ -277,7 +277,16 @@ fn workload_scheduler_schedules_and_reports_status_over_the_cli() {
     // the product's own engines.
     let selected = out["selected"].as_str().expect("the selected engine");
     assert!(
-        ["Hexagon NPU", "DirectML", "Vulkan", "CPU", "NPU", "GPU"].contains(&selected),
+        [
+            "Hexagon NPU",
+            "DirectML",
+            "Vulkan",
+            "CPU",
+            "NPU",
+            "GPU",
+            "GPU compute"
+        ]
+        .contains(&selected),
         "unknown selected engine {selected:?}"
     );
 
@@ -336,6 +345,32 @@ fn workload_scheduler_schedules_and_reports_status_over_the_cli() {
     assert!(devices["compute"].is_object());
     assert!(devices["dsp"].is_object());
     assert!(status["budget"].is_object());
+}
+
+#[test]
+fn accel_kernels_receipt_pages_cover_each_tile_once() {
+    let data = scratch_dir("kernel-pages");
+    for (offset, length, next) in [(0, 128, Some(128)), (128, 128, Some(256)), (256, 68, None)] {
+        let result = run_cli(
+            &data,
+            "--accel-kernels",
+            json!({
+                "action": "dispatch", "width":9, "height":9, "tile_width":1, "tile_height":1,
+                "kernel":"nearest", "receipt_offset":offset
+            }),
+        );
+        let receipt = &result["receipt"];
+        assert_eq!(receipt["total_dispatches"], 324);
+        assert_eq!(receipt["receipt_offset"], offset);
+        assert_eq!(receipt["next_offset"], json!(next));
+        let entries = receipt["dispatches"].as_array().unwrap();
+        assert_eq!(entries.len(), length);
+        for (i, item) in entries.iter().enumerate() {
+            assert_eq!(item["id"], offset + i);
+            assert_eq!(item["region"]["x"], (offset + i) % 18);
+            assert_eq!(item["region"]["y"], (offset + i) / 18);
+        }
+    }
 }
 
 #[test]
@@ -641,7 +676,8 @@ fn a_refused_action_fails_on_both_the_cli_and_the_rpc() {
     );
     assert_eq!(result["isError"], json!(true));
     let text = result["content"][0]["text"].as_str().expect("the refusal text");
-    assert!(text.contains("Unknown action"), "the RPC refusal: {text}");
+    // The wire schema rejects unknown enum values before engine dispatch.
+    assert_eq!(text, r#"Invalid action: "bogus""#);
 
     // An invalid codec fails the same way on the CLI.
     let failure = run_cli_failure(&data, "--hw-encoder-tuning", json!({"codec": "prores"}));

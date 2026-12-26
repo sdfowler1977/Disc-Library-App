@@ -2216,6 +2216,10 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
     basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
     basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
+    for key in ["capture.auto_grab", "capture.auto_crop", "capture.auto_upscale",
+                "capture.auto_start", "capture.auto_levels", "capture.auto_calculate"] {
+        basic.insert(key.to_owned(), SettingValue::Bool(true));
+    }
     presets.insert(Mode::Basic, basic);
 
     let mut professional = BTreeMap::new();
@@ -2367,6 +2371,12 @@ impl SettingsRegistry {
     pub fn with_compute_devices(mut self, devices: Vec<ComputeDevice>) -> Self {
         self.compute_devices = Some(devices);
         self
+    }
+
+    /// The inventory already supplied by this session. Reading this view
+    /// never initiates operating-system or peer discovery.
+    pub fn published_compute_devices(&self) -> Option<&[ComputeDevice]> {
+        self.compute_devices.as_deref()
     }
 
     /// The active compute device inventory used to validate `enc.device`.
@@ -3349,6 +3359,12 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
+        let edge = value.as_int().ok_or("Expected a movie dimension")?;
+        if edge != 0 && (edge < 16 || edge % 2 != 0) {
+            return Err("Choose an even movie dimension of at least 16 or zero for Auto".into());
+        }
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
@@ -3586,6 +3602,11 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    (
+        "photo_slideshow",
+        "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -4951,6 +4972,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("capture.auto_grab", "Find the playing window or game", false),
+        ("capture.auto_crop", "Remove black bars on every edge", false),
+        ("capture.auto_upscale", "Improve picture size without shrinking it", false),
+        ("capture.auto_start", "Wait for playback, speech or gameplay", false),
+        ("capture.auto_levels", "Balance microphone and desktop sound", false),
+        ("capture.auto_calculate", "Calculate recording quality from picture size and speed", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
@@ -5150,6 +5177,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    entries.extend(slideshow_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -5261,6 +5289,8 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key.starts_with("audio.") || key.starts_with("video.") {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("slideshow.")
+        || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
         || key == "proxy_smartrender"
@@ -5288,6 +5318,37 @@ pub fn setting_category(key: &str) -> &'static str {
     } else {
         "studio_json"
     }
+}
+
+/// Shared defaults, units and ranges for offline photo movies.
+pub fn slideshow_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    vec![
+        number("slideshow.duration_ms", "Time per photo", Unit::Milliseconds, 4000, 1, u32::MAX as i64),
+        choice("slideshow.fit", "Photo framing", "fill", &["fill", "fit"]),
+        choice("slideshow.transition", "Photo transition", "crossfade", &["crossfade", "cut", "wipe", "slide", "dip"]),
+        number("slideshow.transition_ms", "Transition length", Unit::Milliseconds, 750, 0, u32::MAX as i64),
+        choice("slideshow.motion", "Photo motion", "gentle", &["gentle", "still", "manual"]),
+        number("slideshow.zoom_start", "Starting zoom (%)", Unit::None, 100, 100, 10000),
+        number("slideshow.zoom_end", "Ending zoom (%)", Unit::None, 106, 100, 10000),
+        number("slideshow.pan_x", "Horizontal travel (%)", Unit::None, 0, -100, 100),
+        number("slideshow.pan_y", "Vertical travel (%)", Unit::None, 0, -100, 100),
+        number("slideshow.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("slideshow.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("slideshow.fps", "Frame rate numerator", Unit::FramesPerSecond, 30, 1, 1000000),
+        number("slideshow.denominator", "Frame rate denominator", Unit::None, 1, 1, 1000000),
+        choice("slideshow.codec", "Movie encoding", "auto", &["auto", "h264", "prores"]),
+        choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+        number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
+        number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
 }
 
 /// Normalize any supported recording container identifier (`mp4`, `hybrid_mp4`,

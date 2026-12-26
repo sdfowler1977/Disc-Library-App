@@ -104,8 +104,10 @@ impl ComputeTopology {
         } else {
             detect_total_memory_bytes()
         };
-        let unified = cfg!(target_arch = "aarch64");
-        let mut memory = MemoryBudget::compute(total_mem, unified, policy);
+        // CPU architecture does not establish the physical backing of an
+        // accelerator heap. Callers with measured topology may set this flag
+        // from that report; discovery without one must leave it unknown.
+        let mut memory = MemoryBudget::compute(total_mem, false, policy);
         if policy != MemoryPolicy::Yolo {
             if let Some(ceiling) = ceiling_override {
                 memory.resident_ceiling_bytes = ceiling;
@@ -489,6 +491,19 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn discovery_does_not_infer_shared_backing_from_cpu_architecture() {
+        let topology = ComputeTopology::discover_with_memory(
+            32 << 30,
+            Some(12 << 30),
+            MemoryPolicy::Performance,
+            true,
+        );
+        assert!(!topology.memory.unified_memory);
+        assert_eq!(topology.memory.total_system_bytes, 32 << 30);
+        assert_eq!(topology.memory.resident_ceiling_bytes, 12 << 30);
+    }
 
     #[test]
     fn parallel_for_recovers_after_task_panic() {
