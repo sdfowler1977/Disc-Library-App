@@ -223,9 +223,9 @@ mod win32 {
         ) -> Handle;
         fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn ReleaseMutex(handle: Handle) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
         fn GetLastError() -> u32;
     }
+    use crate::win_kernel::CloseHandle;
 
     /// Cross-process RAII ownership guard for `Local\DiscLibraryHexagonHtpMutex`.
     ///

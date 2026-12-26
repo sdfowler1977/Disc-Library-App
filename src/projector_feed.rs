@@ -332,6 +332,7 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
         kind,
         SourceKind::Screen
             | SourceKind::Window
+            | SourceKind::GameCapture
             | SourceKind::Camera
             | SourceKind::Sdi
             | SourceKind::Srt
@@ -545,7 +546,7 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window => {
+            SourceKind::Window | SourceKind::GameCapture => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
@@ -801,11 +802,28 @@ impl ProjectorFeed {
                 canvas_h,
                 0,
             ))),
-            SourceKind::Microphone => {
+            SourceKind::Microphone
+            | SourceKind::AudioInput
+            | SourceKind::AudioOutput
+            | SourceKind::ApplicationAudio => {
                 // Audio-only source contributes no video pixels to the canvas.
                 Ok(None)
             }
-            SourceKind::MediaFile => {
+            SourceKind::Text => {
+                let mut src = crate::screen_capture::studio::sources::TextFrameSource::new(
+                    &spec.id,
+                    canvas_w.max(64),
+                    canvas_h.max(32),
+                    24,
+                    [255, 255, 255, 255],
+                )?;
+                src.read_frame()
+            }
+            SourceKind::NestedScene | SourceKind::Group => {
+                // Nested scenes and groups are composed by the scene graph; standalone fallback yields transparent frame.
+                Ok(None)
+            }
+            SourceKind::MediaFile | SourceKind::Image | SourceKind::ImageSlideshow => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }

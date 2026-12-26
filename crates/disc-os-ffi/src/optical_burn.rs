@@ -1549,7 +1549,6 @@ mod platform {
             flags: u32,
             tmpl: Handle,
         ) -> Handle;
-        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         fn DeviceIoControl(
             h: Handle,
             code: u32,
@@ -1561,6 +1560,7 @@ mod platform {
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     /// RAII guard for a Windows optical volume handle that locks & dismounts the
     /// filesystem before raw SPTD writes and unlocks + closes on drop.
@@ -2633,8 +2633,8 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
                 file: Handle,
                 info: *mut ByHandleFileInformation,
             ) -> i32;
-            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         }
+        use crate::win_kernel::CloseHandle;
 
         const INVALID_HANDLE: Handle = -1;
         const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;

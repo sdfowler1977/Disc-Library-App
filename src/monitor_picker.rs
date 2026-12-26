@@ -904,18 +904,32 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
     validate()
 }
 
-/// Validate one declaration document against the product contract.
+/// Load the embedded capture monitor picker declaration for live runtime UI
+/// construction without gating on a non-safety `content_digest` hash or
+/// working-directory files.
+pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
+    validate_source_runtime(DECLARATION)
+}
+
+/// Validate one declaration document structurally for live runtime surface
+/// construction without gating on a non-safety `content_digest` hash.
+pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
+    validate_source_inner(source, false)
+}
+
+/// Validate one declaration document against the product contract, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
-    bind_source(source, true)
+    validate_source_inner(source, true)
 }
 
 /// Bind the built-in controls from their geometry and command contracts.
 /// A development digest is not an input to the running UI.
 pub fn controls() -> Result<Declaration, BindingError> {
-    bind_source(DECLARATION, false)
+    load_runtime_declaration()
 }
 
-fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
+fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -2866,9 +2880,9 @@ mod tests {
         document.as_object_mut().unwrap().remove("content_digest");
         let source = canonical(&document);
         assert!(validate_source(&source).is_err());
-        assert_eq!(bind_source(&source, false).unwrap().id, WIDGET_ID);
+        assert_eq!(validate_source_inner(&source, false).unwrap().id, WIDGET_ID);
         document.as_object_mut().unwrap().remove("object_tree");
-        assert!(bind_source(&canonical(&document), false).is_err());
+        assert!(validate_source_inner(&canonical(&document), false).is_err());
     }
 
     #[test]

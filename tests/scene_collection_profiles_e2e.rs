@@ -2221,7 +2221,7 @@ fn neutral_format_identifiers_and_legacy_alias_compatibility_across_cli_settings
 
 #[test]
 fn compositor_live_activation_and_bridge_survive_unrelated_widget_drift() {
-    use disc_library::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_DOCUMENT_PATH, CAPTURE_STUDIO_SOURCE};
+    use disc_library::capture_studio_widgets::{CAPTURE_STUDIO_DOCUMENT_PATH, CAPTURE_STUDIO_SOURCE};
     let dir = scratch("compositor-live");
     let widgets = dir.join(CAPTURE_STUDIO_DOCUMENT_PATH);
     fs::create_dir_all(widgets.parent().unwrap()).unwrap();

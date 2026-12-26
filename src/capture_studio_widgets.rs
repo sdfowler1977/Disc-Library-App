@@ -991,17 +991,37 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
 }
 
 /// Validate one declaration body against the binding's rules and return its
-/// parsed form. The two embedded declarations go through it on load; the
-/// tests drive tampered bodies through it to prove the rules refuse them.
+/// parsed form, including its authoring `content_digest` bookkeeping hash.
 pub fn validate_declaration(
     text: &str,
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
+    validate_declaration_inner(text, widget, commands, true)
+}
+
+/// Validate one declaration body structurally for runtime surface construction
+/// without gating production execution on a non-safety `content_digest` hash.
+pub fn validate_declaration_runtime(
+    text: &str,
+    widget: &str,
+    commands: &[&str],
+) -> Result<Value, BindingError> {
+    validate_declaration_inner(text, widget, commands, false)
+}
+
+fn validate_declaration_inner(
+    text: &str,
+    widget: &str,
+    commands: &[&str],
+    verify_digest: bool,
+) -> Result<Value, BindingError> {
     let document: Value =
         serde_json::from_str(text).map_err(|error| BindingError::Parse(error.to_string()))?;
     validate_format_and_identity(&document, widget)?;
-    check_digest(&document)?;
+    if verify_digest {
+        check_digest(&document)?;
+    }
     validate_slots(&document)?;
     validate_nodes(&document, commands)?;
     check_mode_state(&document)?;
