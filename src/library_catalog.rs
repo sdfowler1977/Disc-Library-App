@@ -1608,7 +1608,7 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
             .to_ascii_lowercase(),
     };
     let allowed: &[&str] = match action.as_str() {
-        "scan" => &["action", "root", "directory"],
+        "scan" => &["action", "root", "directory", "digest"],
         "report" | "recover" | "status" => &["action", "directory"],
         "save" => &["action", "source", "destination", "file_name", "directory"],
         other => return Err(format!("The catalog operation has no {other} action.")),
@@ -1635,10 +1635,15 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
 fn scan(input: &Value, config: &Config) -> R<Value> {
     let root = argument_path(input, "root")?;
     let dir = argument_dir(input, config)?;
+    let digest_content = match input.get("digest") {
+        None | Some(Value::Null) => config.digest_content,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("Invalid digest: expected a boolean or null.".into()),
+    };
     let mut catalog = Catalog::open(&dir)?;
     let report = catalog.scan(&root, &config.scan)?;
     let mut digests = 0;
-    if config.digest_content {
+    if digest_content {
         digests = catalog.digest_missing()?;
     }
     catalog.persist()?;
@@ -3362,5 +3367,53 @@ mod tests {
         assert_eq!(solo2["present"], true);
         assert_eq!(solo2["missing"], false);
         assert_eq!(solo2["status"], "present");
+    }
+
+    #[test]
+    fn scan_rejects_non_boolean_digest_before_touching_catalog() {
+        let dir = scratch("scan-digest-type");
+        let root = dir.join("library");
+        write(&root, "Movies/Signal.2025.mp4", b"signal movie payload");
+        let catalog_dir = dir.join("catalog");
+        let config = Config {
+            catalog_dir: catalog_dir.clone(),
+            scan: ScanOptions::default(),
+            digest_content: true,
+        };
+        for bad in [
+            json!("false"),
+            json!("true"),
+            json!(0),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            let err = operation(
+                &json!({"action": "scan", "root": root.display().to_string(), "digest": bad}),
+                &config,
+            )
+            .expect_err("non-boolean digest must be refused");
+            assert!(err.to_ascii_lowercase().contains("digest"), "{err}");
+            assert!(
+                !catalog_dir.exists(),
+                "rejected digest {bad} must not create catalog directory"
+            );
+        }
+
+        // Boolean false skips digests; explicit null inherits config.digest_content (true).
+        let skipped = operation(
+            &json!({"action": "scan", "root": root.display().to_string(), "digest": false}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(skipped["scan"]["added"], 1);
+        assert_eq!(skipped["scan"]["digests_taken"], 0);
+
+        let inherited = operation(
+            &json!({"action": "scan", "root": root.display().to_string(), "digest": null}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(inherited["scan"]["digests_taken"], 1);
     }
 }

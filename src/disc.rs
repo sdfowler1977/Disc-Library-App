@@ -491,9 +491,6 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
 
     let is_bdmv = root.join("BDMV").is_dir();
     let mut list = Vec::<Title>::new();
-    if root.join("AACS").exists() || root.join("BDSVM").exists() {
-        return Err("Protected Blu-ray. Add a playable video file instead.".into());
-    }
     let dvd = root.join("VIDEO_TS");
     if dvd.is_dir() {
         let names = fs::read_dir(&dvd)
@@ -658,9 +655,21 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
         .unwrap_or(0)
         .max(0) as u64;
 
+    let mut aacs_decrypter = if t.ext.eq_ignore_ascii_case("m2ts") {
+        t.parts
+            .first()
+            .and_then(|p| crate::aacs::AacsDecrypter::find_bluray_root(&p.path))
+            .map(|bd_root| crate::aacs::AacsDecrypter::open(&bd_root))
+            .transpose()?
+    } else {
+        None
+    };
+
     let mut file = File::create_new(dst).msg()?;
     let start = Instant::now();
-    let mut b = vec![0; 2 * 1024 * 1024];
+    // Exact multiple of 6,144-byte Blu-ray BDAV aligned units (336 × 6,144 = 2,064,384 B)
+    // and 2,048-byte DVD sectors (1,008 × 2,048 = 2,064,384 B).
+    let mut b = vec![0; 336 * crate::aacs::ALIGNED_UNIT_SIZE];
     let mut done = 0u64;
     let total = t.len();
     for part in &t.parts {
@@ -668,6 +677,7 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
         let mut cursor = part.start;
         f.seek(SeekFrom::Start(cursor)).msg()?;
         let mut left = part.bytes;
+        let mut unit_index = part.start / crate::aacs::ALIGNED_UNIT_SIZE as u64;
         while left > 0 {
             let n = left.min(b.len() as u64) as usize;
             let mut attempt = 0u32;
@@ -686,9 +696,16 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
                     }
                 }
             }
-            if t.ext == "vob" && scrambled(&b[..n])
-            {
+            if t.ext == "vob" && scrambled(&b[..n]) {
                 return Err("Protected DVD. Add a playable video file instead.".into());
+            }
+            if let Some(dec) = aacs_decrypter.as_mut() {
+                for unit_slice in b[..n].chunks_exact_mut(crate::aacs::ALIGNED_UNIT_SIZE) {
+                    let unit_arr: &mut [u8; crate::aacs::ALIGNED_UNIT_SIZE] =
+                        unit_slice.try_into().unwrap();
+                    dec.decrypt_aligned_unit(unit_index, unit_arr)?;
+                    unit_index += 1;
+                }
             }
             file.write_all(&b[..n]).msg()?;
             cursor += n as u64;

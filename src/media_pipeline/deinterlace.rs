@@ -96,6 +96,7 @@ struct Picture {
     width: usize,
     height: usize,
     top_first: bool,
+    progressive: bool,
 }
 
 /// The deinterlacer, which carries the pictures it still needs.
@@ -126,6 +127,23 @@ impl Deinterlacer {
     /// The first picture given has no picture before it, so nothing comes
     /// back until the second one arrives.
     pub fn push(&mut self, y: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>, width: usize, height: usize, top_first: bool) -> Option<Deinterlaced> {
+        self.push_adaptive(y, cb, cr, width, height, top_first, false)
+    }
+
+    /// Adaptive progressive-aware deinterlacing for mixed interlaced/progressive
+    /// streams (e.g. DVDs with 29.97i scenes and 23.976p soft-telecined credits).
+    /// Frames flagged `progressive == true` pass through bit-exact untouched
+    /// without bob stacking while interlaced frames run full BWDIF deinterlacing.
+    pub fn push_adaptive(
+        &mut self,
+        y: Vec<u8>,
+        cb: Vec<u8>,
+        cr: Vec<u8>,
+        width: usize,
+        height: usize,
+        top_first: bool,
+        progressive: bool,
+    ) -> Option<Deinterlaced> {
         let current = Picture {
             y,
             cb,
@@ -133,10 +151,20 @@ impl Deinterlacer {
             width,
             height,
             top_first,
+            progressive,
         };
         // The picture that was held is now the earlier one, and the picture
         // that was just given is the later one.
         let previous = self.previous.replace(current)?;
+        if previous.progressive {
+            return Some(Deinterlaced {
+                y: previous.y,
+                cb: previous.cb,
+                cr: previous.cr,
+                width: previous.width,
+                height: previous.height,
+            });
+        }
         let next = self.previous.as_ref()?;
         Some(self.rebuild(&previous, next))
     }
@@ -149,6 +177,15 @@ impl Deinterlacer {
     /// stream would be dropped.
     pub fn flush(&mut self) -> Option<Deinterlaced> {
         let held = self.previous.take()?;
+        if held.progressive {
+            return Some(Deinterlaced {
+                y: held.y,
+                cb: held.cb,
+                cr: held.cr,
+                width: held.width,
+                height: held.height,
+            });
+        }
         Some(self.rebuild(&held, &held))
     }
 
@@ -633,5 +670,56 @@ mod tests {
         for (index, value) in out.y.iter().enumerate() {
             assert_eq!(*value, interlaced[index % 16]);
         }
+    }
+
+    #[test]
+    fn adaptive_push_passes_progressive_frames_untouched_and_deinterlaces_interlaced() {
+        let mut frame_a = vec![0u8; 4 * 4];
+        let mut frame_b = vec![0u8; 4 * 4];
+        for line in 0..4 {
+            for col in 0..4 {
+                frame_a[line * 4 + col] = if line % 2 == 0 { 20 } else { 220 };
+                frame_b[line * 4 + col] = if line % 2 == 0 { 220 } else { 20 };
+            }
+        }
+        let mut deint = Deinterlacer::new(Parity::Auto);
+        assert!(deint
+            .push_adaptive(frame_a.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .is_none());
+        // Frame A was progressive -> returned bit-exact untouched even though Frame B moved!
+        let out_prog = deint
+            .push_adaptive(frame_b.clone(), vec![128; 4], vec![128; 4], 4, 4, true, false)
+            .expect("progressive frame emitted");
+        assert_eq!(out_prog.y, frame_a, "progressive frame must pass untouched");
+        // Frame B was interlaced -> deinterlaced against moving Frame A!
+        let out_inter = deint
+            .push_adaptive(frame_a.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .expect("interlaced frame emitted");
+        assert_ne!(out_inter.y, frame_b, "moving interlaced frame must be deinterlaced");
+        // Final held progressive frame passes untouched on flush.
+        let out_last = deint.flush().expect("flush");
+        assert_eq!(out_last.y, frame_a);
+    }
+
+    #[test]
+    fn bob_mode_passes_progressive_frames_untouched_without_stacking() {
+        let mut frame = vec![0u8; 4 * 4];
+        for line in 0..4 {
+            for col in 0..4 {
+                frame[line * 4 + col] = (line * 40 + col * 10 + 20) as u8;
+            }
+        }
+        let mut deint = Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
+        assert!(deint
+            .push_adaptive(frame.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .is_none());
+        let first = deint
+            .push_adaptive(frame.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .expect("first progressive frame emitted");
+        assert_eq!((first.width, first.height), (4, 4));
+        assert_eq!(first.y, frame);
+        let flushed = deint.flush().expect("flushed progressive frame");
+        assert_eq!((flushed.width, flushed.height), (4, 4));
+        assert_eq!(flushed.y, frame);
     }
 }

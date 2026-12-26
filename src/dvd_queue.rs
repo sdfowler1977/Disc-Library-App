@@ -73,12 +73,29 @@ fn encoder_log(software: bool, timing: bool) -> &'static str {
         (false, true) => "timing.log", (true, true) => "timing-software.log",
     }
 }
+fn spawn_bound(cmd: &mut Command, pid_file: Option<&Path>) -> R<Child> {
+    if let Some(path) = pid_file {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(old_pid) = text.trim().parse::<u32>() {
+                disc_os_ffi::fs::terminate_stale_worker_pid(old_pid);
+            }
+        }
+    }
+    let child = cmd.spawn().msg()?;
+    disc_os_ffi::fs::bind_child_to_parent_job(child.id());
+    if let Some(path) = pid_file {
+        let _ = fs::write(path, format!("{}\n", child.id()));
+    }
+    Ok(child)
+}
+
 fn start_encoder(job: &Path, software: bool, timing: bool) -> R<Child> {
     // Preserve prior receipts until the reader has committed this title.
     crate::playback::complete_read(job)?;
+    let pid_file = job.join("render.pid");
     if !timing && crate::planner::pending_audio_check(job) {
         let mut cmd=dvd_child("--queen-recheck-audio",job,encoder_log(software,timing))?;
-        return cmd.arg(job).spawn().msg();
+        return spawn_bound(cmd.arg(job), Some(&pid_file));
     }
     for file in ["audio-check.json", "audio-check.txt", "audio-check.log", "audio-failure.txt",
                  "encoded.json", "verified.json", "convert.txt", "decode.txt", "timeline.checked", "encoder.txt"] {
@@ -88,11 +105,49 @@ fn start_encoder(job: &Path, software: bool, timing: bool) -> R<Child> {
     let verb = if timing { "--queen-recover-timing" } else { "--queen-render" };
     let mut cmd = dvd_child(verb, job, encoder_log(software, timing))?;
     if software { cmd.env("DISC_SOFTWARE", "1"); }
-    cmd.arg(job).spawn().msg()
+    spawn_bound(cmd.arg(job), Some(&pid_file))
 }
 fn timing_retry(error: &str) -> bool {
     error.starts_with("Title duration mismatch,") || error == "Frame cadence changed"
         || error.starts_with("Picture count mismatch:")
+}
+/// Clear an unusable cached encode so the retry renders from the source.
+///
+/// A legacy or interrupted render may leave an output that cannot be
+/// rechecked. Removing its receipts, output and scratch parts makes the next
+/// pass take the ordinary fresh-render path instead of trusting stale state.
+fn clear_recheck_cache(job: &Path) -> R<()> {
+    for name in [
+        "encoded.json",
+        "audio-check.json",
+        "audio-check.txt",
+        "audio-check.log",
+        "encoded.mp4",
+        "original.ac3",
+        "convert.txt",
+    ] {
+        match fs::remove_file(job.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+        }
+    }
+    if let Ok(entries) = fs::read_dir(job) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("encoded.mp4.part.")
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 include!("automatic.rs");
@@ -110,11 +165,42 @@ fn eject_checks_original_volume_and_waits_for_removal(){
     assert_eq!(eject_original(&d,||vec![d.clone()],|_|Ok(()),||{}),"eject_failed");
     assert_eq!(eject_original(&d,||vec![d.clone()],|_|Err("busy".into()),||{}),"eject_failed");
 }
+pub(crate) fn auto_damage_recovery_enabled() -> bool {
+    fs::read_to_string(home().join("studio.json"))
+        .ok()
+        .and_then(|raw| crate::settings_registry::SettingsRegistry::from_json(&raw).ok())
+        .and_then(|r| r.get_bool("disc.auto_damage_recovery").ok())
+        .unwrap_or(true)
+}
+
 fn retry_read(error: &str) -> bool {
-    ["DVD read failed", "DVD reader skipped", "DVD stopped reading",
-     "DVD playback reported a navigation error", "DVD playback did not reach every chapter",
-     "DVD reader did not confirm", "Incomplete feature ", "Damaged DVD picture or sound"]
-        .iter().any(|prefix| error.starts_with(prefix))
+    [
+        "DVD read failed",
+        "DVD read stalled",
+        "Too many consecutive unreadable DVD sectors",
+        "DVD reader skipped",
+        "DVD stopped reading",
+        "DVD playback reported a navigation error",
+        "DVD playback did not reach every chapter",
+        "DVD reader did not confirm",
+        "Incomplete feature ",
+        "Damaged DVD picture or sound",
+    ]
+    .iter()
+    .any(|prefix| error.starts_with(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn retry_read_triggers_auto_recovery_for_stalls_and_bad_sectors() {
+    assert!(retry_read(
+        "DVD read stalled for 180s at 52.4% with no data (disc may be scratched)"
+    ));
+    assert!(retry_read(
+        "Too many consecutive unreadable DVD sectors (264) at sector 1022961"
+    ));
+    assert!(retry_read("DVD read failed"));
+    assert!(!retry_read("Cancelled by user"));
 }
 
 impl Job {
@@ -129,6 +215,9 @@ impl Job {
             .filter(|d| d.kind == "DVD")
             .ok_or("The AI DVD mode requires a mounted movie DVD. Use Adaptive for a file.")?;
         self.name = clean(&self.name);
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
+        }
         if self.name.is_empty() && self.manual.load(Ordering::Relaxed) {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
             return Ok(());
@@ -202,7 +291,7 @@ impl Job {
         let mut retried_menu=false;
         let mut retried_program=false;
         let job = if let Some((dir,idx))=resume {
-            self.queen_recovery(tx,&drive,&idx,&dir,"Previous DVD read incomplete")?
+            self.queen_recovery(tx,cfg,&drive,&idx,&dir,"Previous DVD read incomplete")?
         } else {loop {
             self.check()?;
             let job = self.local().join(format!("play-{}", id()));
@@ -251,6 +340,30 @@ impl Job {
                     };
                     self.check()?;
                     save(&job.join("read-failure.txt"), &e)?;
+                    // When a read already captured substantial verified footage
+                    // (>= 50 MB) and then stalled or hit an unreadable scratch,
+                    // jump straight into chapter recovery + AI gap repair
+                    // instead of wasting 20 minutes re-reading Layer 0 from 0%.
+                    let physical_scratch = e.starts_with("DVD read stalled")
+                        || e.starts_with("Too many consecutive unreadable DVD sectors");
+                    if physical_scratch
+                        && selection["range_start"].is_null()
+                        && file_count(&job.join("feature.mpg")) >= 50_000_000
+                    {
+                        if !auto_damage_recovery_enabled() {
+                            return Err(format!(
+                                "Physical damage detected on this DVD ({e}). Automatic damage repair is off in Settings — clean the disc or turn on 'Auto-repair damaged DVDs' to recover readable chapters."
+                            ));
+                        }
+                        crate::reliability::step(self, "scratch_direct_recovery", &e);
+                        self.event(
+                            tx,
+                            "Recovering",
+                            0.,
+                            "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
+                        );
+                        break self.queen_recovery(tx, cfg, &drive, &selection, &job, &e)?;
+                    }
                     crate::reliability::step(self,"read_retry",&e);
                     // Keep the first readable prefix until another path succeeds.
                     let mut retry=selection;
@@ -264,12 +377,26 @@ impl Job {
                     if idx["identity"]!=drive.key{return Err(e)}
                     save(&job.join("read-failure.txt"),&e)?;
                     if !idx["range_start"].is_null(){return Err(e)}
-                    break self.queen_recovery(tx,&drive,&idx,&job,&e)?;
+                    if !auto_damage_recovery_enabled() {
+                        return Err(format!(
+                            "Physical damage detected on this DVD ({e}). Automatic damage repair is off in Settings — clean the disc or turn on 'Auto-repair damaged DVDs' to recover readable chapters."
+                        ));
+                    }
+                    self.event(
+                        tx,
+                        "Recovering",
+                        0.,
+                        "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
+                    );
+                    break self.queen_recovery(tx,cfg,&drive,&idx,&job,&e)?;
                 }
                 Err(e) => return Err(e),
             }
         }};
         drop(permit);
+        if self.phase == "Saved" {
+            return Ok(());
+        }
         self.queen_finish_stage(tx, cfg, &job, false)
     }
     fn queen_read_stage(
@@ -305,6 +432,9 @@ impl Job {
         }
         if !drives().contains(&drive) {
             return Err("Reinsert the original DVD".into());
+        }
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
         }
         if self.name.is_empty() {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
@@ -373,13 +503,8 @@ impl Job {
         if repeat.is_none() && self.manual.load(Ordering::Relaxed){save(&request,"1")?;}
         let mut tasks = Tasks(vec![]);
         let mut capture = dvd_child("--dvd-play", &job, "navigation.log")?;
-        tasks.0.push(
-            capture
-                .arg(&drive.root)
-                .arg(&job)
-                .spawn()
-                .msg()?,
-        );
+        capture.arg(&drive.root).arg(&job);
+        tasks.0.push(spawn_bound(&mut capture, Some(&job.join("dvd-read.pid")))?);
         let mut last_read = (0, Instant::now());
         let mut sectors = 0;
         let mut menu_logged=false;
@@ -422,6 +547,19 @@ impl Job {
             }
             let n = file_count(&job.join("feature.mpg")).max(file_count(&job.join("program.tmp")));
             if n != last_read.0 { last_read = (n, Instant::now()); }
+            let stalled_secs = last_read.1.elapsed().as_secs();
+            // Never let a wedged USB optical drive stall Reading indefinitely with idle CPU/NPU/GPU.
+            const DVD_READ_STALL_TIMEOUT_SECS: u64 = 180;
+            if sectors > 0 && stalled_secs >= DVD_READ_STALL_TIMEOUT_SECS {
+                let pct = ((n as f64 / (sectors.max(1) as f64 * 2048.0)) * 100.0).min(99.9);
+                let msg = format!(
+                    "DVD read stalled for {stalled_secs}s at {pct:.1}% with no data (disc may be scratched or drive stopped responding). Clean the disc and retry."
+                );
+                let _ = save(&job.join("read-failure.txt"), &msg);
+                let _ = tasks.0[0].kill();
+                let _ = tasks.0[0].wait();
+                return Err(msg);
+            }
             let note = if sectors == 0 {
                 if repeat.is_some() {
                     "Opening the selected DVD program".to_owned()
@@ -432,12 +570,12 @@ impl Job {
                 } else if self.manual.load(Ordering::Relaxed) {
                     if !request.exists(){ save(&request, "1")?; }
                     "Opening manual DVD controls".to_owned()
-                } else { format!("Checking main feature and Play · {}s",last_read.1.elapsed().as_secs()) }
+                } else { format!("Checking main feature and Play · {}s", stalled_secs) }
             } else {
-                if last_read.1.elapsed().as_secs() >= 12 {
+                if stalled_secs >= 12 {
                     if n==0 && job.join("navigation.read").is_file(){
-                        format!("Opening DVD playback · {}s",last_read.1.elapsed().as_secs())
-                    } else {format!("Waiting for DVD data for {}s", last_read.1.elapsed().as_secs())}
+                        format!("Opening DVD playback · {}s", stalled_secs)
+                    } else {format!("Waiting for DVD data for {}s (timeout {}s)", stalled_secs, DVD_READ_STALL_TIMEOUT_SECS)}
                 } else { format!("{aspect}  ·  Reading DVD before encoding") }
             };
             self.event(
@@ -504,7 +642,7 @@ impl Job {
                     if recheck && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"cached_encode_retry",&error);
                         // A stale or incomplete cache may never skip the fresh render.
-                        fs::remove_file(job.join("convert.txt")).msg()?;
+                        clear_recheck_cache(job)?;
                     } else if !timing && timing_retry(&error) && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"timing_retry",&error);
                         timing = true;
@@ -549,6 +687,7 @@ impl Job {
             || crate::planner::damaged_source(&job) { return None; }
         if idx["tracks"].as_array().is_some_and(|t|t.len()>1) && idx["reader_audio"]!=128 && idx["multi_audio"]!=true && !job.join("sectors.json").exists(){return None}
         let bytes = crate::playback::complete_read(&job).ok()?;
+        crate::playback::ensure_owned_navigation_log(&drive.root, &job).ok()?;
         let encoded = record(&job.join("encoded.json")).is_ok_and(|report| {
             report["source_bytes"] == bytes && report["selection"] == idx
                 && file_count(&job.join("encoded.mp4")) > 0
@@ -595,11 +734,9 @@ impl Job {
             "Checking source frames, chapter boundaries and audio",
         );
         if job.join("decode.txt").exists() { fs::remove_file(job.join("decode.txt")).msg()?; }
-        let mut tasks = Tasks(vec![dvd_child("--queen-verify", job, "verify.log")?
-            .arg(job)
-            .arg(&self.name)
-            .spawn()
-            .msg()?]);
+        let mut verify_cmd = dvd_child("--queen-verify", job, "verify.log")?;
+        verify_cmd.arg(job).arg(&self.name);
+        let mut tasks = Tasks(vec![spawn_bound(&mut verify_cmd, Some(&job.join("verify.pid")))?]);
         loop {
             self.check()?;
             if let Some(x) = tasks.0[0].try_wait().msg()? {

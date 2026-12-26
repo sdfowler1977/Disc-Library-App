@@ -186,6 +186,8 @@ pub struct ExtraSettings {
     pub accelerator_halo: usize,
     pub accelerator_budget_ms: f64,
     pub denoise_grain_mode: String,
+    /// AI enhancement tier: "auto" | "fast" | "temporal_ai" | "deep_ai".
+    pub upscale_mode: String,
     /// Invalid persisted policy rows, retained verbatim until that key is repaired.
     pub invalid_policy_rows: Vec<(String, String)>,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
@@ -223,6 +225,10 @@ pub struct ExtraSettings {
     pub node_advertise: bool,
     // Row 64: Headless MCP server port (--serve [port])
     pub serve_port: Option<u16>,
+    // The ACP agent endpoint switch on the serve surface (adv.serve_acp)
+    pub serve_acp: bool,
+    // The A2A task exchange endpoint switch on the serve surface (adv.serve_a2a)
+    pub serve_a2a: bool,
     // Row 65: Import action source path (--import)
     pub import_source: String,
     // Row 66: Guided DVD action source path (--queen-dvd)
@@ -304,6 +310,7 @@ impl Default for ExtraSettings {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: String::new(),
             ffmpeg_path: String::new(),
@@ -325,6 +332,8 @@ impl Default for ExtraSettings {
             node_ip: String::new(),
             node_advertise: false,
             serve_port: None,
+            serve_acp: false,
+            serve_a2a: false,
             import_source: String::new(),
             queen_dvd_source: String::new(),
             library_scan_queen: false,
@@ -407,6 +416,11 @@ impl ExtraSettings {
                 {
                     self.denoise_grain_mode = v.to_owned()
                 }
+                "adv.upscale_mode"
+                    if matches!(v, "auto" | "fast" | "temporal_ai" | "deep_ai") =>
+                {
+                    self.upscale_mode = v.to_owned()
+                }
                 key @ ("adv.accelerator"
                 | "adv.accelerator_tile"
                 | "adv.accelerator_halo"
@@ -434,6 +448,8 @@ impl ExtraSettings {
                 "adv.node_ip" => self.node_ip = v.to_owned(),
                 "adv.node_advertise" => self.node_advertise = parse_truthy(v),
                 "adv.serve_port" => self.serve_port = v.parse::<u16>().ok(),
+                "adv.serve_acp" => self.serve_acp = parse_truthy(v),
+                "adv.serve_a2a" => self.serve_a2a = parse_truthy(v),
                 "adv.import_source" => self.import_source = v.to_owned(),
                 "adv.queen_dvd_source" => self.queen_dvd_source = v.to_owned(),
                 "adv.library_scan_queen" => self.library_scan_queen = parse_truthy(v),
@@ -497,6 +513,7 @@ impl ExtraSettings {
         if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
         if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
         if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
+        if self.upscale_mode != "auto" { out.push_str(&format!("adv.upscale_mode={}\n", self.upscale_mode)); }
         for (key, value) in &self.invalid_policy_rows { out.push_str(&format!("{key}={value}\n")); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
@@ -526,6 +543,12 @@ impl ExtraSettings {
         }
         if let Some(p) = self.serve_port {
             out.push_str(&format!("adv.serve_port={p}\n"));
+        }
+        if self.serve_acp {
+            out.push_str("adv.serve_acp=true\n");
+        }
+        if self.serve_a2a {
+            out.push_str("adv.serve_a2a=true\n");
         }
         push_str(&mut out, "adv.import_source", &self.import_source);
         push_str(&mut out, "adv.queen_dvd_source", &self.queen_dvd_source);
@@ -808,7 +831,7 @@ fn engines_value(lines: &[String], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_engines_file(key: &str) -> Option<String> {
+pub fn read_engines_file(key: &str) -> Option<String> {
     let exe = env::current_exe().ok()?;
     let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
     text.lines()
@@ -840,6 +863,20 @@ pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
         return Err(format!("Invalid saved {key} value: {value:?}"));
     }
     Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
+}
+
+/// Whether hardware accelerators are enabled under the active CLI override
+/// (`--accelerator`) or persisted `adv.accelerator` setting.
+///
+/// Enabled by default (R20) unless explicitly disabled with `"cpu"`.
+pub fn accelerators_enabled() -> bool {
+    if let Some((_, value)) = get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    !load_extra_settings()
+        .accelerator
+        .trim()
+        .eq_ignore_ascii_case("cpu")
 }
 
 /// Saved grain handling for the local picture path.
@@ -1595,6 +1632,29 @@ pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// AI enhancement quality/speed tier: "auto" (default), "fast", "temporal_ai", or "deep_ai".
+pub fn resolve_upscale_mode(extra: &ExtraSettings) -> Resolved<String> {
+    let cli = get_cli_override("upscale_mode");
+    let env_val = env::var("DISC_UPSCALE_MODE").ok();
+    let raw = resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some(("DISC_UPSCALE_MODE", env_val)),
+        None,
+        &extra.upscale_mode,
+        "auto",
+    );
+    let norm = match raw.value.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "temporal_ai" | "smart" | "smart_ai" => "temporal_ai",
+        "deep_ai" | "max" | "max_ai" => "deep_ai",
+        _ => "auto",
+    };
+    Resolved {
+        value: norm.to_owned(),
+        source: raw.source,
+    }
+}
+
 /// Capture automation: start recording automatically when a source is detected.
 /// Priority: CLI > env (DISC_CAPTURE_AUTO_RECORD) > config.
 pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
@@ -1613,28 +1673,27 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
 /// tests that only read environment-backed settings hold a concurrent read
 /// guard via `test_env_read_lock()` so parallel readers never race with
 /// temporary `TestDataDir` / env overrides.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+///
+/// The guard and the temporary data directory live in the library crate
+/// because the library and the binaries compile the same settings module:
+/// one guard keeps every writer in one process on the same lock.
+pub static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
     TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
-pub(crate) fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+pub fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
     TEST_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
-#[cfg(test)]
-pub(crate) struct TestDataDir {
+pub struct TestDataDir {
     previous: Option<std::ffi::OsString>,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
 }
-#[cfg(test)]
 impl TestDataDir {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let path = env::temp_dir().join(format!(
             "disc-library-test-{tag}-{}-{}",
             std::process::id(),
@@ -1649,7 +1708,6 @@ impl TestDataDir {
         Self { previous, path }
     }
 }
-#[cfg(test)]
 impl Drop for TestDataDir {
     fn drop(&mut self) {
         match &self.previous {
@@ -1747,6 +1805,7 @@ mod tests {
             accelerator_halo: 8,
             accelerator_budget_ms: 12.5,
             denoise_grain_mode: "preserve".into(),
+            upscale_mode: "temporal_ai".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
@@ -1768,6 +1827,8 @@ mod tests {
             node_ip: "127.0.0.1".into(),
             node_advertise: true,
             serve_port: Some(18770),
+            serve_acp: true,
+            serve_a2a: true,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
@@ -1955,6 +2016,7 @@ mod tests {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),
@@ -1976,6 +2038,8 @@ mod tests {
             node_ip: "10.0.0.2".into(),
             node_advertise: true,
             serve_port: Some(18777),
+            serve_acp: false,
+            serve_a2a: false,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
