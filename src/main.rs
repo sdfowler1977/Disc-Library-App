@@ -6,6 +6,7 @@ mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
 mod unified_pipeline;
+mod guided;
 mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;

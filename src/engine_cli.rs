@@ -4881,6 +4881,7 @@ pub fn help() -> String {
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
+         --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );

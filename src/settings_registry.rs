@@ -2347,6 +2347,10 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
     basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
     basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
+    for key in ["capture.auto_grab", "capture.auto_crop", "capture.auto_upscale",
+                "capture.auto_start", "capture.auto_levels", "capture.auto_calculate"] {
+        basic.insert(key.to_owned(), SettingValue::Bool(true));
+    }
     presets.insert(Mode::Basic, basic);
 
     let mut professional = BTreeMap::new();
@@ -5078,6 +5082,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("capture.auto_grab", "Find the playing window or game", false),
+        ("capture.auto_crop", "Remove black bars on every edge", false),
+        ("capture.auto_upscale", "Improve picture size without shrinking it", false),
+        ("capture.auto_start", "Wait for playback, speech or gameplay", false),
+        ("capture.auto_levels", "Balance microphone and desktop sound", false),
+        ("capture.auto_calculate", "Calculate recording quality from picture size and speed", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
