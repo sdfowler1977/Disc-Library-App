@@ -787,12 +787,21 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
             let kind = accel["kind"].as_str().unwrap_or("accelerator");
             let name = accel["name"].as_str().unwrap_or("device");
             let mem = format_bytes_compact(accel["device_bytes"].as_u64().unwrap_or(0));
-            let unified = if accel["unified"].as_bool().unwrap_or(false) {
-                "unified"
-            } else {
-                "dedicated"
+            let backing = match accel["backing"].as_str() {
+                Some("system") => "unified",
+                Some("device") => "dedicated",
+                Some(_) => "unknown backing",
+                None if accel["unified"] == true => "unified",
+                None if accel["device_bytes"].as_u64().unwrap_or(0) > 0 => "dedicated",
+                None => "unknown backing",
             };
-            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {unified})"));
+            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {backing})"));
+            if let Some(id) = accel["device_id"].as_str() {
+                let headroom = accel["headroom_bytes"].as_u64()
+                    .map(format_bytes_compact).unwrap_or_else(|| "unknown".into());
+                let source = accel["headroom_source"].as_str().unwrap_or("unmeasured");
+                push_wrapped(&mut lines, format!("{id}  ·  Headroom {headroom} ({source})"));
+            }
         }
     }
     lines
@@ -933,7 +942,9 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             ),
         );
         let receipt = &response["receipt"];
-        let count = receipt["dispatches"].as_array().map_or(0, Vec::len);
+        let count = receipt["total_dispatches"].as_u64().unwrap_or_else(|| {
+            receipt["dispatches"].as_array().map_or(0, Vec::len) as u64
+        });
         let out_bytes = format_bytes_compact(receipt["output"]["bytes"].as_u64().unwrap_or(0));
         let planes = receipt["output"]["planes"].as_u64().unwrap_or(0);
         let det = if receipt["deterministic"].as_bool().unwrap_or(false) {
@@ -1025,6 +1036,7 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             "not present"
         };
         let vec_bytes = eng["vector_bytes"].as_u64().unwrap_or(0);
+        let vector = if vec_bytes == 0 { "unknown".to_owned() } else { format!("{vec_bytes} B") };
         let device_bytes = eng["device_bytes"].as_u64().unwrap_or(0);
         let mem_label = if device_bytes > 0 {
             format_bytes_compact(device_bytes)
@@ -1043,7 +1055,7 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "Engine {name}: {status}  ·  VRAM: {mem_label}  ·  Vector width: {vec_bytes} B  ·  Workgroup: {wg}"
+                "Engine {name}: {status}  ·  VRAM: {mem_label}  ·  Vector width: {vector}  ·  Workgroup: {wg}"
             ),
         );
     }

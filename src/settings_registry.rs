@@ -2369,6 +2369,12 @@ impl SettingsRegistry {
         self
     }
 
+    /// The inventory already supplied by this session. Reading this view
+    /// never initiates operating-system or peer discovery.
+    pub fn published_compute_devices(&self) -> Option<&[ComputeDevice]> {
+        self.compute_devices.as_deref()
+    }
+
     /// The active compute device inventory used to validate `enc.device`.
     pub fn compute_devices(&self) -> Vec<ComputeDevice> {
         match &self.compute_devices {

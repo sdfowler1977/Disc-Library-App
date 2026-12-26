@@ -5495,6 +5495,8 @@ impl Desktop {
                     "height": {"type": "integer"},
                     "kernel": {"type": "string"},
                     "tile_width": {"type": "integer"},
+                    "receipt_offset": {"type": "integer"},
+                    "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
             } else if name == "output_projector" {

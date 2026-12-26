@@ -190,9 +190,6 @@ const _: () = {
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
 
-/// Hexagon HTP HVX vector length in bytes (1024-bit HVX on Hexagon v68/v69/v73/v75/v79+).
-#[cfg(windows)]
-const HEXAGON_HTP_HVX_VECTOR_BYTES: u32 = 128;
 /// QNN_PROPERTY_GROUP_DEVICE = QNN_PROPERTY_GROUP_CORE (0) + 1500.
 #[cfg(windows)]
 const QNN_PROPERTY_GROUP_DEVICE: u32 = 1500;
@@ -201,9 +198,9 @@ const QNN_PROPERTY_GROUP_DEVICE: u32 = 1500;
 const QNN_PROPERTY_SUPPORTED: u64 = 1000;
 
 /// Probe the installed Windows QNN HTP provider without acquiring the HTP
-/// session mutex or creating a live HTP session, returning the measured HVX
-/// vector width in bytes (128) when a compatible Core API 2.x HTP provider
-/// with device infrastructure is present, or 0 when absent/unverified.
+/// session mutex or creating a live HTP session. Provider availability alone
+/// cannot establish the vector width of a particular adapter, so the value
+/// remains unknown until an adapter-specific execution query exists.
 ///
 /// Results are cached behind `npu_package::ProviderFingerprint` so repeated
 /// memory-budget or capability scans never re-load the provider DLL.
@@ -262,7 +259,7 @@ pub(crate) fn probe_hvx_vector_bytes() -> u32 {
                 return None;
             }
         }
-        Some(HEXAGON_HTP_HVX_VECTOR_BYTES)
+        Some(0)
     })()
     .unwrap_or(0);
     let mut guard = HVX_CACHE

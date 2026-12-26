@@ -4,6 +4,7 @@
 pub const QNN_LOG_LEVEL_ERROR: u32 = 1;
 /// QNN SDK `QnnLog_Level_t` verbose log level.
 pub const QNN_LOG_LEVEL_VERBOSE: u32 = 4;
+pub const RESAMPLE_THREADS: u32 = 256;
 /// Environment variable that opts into verbose QNN diagnostics on stderr.
 pub const QNN_LOG_ENV: &str = "DISC_LIBRARY_QNN_LOG";
 
@@ -41,11 +42,91 @@ thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
     pub static JOB_DEVICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The resource mode selected for this operation, independent of device identity.
+    pub static JOB_MEMORY_MODE: std::cell::Cell<ComputeMemoryMode> = const { std::cell::Cell::new(ComputeMemoryMode::Standard) };
     #[cfg(windows)]
     static NPU_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     #[cfg(windows)]
     static SCOPED_NPU_DEVICE: std::cell::RefCell<Option<(Option<String>, DeviceInfo)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeMemoryMode {
+    Standard,
+    Performance,
+    Yolo,
+}
+
+/// Pin a single operation to the device that was admitted. Nested scopes and
+/// unwinding restore the previous pin so unrelated work cannot inherit it.
+pub fn with_job_device<T>(id: &str, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JOB_DEVICE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = JOB_DEVICE.with(|slot| slot.borrow_mut().replace(id.to_owned()));
+    let _restore = Restore(previous);
+    run()
+}
+
+pub fn with_job_memory_mode<T>(mode: ComputeMemoryMode, run: impl FnOnce() -> T) -> T {
+    struct Restore(ComputeMemoryMode);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JOB_MEMORY_MODE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = JOB_MEMORY_MODE.with(|slot| slot.replace(mode));
+    let _restore = Restore(previous);
+    run()
+}
+
+pub type GraphReservation = Box<dyn Send + Sync>;
+pub type GraphReservationCallback = fn(&str, u64, u64, u64) -> Result<GraphReservation, String>;
+static GRAPH_RESERVATION: std::sync::OnceLock<GraphReservationCallback> =
+    std::sync::OnceLock::new();
+static GRAPH_POLICY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn graph_policy_epoch() -> u64 {
+    GRAPH_POLICY_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+pub fn set_graph_policy_epoch(epoch: u64) {
+    let previous = GRAPH_POLICY_EPOCH.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+    if epoch > previous {
+        #[cfg(windows)]
+        execution::retire_stale_graphs();
+    }
+}
+
+// Removing a stale cache entry must leave any in-flight graph and its
+// reservation alive until the final dispatch releases its reference.
+#[cfg(any(windows, test))]
+fn take_stale_cache<T: Default>(cached: u64, current: u64, entries: &mut T) -> Option<T> {
+    (cached < current).then(|| std::mem::take(entries))
+}
+
+pub fn register_graph_reservation(callback: GraphReservationCallback) -> Result<(), &'static str> {
+    GRAPH_RESERVATION
+        .set(callback)
+        .map_err(|_| "graph reservation already registered")
+}
+
+/// The guard must live as long as the associated buffers or cached graph.
+/// A missing policy integration is reported explicitly to the caller, which
+/// must still enforce its physical allocation checks.
+pub fn reserve_graph_memory(
+    id: &str,
+    measured_total: u64,
+    local_charge: u64,
+    host_charge: u64,
+) -> Result<Option<GraphReservation>, String> {
+    GRAPH_RESERVATION
+        .get()
+        .map(|callback| callback(id, measured_total, local_charge, host_charge))
+        .transpose()
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +308,10 @@ pub(super) struct Device {
     pub(super) npu: bool,
     pub(super) feature_level: u32,
     pub(super) name: String,
+    /// Exact adapter identity used for admission and execution.
+    pub(super) id: String,
+    pub(super) dedicated_bytes: Option<u64>,
+    pub(super) unified: bool,
 }
 
 #[cfg(windows)]
@@ -390,32 +475,112 @@ fn probe_entry_is_reusable<F: PartialEq>(cached_fp: &F, current_fp: &F, report: 
 
 static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
     std::sync::Mutex::new(None);
+static PROBE_PUBLISHED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static PROBE_REFRESH_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PROBE_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Return `true` when the process already holds a non-contended compute probe
-/// report whose device/driver fingerprint matches the current host state (so
-/// calling [`probe`] will return immediately without opening an HTP session).
-pub fn has_reusable_probe() -> bool {
-    let current_fp = current_probe_fingerprint();
-    let guard = PROBE_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .as_ref()
-        .is_some_and(|(cached_fp, report)| probe_entry_is_reusable(cached_fp, &current_fp, report))
+#[derive(Debug, Clone)]
+pub struct ProbeSnapshot {
+    pub report: Option<Report>,
+    pub age: Option<std::time::Duration>,
+    pub source: &'static str,
+    pub refresh_error: Option<String>,
+    pub refreshing: bool,
 }
 
-/// Return the most recent in-process compute probe report if one has already
-/// executed and the live device/driver fingerprint has not changed. Never
-/// initiates a hardware probe.
-pub fn cached_probe() -> Option<Report> {
-    let current_fp = current_probe_fingerprint();
+/// A passive published view. It never enumerates adapters or starts a driver.
+pub fn probe_snapshot() -> ProbeSnapshot {
+    ProbeSnapshot {
+        report: cached_probe(),
+        age: PROBE_PUBLISHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|at| at.elapsed()),
+        source: "compute probe",
+        refresh_error: PROBE_REFRESH_ERROR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        refreshing: PROBE_REFRESHING.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+/// Schedule one bounded background refresh; redraw and click paths may call
+/// this repeatedly without enumerating hardware on the calling thread.
+pub fn request_probe_refresh() -> Result<bool, String> {
+    use std::sync::atomic::Ordering;
+    if PROBE_REFRESHING.swap(true, Ordering::AcqRel) {
+        return Ok(false);
+    }
+    match std::thread::Builder::new()
+        .name("compute-probe".into())
+        .spawn(|| {
+            let outcome = std::panic::catch_unwind(refresh_probe);
+            let error = outcome.err().map(|_| "compute discovery failed".to_owned());
+            *PROBE_REFRESH_ERROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = error;
+            PROBE_REFRESHING.store(false, Ordering::Release);
+        }) {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            PROBE_REFRESHING.store(false, Ordering::Release);
+            let message = error.to_string();
+            *PROBE_REFRESH_ERROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
+            Err(message)
+        }
+    }
+}
+
+/// Return `true` when a non-contended report is already published. This is a
+/// passive hint; only an explicit refresh checks the current hardware identity.
+pub fn has_reusable_probe() -> bool {
     let guard = PROBE_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .as_ref()
-        .filter(|(cached_fp, _)| *cached_fp == current_fp)
-        .map(|(_, report)| report.clone())
+        .is_some_and(|(_, report)| !report_has_htp_contention(report))
+}
+
+/// Return the most recent in-process compute probe report without touching
+/// hardware. The snapshot age lets callers decide whether to request refresh.
+fn current_pressure(mut report: Report) -> Report {
+    // Identity can be reused until topology changes. Pressure has its own
+    // sampling clock, and expires even when no adapters have changed.
+    let inventory = crate::accel::cached_accelerators().unwrap_or_default();
+    for device in &mut report.devices {
+        let pin = format!("{}:{}", device.backend, device.id);
+        device.available_bytes = inventory
+            .iter()
+            .find(|item| item.dispatch_id_matches(&pin))
+            .and_then(|item| {
+                if cfg!(windows) {
+                    None
+                } else {
+                    item.headroom_bytes
+                }
+            });
+    }
+    report
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn invalidate_probe() {
+    *PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PROBE_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::accel::invalidate_pressure();
+}
+
+pub fn cached_probe() -> Option<Report> {
+    let guard = PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .map(|(_, report)| current_pressure(report.clone()))
 }
 
 /// Fast OS adapter identity check for whether an explicit `npu:<device_id>`
@@ -501,7 +666,7 @@ pub fn probe_gpu_only() -> Report {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_fp, report)) = guard.as_ref() {
             if cached_fp == &current_fp {
-                return report.clone();
+                return current_pressure(report.clone());
             }
         }
     }
@@ -532,6 +697,7 @@ pub fn probe_gpu_only() -> Report {
             });
         report.adapters = verified.iter().map(|d| d.name.clone()).collect();
         report.devices = verified;
+        crate::accel::refresh_accelerators();
         if report.gpu.is_ok() {
             report.direct_ml = Ok("graph execution verified by impulse readback".into());
         }
@@ -551,7 +717,7 @@ pub fn probe() -> Report {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_fp, report)) = guard.as_ref() {
             if probe_entry_is_reusable(cached_fp, &fp_before, report) {
-                return report.clone();
+                return current_pressure(report.clone());
             }
         }
     }
@@ -561,6 +727,15 @@ pub fn probe() -> Report {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some((fp_after, fresh.clone()));
+    *PROBE_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    fresh
+}
+
+fn refresh_probe() -> Report {
+    let fresh = probe_uncached();
+    let fingerprint = current_probe_fingerprint();
+    *PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, fresh.clone()));
+    *PROBE_PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     fresh
 }
 
@@ -623,6 +798,7 @@ fn probe_uncached() -> Report {
             });
         report.adapters = verified.iter().map(|d| d.name.clone()).collect();
         report.devices = verified;
+        crate::accel::refresh_accelerators();
         if report.gpu.is_ok() {
             report.direct_ml = Ok("graph execution verified by impulse readback".into());
         }
@@ -631,6 +807,7 @@ fn probe_uncached() -> Report {
     #[cfg(target_os = "linux")]
     {
         let (devices, gpu) = driver::probe();
+        crate::accel::publish_verification(&devices);
         Report {
             adapters: devices.iter().map(|device| device.name.clone()).collect(),
             devices,
@@ -661,12 +838,40 @@ pub(crate) fn gpu_measurements() -> Vec<DeviceInfo> {
     driver::measure_devices()
 }
 
+/// Submission geometry for a resampling tile. System graph providers own
+/// the workgroups they choose internally. A driver launch takes its block
+/// size from the binding that was admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelLaunch {
+    Driver { threads: u32 },
+    SystemGraphics,
+    Neural,
+}
+
 /// Execute one planar single-channel 2× resampling tile using the exact
 /// requested filter kernel. Input pixels must be normalized to `[0.0, 1.0]`.
 /// Returns the output tile together with the truthful runtime backend/device
 /// label that executed it.
 pub fn dispatch_kernel(
     npu: bool,
+    kernel: ResampleKernel,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
+    let launch = if npu {
+        KernelLaunch::Neural
+    } else if cfg!(windows) {
+        KernelLaunch::SystemGraphics
+    } else {
+        KernelLaunch::Driver { threads: RESAMPLE_THREADS }
+    };
+    dispatch_bound_kernel(launch, kernel, pixels, width, height, scale)
+}
+
+pub fn dispatch_bound_kernel(
+    launch: KernelLaunch,
     kernel: ResampleKernel,
     pixels: &[f32],
     width: usize,
@@ -685,29 +890,23 @@ pub fn dispatch_kernel(
     if pixels.iter().any(|value| !value.is_finite()) {
         return Err("compute input contains a non-finite pixel".to_string());
     }
-    #[cfg(windows)]
-    {
-        if npu {
+    match launch {
+        #[cfg(windows)]
+        KernelLaunch::Neural => {
             let device = select_npu_for_dispatch()?;
             let (values, detail) = npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
             Ok((values, format!("Hexagon NPU ({})", device.name)))
-        } else {
+        }
+        #[cfg(windows)]
+        KernelLaunch::SystemGraphics => {
             execution::dispatch_kernel(false, kernel, pixels, width, height, scale)
         }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if npu {
-            Err("no supported Linux NPU execution path".into())
-        } else {
-            driver::dispatch_kernel(kernel, pixels, width, height, scale)
+        #[cfg(target_os = "linux")]
+        KernelLaunch::Driver { threads } if (1..=i32::MAX as u32).contains(&threads) => {
+            driver::dispatch_kernel(kernel, pixels, width, height, scale, threads)
         }
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (npu, kernel);
-        Err("DirectML acceleration requires Windows; use the deterministic CPU path".to_string())
+        _ => Err("kernel launch unavailable for this platform or block size".into()),
     }
 }
 
@@ -1113,6 +1312,65 @@ pub fn deformable_align_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_launch_does_not_open_an_unrelated_backend() {
+        for threads in [0, u32::MAX] {
+            let error = dispatch_bound_kernel(
+                KernelLaunch::Driver { threads },
+                ResampleKernel::Nearest,
+                &[0.5],
+                1,
+                1,
+                2,
+            )
+            .unwrap_err();
+            assert!(error.contains("launch unavailable"));
+        }
+    }
+
+    #[test]
+    fn stale_cache_releases_idle_entries_but_retains_active_guards() {
+        use std::sync::Arc;
+        let active = Arc::new(());
+        let idle = Arc::new(());
+        let weak = Arc::downgrade(&idle);
+        let mut entries = vec![active.clone(), idle];
+        assert!(take_stale_cache(9, 9, &mut entries).is_none());
+        assert!(take_stale_cache(9, 8, &mut entries).is_none());
+        drop(take_stale_cache(9, 10, &mut entries));
+        assert!(entries.is_empty());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[test]
+    fn operation_device_and_mode_scopes_restore_after_unwind() {
+        JOB_DEVICE.with(|slot| assert!(slot.borrow().is_none()));
+        let result = std::panic::catch_unwind(|| {
+            with_job_device("gpu:first", || {
+                with_job_memory_mode(ComputeMemoryMode::Yolo, || {
+                    with_job_device("gpu:second", || {
+                        JOB_DEVICE
+                            .with(|slot| assert_eq!(slot.borrow().as_deref(), Some("gpu:second")));
+                        JOB_MEMORY_MODE
+                            .with(|slot| assert_eq!(slot.get(), ComputeMemoryMode::Yolo));
+                        panic!("scope exit");
+                    });
+                });
+            })
+        });
+        assert!(result.is_err());
+        JOB_DEVICE.with(|slot| assert!(slot.borrow().is_none()));
+        JOB_MEMORY_MODE.with(|slot| assert_eq!(slot.get(), ComputeMemoryMode::Standard));
+    }
+
+    #[test]
+    fn passive_probe_snapshot_does_not_publish_hardware() {
+        let snapshot = probe_snapshot();
+        assert_eq!(snapshot.report.is_some(), cached_probe().is_some());
+        assert_eq!(snapshot.source, "compute probe");
+    }
 
     fn sample_report(npu: Result<&str, &str>) -> Report {
         Report {

@@ -992,6 +992,13 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
             crate::memory_budget::CeilingSource::Configured => "configured",
         },
         "ceiling_bytes": status.ceiling.bytes(),
+        "mode_clamped": !status.mode.is_yolo()
+            && status.measured_system_total != 0
+            && match status.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > status.system_ceiling,
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "reserve_bytes": status.reserve,
         "effective_reserve_bytes": status.effective_reserve,
         "system_ceiling": status.system_ceiling,
@@ -2005,9 +2012,9 @@ pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::Budget
         }
     };
     if use_shared {
-        Ok(crate::memory_budget::shared_policy())
+        Ok(crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached()))
     } else {
-        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
+        Ok(parsed.to_config().to_policy(crate::memory_budget::measure_cached()))
     }
 }
 
@@ -2216,6 +2223,13 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
         "mode": policy.mode.label(),
         "ceiling": policy.ceiling.label(),
         "ceiling_bytes": policy.ceiling.bytes(),
+        "mode_clamped": !policy.mode.is_yolo()
+            && policy.capacity.system_total != 0
+            && match policy.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > policy.system_ceiling(),
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "ceiling_source": match policy.ceiling_source() {
             crate::memory_budget::CeilingSource::Auto => "auto",
             crate::memory_budget::CeilingSource::Configured => "configured",

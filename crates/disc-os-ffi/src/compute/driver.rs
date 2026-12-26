@@ -180,6 +180,37 @@ impl Api {
             Err(format!("GPU {operation} failed ({code})"))
         }
     }
+    fn check_current_capacity(&self, required: usize) -> Result<(), String> {
+        if let Some(query) = self.mem_info {
+            let (mut free, mut total) = (0usize, 0usize);
+            // SAFETY: Called after creating the selected device context; output pointers are valid.
+            Api::check(
+                unsafe { query(&mut free, &mut total) },
+                "memory pressure query",
+            )?;
+            if required > free {
+                return Err(format!("GPU requires {required} bytes, {free} available"));
+            }
+        }
+        Ok(())
+    }
+    fn check_launch_threads(&self, device: Device, threads: u32) -> Result<(), String> {
+        let mut block = 0i32;
+        let mut axis = 0i32;
+        // SAFETY: Scalar outputs are valid; attribute 1 is max threads per block,
+        // attribute 2 is max X dimension.
+        unsafe {
+            Api::check(
+                (self.attribute)(&mut block, 1, device),
+                "block thread limit",
+            )?;
+            Api::check((self.attribute)(&mut axis, 2, device), "block X limit")?;
+        }
+        if block < threads as i32 || axis < threads as i32 {
+            return Err("GPU 256-thread launch unsupported by selected device".into());
+        }
+        Ok(())
+    }
     fn devices(&self) -> Result<Vec<Device>, String> {
         // SAFETY: All pointers below refer to live stack values; driver is initialized first.
         unsafe {
@@ -270,11 +301,26 @@ fn verified_devices_with_free(api: &Api) -> Result<Vec<(Device, Option<u64>)>, S
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some((fp, fresh.clone()));
+    // A verification pass may have changed device pressure. Cached identity
+    // metadata must not retain a preceding free-memory observation.
+    *METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     fresh
 }
 
 fn verified_devices(api: &Api) -> Result<Vec<Device>, String> {
     verified_devices_with_free(api).map(|entries| entries.into_iter().map(|(d, _)| d).collect())
+}
+
+fn invalidate_driver_caches() {
+    super::invalidate_probe();
+    *VERIFIED_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *METADATA_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 fn select_device(
@@ -295,13 +341,75 @@ fn select_device(
             })
             .ok_or_else(|| format!("selected device {id} unavailable"));
     }
-    // Stable content/shape placement spreads distinct tiles across verified devices.
+    // Unreserved work retains content-based distribution. Admitted work must
+    // supply JOB_DEVICE so the exact reserved heap executes every tile.
     let mut hash = (width as u64).wrapping_mul(0x9e3779b185ebca87) ^ height as u64;
     for value in pixels.iter().step_by((pixels.len() / 64).max(1)) {
         hash = hash.rotate_left(7) ^ value.to_bits() as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    Ok(devices[(hash as usize) % devices.len()])
+    devices
+        .get((hash as usize) % devices.len())
+        .copied()
+        .ok_or_else(|| "no verified GPU".into())
+}
+
+fn readback_buffer(elements: usize) -> Result<Vec<f32>, String> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(elements)
+        .map_err(|_| "host readback allocation failed".to_owned())?;
+    values.resize(elements, 0.0);
+    Ok(values)
+}
+
+fn resample_storage_bytes(
+    pixels: usize,
+    phase_weights: usize,
+) -> Result<(usize, usize, usize), String> {
+    let input = pixels.checked_mul(4).ok_or("GPU byte size overflow")?;
+    let output = pixels
+        .checked_mul(16)
+        .ok_or("GPU output byte size overflow")?;
+    let weights = phase_weights
+        .checked_mul(4)
+        .ok_or("GPU weight size overflow")?;
+    input
+        .checked_add(output)
+        .and_then(|n| weights.checked_mul(2).and_then(|w| n.checked_add(w)))
+        .ok_or("GPU storage size overflow")?;
+    Ok((input, output, weights))
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::{classify_cuda_memory_observed, resample_storage_bytes};
+
+    #[test]
+    fn readback_overflow_is_local_and_recoverable() {
+        assert!(super::readback_buffer(usize::MAX).is_err());
+        assert_eq!(super::readback_buffer(3).unwrap(), [0.0; 3]);
+    }
+
+    #[test]
+    fn resample_counts_both_phase_buffers_and_rejects_overflow() {
+        let (input, output, weight) = resample_storage_bytes(4, 6).unwrap();
+        assert_eq!((input, output, weight), (16, 64, 24));
+        assert_eq!(input + output + 2 * weight, 128);
+        assert!(resample_storage_bytes(usize::MAX / 4, 1).is_err());
+        assert!(resample_storage_bytes(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn unknown_integration_never_spends_local_or_shared_budget() {
+        assert_eq!(
+            classify_cuda_memory_observed(8192, None, Some(4096)),
+            (None, None, None, false)
+        );
+        assert_eq!(
+            classify_cuda_memory_observed(8192, Some(false), Some(4096)),
+            (Some(8192), None, Some(4096), false)
+        );
+    }
 }
 
 // Authored PTX implements the separable [1,6,1]² / 64 denoise with clamped edges.
@@ -363,6 +471,7 @@ pub(super) fn dispatch_kernel(
     width: usize,
     height: usize,
     scale: usize,
+    block_threads: u32,
 ) -> Result<(Vec<f32>, String), String> {
     let api = Api::open()?;
     let devices = verified_devices(&api)?;
@@ -377,7 +486,7 @@ pub(super) fn dispatch_kernel(
     if scale != 2 {
         return Err("GPU kernel resampling supports scale 1 or 2; use CPU fallback".into());
     }
-    let out = resample_2x_on_device(&api, device, kernel, pixels, width, height)?;
+    let out = resample_2x_on_device(&api, device, kernel, pixels, width, height, block_threads)?;
     Ok((out, label))
 }
 
@@ -388,7 +497,12 @@ fn resample_2x_on_device(
     pixels: &[f32],
     width: usize,
     height: usize,
+    block_threads: u32,
 ) -> Result<Vec<f32>, String> {
+    if block_threads == 0 {
+        return Err("empty driver block".into());
+    }
+    api.check_launch_threads(device, block_threads)?;
     let len = width
         .checked_mul(height)
         .filter(|n| *n == pixels.len() && *n > 0)
@@ -409,19 +523,14 @@ fn resample_2x_on_device(
     if threads > i32::MAX as u32 {
         return Err("GPU kernel index range exceeded".into());
     }
-    let bytes = len.checked_mul(4).ok_or("GPU byte size overflow")?;
-    let output_bytes = output_len
-        .checked_mul(4)
-        .ok_or("GPU output byte size overflow")?;
     let mut radius_u32 = interpolation::kernel_radius(kernel) as u32;
     let w_p0 = interpolation::kernel_phase_weights(kernel, 0, 2);
     let w_p1 = interpolation::kernel_phase_weights(kernel, 1, 2);
-    let w_bytes = w_p0.len().checked_mul(4).ok_or("GPU weight size overflow")?;
-    let mut result_buf = Vec::<f32>::new();
-    result_buf
-        .try_reserve_exact(output_len)
-        .map_err(|_| format!("GPU host readback allocation failed ({output_bytes} bytes)"))?;
-    result_buf.resize(output_len, 0.0);
+    if w_p0.len() != w_p1.len() {
+        return Err("GPU phase weight shape mismatch".into());
+    }
+    let (bytes, output_bytes, w_bytes) = resample_storage_bytes(len, w_p0.len())?;
+    let mut result_buf = readback_buffer(output_len)?;
 
     let mut context = null_mut();
     let mut module = null_mut();
@@ -436,7 +545,14 @@ fn resample_2x_on_device(
                 (api.context_create)(&mut context, 0, device),
                 "context creation",
             )?;
-            let program = CString::new(RESAMPLE_2X).map_err(|_| "invalid resample kernel source")?;
+            api.check_current_capacity(
+                bytes
+                    .checked_add(output_bytes)
+                    .and_then(|n| w_bytes.checked_mul(2).and_then(|w| n.checked_add(w)))
+                    .ok_or("GPU storage size overflow")?,
+            )?;
+            let program =
+                CString::new(RESAMPLE_2X).map_err(|_| "invalid resample kernel source")?;
             Api::check(
                 (api.module_load)(&mut module, program.as_ptr().cast()),
                 "resample kernel compilation",
@@ -471,10 +587,10 @@ fn resample_2x_on_device(
             Api::check(
                 (api.launch)(
                     function,
-                    threads.div_ceil(256),
+                    threads.div_ceil(block_threads),
                     1,
                     1,
-                    256,
+                    block_threads,
                     1,
                     1,
                     0,
@@ -516,6 +632,9 @@ fn resample_2x_on_device(
             (api.context_destroy)(context);
         }
     }
+    if outcome.is_err() {
+        invalidate_driver_caches();
+    }
     outcome
 }
 
@@ -527,6 +646,7 @@ fn dispatch_on_device(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    api.check_launch_threads(device, 256)?;
     if scale != 1 && scale != 2 {
         return Err("GPU scale unavailable; use CPU fallback".into());
     }
@@ -567,6 +687,11 @@ fn dispatch_on_device(
             Api::check(
                 (api.context_create)(&mut context, 0, device),
                 "context creation",
+            )?;
+            api.check_current_capacity(
+                bytes
+                    .checked_add(output_bytes)
+                    .ok_or("GPU storage size overflow")?,
             )?;
             let program = CString::new(if scale == 1 { DENOISE } else { BICUBIC })
                 .map_err(|_| "invalid kernel source")?;
@@ -609,7 +734,7 @@ fn dispatch_on_device(
                 "dispatch",
             )?;
             Api::check((api.sync)(), "completion")?;
-            let mut result = vec![0.0f32; output_len];
+            let mut result = readback_buffer(output_len)?;
             Api::check(
                 (api.download)(result.as_mut_ptr().cast(), output, output_bytes),
                 "readback",
@@ -635,6 +760,9 @@ fn dispatch_on_device(
             (api.context_destroy)(context);
         }
     }
+    if result.is_err() {
+        invalidate_driver_caches();
+    }
     result
 }
 
@@ -643,7 +771,8 @@ pub(super) fn probe() -> (Vec<DeviceInfo>, Result<String, String>) {
     let measured = (|| {
         let api = Api::open()?;
         let mut devices = Vec::new();
-        for (device, free_bytes) in verified_devices_with_free(&api)? {
+        for (device, _) in verified_devices_with_free(&api)? {
+            let free_bytes = query_free_vram_in_context(&api, device);
             if let Ok(info) = device_info(&api, device, free_bytes) {
                 devices.push(info);
             }
@@ -658,7 +787,17 @@ pub(super) fn probe() -> (Vec<DeviceInfo>, Result<String, String>) {
             let mut guard = METADATA_CACHE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some((fp, devices.clone()));
+            *guard = Some((
+                fp,
+                devices
+                    .iter()
+                    .cloned()
+                    .map(|mut info| {
+                        info.available_bytes = None;
+                        info
+                    })
+                    .collect(),
+            ));
             (devices, Ok("GPU kernels verified by readback".into()))
         }
         Err(error) => (Vec::new(), Err(error)),
@@ -680,17 +819,6 @@ pub(super) fn measure_devices() -> Vec<DeviceInfo> {
             }
         }
     }
-    let cached_free: Vec<(Device, Option<u64>)> = {
-        let guard = VERIFIED_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .as_ref()
-            .filter(|(cached_fp, _)| *cached_fp == fp)
-            .and_then(|(_, res)| res.as_ref().ok())
-            .cloned()
-            .unwrap_or_default()
-    };
     let devices = (|| -> Result<Vec<DeviceInfo>, String> {
         let api = Api::open()?;
         // SAFETY: Driver initialization is context-free and idempotent.
@@ -699,11 +827,8 @@ pub(super) fn measure_devices() -> Vec<DeviceInfo> {
         }
         let mut out = Vec::new();
         for device in api.devices()? {
-            let free = cached_free
-                .iter()
-                .find(|(d, _)| *d == device)
-                .and_then(|(_, free)| *free);
-            if let Ok(info) = device_info(&api, device, free) {
+            // Context-free metadata has no live free-memory observation.
+            if let Ok(info) = device_info(&api, device, None) {
                 out.push(info);
             }
         }
@@ -715,6 +840,28 @@ pub(super) fn measure_devices() -> Vec<DeviceInfo> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some((fp, devices.clone()));
     devices
+}
+
+/// Observe current device pressure independently of cached identity metadata.
+/// A failed context query remains unknown, never interpreted as all memory free.
+pub(crate) fn measure_devices_fresh() -> Vec<DeviceInfo> {
+    let Ok(api) = Api::open() else {
+        return Vec::new();
+    };
+    // SAFETY: Driver initialization is context-free and idempotent.
+    if unsafe { Api::check((api.init)(0), "initialization") }.is_err() {
+        return Vec::new();
+    }
+    let Ok(devices) = api.devices() else {
+        return Vec::new();
+    };
+    devices
+        .into_iter()
+        .filter_map(|device| {
+            let free = query_free_vram_in_context(&api, device);
+            device_info(&api, device, free).ok()
+        })
+        .collect()
 }
 
 /// Classify a CUDA device's total memory into discrete vs unified/coherent
@@ -736,6 +883,17 @@ pub(crate) fn classify_cuda_memory(
     }
 }
 
+fn classify_cuda_memory_observed(
+    total_bytes: u64,
+    integrated: Option<bool>,
+    free_bytes: Option<u64>,
+) -> (Option<u64>, Option<u64>, Option<u64>, bool) {
+    match integrated {
+        Some(integrated) => classify_cuda_memory(total_bytes, integrated, free_bytes),
+        None => (None, None, None, false),
+    }
+}
+
 fn device_info(api: &Api, device: Device, free_bytes: Option<u64>) -> Result<DeviceInfo, String> {
     let mut name = [0 as c_char; 256];
     let mut pci_id = [0 as c_char; 32];
@@ -744,6 +902,7 @@ fn device_info(api: &Api, device: Device, free_bytes: Option<u64>) -> Result<Dev
     // MAX_BLOCK_DIM_Z = 4; CU_DEVICE_ATTRIBUTE_INTEGRATED = 18.
     let mut block_dims = [0i32; 3];
     let mut integrated = 0i32;
+    let integration_known;
     // SAFETY: Driver writes within the fixed buffer and scalar outputs.
     unsafe {
         Api::check(
@@ -762,9 +921,7 @@ fn device_info(api: &Api, device: Device, free_bytes: Option<u64>) -> Result<Dev
                 *extent = 0;
             }
         }
-        if (api.attribute)(&mut integrated, 18, device) != 0 {
-            integrated = 0;
-        }
+        integration_known = (api.attribute)(&mut integrated, 18, device) == 0;
     }
     name[name.len() - 1] = 0;
     pci_id[pci_id.len() - 1] = 0;
@@ -776,8 +933,11 @@ fn device_info(api: &Api, device: Device, free_bytes: Option<u64>) -> Result<Dev
     let id = unsafe { CStr::from_ptr(pci_id.as_ptr()) }
         .to_string_lossy()
         .into_owned();
-    let (dedicated_bytes, shared_bytes, available_bytes, unified) =
-        classify_cuda_memory(total as u64, integrated != 0, free_bytes);
+    let (dedicated_bytes, shared_bytes, available_bytes, unified) = classify_cuda_memory_observed(
+        total as u64,
+        integration_known.then_some(integrated != 0),
+        free_bytes,
+    );
     Ok(DeviceInfo {
         name,
         id,
@@ -933,6 +1093,12 @@ fn convolve_on_device(
                 (api.context_create)(&mut context, 0, device),
                 "context creation",
             )?;
+            api.check_current_capacity(
+                input_bytes
+                    .checked_add(output_bytes)
+                    .and_then(|n| n.checked_add(weight_bytes))
+                    .ok_or("GPU convolution storage overflow")?,
+            )?;
             let program = CString::new(CONVOLUTION).map_err(|_| "invalid kernel source")?;
             Api::check(
                 (api.module_load)(&mut module, program.as_ptr().cast()),
@@ -983,7 +1149,7 @@ fn convolve_on_device(
                 "convolution dispatch",
             )?;
             Api::check((api.sync)(), "convolution completion")?;
-            let mut result = vec![0.0f32; output_len];
+            let mut result = readback_buffer(output_len)?;
             Api::check(
                 (api.download)(result.as_mut_ptr().cast(), output, output_bytes),
                 "convolution readback",
@@ -1600,7 +1766,7 @@ impl CachedCudaModel {
                 core::mem::swap(&mut src_buf, &mut dst_buf);
             }
             Api::check((self.api.sync)(), "fused model completion")?;
-            let mut result = vec![0.0f32; out_len];
+            let mut result = readback_buffer(out_len)?;
             Api::check(
                 (self.api.download)(result.as_mut_ptr().cast(), src_buf, out_bytes),
                 "model output readback",
@@ -1853,7 +2019,7 @@ pub(super) fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Resu
                 "matmul launch",
             )?;
             Api::check((api.sync)(), "matmul sync")?;
-            let mut out = vec![0.0f32; c_len];
+            let mut out = readback_buffer(c_len)?;
             Api::check((api.download)(out.as_mut_ptr().cast(), d_c, c_bytes), "matmul download")?;
             Ok(out)
         }
@@ -1935,7 +2101,7 @@ pub(super) fn deformable_align(
                 "deform launch",
             )?;
             Api::check((api.sync)(), "deform sync")?;
-            let mut out = vec![0.0f32; features.len()];
+            let mut out = readback_buffer(features.len())?;
             Api::check((api.download)(out.as_mut_ptr().cast(), d_out, f_bytes), "deform download")?;
             Ok(out)
         }

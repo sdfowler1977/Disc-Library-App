@@ -508,24 +508,21 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                     .any(|item: &DeviceInfo| item.id == id && item.name == description)
             {
                 let adapter_bytes = memory(&adapter, 7);
-                let system_bytes = memory(&adapter, 8);
                 let shared_bytes = memory(&adapter, 9);
-                let is_integrated = property(&adapter, 12).as_deref() == Some(&[1][..]);
-                let unified = is_integrated && shared_bytes.unwrap_or(0) > 0;
-                let dedicated_bytes = if adapter_bytes.is_some() || system_bytes.is_some() {
+                let integrated = match property(&adapter, 12).as_deref() {
+                    Some([0]) => Some(false),
+                    Some([1]) => Some(true),
+                    _ => None,
+                };
+                let unified = integrated == Some(true) && shared_bytes.unwrap_or(0) > 0;
+                // Dedicated system memory is not a second device-local heap.
+                let dedicated_bytes = if integrated == Some(false) {
                     adapter_bytes
-                        .unwrap_or(0)
-                        .checked_add(system_bytes.unwrap_or(0))
                 } else {
                     None
                 };
-                let available_bytes = if unified {
-                    None
-                } else {
-                    // SAFETY: `adapter.0` is a live IDXCoreAdapter.
-                    unsafe { query_local_available_bytes(adapter.0) }
-                        .map(|avail| dedicated_bytes.map_or(avail, |ded| avail.min(ded)))
-                };
+                // The process budget is exposed separately in the inventory.
+                let available_bytes = None;
                 let vector_bytes = if npu {
                     super::npu_graph::probe_hvx_vector_bytes()
                 } else {
@@ -570,8 +567,8 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         }
         None => None,
     };
-    let (_, chosen) = scan(npu, requested_id)?;
-    let (_, description, adapter, feature_level) = chosen.ok_or_else(|| {
+    let (devices, chosen) = scan(npu, requested_id)?;
+    let (id, description, adapter, feature_level) = chosen.ok_or_else(|| {
         if let Some(choice) = &job {
             format!("selected device {choice} unavailable")
         } else if npu {
@@ -580,6 +577,12 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
             "GPU unavailable".to_string()
         }
     })?;
+    let info = devices
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or("selected compute adapter identity disappeared")?;
+    let dedicated_bytes = info.dedicated_bytes;
+    let unified = info.unified;
     let pointer = adapter.0;
     std::mem::forget(adapter);
     Ok(Device {
@@ -587,6 +590,9 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         npu,
         feature_level,
         name: description,
+        id,
+        dedicated_bytes,
+        unified,
     })
 }
 
