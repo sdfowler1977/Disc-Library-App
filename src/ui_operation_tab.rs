@@ -4020,6 +4020,29 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "conversion_profiles" {
+            let mut lines = vec![];
+            for goal in resp["goals"].as_array().into_iter().flatten() {
+                lines.push(format!("{} · {}", goal["id"].as_str()?, goal["label"].as_str()?));
+            }
+            for id in resp["saved"].as_array().into_iter().flatten() {
+                lines.push(format!("Saved · {}", id.as_str()?));
+            }
+            if let Some(profile) = resp.get("profile") {
+                lines.push(format!("{} · {} · {}",profile["codec"].as_str()?,
+                    profile["container"].as_str()?,profile["rate_control"].as_str()?));
+            }
+            if let Some(count) = resp.get("converted") {
+                lines.push(format!("{count} converted · {} failed",resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(&mut lines,format!("{} · {}",err["source"].as_str()?,err["error"].as_str()?));
+                }
+            }
+            for key in ["media","xml","manifest"] {
+                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines,path.to_owned()); }
+            }
+            return Some((lines, "Conversion profiles"));
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -4450,6 +4473,17 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 allowed.contains(&key)
             });
+        } else if self.kind == "conversion_profiles" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "save" => matches!(key, "profile" | "name"),
+                    "load" | "validate" => key == "profile",
+                    "apply" => key != "name",
+                    "export" => matches!(key, "source" | "output" | "start_frame" | "markers"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "live_chapter_markers" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -4636,6 +4670,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
+                | "conversion_profiles"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
@@ -4907,6 +4942,7 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
+            if self.kind == "conversion_profiles" && !matches!(self.action, "apply" | "export") { continue; }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
@@ -5366,7 +5402,7 @@ impl App {
                 "status"
             } else if value == "captions" {
                 "report"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if matches!(value, "streaming_outputs" | "restore_presets" | "scene_collections" | "conversion_profiles") {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"

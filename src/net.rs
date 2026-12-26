@@ -240,6 +240,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "streaming_outputs"
+                | "conversion_profiles"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"

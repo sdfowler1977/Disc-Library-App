@@ -113,6 +113,7 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    pub mod vc3;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};

@@ -3816,6 +3816,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
+    (
+        "conversion_profiles",
+        "Batch conversion profiles and Premiere Pro XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, ProRes, DNxHR, FFV1 and routed stems",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -4612,6 +4617,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_lt",
                 "prores_422",
                 "prores_hq",
+                "dnxhr_hq",
                 "ffv1",
             ],
         ),

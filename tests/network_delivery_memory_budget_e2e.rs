@@ -330,6 +330,44 @@ impl Drop for Server {
 }
 
 #[test]
+fn conversion_profiles_served_ingest_and_scoped_errors() {
+    let scratch = Scratch::new("conversion-profiles");
+    seed_settings(&scratch.data(), None);
+    let server = Server::start(&scratch.data());
+    let tools = server.handshake();
+    let method = "conversion_profiles";
+    assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == method
+        && t["inputSchema"]["properties"]["overrides"]["properties"]["codec"].is_object()));
+    assert!(server.rpc("settings.describe", json!({})).as_array().unwrap()
+        .iter().any(|row| row["key"] == method));
+    let src = scratch.path().join("program.m2v");
+    fs::write(&src, mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64, height: 48, aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 6, telecined: false, letterboxed: false, luma_level: 96,
+    })).unwrap();
+    let movie = scratch.path().join("editor.mov");
+    let saved = server.call(method, json!({"action":"save","profile":"edit","name":"daily",
+        "overrides":{"codec":"prores_422"}}));
+    assert_eq!(saved, server.rpc(method, json!({"action":"load","profile":"daily"})));
+    let bad = server.fails(method, json!({"action":"apply","profile":"daily","source":src,
+        "output":movie,"markers":[{"kind":"cut","frame":600,"label":"Outside"}]}));
+    assert!(bad.contains("timeline"), "{bad}");
+    assert!(!movie.exists());
+    let result = server.rpc(method, json!({"action":"apply","source":src,"output":movie,
+        "profile":"daily","markers":[{"kind":"chapter","label":"Act one","frame":1}]}));
+    assert_eq!(result["frames"], 6);
+    assert_eq!(result["profile"]["codec"], "prores_422");
+    let export = server.call(method, json!({"action":"export","source":movie,
+        "output":scratch.path().join("second.xml"),"start_frame":17982}));
+    let xml = fs::read_to_string(export["xml"].as_str().unwrap()).unwrap();
+    assert!(xml.contains("00:10:00;00") && xml.contains("<name>Act one</name>"));
+    assert!(server.fails(method, json!({"action":"validate","profile":"share",
+        "overrides":{"target_kbps":20000,"max_kbps":1000}})).contains("max_kbps"));
+    assert!(server.rpc("settings.describe", json!({})).is_array());
+    assert_eq!(server.call(method, json!({"action":"list"}))["saved"], json!(["daily"]));
+}
+
+#[test]
 fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
     let scratch = Scratch::new("delivery-cli");
     let data = scratch.data();

@@ -228,6 +228,7 @@ fn prores_422_and_ffv1_mezzanine_codecs_round_trip_and_cli_accepts_new_rate_cont
         ("output.multipass", "two_pass"),
         ("output.video_encoder", "prores_hq"),
         ("output.video_encoder", "prores_422"),
+        ("output.video_encoder", "dnxhr_hq"),
         ("output.video_encoder", "ffv1"),
         ("output.video_encoder", "h264_intra"),
     ] {

@@ -1,0 +1,506 @@
+//! File and folder delivery through the recording engine. A profile describes
+//! output intent only. Resource policy is resolved by the shared sink.
+use crate::container_recording::{
+    ContainerEncodeOptions, RecordingAudioCodec, RecordingContainer, RecordingVideoCodec,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+mod ingest;
+mod transcode;
+type R<T> = Result<T, String>;
+
+pub const GOALS: [(&str, &str); 4] = [
+    ("edit", "Edit in Premiere Pro"),
+    ("archive", "Keep an archive"),
+    ("share", "Share a video"),
+    ("broadcast", "Broadcast replay"),
+];
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Stem {
+    pub name: String,
+    pub track: usize,
+    #[serde(default)]
+    pub channels: Vec<usize>,
+    #[serde(default)]
+    pub offset_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub codec: String,
+    pub container: String,
+    pub rate_control: String,
+    pub target_kbps: u32,
+    pub max_kbps: u32,
+    pub quantizer: u8,
+    pub keyframe_interval: u32,
+    pub cfr: Option<(u32, u32)>,
+    pub drop_frame: Option<bool>,
+    pub sidecars: bool,
+    pub detect_scenes: bool,
+    pub audio_offset_ms: i64,
+    pub drift_ppm: i32,
+    pub stems: Vec<Stem>,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            codec: "prores_hq".into(),
+            container: "mov".into(),
+            rate_control: "intra".into(),
+            target_kbps: 16000,
+            max_kbps: 24000,
+            quantizer: 18,
+            keyframe_interval: 60,
+            cfr: None,
+            drop_frame: None,
+            sidecars: true,
+            detect_scenes: true,
+            audio_offset_ms: 0,
+            drift_ppm: 0,
+            stems: vec![],
+        }
+    }
+}
+fn builtin(id: &str) -> Option<Profile> {
+    let mut p = Profile::default();
+    match id {
+        "edit" => {}
+        "archive" => {
+            p.codec = "ffv1".into();
+            p.container = "mkv".into();
+            p.sidecars = false;
+            p.detect_scenes = false;
+        }
+        "share" | "broadcast" => {
+            p.codec = "h264".into();
+            p.container = "mp4".into();
+            p.sidecars = false;
+            p.detect_scenes = false;
+            p.rate_control = if id == "share" { "vbr_2pass" } else { "cbr" }.into();
+            if id == "broadcast" {
+                p.max_kbps = p.target_kbps;
+            }
+        }
+        _ => return None,
+    }
+    Some(p)
+}
+
+pub fn check_text(value: &str) -> R<()> {
+    if value.trim().is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+    {
+        Err("Names and marker labels must contain readable text".into())
+    } else {
+        Ok(())
+    }
+}
+
+impl Profile {
+    pub fn validate(&self) -> R<()> {
+        let avc = matches!(self.codec.as_str(), "h264" | "h264_intra");
+        let valid = match self.codec.as_str() {
+            "h264" | "h264_intra" => matches!(self.container.as_str(), "mp4" | "mov" | "mkv"),
+            "prores_proxy" | "prores_lt" | "prores_422" | "prores_hq" | "dnxhr_hq" => {
+                self.container == "mov"
+            }
+            "ffv1" => matches!(self.container.as_str(), "mov" | "mkv"),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "Unsupported video codec/container: {} / {}",
+                self.codec, self.container
+            ));
+        }
+        match self.rate_control.as_str() {
+            "intra" if !avc => {}
+            "vbr_1pass" | "vbr_2pass" if avc => {
+                if self.max_kbps < self.target_kbps {
+                    return Err("VBR max_kbps must be at least target_kbps".into());
+                }
+                if self.codec == "h264_intra" && self.rate_control == "vbr_2pass" {
+                    return Err("Two-pass VBR needs inter-frame H.264".into());
+                }
+            }
+            "cqp" | "crf" if avc => {}
+            "cbr" if avc && self.max_kbps == self.target_kbps => {}
+            _ => return Err("Use intra for mezzanine codecs, or VBR, CQP, CRF or CBR (equal target and maximum) for H.264".into()),
+        }
+        if !(64..=1_000_000).contains(&self.target_kbps)
+            || !(64..=1_000_000).contains(&self.max_kbps)
+            || self.quantizer > 51
+            || !(1..=10000).contains(&self.keyframe_interval)
+        {
+            return Err(
+                "Bitrates must be 64–1000000 kbps, quantizer 0–51 and keyframe interval 1–10000"
+                    .into(),
+            );
+        }
+        if let Some(fps) = self.cfr {
+            ingest::Clock::new(fps, self.drop_frame)?;
+        }
+        if self.audio_offset_ms.unsigned_abs() > 3_600_000
+            || self.drift_ppm.unsigned_abs() > 100_000
+        {
+            return Err("Audio correction exceeds one hour or 100000 ppm".into());
+        }
+        let mut names = std::collections::HashSet::new();
+        for stem in &self.stems {
+            check_text(&stem.name)?;
+            if stem.track == 0
+                || stem.channels.contains(&0)
+                || stem.channels.len() > self.max_channels()
+                || stem.offset_ms.unsigned_abs() > 3_600_000
+                || !names.insert(stem.name.to_lowercase())
+            {
+                return Err(format!("Invalid stem {:?}: use unique names, one-based track/channels and up to {} channels",stem.name,self.max_channels()));
+            }
+        }
+        Ok(())
+    }
+    fn max_channels(&self) -> usize {
+        if self.container == "mp4" {
+            6
+        } else {
+            8
+        }
+    }
+    fn options(&self, w: usize, h: usize, clock: ingest::Clock) -> R<ContainerEncodeOptions> {
+        let container = RecordingContainer::parse(&self.container).ok_or("Invalid container")?;
+        let mut o = ContainerEncodeOptions::basic_default(
+            container,
+            w,
+            h,
+            clock.fps,
+            self.target_kbps,
+            None,
+        );
+        o.video_codec = RecordingVideoCodec::parse(&self.codec)?;
+        o.rate_control = self.rate_control.clone();
+        o.max_bitrate_kbps =
+            (!matches!(self.rate_control.as_str(), "cqp" | "intra")).then_some(self.max_kbps);
+        o.qp_crf = self.quantizer;
+        o.keyframe_interval_frames = self.keyframe_interval;
+        o.two_pass = self.rate_control == "vbr_2pass";
+        if self.container != "mp4" {
+            o.audio_codec = RecordingAudioCodec::Pcm;
+            o.audio_bit_depth = 24;
+        }
+        Ok(o)
+    }
+}
+
+fn directory() -> PathBuf {
+    crate::queue::home().join("conversion-profiles")
+}
+fn profile_file(id: &str) -> R<PathBuf> {
+    if id.is_empty()
+        || id.len() > 80
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Profile names use 1–80 letters, digits, hyphens or underscores".into());
+    }
+    Ok(directory().join(format!("preset-{}.json", id.to_ascii_lowercase())))
+}
+pub fn load(id: &str) -> R<Profile> {
+    if let Some(p) = builtin(id) {
+        return Ok(p);
+    }
+    let text =
+        fs::read_to_string(profile_file(id)?).map_err(|e| format!("Load profile {id}: {e}"))?;
+    let p: Profile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    p.validate()?;
+    Ok(p)
+}
+pub fn save(id: &str, p: &Profile) -> R<()> {
+    p.validate()?;
+    let path = profile_file(id)?;
+    if builtin(&id.to_ascii_lowercase()).is_some() {
+        return Err("Choose a custom name to save a built-in goal".into());
+    }
+    fs::create_dir_all(directory()).map_err(|e| e.to_string())?;
+    crate::queue::save(
+        &path,
+        &serde_json::to_string_pretty(p).map_err(|e| e.to_string())?,
+    )
+}
+
+pub fn properties() -> Value {
+    let marker = json!({"type":"object","additionalProperties":false,
+        "required":["kind","frame","label"],"properties":{
+        "kind":{"type":"string","enum":["chapter","cut","scene"]},"label":{"type":"string"},
+        "frame":{"type":"integer","minimum":0},"end_frame":{"type":"integer","minimum":1}}});
+    let stem = json!({"type":"object","additionalProperties":false,
+        "required":["name","track"],"properties":{"name":{"type":"string"},
+        "track":{"type":"integer","minimum":1},"offset_ms":{"type":"integer"},
+        "channels":{"type":"array","items":{"type":"integer","minimum":1}}}});
+    let fields = json!({
+        "codec":{"type":"string","enum":["h264","h264_intra","prores_proxy","prores_lt","prores_422","prores_hq","dnxhr_hq","ffv1"]},
+        "container":{"type":"string","enum":["mp4","mov","mkv"]},
+        "rate_control":{"type":"string","enum":["intra","cqp","crf","cbr","vbr_1pass","vbr_2pass"]},
+        "target_kbps":{"type":"integer","minimum":64,"maximum":1000000},
+        "max_kbps":{"type":"integer","minimum":64,"maximum":1000000},
+        "quantizer":{"type":"integer","minimum":0,"maximum":51},
+        "keyframe_interval":{"type":"integer","minimum":1,"maximum":10000},
+        "cfr":{"type":["array","null"],"minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}},
+        "drop_frame":{"type":["boolean","null"]},
+        "detect_scenes":{"type":"boolean"},"sidecars":{"type":"boolean"},
+        "audio_offset_ms":{"type":"integer"},"drift_ppm":{"type":"integer"},
+        "stems":{"type":"array","items":stem}
+    });
+    json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":["list","save","load","validate","apply","export"]},
+        "profile":{"type":"string"},"name":{"type":"string"},
+        "source":{"type":"string"},"output":{"type":"string"},"reference":{"type":"string"},
+        "markers":{"type":"array","items":marker},
+        "start_frame":{"type":"integer","minimum":0},
+        "overrides":{"type":"object","additionalProperties":false,"properties":fields}
+    })
+}
+pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    if values.len() != 1 {
+        return Err("Only a default profile may be persisted here".into());
+    }
+    profile_file(
+        values
+            .get("profile")
+            .and_then(Value::as_str)
+            .ok_or("Expected a profile name")?,
+    )?;
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Request {
+    action: String,
+    profile: Option<String>,
+    name: Option<String>,
+    overrides: Map<String, Value>,
+    source: Option<PathBuf>,
+    output: Option<PathBuf>,
+    reference: Option<PathBuf>,
+    markers: Vec<ingest::Marker>,
+    start_frame: u64,
+}
+
+pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
+    let req: Request =
+        serde_json::from_value(value.clone()).map_err(|e| format!("Conversion profiles: {e}"))?;
+    let action = req.action.as_str();
+    if [&req.source, &req.output, &req.reference]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str().to_string_lossy().trim().is_empty())
+    {
+        return Err("File and folder paths cannot be blank".into());
+    }
+    let job = matches!(action, "apply" | "export");
+    if !job
+        && (req.source.is_some()
+            || req.output.is_some()
+            || req.reference.is_some()
+            || !req.markers.is_empty()
+            || req.start_frame != 0)
+        || action != "save" && req.name.is_some()
+        || matches!(action, "list" | "" | "load") && !req.overrides.is_empty()
+    {
+        return Err("Unexpected conversion fields for this action".into());
+    }
+    if matches!(action, "list" | "") {
+        let mut custom = Vec::new();
+        match fs::read_dir(directory()) {
+            Ok(entries) => {
+                for entry in entries {
+                    let name = entry.map_err(|e| e.to_string())?.file_name();
+                    if let Some(id) = name
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("preset-"))
+                        .and_then(|s| s.strip_suffix(".json"))
+                    {
+                        custom.push(id.to_owned());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        custom.sort();
+        let goals: Vec<_> = GOALS
+            .iter()
+            .map(|(id, label)| json!({"id":id,"label":label,"profile":builtin(id)}))
+            .collect();
+        return Ok(json!({"goals":goals,"saved":custom}));
+    }
+    let id = req.profile.as_deref().unwrap_or("edit");
+    let mut raw = json!(load(id)?);
+    raw.as_object_mut().unwrap().extend(req.overrides.clone());
+    let p: Profile = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    p.validate()?;
+    match action {
+        "load" | "validate" => Ok(json!({"name":id,"profile":p})),
+        "save" => {
+            let name = req.name.as_deref().ok_or("save requires a name")?;
+            save(name, &p)?;
+            Ok(json!({"name":name,"profile":p}))
+        }
+        "apply" | "export" => {
+            let src = req
+                .source
+                .as_deref()
+                .ok_or("Specify a source file or folder")?;
+            if !src.exists() {
+                return Err(format!("Source does not exist: {}", src.display()));
+            }
+            if action == "export"
+                && (req.reference.is_some()
+                    || !p.stems.is_empty()
+                    || p.audio_offset_ms != 0
+                    || p.drift_ppm != 0
+                    || p.cfr.is_some())
+            {
+                return Err("Use apply for retiming or audio changes".into());
+            }
+            let output = req
+                .output
+                .as_deref()
+                .or_else(|| (action == "export").then_some(src))
+                .ok_or("apply requires output")?;
+            if src.is_file() {
+                return transcode::run(src, output, &p, &req, |f| {
+                    progress(f, src.display().to_string())
+                });
+            }
+            if action == "export" {
+                return Err("Choose an individual movie for sidecar export".into());
+            }
+            if output.exists() && !output.is_dir() {
+                return Err("Batch output must be a folder".into());
+            }
+            let mut sources = vec![];
+            for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.is_file() && crate::file_convert::is_convertible_input(&path) {
+                    sources.push(path);
+                }
+            }
+            if sources.is_empty() {
+                return Err("No convertible sources in folder".into());
+            }
+            sources.sort();
+            let mut results = vec![];
+            let mut errors = vec![];
+            for (i, path) in sources.iter().enumerate() {
+                let out = output
+                    .join(path.file_name().unwrap())
+                    .with_extension(&p.container);
+                let label = path.file_name().unwrap().to_string_lossy();
+                progress(i as f32 / sources.len() as f32, label.to_string())?;
+                let mut cancel = None;
+                let result = transcode::run(path, &out, &p, &req, |f| {
+                    let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
+                    if let Err(e) = &r {
+                        cancel = Some(e.clone());
+                    }
+                    r
+                });
+                if let Some(e) = cancel {
+                    return Err(e);
+                }
+                match result {
+                    Ok(v) => results.push(v),
+                    Err(e) => errors.push(json!({"source":path,"error":e})),
+                }
+            }
+            Ok(
+                json!({"converted":results.len(),"failed":errors.len(),"outputs":results,"errors":errors}),
+            )
+        }
+        _ => Err(format!("Unknown conversion profile action {action:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_incompatible_overrides_and_persistent_commands() {
+        for (id, _) in GOALS {
+            load(id).unwrap().validate().unwrap();
+        }
+        for fields in [
+            json!({"rate_control":"cqp"}),
+            json!({"codec":"dnxhr_hq","container":"mp4"}),
+            json!({"cfr":[0,1]}),
+            json!({"cfr":[24,1],"drop_frame":true}),
+            json!({"stems":[{"name":"Mic","track":0}]}),
+            json!({"stems":[{"name":"Mic","track":1},{"name":"mic","track":2}]}),
+            json!({"stems":[{"name":"Mic","track":1,"channels":[0]}]}),
+            json!({"memory_budget":"yolo"}),
+            json!({"drift_ppm":100001}),
+        ] {
+            let request = json!({"action":"validate","overrides":fields});
+            assert!(operation(&request, |_, _| Ok(())).is_err(), "{fields}");
+        }
+        assert!(profile_file("../escape").is_err());
+        assert!(save("EDIT", &Profile::default()).is_err());
+        assert!(validate_defaults(json!({"action":"apply"}).as_object().unwrap()).is_err());
+        assert!(validate_defaults(json!({"profile":"edit"}).as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn cancel_during_second_pass_or_publication_removes_only_this_job() {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("conversion-cancel");
+        let src = data.path.join("source.m2v");
+        let out = data.path.join("send.mp4");
+        let clip = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        });
+        fs::write(&src, &clip).unwrap();
+        let args = json!({"action":"apply","source":src,"output":out,"profile":"share","overrides":{"sidecars":true}});
+        for at in [0.6, 1.] {
+            let err = operation(&args, |p, _| {
+                if p >= at {
+                    Err("cancelled".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err, "cancelled");
+            assert!(
+                !out.exists()
+                    && !out.with_extension("xml").exists()
+                    && !out.with_extension("ingest.json").exists()
+            );
+            assert_eq!(fs::read(&src).unwrap(), clip);
+        }
+    }
+}

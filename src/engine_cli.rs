@@ -4879,6 +4879,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--conversion-profiles list
+--conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
+--convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
+--conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
@@ -4946,12 +4950,16 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_pause"
             | "captions"
             | "streaming_outputs"
+            | "conversion_profiles"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
+    }
+    if name == "conversion_profiles" {
+        reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5322,6 +5330,10 @@ fn operation_defaults_inner(
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
     }
+    if name == "conversion_profiles" {
+        crate::conversion_profiles::validate_defaults(&values)?;
+        return Ok(values);
+    }
     for field in [
         "source",
         "source_path",
@@ -5631,7 +5643,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "conversion_profiles"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5721,7 +5733,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "conversion_profiles") {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -6318,6 +6330,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
+        "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the

@@ -52,33 +52,17 @@ pub(crate) fn read_mp4_track_contiguous(
     file: &mut std::fs::File,
     track: &mp4::Mp4Track,
 ) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let total: usize = track.sizes.iter().map(|&s| s as usize).sum();
-    let mut out = vec![0u8; total];
-    let mut dst = 0usize;
-    let mut i = 0usize;
-    let n = track.sizes.len().min(track.offsets.len());
-    while i < n {
-        let start_off = track.offsets[i];
-        let mut span_len = track.sizes[i] as usize;
-        let mut j = i + 1;
-        while j < n && track.offsets[j] == start_off + span_len as u64 {
-            span_len += track.sizes[j] as usize;
-            j += 1;
-        }
-        file.seek(SeekFrom::Start(start_off))
-            .map_err(|e| format!("Cannot seek media track: {e}"))?;
-        file.read_exact(&mut out[dst..dst + span_len])
-            .map_err(|e| format!("Cannot read media track: {e}"))?;
-        dst += span_len;
-        i = j;
-    }
-    out.truncate(dst);
-    Ok(out)
+    mp4::read_sample_range(file, track, 0..track.sizes.len())
 }
 
 fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     let info = source::probe(path)?;
+    let (video, mut soundtracks) = mpeg_streams(path, program)?;
+    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+    decode_mpeg_video(&video, info.fps, soundtracks)
+}
+
+pub(crate) fn mpeg_streams(path: &Path, program: bool) -> Result<(Vec<u8>, Vec<Soundtrack>), String> {
     let (video, audio) = if program {
         let mut demux = PsDemuxer::open(path)?.all_audio();
         let (mut video, mut audio) = (Vec::new(), Vec::<(u8, Vec<u8>)>::new());
@@ -102,7 +86,7 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     } else {
         (std::fs::read(path).map_err(|e| e.to_string())?, Vec::new())
     };
-    let mut soundtracks = audio.into_iter().map(|(id, bytes)| {
+    let soundtracks = audio.into_iter().map(|(id, bytes)| {
         let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
             (pcm_from_mp2(&bytes)?, id - 0xC0 + 1)
         } else {
@@ -112,8 +96,7 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
         track.language = dvd_language(path, id).unwrap_or(*b"und");
         Ok(track)
     }).collect::<Result<Vec<_>, String>>()?;
-    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
-    decode_mpeg_video(&video, info.fps, soundtracks)
+    Ok((video, soundtracks))
 }
 
 fn decode_mpeg_video(video: &[u8], fps: (u32, u32), soundtracks: Vec<Soundtrack>) -> Result<Clip, String> {

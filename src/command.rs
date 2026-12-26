@@ -137,7 +137,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore"
-            | "legacy_intake" | "restore_presets" | "streaming_outputs" | "disc_mastering") {
+            | "legacy_intake" | "restore_presets" | "streaming_outputs" | "disc_mastering" | "conversion_profiles") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -360,6 +360,23 @@ pub fn cli(a: &[String]) -> R<String> {
  "--convert"=>{
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
+     if a[4..].iter().any(|v| matches!(v.as_str(),"--profile"|"--overrides"|"--markers"|"--reference")) {
+         let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
+         for pair in a[4..].chunks(2) {
+             let key=pair[0].strip_prefix("--").ok_or("Expected a profile option")?;
+             let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
+             if request.get(key).is_some() {return Err(format!("Duplicate --{key}"));}
+             request[key]=match key {
+                 "profile"|"reference"=>serde_json::json!(value),
+                 "markers"|"overrides"=>{
+                     crate::engine_cli::reject_duplicate_json_keys(value)?;
+                     serde_json::from_str(value).map_err(|e|format!("--{key}: {e}"))?
+                 },
+                 _=>return Err(format!("Unknown profile option --{key}")),
+             };
+         }
+         return crate::engine_cli::operation("conversion_profiles",&request.to_string()).map(|v|v.to_string());
+     }
      let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
      req.lossless=a.iter().any(|s|s=="--lossless");
      req.detail=a.iter().any(|s|s=="--detail");

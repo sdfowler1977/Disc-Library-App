@@ -2357,7 +2357,7 @@ fn extract_subtitles_srt(
     Ok(format!("SRT Subtitles · {} cue(s) extracted", cues.len()))
 }
 
-fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
+pub(crate) fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
     match source::detect(path) {
         Ok(source::SourceKind::Mp4) => mp4::read_chapters(path).unwrap_or_default(),
         Ok(source::SourceKind::Matroska) => mkv::read_mkv_media(path)

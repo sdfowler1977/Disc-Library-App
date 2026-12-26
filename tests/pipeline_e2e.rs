@@ -102,6 +102,8 @@ mod media_pipeline {
     pub mod legacy;
     #[path = "../../src/media_pipeline/prores.rs"]
     pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]

@@ -179,7 +179,7 @@ struct VideoState {
     /// time of every picture here, so the file plays at the speed the disc
     /// was recorded at.
     durations: Vec<u32>,
-    /// The composition offset of every sample, in frames, in decode order.
+    /// The composition offset of every sample, in media ticks, in decode order.
     ///
     /// A negative offset means the picture is shown before the sample that
     /// carries it is decoded, which is what a B picture does.
@@ -1855,6 +1855,7 @@ pub struct Mp4Track {
     pub alac_cookie: Vec<u8>,
     pub is_ac3: bool,
     pub timescale: u32,
+    pub pcm_little_endian: bool,
     pub sample_delta: u32,
     /// Decode duration of each sample, expanded from the `stts` runs.
     pub sample_durations: Vec<u32>,
@@ -2727,6 +2728,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm_little_endian,
         is_ac3,
         channels,
         sample_rate,
@@ -2891,6 +2893,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         name,
         enabled: flags & 1 != 0,
         alternate_group,
+        pcm_little_endian,
         codec,
         width,
         height,
@@ -2960,6 +2963,7 @@ type StsdInfo = (
     Vec<u8>,
     u32,
     bool,
+    bool,
     u16,
     u32,
 );
@@ -2980,9 +2984,11 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut alac_cookie = Vec::new();
     let mut pcm_frame_bytes = 0u32;
     let mut is_ac3 = false;
+    let mut pcm_little_endian = &code == b"sowt";
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v"
+        | b"apco" | b"apcs" | b"apcn" | b"apch" | b"AVdh" | b"FFV1") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
@@ -2991,6 +2997,9 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             if let Some(config) = find_child_box(body, 78, config_box) {
                 avcc_record = config.to_vec();
             }
+        }
+        if &code == b"FFV1" {
+            avcc_record = find_child_box(body, 78, b"glbl").unwrap_or_default().to_vec();
         }
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
@@ -3038,6 +3047,12 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             }
             _ => 28,
         };
+        if &code == b"in24" {
+            pcm_little_endian = find_child_box(body, child_offset, b"wave")
+                .and_then(|wave| find_box(wave, b"enda"))
+                .or_else(|| find_child_box(body, child_offset, b"enda"))
+                .is_some_and(|order| order == [0, 1]);
+        }
         if matches!(
             &code,
             b"lpcm" | b"sowt" | b"twos" | b"fl32" | b"in24" | b"in32"
@@ -3113,6 +3128,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm_little_endian,
         is_ac3,
         channels,
         sample_rate,
@@ -3282,6 +3298,33 @@ pub fn clean_aac_sample(sample: &mut [u8]) -> R<()> {
         at = end;
     }
     Ok(())
+}
+
+/// Read consecutive samples, coalescing adjacent byte ranges. PCM has one
+/// entry per sample frame, so seeking separately for each entry is costly.
+pub fn read_sample_range(file: &mut File, track: &Mp4Track, range: std::ops::Range<usize>) -> R<Vec<u8>> {
+    let sizes = track.sizes.get(range.clone()).ok_or("Missing sample sizes")?;
+    let offsets = track.offsets.get(range).ok_or("Missing sample offsets")?;
+    let total = sizes.iter().try_fold(0usize, |n, &s| n.checked_add(s as usize))
+        .ok_or("Sample data size overflow")?;
+    if total as u64 > file.metadata().map_err(|e| e.to_string())?.len() {
+        return Err("Sample data exceeds movie size".into());
+    }
+    let mut out = vec![0; total];
+    let (mut dst, mut i) = (0, 0);
+    while i < sizes.len() {
+        let start = offsets[i];
+        let mut len = sizes[i] as usize;
+        i += 1;
+        while i < sizes.len() && start.checked_add(len as u64) == Some(offsets[i]) {
+            len += sizes[i] as usize;
+            i += 1;
+        }
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut out[dst..dst + len]).map_err(|e| e.to_string())?;
+        dst += len;
+    }
+    Ok(out)
 }
 
 /// Read one sample of a track into a caller-owned buffer, so a long

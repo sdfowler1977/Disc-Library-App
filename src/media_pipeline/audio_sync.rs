@@ -896,7 +896,10 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         .find(|t| t.is_audio())
         .ok_or_else(|| format!("No audio track in '{}'", path.display()))?;
     let sr = audio.timescale.max(audio.sample_rate).max(1);
-    let spf = if audio.is_ac3 {
+    let pcm = matches!(audio.codec.as_str(), "sowt" | "twos" | "in24");
+    let spf = if pcm {
+        audio.sample_delta.max(1)
+    } else if audio.is_ac3 {
         1536u32
     } else {
         audio.sample_delta.max(1024)
@@ -923,9 +926,28 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
     } else {
         0
     };
-    let mut mono = vec![0.0f64; lead_zero_samples];
+    let max_samples = (window_sec * f64::from(sr)).round() as usize;
+    let mut mono = vec![0.0f64; lead_zero_samples.min(max_samples)];
 
-    if audio.is_ac3 {
+    if pcm {
+        let start = first_sample.min(audio.sizes.len());
+        let end = start.saturating_add(need_frames).min(audio.sizes.len());
+        let raw = mp4::read_sample_range(&mut file, audio, start..end)?;
+        let width = if audio.codec == "in24" { 3 } else { 2 };
+        let channels = usize::from(audio.channels.max(1));
+        for frame in raw.chunks_exact(channels * width) {
+            let sum: f64 = frame.chunks_exact(width).map(|c| {
+                let value = match (width, audio.pcm_little_endian) {
+                    (3, true) => i32::from_le_bytes([0, c[0], c[1], c[2]]),
+                    (3, false) => i32::from_be_bytes([c[0], c[1], c[2], 0]),
+                    (_, true) => i32::from_le_bytes([0, 0, c[0], c[1]]),
+                    (_, false) => i32::from_be_bytes([c[0], c[1], 0, 0]),
+                };
+                f64::from(value) / 2147483648.
+            }).sum();
+            mono.push(sum / channels as f64);
+        }
+    } else if audio.is_ac3 {
         let end_sample = (first_sample + need_frames).min(audio.sizes.len());
         let mut raw = Vec::new();
         let mut buf = Vec::new();
@@ -973,7 +995,6 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         ));
     }
 
-    let max_samples = (window_sec * f64::from(sr)).round() as usize;
     if mono.len() > max_samples {
         mono.truncate(max_samples);
     }

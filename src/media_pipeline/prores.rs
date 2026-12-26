@@ -199,7 +199,7 @@ fn slice_widths(mb_width: usize, log2_slice_mbs: u8) -> Vec<usize> {
 }
 
 /// Precomputed orthonormal 8x8 DCT-II cosine matrix (`c[k][n]`).
-fn dct_cos_table() -> [[f64; 8]; 8] {
+pub(super) fn dct_cos_table() -> [[f64; 8]; 8] {
     let mut t = [[0.0f64; 8]; 8];
     for k in 0..8 {
         let alpha = if k == 0 {
@@ -215,7 +215,7 @@ fn dct_cos_table() -> [[f64; 8]; 8] {
 }
 
 /// Forward 8x8 DCT scaled by 8 (SMPTE RDD 36 10-bit coefficient domain).
-fn fdct8x8(block: &[i16; 64], cos: &[[f64; 8]; 8]) -> [i32; 64] {
+pub(super) fn fdct8x8(block: &[i16; 64], cos: &[[f64; 8]; 8]) -> [i32; 64] {
     let mut tmp = [0.0f64; 64];
     for r in 0..8 {
         for u in 0..8 {
@@ -601,7 +601,11 @@ impl ProResEncoder {
                 cr10[row * cw + col] = (v8s << 2) | (v8s >> 6);
             }
         }
-        let frame = self.encode_yuv422_10bit(&y10, &cb10, &cr10);
+        self.encode_and_retain_422(&y10, &cb10, &cr10)
+    }
+
+    pub fn encode_and_retain_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> Vec<u8> {
+        let frame = self.encode_yuv422_10bit(y, cb, cr);
         self.last_frame = Some(frame.clone());
         frame
     }

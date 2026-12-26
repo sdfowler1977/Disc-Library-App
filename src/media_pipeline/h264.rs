@@ -489,7 +489,7 @@ pub enum RateControlMode {
     /// True psychovisual Constant Rate Factor (complexity- and motion-adaptive QP around `crf`,
     /// distinct from fixed-QP CQP, with optional max-bitrate VBV clamping).
     Crf { crf: u8 },
-    /// Constant quantizer (fixed QP 0..=51; IDR uses qp.saturating_sub(2)).
+    /// Constant quantizer (fixed QP 0..=51 for every picture and macroblock).
     Cqp { qp: u8 },
 }
 
@@ -1910,13 +1910,7 @@ impl RateController {
 
     pub fn select_qp(&self, is_idr: bool) -> u8 {
         match self.mode {
-            RateControlMode::Cqp { qp } => {
-                if is_idr {
-                    qp.saturating_sub(2).max(self.qp_min)
-                } else {
-                    qp.min(51)
-                }
-            }
+            RateControlMode::Cqp { qp } => qp.min(51),
             RateControlMode::Crf { crf } => {
                 if is_idr {
                     crf.saturating_sub(2).max(self.qp_min)
@@ -1961,13 +1955,7 @@ impl RateController {
         temporal_mad: f64,
     ) -> u8 {
         let qp = match self.mode {
-            RateControlMode::Cqp { qp } => {
-                if is_idr {
-                    qp.saturating_sub(2).max(self.qp_min)
-                } else {
-                    qp.min(51)
-                }
-            }
+            RateControlMode::Cqp { qp } => qp.min(51),
             RateControlMode::Crf { crf } => {
                 // True x264-style CRF: combine spatial detail complexity and temporal motion
                 // masking. Fast motion increases QP (temporal masking hides quantization noise),
@@ -2616,7 +2604,7 @@ impl RealH264Encoder {
         let h4 = mb_h * 4;
         let cw = w / 2;
         let ch = h / 2;
-        let frame_vaq_qps = compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min);
+        let frame_vaq_qps = compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, &self.rate_ctrl);
         // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
         // prediction, motion-vector prediction, and CABAC probability adaptation
         // stay intact while still saturating CPU cores on 1080p (8 slices) and
@@ -3164,7 +3152,7 @@ impl RealH264Encoder {
         let mut mb_is_8x8 = vec![false; self.mb_w * self.mb_h];
         let mut mb_qps = vec![qp; self.mb_w * self.mb_h];
         let mut mb_refs = vec![if is_idr { -1i8 } else { 0i8 }; self.mb_w * self.mb_h];
-        let frame_vaq_qps = compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min);
+        let frame_vaq_qps = compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, &self.rate_ctrl);
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
 
         let mut skipped_mbs = 0usize;
@@ -3847,7 +3835,7 @@ impl RealH264Encoder {
             self.mb_w,
             self.mb_h,
             qp,
-            self.rate_ctrl.qp_min,
+            &self.rate_ctrl,
         );
 
         // The picture before it is the first reference list and the picture
@@ -6078,8 +6066,11 @@ impl CabacSliceState {
 /// Compute zero-mean per-frame Variance-based Adaptive Quantization (VAQ) QP map.
 /// Lowers QP on smooth/flat macroblocks and raises QP slightly on high-variance textures
 /// while keeping frame-average QP equal to slice_qp (no rate-control bias).
-fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, qp_min: u8) -> Vec<u8> {
+fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, control: &RateController) -> Vec<u8> {
     let total = mb_w * mb_h;
+    if matches!(control.mode, RateControlMode::Cqp { .. }) {
+        return vec![slice_qp; total];
+    }
     let mut log_vars = vec![0.0_f64; total];
     let mut row_sums = vec![0.0_f64; mb_h];
     let lv_ptr = SyncPtr(log_vars.as_mut_ptr());
@@ -6113,7 +6104,7 @@ fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize,
     });
     let sum_lv: f64 = row_sums.iter().sum();
     let mean_lv = sum_lv / (total.max(1) as f64);
-    let qlo = i32::from(qp_min.min(51));
+    let qlo = i32::from(control.qp_min.min(51));
     log_vars
         .into_iter()
         .map(|lv| {
@@ -13958,6 +13949,23 @@ mod tests {
         let sample = build_avcc_sample(&[filler]);
         let err = verify_avcc_sample_clean(&sample).unwrap_err();
         assert!(err.contains("NAL"), "{err}");
+    }
+
+    #[test]
+    fn conversion_profiles_cqp_is_fixed_on_idr_motion_and_detail() {
+        let mut luma = vec![0; 32 * 16];
+        for row in luma.chunks_exact_mut(32) {
+            row[16..].fill(235);
+            row[17..].iter_mut().step_by(2).for_each(|v| *v = 16);
+        }
+        for qp in [0, 22, 51] {
+            let mut rc = RateController::with_mode(1500, None, 30, RateControlMode::Cqp { qp }, 0, 51);
+            for key in [true, false] {
+                assert_eq!(rc.select_qp(key), qp);
+                assert_eq!(rc.select_qp_for_picture(key, 200., 36.), qp);
+                assert_eq!(compute_frame_vaq_qps(&luma, 32, 16, 2, 1, qp, &rc), vec![qp; 2]);
+            }
+        }
     }
 
     /// Build one source picture of a pattern that moves across the frame.
