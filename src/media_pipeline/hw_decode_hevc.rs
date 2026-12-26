@@ -308,11 +308,29 @@ impl HardwareHevc {
             .ok_or("HEVC PPS references missing SPS")?
             .clone();
 
-        self.open_session_for(&sps)?;
+        let mut bitstream = Vec::new();
+        let mut slice_places: Vec<(u32, u32)> = Vec::with_capacity(slice_nals.len());
+        for &(nal, _, _) in &slice_nals {
+            let start = bitstream.len() as u32;
+            bitstream.extend_from_slice(&[0, 0, 1]);
+            bitstream.extend_from_slice(nal);
+            slice_places.push((start, bitstream.len() as u32 - start));
+        }
+
+        // Pad compressed bitstream to 128-byte DXVA boundary.
+        let padding = (128 - bitstream.len() % 128) % 128;
+        if padding > 0 {
+            bitstream.extend(std::iter::repeat(0u8).take(padding));
+            if let Some(last) = slice_places.last_mut() {
+                last.1 += padding as u32;
+            }
+        }
+
+        let is_idr = first_sh.nal_unit_type == 19 || first_sh.nal_unit_type == 20;
+        self.open_session_for(&sps, bitstream.len(), is_idr)?;
 
         let mut next_poc_state = self.poc_state;
         let poc = compute_hevc_poc(&mut next_poc_state, &first_sh, &sps);
-        let is_idr = first_sh.nal_unit_type == 19 || first_sh.nal_unit_type == 20;
         let active_dpb: &[HevcReference] = if is_idr { &[] } else { &self.dpb };
         let rps = build_hevc_rps(&first_sh, &sps, poc, active_dpb);
         let place = self.next_surface(&rps.retained)?;
@@ -339,24 +357,6 @@ impl HardwareHevc {
             None
         };
 
-        let mut bitstream = Vec::new();
-        let mut slice_places: Vec<(u32, u32)> = Vec::with_capacity(slice_nals.len());
-        for &(nal, _, _) in &slice_nals {
-            let start = bitstream.len() as u32;
-            bitstream.extend_from_slice(&[0, 0, 1]);
-            bitstream.extend_from_slice(nal);
-            slice_places.push((start, bitstream.len() as u32 - start));
-        }
-
-        // Pad compressed bitstream to 128-byte DXVA boundary.
-        let padding = (128 - bitstream.len() % 128) % 128;
-        if padding > 0 {
-            bitstream.extend(std::iter::repeat(0u8).take(padding));
-            if let Some(last) = slice_places.last_mut() {
-                last.1 += padding as u32;
-            }
-        }
-
         let mut slice_control = Vec::with_capacity(slice_places.len() * 10);
         for &(location, length) in &slice_places {
             slice_control.extend_from_slice(&hevc_slice_control_entry(location, length));
@@ -376,7 +376,12 @@ impl HardwareHevc {
         let frame = decoder.decode(u32::from(place), &buffers)?;
         let footprint = decoder.surface_footprint();
         if let Some(ref mut reservation) = self.budget {
-            let _ = update_surface_budget(reservation, footprint.effective_reserved_bytes());
+            if let Err(err) =
+                update_surface_budget(reservation, footprint.effective_reserved_bytes())
+            {
+                self.release_session();
+                return Err(err);
+            }
         }
 
         // Commit state strictly after hardware decode succeeds.
@@ -404,7 +409,20 @@ impl HardwareHevc {
         Ok(Some(frame))
     }
 
-    fn open_session_for(&mut self, sps: &HevcSps) -> Result<(), String> {
+    fn release_session(&mut self) {
+        self.decoder = None;
+        self.budget = None;
+        self.dpb.clear();
+        self.surfaces = 0;
+        self.next_surface_hint = 0;
+    }
+
+    fn open_session_for(
+        &mut self,
+        sps: &HevcSps,
+        min_bitstream_bytes: usize,
+        allow_bitstream_reopen: bool,
+    ) -> Result<(), String> {
         if sps.chroma_format_idc != 1 {
             return Err(format!(
                 "HEVC hardware decoder requires 4:2:0 chroma (got chroma_format_idc={})",
@@ -448,19 +466,23 @@ impl HardwareHevc {
 
         if let Some(existing) = &self.decoder {
             let req = existing.request();
+            let (surf_w, surf_h) = existing.surface_dimensions();
+            let surf_bs_cap = u64::from(surf_w)
+                .saturating_mul(u64::from(surf_h))
+                .saturating_mul(3)
+                / 2;
+            let bitstream_fits =
+                !allow_bitstream_reopen || (min_bitstream_bytes as u64) <= surf_bs_cap;
             if req.bit_depth == bit_depth
                 && req.coded_width == coded_width
                 && req.coded_height == coded_height
                 && req.crop == crop
                 && self.surfaces >= needed_surfaces
+                && bitstream_fits
             {
                 return Ok(());
             }
-            self.decoder = None;
-            self.budget = None;
-            self.dpb.clear();
-            self.surfaces = 0;
-            self.next_surface_hint = 0;
+            self.release_session();
         }
 
         let request = DecodeRequest {
@@ -480,15 +502,18 @@ impl HardwareHevc {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter(&request, target_luid)?;
+        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+            &request,
+            target_luid,
+            min_bitstream_bytes,
+        )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
         let effective_bytes = footprint.effective_reserved_bytes();
-        if actual_surfaces > needed_surfaces || effective_bytes > reservation.surface_pool_bytes {
-            let actual_req = *decoder.request();
+        if let Err(err) = update_surface_budget(&mut reservation, effective_bytes) {
+            drop(decoder);
             drop(reservation);
-            reservation = reserve_surface_budget(&actual_req, &selected_caps)?;
-            update_surface_budget(&mut reservation, effective_bytes)?;
+            return Err(err);
         }
 
         self.surfaces = actual_surfaces;
@@ -585,7 +610,9 @@ fn build_hevc_rps(
             return None;
         }
         let idx = out.retained.len();
-        out.ref_pic_list[idx] = target_ref.surface & 0x7F;
+        // DXVA_PicEntry_HEVC: bit 7 (AssociatedFlag) marks long-term references.
+        out.ref_pic_list[idx] =
+            (target_ref.surface & 0x7F) | if target_ref.is_long_term { 0x80 } else { 0 };
         out.poc_list[idx] = target_ref.poc;
         out.retained.push(target_ref);
         Some(idx as u8)
@@ -1116,5 +1143,33 @@ mod tests {
         assert_eq!(qm.len(), 1000);
         assert!(qm[..96].iter().all(|&b| b == 16));
         assert_eq!(hevc_slice_control_entry(0, 128).len(), 10);
+
+        // Verify DXVA_PicEntry_HEVC AssociatedFlag (0x80) distinguishes
+        // long-term references from short-term references in RefPicList.
+        let mut sh_refs = sh.clone();
+        sh_refs.nal_unit_type = 1; // TRAIL_R (non-IDR)
+        sh_refs.poc_lsb = 4;
+        sh_refs.st_rps.delta_poc_s0 = vec![-2];
+        sh_refs.st_rps.used_s0 = vec![true];
+        sh_refs.lt_pocs = vec![(0, true, None)];
+        let dpb = vec![
+            HevcReference {
+                poc: 2,
+                surface: 3,
+                is_long_term: false,
+            },
+            HevcReference {
+                poc: 0,
+                surface: 5,
+                is_long_term: true,
+            },
+        ];
+        let rps_refs = build_hevc_rps(&sh_refs, &sps, 4, &dpb);
+        assert_eq!(rps_refs.ref_pic_list[0], 3, "short-term ref must keep AssociatedFlag=0");
+        assert_eq!(
+            rps_refs.ref_pic_list[1],
+            5 | 0x80,
+            "long-term ref must set DXVA_PicEntry_HEVC AssociatedFlag=0x80"
+        );
     }
 }

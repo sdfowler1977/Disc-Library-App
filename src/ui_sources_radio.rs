@@ -684,6 +684,9 @@ impl App {
                     self.refresh_radio_studio_state();
                     self.radio_note = "Stopped multi-station recording.".into();
                 }
+                if let Some(stop) = &self.radio_schedule_stop {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             "wish_add" => {
                 if self.radio_wish_artist.trim().is_empty() && self.radio_wish_title.trim().is_empty() {
@@ -718,6 +721,7 @@ impl App {
                 self.radio_schedule
                     .add(&u, &u, now.saturating_add(60), dur, rec, true);
                 self.radio_schedule.save_to_library(&root)?;
+                self.radio_schedule_checked = None;
                 self.radio_sched_url.clear();
                 self.radio_note = "Saved scheduled recording.".into();
             }

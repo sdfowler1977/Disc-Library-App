@@ -1743,17 +1743,21 @@ impl HardwareAv1 {
             .as_ref()
             .ok_or("AV1 hardware decoder has no sequence header")?
             .clone();
-        self.open_session_for(&seq)?;
-
-        let place = self.next_surface()?;
-        let next_feedback = self.feedback_number.wrapping_add(1).max(1);
-        let params = av1_picture_parameters(&seq, fh, place, &self.refs, next_feedback);
-
-        // Pad compressed bitstream to 128-byte boundary.
+        // Pad compressed bitstream to 128-byte boundary before session open so
+        // driver bitstream buffer sizing covers the padded frame length.
         let padding = (128 - bitstream.len() % 128) % 128;
         if padding > 0 {
             bitstream.extend(std::iter::repeat(0u8).take(padding));
         }
+
+        // AV1 frame_type == 0 (KEY_FRAME) resets DPB references so reopening
+        // for a larger compressed bitstream never discards active references.
+        let is_keyframe = fh.frame_type == 0;
+        self.open_session_for(&seq, bitstream.len(), is_keyframe)?;
+
+        let place = self.next_surface()?;
+        let next_feedback = self.feedback_number.wrapping_add(1).max(1);
+        let params = av1_picture_parameters(&seq, fh, place, &self.refs, next_feedback);
 
         let mut tile_control = Vec::with_capacity(tiles.len() * 16);
         for tile in tiles {
@@ -1771,7 +1775,12 @@ impl HardwareAv1 {
         let frame = decoder.decode(u32::from(place), &buffers)?;
         let footprint = decoder.surface_footprint();
         if let Some(ref mut reservation) = self.budget {
-            let _ = update_surface_budget(reservation, footprint.effective_reserved_bytes());
+            if let Err(err) =
+                update_surface_budget(reservation, footprint.effective_reserved_bytes())
+            {
+                self.release_session();
+                return Err(err);
+            }
         }
 
         self.feedback_number = next_feedback;
@@ -1807,7 +1816,20 @@ impl HardwareAv1 {
         Ok(frame)
     }
 
-    fn open_session_for(&mut self, seq: &Av1SeqHeader) -> Result<(), String> {
+    fn release_session(&mut self) {
+        self.decoder = None;
+        self.budget = None;
+        self.refs = Default::default();
+        self.surfaces = 0;
+        self.next_surface_hint = 0;
+    }
+
+    fn open_session_for(
+        &mut self,
+        seq: &Av1SeqHeader,
+        min_bitstream_bytes: usize,
+        allow_bitstream_reopen: bool,
+    ) -> Result<(), String> {
         if seq.mono_chrome || !seq.subsampling_x || !seq.subsampling_y {
             return Err("AV1 hardware decoder requires 4:2:0 chroma subsampling".into());
         }
@@ -1844,18 +1866,22 @@ impl HardwareAv1 {
 
         if let Some(existing) = &self.decoder {
             let req = existing.request();
+            let (surf_w, surf_h) = existing.surface_dimensions();
+            let surf_bs_cap = u64::from(surf_w)
+                .saturating_mul(u64::from(surf_h))
+                .saturating_mul(3)
+                / 2;
+            let bitstream_fits =
+                !allow_bitstream_reopen || (min_bitstream_bytes as u64) <= surf_bs_cap;
             if req.bit_depth == bit_depth
                 && req.coded_width == coded_width
                 && req.coded_height == coded_height
                 && self.surfaces >= needed_surfaces
+                && bitstream_fits
             {
                 return Ok(());
             }
-            self.decoder = None;
-            self.budget = None;
-            self.refs = Default::default();
-            self.surfaces = 0;
-            self.next_surface_hint = 0;
+            self.release_session();
         }
 
         let request = DecodeRequest {
@@ -1875,15 +1901,18 @@ impl HardwareAv1 {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter(&request, target_luid)?;
+        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+            &request,
+            target_luid,
+            min_bitstream_bytes,
+        )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
         let effective_bytes = footprint.effective_reserved_bytes();
-        if actual_surfaces > needed_surfaces || effective_bytes > reservation.surface_pool_bytes {
-            let actual_req = *decoder.request();
+        if let Err(err) = update_surface_budget(&mut reservation, effective_bytes) {
+            drop(decoder);
             drop(reservation);
-            reservation = reserve_surface_budget(&actual_req, &selected_caps)?;
-            update_surface_budget(&mut reservation, effective_bytes)?;
+            return Err(err);
         }
 
         self.surfaces = actual_surfaces;

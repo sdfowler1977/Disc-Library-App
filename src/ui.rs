@@ -254,6 +254,11 @@ struct App {
     radio_schedule: disc_library::radio_podcast::RecordingSchedule,
     radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore,
     radio_session: Option<disc_library::radio_podcast::MultiStationSession>,
+    radio_schedule_checked: Option<Instant>,
+    radio_schedule_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    radio_schedule_rx: Option<
+        mpsc::Receiver<Vec<(String, R<disc_library::radio_podcast::RadioRecordSummary>)>>,
+    >,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -478,9 +483,15 @@ impl App {
             radio_schedule: disc_library::radio_podcast::RecordingSchedule::default(),
             radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore::default(),
             radio_session: None,
+            radio_schedule_checked: None,
+            radio_schedule_stop: None,
+            radio_schedule_rx: None,
         };
         if !a.cfg.dest.is_empty() {
-            a.status = "Settings loaded. Ready for a movie.".into()
+            a.status = "Settings loaded. Ready for a movie.".into();
+            a.radio_schedule = disc_library::radio_podcast::RecordingSchedule::load_from_library(
+                std::path::Path::new(&a.cfg.dest),
+            );
         }
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
@@ -812,9 +823,66 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn poll_radio_schedules(&mut self) -> bool {
+        if let Some(rx) = &self.radio_schedule_rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    let root = self.radio_library_root();
+                    self.radio_schedule =
+                        disc_library::radio_podcast::RecordingSchedule::load_from_library(&root);
+                    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                    self.radio_note = format!(
+                        "Completed {ok_count}/{} scheduled radio recording(s).",
+                        results.len()
+                    );
+                    self.status = self.radio_note.clone();
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.radio_schedule_rx = None;
+                    self.radio_schedule_stop = None;
+                    return true;
+                }
+            }
+        }
+        if self
+            .radio_schedule_checked
+            .is_some_and(|checked| checked.elapsed() < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.radio_schedule_checked = Some(Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let due = self.radio_schedule.due_schedules(now);
+        if due.is_empty() {
+            return false;
+        }
+        let due_count = due.len();
+        let mut sched = self.radio_schedule.clone();
+        let root = self.radio_library_root();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = sched.run_due_schedules(now, &root, stop_worker);
+            let _ = tx.send(results);
+        });
+        self.radio_schedule_stop = Some(stop);
+        self.radio_schedule_rx = Some(rx);
+        self.radio_note = format!("Running {due_count} scheduled radio recording(s)…");
+        self.status = self.radio_note.clone();
+        true
+    }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
         change |= self.poll_guided();
+        change |= self.poll_radio_schedules();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -5164,6 +5232,87 @@ audio_mute track=3 mute=true
         assert_eq!(
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+    }
+
+    #[test]
+    fn ui_poll_automatically_executes_due_radio_schedules() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-radio-sched-autorun");
+        let lib_dir = _dir.path.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock icy");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let header = "ICY 200 OK\r\nicy-name:AutoSched FM\r\nicy-genre:Jazz\r\nicy-metaint:16\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let meta = b"StreamTitle='Miles Davis - So What';";
+                let blocks = (meta.len() + 15) / 16;
+                let mut meta_buf = vec![0u8; 1 + blocks * 16];
+                meta_buf[0] = blocks as u8;
+                meta_buf[1..1 + meta.len()].copy_from_slice(meta);
+                let _ = stream.write_all(&[0xAA; 16]);
+                let _ = stream.write_all(&meta_buf);
+                let _ = stream.write_all(&[0xBB; 16]);
+            }
+        });
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.cfg.dest = lib_dir.display().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = app.radio_schedule.add(
+            "AutoSched FM",
+            &format!("http://127.0.0.1:{port}/stream"),
+            now.saturating_sub(5),
+            5,
+            disc_library::radio_podcast::ScheduleRecurrence::Once,
+            true,
+        );
+        app.radio_schedule.save_to_library(&lib_dir).unwrap();
+        app.radio_schedule_checked = None;
+
+        // First poll must launch the due scheduled recording automatically in the background.
+        assert!(app.poll());
+        assert!(
+            app.radio_schedule_rx.is_some(),
+            "poll() must start due radio schedules automatically"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.radio_schedule_rx.is_some() && Instant::now() < deadline {
+            app.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap();
+
+        assert!(
+            app.radio_schedule_rx.is_none(),
+            "scheduled radio batch must complete and report back via poll()"
+        );
+        assert!(
+            app.radio_note.contains("Completed 1/1"),
+            "expected completed scheduled recording note, got: {}",
+            app.radio_note
+        );
+        let updated = app
+            .radio_schedule
+            .entries
+            .iter()
+            .find(|e| e.id == entry.id)
+            .expect("schedule entry preserved");
+        assert!(
+            !updated.enabled,
+            "one-shot scheduled recording must be marked executed and disabled after automatic run"
         );
     }
 }

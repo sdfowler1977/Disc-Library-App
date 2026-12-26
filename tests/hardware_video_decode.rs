@@ -1345,7 +1345,12 @@ fn live_hardware_hevc_decode_matches_software_hevc_decoder_on_gpu() {
     assert_eq!(receipt.codec, "hevc");
     if has_hevc_hw {
         assert_eq!(receipt.planned_decoder, "hardware");
-        assert_eq!(receipt.actual_decoder, "hardware");
+        assert_eq!(
+            receipt.actual_decoder,
+            "hardware",
+            "HEVC 8-bit fell back to software: {:?}",
+            receipt.fallback_reason
+        );
         assert!(!receipt.adapter.is_empty());
         assert_eq!(receipt.frames_decoded, frames.len() as u64);
         assert_eq!(receipt.host_transfers, frames.len() as u64);
@@ -1561,6 +1566,73 @@ fn r16_memory_budget_uses_live_os_budget_bounds_surfaces_and_releases_on_drop() 
             .iter()
             .any(|m| m.name.starts_with("hw_video_decode:h264:")),
         "dropped hardware decoder must unload its reservation from memory_budget ledger"
+    );
+
+    memory_budget::apply_shared_config(previous_budget);
+    hw_decode::set_session_accelerator(None);
+}
+
+#[test]
+fn mid_stream_budget_breach_is_not_ignored_and_releases_hardware_session() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    if !require_hardware_support(
+        VideoCodec::H264,
+        BitDepth::Eight,
+        "mid_stream_budget_breach_is_not_ignored_and_releases_hardware_session",
+    ) {
+        hw_decode::set_session_accelerator(None);
+        return;
+    }
+
+    let previous_budget = memory_budget::shared_config();
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(160, 96, 30, 900);
+    let (y0, u0, v0) = synthetic_yuv_frame(160, 96, 0);
+    let (y1, u1, v1) = synthetic_yuv_frame(160, 96, 1);
+    let (pkt0, _) = enc.encode_yuv420p(&topology, &y0, &u0, &v0, 0, true);
+    let (pkt1, _) = enc.encode_yuv420p(&topology, &y1, &u1, &v1, 1, false);
+
+    // Open and decode frame 0 under Standard Auto budget.
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Auto,
+        reserve: None,
+    });
+    let mut hw = HardwareH264::from_avcc(&enc.avcc_record()).expect("from_avcc");
+    let f0 = hw
+        .decode_avcc_sample(&pkt0.avcc_sample)
+        .expect("frame 0 decodes on GPU")
+        .expect("frame 0");
+    assert_eq!((f0.width, f0.height), (160, 96));
+    assert!(hw.is_open());
+
+    // Tighten Standard ceiling below the active pool mid-stream: frame 1 MUST
+    // NOT discard `update_surface_budget`'s error and MUST release GPU surfaces.
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(1024),
+        reserve: None,
+    });
+    let err = hw
+        .decode_avcc_sample(&pkt1.avcc_sample)
+        .expect_err("mid-stream budget breach must fail instead of being ignored");
+    assert!(
+        err.contains("memory budget") || err.contains("Standard"),
+        "expected budget enforcement error, got: {err}"
+    );
+    assert!(
+        !hw.is_open(),
+        "hardware decoder session must release GPU surfaces immediately on budget breach"
+    );
+    let status = memory_budget::shared_status();
+    assert!(
+        !status
+            .modules
+            .iter()
+            .any(|m| m.name.starts_with("hw_video_decode:h264:")),
+        "released hardware decoder must unload its reservation from the ledger"
     );
 
     memory_budget::apply_shared_config(previous_budget);
@@ -1848,7 +1920,12 @@ fn live_hardware_hevc_10bit_main10_preserves_ten_bit_samples_through_public_brid
     assert_eq!(receipt.codec, "hevc");
     if has_hevc10_hw {
         assert_eq!(receipt.planned_decoder, "hardware");
-        assert_eq!(receipt.actual_decoder, "hardware");
+        assert_eq!(
+            receipt.actual_decoder,
+            "hardware",
+            "HEVC 10-bit fell back to software: {:?}",
+            receipt.fallback_reason
+        );
         assert_eq!(receipt.frames_decoded, frames.len() as u64);
         assert!(receipt.fallback_reason.is_none());
     } else {

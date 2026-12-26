@@ -764,8 +764,42 @@ fn shared_ledger_cell() -> &'static OnceLock<Mutex<ResidencyLedger>> {
 }
 
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
-    let _ = current;
-    fresh
+    if fresh.accelerator_total > 0 {
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: fresh.accelerator_total,
+            accelerator_available: if fresh.accelerator_available > 0 {
+                fresh.accelerator_available
+            } else {
+                current.accelerator_available.min(fresh.accelerator_total)
+            },
+            unified: fresh.unified,
+        }
+    } else if fresh.unified {
+        // Pure coherent/UMA host: keep `unified = true` so physical memory is
+        // counted once against the system ceiling while preserving any live OS
+        // video-memory budget/headroom registered via DXGI QueryVideoMemoryInfo.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: true,
+        }
+    } else {
+        // `fresh` reported neither discrete VRAM nor full-host unification
+        // (for example, a heterogeneous SoC with an NPU whose backing DXCore
+        // reports as Unknown): preserve any live adapter capacity registered
+        // via DXGI QueryVideoMemoryInfo instead of zeroing the ceiling.
+        MemoryCapacity {
+            system_total: fresh.system_total,
+            system_available: fresh.system_available,
+            accelerator_total: current.accelerator_total,
+            accelerator_available: current.accelerator_available,
+            unified: current.unified,
+        }
+    }
 }
 
 fn merged_cached_host_capacity(
@@ -2593,5 +2627,24 @@ mod tests {
         ledger.set_observed_accelerator_usage(50);
         assert_eq!(ledger.external_accelerator_bytes(), 40);
         assert_eq!(ledger.resident_accelerator(), 50);
+    }
+
+    #[test]
+    fn merged_host_capacity_preserves_registered_live_adapter_capacity_when_dxcore_reports_zero() {
+        let registered = MemoryCapacity::new(32 * GIB, 20 * GIB, 16 * GIB, 14 * GIB, true);
+        // Heterogeneous SoC where DXCore sees an NPU with Unknown backing: fresh has (0, 0, false).
+        let fresh_unknown = MemoryCapacity::new(32 * GIB, 18 * GIB, 0, 0, false);
+        let merged = merged_host_capacity(registered, fresh_unknown);
+        assert_eq!(merged.system_available, 18 * GIB);
+        assert_eq!(merged.accelerator_total, 16 * GIB);
+        assert_eq!(merged.accelerator_available, 14 * GIB);
+        assert!(merged.unified);
+
+        // Pure UMA host: fresh has (0, 0, true); keeps unified=true and registered DXGI budget.
+        let fresh_uma = MemoryCapacity::new(32 * GIB, 19 * GIB, 0, 0, true);
+        let merged_uma = merged_host_capacity(registered, fresh_uma);
+        assert_eq!(merged_uma.accelerator_total, 16 * GIB);
+        assert_eq!(merged_uma.accelerator_available, 14 * GIB);
+        assert!(merged_uma.unified);
     }
 }

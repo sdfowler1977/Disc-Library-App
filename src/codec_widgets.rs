@@ -482,7 +482,6 @@ impl EncoderTelemetry {
             RateControlMode::VariableBitrateTwoPass => "variable bitrate 2-pass",
             RateControlMode::ConstantRateFactor => "constant rate factor",
             RateControlMode::ConstantQuality => "constant quality",
-            RateControlMode::ConstantRateFactor => "constant rate factor",
             RateControlMode::ConstantQuantizer => "constant quantizer",
         }
     }

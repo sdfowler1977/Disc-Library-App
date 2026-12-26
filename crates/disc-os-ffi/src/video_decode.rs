@@ -702,8 +702,21 @@ impl Decoder {
         request: &DecodeRequest,
         adapter_luid: Option<&str>,
     ) -> Result<Self, String> {
+        Self::open_on_adapter_with_min_bitstream(request, adapter_luid, 0)
+    }
+
+    /// Open a decoder on `adapter_luid`, ensuring the allocated decoder
+    /// surface dimensions are large enough for drivers whose compressed
+    /// bitstream buffer scales with `SampleWidth * SampleHeight` to hold at
+    /// least `min_bitstream_bytes` bytes.
+    pub fn open_on_adapter_with_min_bitstream(
+        request: &DecodeRequest,
+        adapter_luid: Option<&str>,
+        min_bitstream_bytes: usize,
+    ) -> Result<Self, String> {
         request.validate()?;
-        platform::Session::open(request, adapter_luid).map(|inner| Decoder { inner })
+        platform::Session::open_with_min_bitstream(request, adapter_luid, min_bitstream_bytes)
+            .map(|inner| Decoder { inner })
     }
 
     /// Decode one access unit into the planar form the product uses.
@@ -742,6 +755,13 @@ impl Decoder {
     /// The actual number of surfaces allocated in the decoder texture array.
     pub fn surface_count(&self) -> u32 {
         self.inner.request().surface_count
+    }
+
+    /// The allocated GPU texture width and height in pixels (at least the
+    /// stream's coded dimensions, padded when required by driver minimums or
+    /// compressed bitstream buffer sizing).
+    pub fn surface_dimensions(&self) -> (u32, u32) {
+        self.inner.surface_dimensions()
     }
 
     /// The adapter description reported by the open device.
@@ -1016,6 +1036,7 @@ mod platform {
     const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
     const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
     const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
     const E_PENDING: i32 = 0x8000_000Au32 as i32;
     const VDOV_DIMENSION_TEXTURE2D: u32 = 1;
     const BUFFER_PICTURE_PARAMETERS: u32 = 0;
@@ -1287,6 +1308,20 @@ mod platform {
         adapter3: Option<Object>,
     }
 
+    /// RAII bundle keeping `dxgi.dll` mapped until `IDXGIFactory1` is released.
+    /// Field drop order is significant: `factory` MUST drop before `dxgi`.
+    struct DxgiFactory {
+        factory: Object,
+        dxgi: Library,
+    }
+
+    /// RAII bundle keeping `dxgi.dll` mapped until `IDXGIAdapter1` is released.
+    /// Field drop order is significant: `adapter` MUST drop before `_dxgi`.
+    struct PinnedAdapter {
+        adapter: Object,
+        _dxgi: Library,
+    }
+
     /// A Direct3D 11 device with its immediate context.
     ///
     /// Field drop order is significant: COM objects (`adapter3`, `context`,
@@ -1316,16 +1351,14 @@ mod platform {
             // SAFETY: `D3D11CreateDevice` matches `FnCreateDevice`.
             let create_device: FnCreateDevice = unsafe { std::mem::transmute(address) };
 
-            let (pinned_adapter, dxgi_lib) = match target_luid {
-                Some(luid) => {
-                    let (adapter, lib) = find_adapter_by_luid(luid)?;
-                    (Some(adapter), Some(lib))
-                }
-                None => (None, None),
+            let dxgi_lib = Library::open("dxgi.dll");
+            let pinned_adapter = match target_luid {
+                Some(luid) => Some(find_adapter_by_luid(luid)?),
+                None => None,
             };
             let adapter_ptr = pinned_adapter
                 .as_ref()
-                .map_or(std::ptr::null_mut(), |obj| obj.0);
+                .map_or(std::ptr::null_mut(), |pinned| pinned.adapter.0);
             let driver_type = if pinned_adapter.is_some() {
                 D3D_DRIVER_TYPE_UNKNOWN
             } else {
@@ -1365,7 +1398,8 @@ mod platform {
                 }
                 last_hr = hr;
             }
-            // Drop the temporary adapter pointer before keeping the device.
+            // Drop the temporary adapter pointer (releasing IDXGIAdapter1 before
+            // its dxgi.dll reference) before keeping the device.
             drop(pinned_adapter);
             let Some((device, context, feature_level)) = created else {
                 return Err(format!(
@@ -1541,7 +1575,7 @@ mod platform {
         })
     }
 
-    fn create_dxgi_factory() -> Result<(Object, Library), String> {
+    fn create_dxgi_factory() -> Result<DxgiFactory, String> {
         let dxgi = Library::open("dxgi.dll")
             .ok_or("DXGI library is not installed")?;
         let address = dxgi
@@ -1559,19 +1593,23 @@ mod platform {
                 hr as u32
             ));
         }
-        Ok((Object(factory_ptr), dxgi))
+        Ok(DxgiFactory {
+            factory: Object(factory_ptr),
+            dxgi,
+        })
     }
 
     /// Locate a specific DXGI adapter by its 16-hex-character LUID using
     /// `IDXGIFactory1::EnumAdapters1(u32, *mut IDXGIAdapter1*)`.
-    fn find_adapter_by_luid(target_luid: &str) -> Result<(Object, Library), String> {
+    fn find_adapter_by_luid(target_luid: &str) -> Result<PinnedAdapter, String> {
         let target = target_luid.trim().to_ascii_lowercase();
-        let (factory, dxgi) = create_dxgi_factory()?;
+        let dxgi_factory = create_dxgi_factory()?;
         let mut index = 0u32;
+        let mut found = None;
         loop {
             let mut adapter_ptr = std::ptr::null_mut();
             // IDXGIFactory1::EnumAdapters1 is vtable slot 12: `(UINT, IDXGIAdapter1**)`.
-            let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+            let hr = call!(dxgi_factory.factory, 12, u32 => index, *mut P => &mut adapter_ptr);
             if hr == DXGI_ERROR_NOT_FOUND {
                 break;
             }
@@ -1586,11 +1624,22 @@ mod platform {
             // IDXGIAdapter1::GetDesc1 is vtable slot 10.
             let dhr = call!(adapter, 10, *mut AdapterDesc1 => &mut desc);
             if dhr >= 0 && format_luid(desc.luid) == target {
-                return Ok((adapter, dxgi));
+                found = Some(adapter);
+                break;
             }
             index += 1;
         }
-        Err(format!("requested GPU adapter {target_luid} was not found"))
+        let Some(adapter) = found else {
+            return Err(format!("requested GPU adapter {target_luid} was not found"));
+        };
+        let DxgiFactory { factory, dxgi } = dxgi_factory;
+        // Release IDXGIFactory1 while `dxgi.dll` is still pinned, then transfer
+        // the `Library` handle into `PinnedAdapter` so `adapter` drops first.
+        drop(factory);
+        Ok(PinnedAdapter {
+            adapter,
+            _dxgi: dxgi,
+        })
     }
 
     /// Query live OS video-memory budget and current usage for `adapter_luid`
@@ -1598,11 +1647,11 @@ mod platform {
     /// allocating a full D3D11 device.
     pub fn query_adapter_memory(adapter_luid: Option<&str>) -> Option<VideoMemoryBudget> {
         let target = adapter_luid.map(|s| s.trim().to_ascii_lowercase());
-        let (factory, _dxgi) = create_dxgi_factory().ok()?;
+        let dxgi_factory = create_dxgi_factory().ok()?;
         let mut index = 0u32;
         loop {
             let mut adapter_ptr = std::ptr::null_mut();
-            let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+            let hr = call!(dxgi_factory.factory, 12, u32 => index, *mut P => &mut adapter_ptr);
             if hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter_ptr.is_null() {
                 break;
             }
@@ -1629,11 +1678,11 @@ mod platform {
     /// and probe its video decoder profiles and live OS video-memory budget.
     pub fn enumerate_adapters() -> Vec<Capabilities> {
         let mut luids = Vec::new();
-        if let Ok((factory, _dxgi)) = create_dxgi_factory() {
+        if let Ok(dxgi_factory) = create_dxgi_factory() {
             let mut index = 0u32;
             loop {
                 let mut adapter_ptr = std::ptr::null_mut();
-                let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+                let hr = call!(dxgi_factory.factory, 12, u32 => index, *mut P => &mut adapter_ptr);
                 if hr == DXGI_ERROR_NOT_FOUND || hr < 0 || adapter_ptr.is_null() {
                     break;
                 }
@@ -1668,6 +1717,8 @@ mod platform {
     /// context before releasing `device` and unloading platform libraries.
     pub struct Session {
         request: DecodeRequest,
+        surface_width: u32,
+        surface_height: u32,
         pre_open_usage_bytes: u64,
         measured_os_residency_delta_bytes: u64,
         measured_row_pitch: u32,
@@ -1680,9 +1731,10 @@ mod platform {
     }
 
     impl Session {
-        pub fn open(
+        pub fn open_with_min_bitstream(
             request: &DecodeRequest,
             adapter_luid: Option<&str>,
+            min_bitstream_bytes: usize,
         ) -> Result<Session, String> {
             let device = Device::open(adapter_luid)?;
             let pre_open_usage_bytes = device.query_video_memory().current_usage_bytes;
@@ -1716,13 +1768,109 @@ mod platform {
                     request.pixel_format.label()
                 ));
             };
-            let desc = DecoderDesc {
-                guid: profile.guid,
-                sample_width: request.coded_width,
-                sample_height: request.coded_height,
-                output_format: format,
+
+            // Some Windows drivers size the per-frame D3D11VA bitstream buffer
+            // directly to `SampleWidth * SampleHeight * 3 / 2`. When a caller
+            // already knows a compressed frame exceeds that nominal size (for
+            // example, lossless PCM or high-bitrate 10-bit intra frames), pad
+            // the allocated surface height in 16-pixel increments so the driver
+            // allocates enough bitstream buffer room while preserving the exact
+            // coded and crop rectangles.
+            let mut base_width = request.coded_width;
+            let mut base_height = request.coded_height;
+            if min_bitstream_bytes > 0 {
+                let target_bytes = min_bitstream_bytes as u64;
+                let nominal_bs = u64::from(base_width)
+                    .saturating_mul(u64::from(base_height))
+                    .saturating_mul(3)
+                    / 2;
+                if nominal_bs < target_bytes {
+                    let row_denom = (u64::from(base_width).saturating_mul(3)).max(1);
+                    let needed_h = target_bytes
+                        .saturating_mul(2)
+                        .saturating_add(row_denom - 1)
+                        / row_denom;
+                    let aligned_h = align_up_u64(needed_h, 16);
+                    if aligned_h <= 8192 {
+                        base_height = base_height.max(aligned_h as u32);
+                    } else {
+                        let scale_w = align_up_u64(
+                            target_bytes
+                                .saturating_mul(2)
+                                .saturating_add(8192 * 3 - 1)
+                                / (8192 * 3),
+                            16,
+                        )
+                        .min(8192);
+                        base_width = base_width.max(scale_w as u32);
+                        base_height = 8192;
+                    }
+                }
+            }
+
+            // Some hardware video engines enforce minimum coded dimensions
+            // (for example, 96- or 128-pixel minimum height/width on mobile/SoC
+            // decoders) and reject smaller `DecoderDesc` extents with
+            // `E_INVALIDARG`. Try the requested dimensions first, then step up
+            // to standard hardware minimum extents while keeping `request.crop`
+            // intact for planar readback.
+            let candidate_dims = [
+                (base_width, base_height),
+                (base_width.max(128), base_height.max(96)),
+                (base_width.max(128), base_height.max(128)),
+                (base_width.max(256), base_height.max(256)),
+            ];
+
+            let mut opened_decoder: Option<(Object, DecoderConfig, u32, u32)> = None;
+            let mut last_error = String::new();
+            let mut tried = Vec::with_capacity(candidate_dims.len());
+            for (cand_w, cand_h) in candidate_dims {
+                if tried.contains(&(cand_w, cand_h)) {
+                    continue;
+                }
+                tried.push((cand_w, cand_h));
+                let desc = DecoderDesc {
+                    guid: profile.guid,
+                    sample_width: cand_w,
+                    sample_height: cand_h,
+                    output_format: format,
+                };
+                let config = match select_config(&video_device, &desc, request.codec) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        last_error = err;
+                        continue;
+                    }
+                };
+                let mut decoder_ptr = std::ptr::null_mut();
+                // ID3D11VideoDevice::CreateVideoDecoder is vtable slot 3.
+                let hr = call!(
+                    video_device,
+                    3,
+                    *const DecoderDesc => &desc,
+                    *const DecoderConfig => &config,
+                    *mut P => &mut decoder_ptr
+                );
+                if hr >= 0 && !decoder_ptr.is_null() {
+                    opened_decoder = Some((Object(decoder_ptr), config, cand_w, cand_h));
+                    break;
+                }
+                last_error = format!(
+                    "the adapter refused a {} decoder (HRESULT 0x{:08x})",
+                    request.codec.label(),
+                    hr as u32
+                );
+                if hr != E_INVALIDARG {
+                    break;
+                }
+            }
+            let Some((decoder, config, surface_width, surface_height)) = opened_decoder else {
+                return Err(if last_error.is_empty() {
+                    format!("the adapter refused a {} decoder", request.codec.label())
+                } else {
+                    last_error
+                });
             };
-            let config = select_config(&video_device, &desc, request.codec)?;
             let min_buffers = u32::from(config.min_render_target_buffers);
             if min_buffers > 32 {
                 return Err(format!(
@@ -1734,28 +1882,10 @@ mod platform {
                 effective_request.surface_count = min_buffers;
             }
 
-            let mut decoder_ptr = std::ptr::null_mut();
-            // ID3D11VideoDevice::CreateVideoDecoder is vtable slot 3.
-            let hr = call!(
-                video_device,
-                3,
-                *const DecoderDesc => &desc,
-                *const DecoderConfig => &config,
-                *mut P => &mut decoder_ptr
-            );
-            if hr < 0 || decoder_ptr.is_null() {
-                return Err(format!(
-                    "the adapter refused a {} decoder (HRESULT 0x{:08x})",
-                    request.codec.label(),
-                    hr as u32
-                ));
-            }
-            let decoder = Object(decoder_ptr);
-
             let staging = create_texture(
                 &device.device,
-                effective_request.coded_width,
-                effective_request.coded_height,
+                surface_width,
+                surface_height,
                 1,
                 format,
                 D3D11_USAGE_STAGING,
@@ -1767,8 +1897,8 @@ mod platform {
             // so DXVA reference indices address valid array slices of one resource.
             let surface_array = create_texture(
                 &device.device,
-                effective_request.coded_width,
-                effective_request.coded_height,
+                surface_width,
+                surface_height,
                 effective_request.surface_count,
                 format,
                 D3D11_USAGE_DEFAULT,
@@ -1806,6 +1936,8 @@ mod platform {
                 .saturating_sub(pre_open_usage_bytes);
             Ok(Session {
                 request: effective_request,
+                surface_width,
+                surface_height,
                 pre_open_usage_bytes,
                 measured_os_residency_delta_bytes,
                 measured_row_pitch: 0,
@@ -1820,6 +1952,10 @@ mod platform {
 
         pub fn request(&self) -> &DecodeRequest {
             &self.request
+        }
+
+        pub fn surface_dimensions(&self) -> (u32, u32) {
+            (self.surface_width, self.surface_height)
         }
 
         pub fn adapter(&self) -> &str {
@@ -1853,9 +1989,14 @@ mod platform {
                 .saturating_sub(self.pre_open_usage_bytes)
                 .max(self.measured_os_residency_delta_bytes);
             let measured_pitch = (self.measured_row_pitch > 0).then_some(self.measured_row_pitch);
+            let allocated = DecodeRequest {
+                coded_width: self.surface_width,
+                coded_height: self.surface_height,
+                ..self.request
+            };
             SurfaceFootprint {
-                nominal_bytes: self.request.surface_pool_bytes(),
-                aligned_bytes: self.request.aligned_surface_pool_bytes(measured_pitch),
+                nominal_bytes: allocated.surface_pool_bytes(),
+                aligned_bytes: allocated.aligned_surface_pool_bytes(measured_pitch),
                 measured_os_residency_delta_bytes: delta,
                 process_video_memory_usage_bytes: live.current_usage_bytes,
                 os_video_memory_budget_bytes: live.os_budget_bytes,
@@ -2058,23 +2199,26 @@ mod platform {
             if mapped.row_pitch > 0 {
                 self.measured_row_pitch = mapped.row_pitch;
             }
-            let coded_height = self.request.coded_height;
-            let height = coded_height as usize;
+            // The chroma plane in a DXGI NV12/P010 texture always starts at
+            // `stride * surface_height` (the allocated texture height), even
+            // when the surface was padded above `request.coded_height`.
+            let surface_height = self.surface_height;
+            let height = surface_height as usize;
             let bytes = stride
                 .checked_mul(height)
                 .and_then(|luma| luma.checked_add(stride.checked_mul(height / 2)?))
                 .ok_or("the picture size overflows")?;
             // SAFETY: `Map` succeeded on an NV12/P010 staging texture of height
-            // `coded_height` and row pitch `stride`, exposing `height * 3 / 2`
+            // `surface_height` and row pitch `stride`, exposing `height * 3 / 2`
             // rows of `stride` bytes until `_guard` drops and calls `Unmap`.
             let surface_bytes =
                 unsafe { std::slice::from_raw_parts(mapped.data.cast::<u8>(), bytes) };
             let planes = match self.request.pixel_format {
                 PixelFormat::Nv12 => {
-                    planar_from_nv12(surface_bytes, stride, coded_height, self.request.crop)?
+                    planar_from_nv12(surface_bytes, stride, surface_height, self.request.crop)?
                 }
                 PixelFormat::P010 => {
-                    planar_from_p010(surface_bytes, stride, coded_height, self.request.crop)?
+                    planar_from_p010(surface_bytes, stride, surface_height, self.request.crop)?
                 }
             };
             drop(_guard);
@@ -2329,9 +2473,10 @@ mod platform {
     }
 
     impl Session {
-        pub fn open(
+        pub fn open_with_min_bitstream(
             request: &DecodeRequest,
             _adapter_luid: Option<&str>,
+            _min_bitstream_bytes: usize,
         ) -> Result<Session, String> {
             Err(format!(
                 "hardware video decoding for {} is not available on {}",
@@ -2342,6 +2487,10 @@ mod platform {
 
         pub fn request(&self) -> &DecodeRequest {
             &self.request
+        }
+
+        pub fn surface_dimensions(&self) -> (u32, u32) {
+            (self.request.coded_width, self.request.coded_height)
         }
 
         pub fn adapter(&self) -> &str {
@@ -2373,6 +2522,30 @@ mod platform {
                 nominal_bytes: self.request.surface_pool_bytes(),
                 aligned_bytes: self.request.aligned_surface_pool_bytes(None),
                 ..SurfaceFootprint::default()
+            }
+        }
+
+        #[cfg(test)]
+        pub fn probe_bitstream_buffer_size(&mut self) -> Result<u32, String> {
+            self.begin_frame(0)?;
+            let mut size = 0u32;
+            let mut data = std::ptr::null_mut();
+            let hr = call!(
+                self.video_context,
+                7,
+                P => self.decoder.0,
+                u32 => BUFFER_BITSTREAM,
+                *mut u32 => &mut size,
+                *mut P => &mut data
+            );
+            if hr >= 0 && !data.is_null() {
+                self.release_buffer(BUFFER_BITSTREAM);
+            }
+            let _ = self.end_frame();
+            if hr < 0 {
+                Err(format!("0x{:08x}", hr as u32))
+            } else {
+                Ok(size)
             }
         }
 
@@ -2800,6 +2973,28 @@ mod tests {
                 0x3e, 0x93, 0xfd
             ]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn enumerate_and_unknown_luid_release_com_objects_before_unloading_dxgi() {
+        // Exercises DXGI factory and adapter RAII drop order directly,
+        // including the unknown-LUID error path where `IDXGIFactory1` must be
+        // released before `dxgi.dll` is unloaded.
+        let adapters = enumerate_adapters();
+        let _ = query_adapter_memory(None);
+        let missing = probe_adapter(Some("0000000000000000"));
+        assert!(!missing.available);
+        assert!(
+            missing.reason.contains("not found") || !missing.reason.is_empty(),
+            "unexpected missing-adapter reason: {}",
+            missing.reason
+        );
+        for adapter in &adapters {
+            if !adapter.adapter_luid.is_empty() {
+                let _ = query_adapter_memory(Some(&adapter.adapter_luid));
+            }
+        }
     }
 
     #[test]

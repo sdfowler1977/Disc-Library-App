@@ -340,6 +340,7 @@ pub struct BrowserDocument {
     pub canvases: HashMap<usize, CanvasSurface>,
     image_cache: HashMap<String, (u32, u32, Vec<u8>)>,
     base_dir: Option<PathBuf>,
+    base_url: Option<String>,
     js: JsRuntime,
     raf_callbacks: Vec<String>,
     intervals: Vec<JsInterval>,
@@ -356,16 +357,36 @@ struct JsInterval {
 
 impl BrowserDocument {
     /// Parse HTML, `<style>`, local `<link rel="stylesheet">`, optional custom CSS,
-    /// and execute inline `<script>` blocks.
+    /// and execute inline/external `<script>` blocks.
     pub fn parse(
         html: &str,
         custom_css: Option<&str>,
         base_dir: Option<&Path>,
     ) -> R<Self> {
+        Self::parse_with_base(html, custom_css, base_dir, None)
+    }
+
+    /// Parse HTML with optional local `base_dir` and/or remote `base_url`,
+    /// loading `<style>`, local or remote `<link rel="stylesheet">`, inline or
+    /// remote `<script src="...">` dependencies (bounded by R16 memory budgets
+    /// and per-asset limits), and optional custom CSS.
+    pub fn parse_with_base(
+        html: &str,
+        custom_css: Option<&str>,
+        base_dir: Option<&Path>,
+        base_url: Option<&str>,
+    ) -> R<Self> {
+        const MAX_REMOTE_STYLESHEETS: usize = 8;
+        const MAX_REMOTE_SCRIPTS: usize = 8;
+        const MAX_SUBRESOURCE_BYTES: usize = 512 * 1024;
+        const SUBRESOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
         let nodes = parse_html_dom(html);
         let mut raw_css = String::new();
         let mut scripts = Vec::new();
         let mut canvases = HashMap::new();
+        let mut remote_css_fetched = 0usize;
+        let mut remote_js_fetched = 0usize;
 
         for node in &nodes {
             if let NodeKind::Element { tag, attrs } = &node.kind {
@@ -379,13 +400,34 @@ impl BrowserDocument {
                             .get("rel")
                             .is_some_and(|r| r.eq_ignore_ascii_case("stylesheet"));
                         if is_css {
-                            if let (Some(href), Some(dir)) = (attrs.get("href"), base_dir) {
-                                let p = dir.join(href);
-                                if let Ok(meta) = fs::metadata(&p) {
-                                    if meta.len() <= 512 * 1024 {
-                                        if let Ok(css_txt) = fs::read_to_string(&p) {
-                                            raw_css.push_str(&css_txt);
+                            if let Some(href) = attrs.get("href").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                let is_remote = href.starts_with("http://")
+                                    || href.starts_with("https://")
+                                    || href.starts_with("//")
+                                    || base_url.is_some();
+                                if is_remote && remote_css_fetched < MAX_REMOTE_STYLESHEETS {
+                                    if let Some(url) = super::sources::resolve_browser_url(
+                                        base_url.unwrap_or(""),
+                                        href,
+                                    ) {
+                                        remote_css_fetched += 1;
+                                        if let Ok(bytes) = super::sources::fetch_browser_url_bytes(
+                                            &url,
+                                            SUBRESOURCE_TIMEOUT,
+                                            MAX_SUBRESOURCE_BYTES,
+                                        ) {
+                                            raw_css.push_str(&String::from_utf8_lossy(&bytes));
                                             raw_css.push('\n');
+                                        }
+                                    }
+                                } else if let Some(dir) = base_dir {
+                                    let p = dir.join(href);
+                                    if let Ok(meta) = fs::metadata(&p) {
+                                        if meta.len() <= MAX_SUBRESOURCE_BYTES as u64 {
+                                            if let Ok(css_txt) = fs::read_to_string(&p) {
+                                                raw_css.push_str(&css_txt);
+                                                raw_css.push('\n');
+                                            }
                                         }
                                     }
                                 }
@@ -393,9 +435,45 @@ impl BrowserDocument {
                         }
                     }
                     "script" => {
-                        let code = collect_text_content(&nodes, node.id);
-                        if !code.trim().is_empty() {
-                            scripts.push(code);
+                        if let Some(src) = attrs.get("src").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                            let is_remote = src.starts_with("http://")
+                                || src.starts_with("https://")
+                                || src.starts_with("//")
+                                || base_url.is_some();
+                            if is_remote && remote_js_fetched < MAX_REMOTE_SCRIPTS {
+                                if let Some(url) = super::sources::resolve_browser_url(
+                                    base_url.unwrap_or(""),
+                                    src,
+                                ) {
+                                    remote_js_fetched += 1;
+                                    if let Ok(bytes) = super::sources::fetch_browser_url_bytes(
+                                        &url,
+                                        SUBRESOURCE_TIMEOUT,
+                                        MAX_SUBRESOURCE_BYTES,
+                                    ) {
+                                        let code = String::from_utf8_lossy(&bytes).into_owned();
+                                        if !code.trim().is_empty() {
+                                            scripts.push(code);
+                                        }
+                                    }
+                                }
+                            } else if let Some(dir) = base_dir {
+                                let p = dir.join(src);
+                                if let Ok(meta) = fs::metadata(&p) {
+                                    if meta.len() <= MAX_SUBRESOURCE_BYTES as u64 {
+                                        if let Ok(code) = fs::read_to_string(&p) {
+                                            if !code.trim().is_empty() {
+                                                scripts.push(code);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let code = collect_text_content(&nodes, node.id);
+                            if !code.trim().is_empty() {
+                                scripts.push(code);
+                            }
                         }
                     }
                     "canvas" => {
@@ -425,6 +503,7 @@ impl BrowserDocument {
             canvases,
             image_cache: HashMap::new(),
             base_dir: base_dir.map(Path::to_path_buf),
+            base_url: base_url.map(str::to_owned),
             js: JsRuntime::default(),
             raf_callbacks: Vec::new(),
             intervals: Vec::new(),
@@ -1035,17 +1114,33 @@ impl BrowserDocument {
         if let Some(hit) = self.image_cache.get(src) {
             return Some(hit.clone());
         }
-        let bytes = if let Some(b64) = src
+        let trimmed = src.trim();
+        let bytes = if let Some(b64) = trimmed
             .strip_prefix("data:image/")
             .and_then(|s| s.split_once(";base64,"))
             .map(|(_, d)| d)
         {
             decode_base64(b64)?
+        } else if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("//")
+            || self.base_url.is_some()
+        {
+            let resolved = super::sources::resolve_browser_url(
+                self.base_url.as_deref().unwrap_or(""),
+                trimmed,
+            )?;
+            super::sources::fetch_browser_url_bytes(
+                &resolved,
+                std::time::Duration::from_secs(2),
+                8 * 1024 * 1024,
+            )
+            .ok()?
         } else {
             let path = if let Some(dir) = &self.base_dir {
-                dir.join(src)
+                dir.join(trimmed)
             } else {
-                PathBuf::from(src)
+                PathBuf::from(trimmed)
             };
             if !path.is_file() {
                 return None;

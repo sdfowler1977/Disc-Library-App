@@ -2421,82 +2421,221 @@ pub enum BrowserTarget {
     InlineHtml(String),
 }
 
-fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
-    const MAX_BROWSER_HTTP_BYTES: usize = 2 * 1024 * 1024;
-    let _fetch_budget = StudioBudgetGuard::reserve("browser_http", MAX_BROWSER_HTTP_BYTES as u64)?;
-    let trimmed = url.trim();
-    if let Some(rest) = trimmed.strip_prefix("https://") {
+/// Resolve a relative or absolute asset reference (`href`/`src`) against an
+/// HTTP/HTTPS `base_url` for remote browser dependencies (stylesheets, scripts,
+/// images).
+pub(crate) fn resolve_browser_url(base_url: &str, href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_owned());
+    }
+    let base = base_url.trim();
+    let (scheme, rest) = if let Some(r) = base.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = base.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    if let Some(after_slashes) = trimmed.strip_prefix("//") {
+        return Some(format!("{scheme}://{after_slashes}"));
+    }
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if trimmed.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{trimmed}"));
+    }
+    let base_no_query = base_path.split(['?', '#']).next().unwrap_or("/");
+    let dir = match base_no_query.rfind('/') {
+        Some(idx) => &base_no_query[..=idx],
+        None => "/",
+    };
+    let (rel_path, suffix) = match trimmed.find(['?', '#']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in dir.split('/').chain(rel_path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(format!("{scheme}://{authority}/{}{suffix}", segments.join("/")))
+}
+
+fn decode_http_chunked(body: &[u8], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() && out.len() < max_bytes {
+        let Some(crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + crlf]).unwrap_or("");
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = (pos + chunk_len).min(body.len());
+        let take = (end - pos).min(max_bytes - out.len());
+        out.extend_from_slice(&body[pos..pos + take]);
+        pos = end;
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+pub(crate) fn fetch_browser_url_bytes(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> R<Vec<u8>> {
+    let cap = max_bytes.max(1);
+    let _fetch_budget = StudioBudgetGuard::reserve("browser_http", cap as u64)?;
+    let mut current = url.trim().to_owned();
+    for _redirect in 0..4 {
+        if let Some(rest) = current.strip_prefix("https://") {
+            let (authority, path_and_query) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/"),
+            };
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+                None => (authority, 443),
+            };
+            let req = disc_os_ffi::tls_http::Request {
+                verb: "GET",
+                host,
+                port,
+                path: path_and_query,
+                headers: &[],
+                body: &[],
+                connect_timeout: timeout,
+                timeout,
+                max_reply: cap,
+            };
+            let resp = disc_os_ffi::tls_http::send(&req)?;
+            if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+                if let Some((_, loc)) = resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                {
+                    if let Some(next) = resolve_browser_url(&current, loc) {
+                        current = next;
+                        continue;
+                    }
+                }
+            }
+            if resp.code < 200 || resp.code >= 300 {
+                return Err(format!("browser source HTTP {} for '{current}'", resp.code));
+            }
+            return Ok(resp.body);
+        }
+        let rest = current
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("browser source unsupported URL '{current}'"))?;
         let (authority, path_and_query) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
         let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
-            None => (authority, 443),
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+            None => (authority, 80),
         };
-        let req = disc_os_ffi::tls_http::Request {
-            verb: "GET",
-            host,
-            port,
-            path: path_and_query,
-            headers: &[],
-            body: &[],
-            connect_timeout: timeout,
-            timeout,
-            max_reply: MAX_BROWSER_HTTP_BYTES,
-        };
-        let resp = disc_os_ffi::tls_http::send(&req)?;
-        if resp.code < 200 || resp.code >= 300 {
-            return Err(format!("browser source HTTP {} for '{trimmed}'", resp.code));
-        }
-        return Ok(String::from_utf8_lossy(&resp.body).into_owned());
-    }
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("browser source unsupported URL '{trimmed}'"))?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
-        None => (authority, 80),
-    };
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("browser source resolve '{host}:{port}': {e}"))?
-        .next()
-        .ok_or_else(|| format!("browser source no address for '{host}'"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("browser source connect '{trimmed}': {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: text/html, */*\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("browser source request '{trimmed}': {e}"))?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    let mut total = 0usize;
-    while total < MAX_BROWSER_HTTP_BYTES {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(MAX_BROWSER_HTTP_BYTES - total);
-                raw.extend_from_slice(&buf[..take]);
-                total += take;
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("browser source resolve '{host}:{port}': {e}"))?
+            .next()
+            .ok_or_else(|| format!("browser source no address for '{host}'"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("browser source connect '{current}': {e}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("browser source request '{current}': {e}"))?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_slack = 16 * 1024;
+        let max_total = cap.saturating_add(header_slack);
+        while raw.len() < max_total {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(max_total - raw.len());
+                    raw.extend_from_slice(&buf[..take]);
+                }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+        let (head_bytes, body) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(p) => (&raw[..p], &raw[p + 4..]),
+            None => (&[][..], &raw[..]),
+        };
+        let head = String::from_utf8_lossy(head_bytes);
+        let status_code = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(200);
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let loc = head.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+            });
+            if let Some(loc) = loc {
+                if let Some(next) = resolve_browser_url(&current, loc) {
+                    current = next;
+                    continue;
+                }
+            }
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(format!("browser source HTTP {status_code} for '{current}'"));
+        }
+        let is_chunked = head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let payload = if is_chunked {
+            decode_http_chunked(body, cap)
+        } else {
+            body[..body.len().min(cap)].to_vec()
+        };
+        return Ok(payload);
     }
-    let body = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| &raw[p + 4..])
-        .unwrap_or(&raw[..]);
-    Ok(String::from_utf8_lossy(body).into_owned())
+    Err(format!("browser source exceeded redirect limit for '{url}'"))
+}
+
+fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
+    const MAX_BROWSER_HTTP_BYTES: usize = 2 * 1024 * 1024;
+    let bytes = fetch_browser_url_bytes(url, timeout, MAX_BROWSER_HTTP_BYTES)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Pure-Rust HTML5 / CSS / SVG / Canvas / JS overlay & live web widget source
@@ -2573,13 +2712,13 @@ impl BrowserFrameSource {
             .is_some_and(BrowserDocument::has_live_timers)
     }
 
-    fn load_html_if_needed(&mut self) -> R<Option<(String, Option<PathBuf>)>> {
+    fn load_html_if_needed(&mut self) -> R<Option<(String, Option<PathBuf>, Option<String>)>> {
         match &self.target {
             BrowserTarget::InlineHtml(html) => {
                 if self.document.is_some() {
                     Ok(None)
                 } else {
-                    Ok(Some((html.clone(), None)))
+                    Ok(Some((html.clone(), None, None)))
                 }
             }
             BrowserTarget::File(path) => {
@@ -2593,7 +2732,7 @@ impl BrowserFrameSource {
                 let html = fs::read_to_string(path)
                     .map_err(|e| format!("browser source file '{}': {e}", path.display()))?;
                 self.last_file_stamp = stamp;
-                Ok(Some((html, path.parent().map(Path::to_path_buf))))
+                Ok(Some((html, path.parent().map(Path::to_path_buf), None)))
             }
             BrowserTarget::Url(url) => {
                 if self.document.is_some()
@@ -2605,7 +2744,7 @@ impl BrowserFrameSource {
                 }
                 let html = fetch_browser_url(url, Duration::from_secs(3))?;
                 self.last_fetch = Some(Instant::now());
-                Ok(Some((html, None)))
+                Ok(Some((html, None, Some(url.clone()))))
             }
         }
     }
@@ -2622,11 +2761,12 @@ impl FrameSource for BrowserFrameSource {
             self.framebuffer.resize(fb_bytes as usize, 0);
         }
 
-        if let Some((html, base_dir)) = self.load_html_if_needed()? {
-            let doc = BrowserDocument::parse(
+        if let Some((html, base_dir, base_url)) = self.load_html_if_needed()? {
+            let doc = BrowserDocument::parse_with_base(
                 &html,
                 self.custom_css.as_deref(),
                 base_dir.as_deref(),
+                base_url.as_deref(),
             )?;
             self.document = Some(doc);
         }
@@ -3639,5 +3779,110 @@ mod tests {
             assert!(!source.id.is_empty());
             assert!(!source.name.is_empty());
         }
+    }
+
+    #[test]
+    fn browser_url_source_fetches_and_renders_remote_css_script_and_image() {
+        use std::net::TcpListener;
+
+        // Build a valid 4x4 bright-green 24-bit BMP image payload.
+        let mut bmp = vec![0u8; 54 + 4 * 12];
+        bmp[0..2].copy_from_slice(b"BM");
+        let file_size = bmp.len() as u32;
+        bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&4i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&4i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for px in bmp[54..].chunks_exact_mut(3) {
+            px[0] = 0;   // B
+            px[1] = 240; // G
+            px[2] = 0;   // R
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let bmp_bytes = bmp.clone();
+        let server = std::thread::spawn(move || {
+            // Serve 4 sequential requests: /page/index.html, /assets/theme.css, /assets/app.js, /img/badge.bmp.
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body): (&str, Vec<u8>) = match path {
+                    "/page/index.html" => (
+                        "text/html",
+                        b"<html><head><link rel=\"stylesheet\" href=\"../assets/theme.css\"></head><body><div id=\"banner\" class=\"themed\">init</div><img src=\"/img/badge.bmp\" width=\"16\" height=\"16\"><script src=\"../assets/app.js\"></script></body></html>".to_vec(),
+                    ),
+                    "/assets/theme.css" => (
+                        "text/css",
+                        b"body { margin: 0; background: #102030; } .themed { width: 64px; height: 24px; background: #cc2244; color: #ffffff; }".to_vec(),
+                    ),
+                    "/assets/app.js" => (
+                        "application/javascript",
+                        b"document.getElementById('banner').textContent = 'LIVE REMOTE';".to_vec(),
+                    ),
+                    "/img/badge.bmp" => ("image/bmp", bmp_bytes.clone()),
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/page/index.html");
+        let mut src = BrowserFrameSource::from_spec_id(&url, 64, 48).expect("url source");
+        let frame = src
+            .read_frame()
+            .expect("render remote url")
+            .expect("frame produced");
+        server.join().expect("server thread");
+
+        // Verify remote CSS background (#cc2244 => BGRA [0x44, 0x22, 0xcc, 0xff]) painted in the banner region.
+        let banner_px = frame.pixel(2, 2);
+        assert!(
+            banner_px[2] > 180 && banner_px[0] < 100 && banner_px[1] < 80,
+            "remote stylesheet failed to paint banner: got BGRA {banner_px:?}"
+        );
+        // Verify remote JS updated DOM text content.
+        let doc = src.document.as_ref().expect("document loaded");
+        let banner_text: String = doc
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                super::super::browser_engine::NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            banner_text.contains("LIVE REMOTE"),
+            "remote script did not mutate DOM text: {banner_text:?}"
+        );
+        // Verify remote <img> painted bright green pixels below the 24px banner.
+        let mut saw_green_img = false;
+        for y in 24..44 {
+            for x in 0..20 {
+                let px = frame.pixel(x, y);
+                if px[1] > 200 && px[0] < 40 && px[2] < 40 {
+                    saw_green_img = true;
+                }
+            }
+        }
+        assert!(saw_green_img, "remote <img> asset did not render into framebuffer");
     }
 }

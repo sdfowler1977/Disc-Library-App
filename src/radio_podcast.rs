@@ -32,7 +32,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,70 @@ pub type R<T> = Result<T, String>;
 pub const STREAM_IO_CHUNK_BYTES: usize = 64 * 1024;
 /// Upper cap for metadata documents (RSS/Atom feeds, JSON catalogs, playlists).
 pub const MAX_METADATA_FETCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded worker concurrency for radio/podcast fan-out governed by R16
+/// resource modes (`Standard` caps worker threads to `runtime_limits.parallel_encodes`
+/// clamped to `2..=4`; `Performance` scales up to usable CPU cores capped at 16;
+/// `YOLO` lifts software worker caps so all requested items run concurrently).
+pub fn radio_worker_limit(requested: usize) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = policy.runtime_limits();
+    let cap = match policy.mode {
+        crate::memory_budget::ResourceMode::Standard => limits.parallel_encodes.clamp(2, 4),
+        crate::memory_budget::ResourceMode::Performance => limits.cpu_cores.clamp(2, 16),
+        crate::memory_budget::ResourceMode::Yolo => requested,
+    };
+    requested.min(cap).max(1)
+}
+
+/// Execute `items` across at most `radio_worker_limit(items.len())` threads and
+/// return outputs in exact input order.
+fn run_bounded_parallel<T, U, F>(items: Vec<T>, worker_fn: F) -> Vec<U>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: Fn(T) -> U + Send + Sync + 'static,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let worker_count = radio_worker_limit(total);
+    if worker_count <= 1 || total == 1 {
+        return items.into_iter().map(worker_fn).collect();
+    }
+    let queue: Arc<Mutex<Vec<(usize, T)>>> = Arc::new(Mutex::new(
+        items.into_iter().enumerate().rev().collect(),
+    ));
+    let results: Arc<Mutex<Vec<Option<U>>>> =
+        Arc::new(Mutex::new((0..total).map(|_| None).collect()));
+    let func = Arc::new(worker_fn);
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let q = queue.clone();
+        let res = results.clone();
+        let f = func.clone();
+        handles.push(thread::spawn(move || loop {
+            let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some((idx, item)) = next else {
+                break;
+            };
+            let out = f(item);
+            res.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(out);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .drain(..)
+        .map(|slot| slot.expect("bounded radio worker produced result"))
+        .collect()
+}
 
 static NEXT_RADIO_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PART_FILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1415,8 +1479,9 @@ impl RecordingSchedule {
         }
     }
 
-    /// Execute all currently due scheduled recordings concurrently (each bounded
-    /// by its `duration_secs` and shared `stop` flag) and persist updated state.
+    /// Execute all currently due scheduled recordings with R16-bounded
+    /// concurrency (each bounded by its `duration_secs` and shared `stop` flag)
+    /// and persist updated state.
     pub fn run_due_schedules(
         &mut self,
         now_secs: u64,
@@ -1427,26 +1492,26 @@ impl RecordingSchedule {
         if due.is_empty() {
             return Vec::new();
         }
-        let mut handles = Vec::with_capacity(due.len());
-        for sched in &due {
-            let id = sched.id.clone();
-            let url = sched.station_url.clone();
-            let mut cfg = RadioRecordConfig::new(library_root.to_path_buf());
-            if !sched.station_name.is_empty() {
-                cfg.station_name = Some(sched.station_name.clone());
-            }
-            cfg.auto_split_tracks = sched.auto_split_tracks;
-            cfg.max_duration = Some(Duration::from_secs(sched.duration_secs));
-            let s = stop.clone();
-            handles.push((id, thread::spawn(move || record_radio_stream(&url, &cfg, &s))));
-        }
-        let mut results = Vec::with_capacity(handles.len());
-        for (id, h) in handles {
-            let res = h
-                .join()
-                .unwrap_or_else(|_| Err("Scheduled radio worker panicked".into()));
-            self.mark_executed(&id, now_secs);
-            results.push((id, res));
+        let tasks: Vec<(String, String, RadioRecordConfig, Arc<AtomicBool>)> = due
+            .iter()
+            .map(|sched| {
+                let id = sched.id.clone();
+                let url = sched.station_url.clone();
+                let mut cfg = RadioRecordConfig::new(library_root.to_path_buf());
+                if !sched.station_name.is_empty() {
+                    cfg.station_name = Some(sched.station_name.clone());
+                }
+                cfg.auto_split_tracks = sched.auto_split_tracks;
+                cfg.max_duration = Some(Duration::from_secs(sched.duration_secs));
+                (id, url, cfg, stop.clone())
+            })
+            .collect();
+        let results = run_bounded_parallel(tasks, |(id, url, cfg, s)| {
+            let res = record_radio_stream(&url, &cfg, &s);
+            (id, res)
+        });
+        for (id, _) in &results {
+            self.mark_executed(id, now_secs);
         }
         let _ = self.save_to_library(library_root);
         results
@@ -2075,36 +2140,33 @@ fn finalize_streamed_part_radio(
     })
 }
 
-/// Record multiple internet radio stations concurrently across worker threads
-/// (parallel multi-station capture, R4 multicore baseline, R16 streaming disk I/O).
+/// Record multiple internet radio stations concurrently across a bounded R16
+/// worker pool (parallel multi-station capture, R4 multicore baseline, R16
+/// Standard/Performance/YOLO worker limits and streaming disk I/O).
 pub fn record_radio_stations_parallel(
     stations: &[(String, RadioRecordConfig)],
     stop: Arc<AtomicBool>,
 ) -> Vec<R<RadioRecordSummary>> {
-    let mut handles = Vec::with_capacity(stations.len());
-    for (url, cfg) in stations {
-        let u = url.clone();
-        let c = cfg.clone();
-        let s = stop.clone();
-        handles.push(thread::spawn(move || record_radio_stream(&u, &c, &s)));
-    }
-    handles
-        .into_iter()
-        .map(|h| h.join().unwrap_or_else(|_| Err("Radio worker thread panicked".into())))
-        .collect()
+    let tasks: Vec<(String, RadioRecordConfig, Arc<AtomicBool>)> = stations
+        .iter()
+        .map(|(url, cfg)| (url.clone(), cfg.clone(), stop.clone()))
+        .collect();
+    run_bounded_parallel(tasks, |(u, c, s)| record_radio_stream(&u, &c, &s))
 }
 
 /// Live multi-station concurrent recording controller with per-station stop
-/// controls, live telemetry snapshots, and automatic wishlist fulfillment.
+/// controls, R16-bounded worker concurrency, live telemetry snapshots, and
+/// automatic wishlist fulfillment.
 pub struct MultiStationSession {
     global_stop: Arc<AtomicBool>,
-    workers: Vec<MultiStationWorker>,
+    stations: Vec<MultiStationSlot>,
+    pool_handles: Vec<JoinHandle<()>>,
+    results: Arc<Mutex<Vec<Option<R<RadioRecordSummary>>>>>,
 }
 
-struct MultiStationWorker {
+struct MultiStationSlot {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<StationSessionStatus>>,
-    handle: Option<JoinHandle<R<RadioRecordSummary>>>,
 }
 
 impl MultiStationSession {
@@ -2113,8 +2175,11 @@ impl MultiStationSession {
         wishlist: Option<Arc<Mutex<RadioWishlist>>>,
     ) -> Self {
         let global_stop = Arc::new(AtomicBool::new(false));
-        let mut workers = Vec::with_capacity(stations.len());
-        for (url, cfg) in stations {
+        let total = stations.len();
+        let worker_count = radio_worker_limit(total);
+        let mut slots = Vec::with_capacity(total);
+        let mut jobs = Vec::with_capacity(total);
+        for (idx, (url, cfg)) in stations.into_iter().enumerate() {
             let station_stop = Arc::new(AtomicBool::new(false));
             let combined_name = cfg
                 .station_name
@@ -2123,98 +2188,109 @@ impl MultiStationSession {
             let status = Arc::new(Mutex::new(StationSessionStatus {
                 station_name: combined_name,
                 url: url.clone(),
-                running: true,
+                running: idx < worker_count,
                 ..StationSessionStatus::default()
             }));
-            let st_for_thread = status.clone();
-            let s_local = station_stop.clone();
-            let s_global = global_stop.clone();
+            slots.push(MultiStationSlot {
+                stop: station_stop.clone(),
+                status: status.clone(),
+            });
+            jobs.push((idx, url, cfg, station_stop, status));
+        }
+
+        let results: Arc<Mutex<Vec<Option<R<RadioRecordSummary>>>>> =
+            Arc::new(Mutex::new((0..total).map(|_| None).collect()));
+        let queue = Arc::new(Mutex::new(jobs.into_iter().rev().collect::<Vec<_>>()));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let mut pool_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let q = queue.clone();
+            let res_slots = results.clone();
+            let g_stop = global_stop.clone();
             let wl = wishlist.clone();
-            let handle = thread::spawn(move || {
-                // Mirror global stop into per-station stop via a lightweight watcher
-                // or check directly via a wrapper stop flag checked on a short ticker.
-                let merged_stop = Arc::new(AtomicBool::new(false));
-                let watcher_local = s_local.clone();
-                let watcher_global = s_global.clone();
-                let watcher_merged = merged_stop.clone();
-                let done_flag = Arc::new(AtomicBool::new(false));
-                let done_w = done_flag.clone();
-                let watcher = thread::spawn(move || {
-                    while !done_w.load(Ordering::Relaxed) {
-                        if watcher_local.load(Ordering::Relaxed)
-                            || watcher_global.load(Ordering::Relaxed)
-                        {
-                            watcher_merged.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(25));
+            let active = active_workers.clone();
+            pool_handles.push(thread::spawn(move || loop {
+                let next = q.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((idx, url, cfg, station_stop, status)) = next else {
+                    break;
+                };
+                if g_stop.load(Ordering::Relaxed) || station_stop.load(Ordering::Relaxed) {
+                    if let Ok(mut g) = status.lock() {
+                        g.running = false;
                     }
-                });
+                    res_slots.lock().unwrap_or_else(|e| e.into_inner())[idx] =
+                        Some(Err("Recording stopped before start".into()));
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut g) = status.lock() {
+                    g.running = true;
+                }
                 let res = record_radio_stream_internal(
                     &url,
                     &cfg,
-                    &merged_stop,
-                    wl,
-                    Some(st_for_thread.clone()),
+                    &station_stop,
+                    wl.clone(),
+                    Some(status.clone()),
                 );
-                done_flag.store(true, Ordering::Relaxed);
-                let _ = watcher.join();
-                if let Err(ref err) = res {
-                    if let Ok(mut g) = st_for_thread.lock() {
-                        g.running = false;
+                active.fetch_sub(1, Ordering::Relaxed);
+                if let Ok(mut g) = status.lock() {
+                    g.running = false;
+                    if let Err(ref err) = res {
                         g.last_error = Some(err.clone());
                     }
                 }
-                res
-            });
-            workers.push(MultiStationWorker {
-                stop: station_stop,
-                status,
-                handle: Some(handle),
-            });
+                res_slots.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
+            }));
         }
         Self {
             global_stop,
-            workers,
+            stations: slots,
+            pool_handles,
+            results,
         }
     }
 
+    /// Number of worker threads spawned for this session (bounded by R16 mode).
+    pub fn worker_count(&self) -> usize {
+        self.pool_handles.len()
+    }
+
     pub fn active_count(&self) -> usize {
-        self.workers
+        self.stations
             .iter()
             .filter(|w| w.status.lock().map(|g| g.running).unwrap_or(false))
             .count()
     }
 
     pub fn statuses(&self) -> Vec<StationSessionStatus> {
-        self.workers
+        self.stations
             .iter()
             .filter_map(|w| w.status.lock().ok().map(|g| g.clone()))
             .collect()
     }
 
     pub fn stop_station(&self, idx: usize) {
-        if let Some(w) = self.workers.get(idx) {
+        if let Some(w) = self.stations.get(idx) {
             w.stop.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn stop_all(&self) {
         self.global_stop.store(true, Ordering::Relaxed);
-        for w in &self.workers {
+        for w in &self.stations {
             w.stop.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn join_all(mut self) -> Vec<R<RadioRecordSummary>> {
-        self.workers
-            .iter_mut()
-            .map(|w| match w.handle.take() {
-                Some(h) => h
-                    .join()
-                    .unwrap_or_else(|_| Err("Multi-station worker panicked".into())),
-                None => Err("Multi-station worker already joined".into()),
-            })
+        for h in self.pool_handles.drain(..) {
+            let _ = h.join();
+        }
+        let mut guard = self.results.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .drain(..)
+            .map(|slot| slot.unwrap_or_else(|| Err("Multi-station worker exited without result".into())))
             .collect()
     }
 }
@@ -2636,41 +2712,34 @@ impl PodcastSubscriptionStore {
         self.subscriptions.len() != before
     }
 
-    /// Sync all enabled podcast subscriptions with bounded parallelism and R16
-    /// streaming I/O, updating feed titles & last-sync timestamps on disk.
+    /// Sync all enabled podcast subscriptions with R16-bounded parallelism and
+    /// streaming disk I/O, updating feed titles & last-sync timestamps on disk.
     pub fn sync_all(
         &mut self,
         library_root: &Path,
         stop: Arc<AtomicBool>,
     ) -> Vec<(String, R<PodcastRecordSummary>)> {
-        let active: Vec<PodcastSubscription> = self
+        let active: Vec<(String, PodcastRecordConfig, Arc<AtomicBool>)> = self
             .subscriptions
             .iter()
             .filter(|s| s.enabled)
-            .cloned()
+            .map(|sub| {
+                let mut cfg = PodcastRecordConfig::new(library_root.to_path_buf());
+                cfg.max_episodes = sub.max_episodes_per_sync;
+                (sub.feed_url.clone(), cfg, stop.clone())
+            })
             .collect();
-        let mut handles = Vec::with_capacity(active.len());
-        for sub in active {
-            let url = sub.feed_url.clone();
-            let mut cfg = PodcastRecordConfig::new(library_root.to_path_buf());
-            cfg.max_episodes = sub.max_episodes_per_sync;
-            let s = stop.clone();
-            handles.push((
-                url.clone(),
-                thread::spawn(move || record_podcast_feed(&url, &cfg, &s)),
-            ));
-        }
+        let results = run_bounded_parallel(active, |(url, cfg, s)| {
+            let res = record_podcast_feed(&url, &cfg, &s);
+            (url, res)
+        });
         let now = now_epoch_secs();
-        let mut results = Vec::with_capacity(handles.len());
-        for (url, h) in handles {
-            let res = h
-                .join()
-                .unwrap_or_else(|_| Err("Podcast sync worker panicked".into()));
+        for (url, res) in &results {
             if let Ok(ref sum) = res {
                 if let Some(sub) = self
                     .subscriptions
                     .iter_mut()
-                    .find(|s| s.feed_url.eq_ignore_ascii_case(&url))
+                    .find(|s| s.feed_url.eq_ignore_ascii_case(url))
                 {
                     if !sum.show_title.trim().is_empty() {
                         sub.title = sum.show_title.clone();
@@ -2678,7 +2747,6 @@ impl PodcastSubscriptionStore {
                     sub.last_synced_epoch_secs = Some(now);
                 }
             }
-            results.push((url, res));
         }
         let _ = self.save_to_library(library_root);
         results
@@ -3468,5 +3536,53 @@ mod tests {
         assert_eq!(subs_reloaded.subscriptions[0].title, "Tech Cast");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radio_worker_pool_caps_standard_concurrency_and_lifts_cap_in_yolo() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        let prev = memory_budget::shared_config();
+
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
+        let std_limit = radio_worker_limit(12);
+        assert!(
+            (2..=4).contains(&std_limit),
+            "Standard mode must bound radio/podcast worker fan-out to 2..=4, got {std_limit}"
+        );
+
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let p = peak.clone();
+        let a = active.clone();
+        let outputs = run_bounded_parallel((0..12usize).collect(), move |idx| {
+            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+            p.fetch_max(cur, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(8));
+            a.fetch_sub(1, Ordering::SeqCst);
+            idx * 10
+        });
+        assert_eq!(outputs, (0..12usize).map(|i| i * 10).collect::<Vec<_>>());
+        assert!(
+            peak.load(Ordering::SeqCst) <= std_limit,
+            "Standard mode peak concurrent workers ({}) exceeded limit ({std_limit})",
+            peak.load(Ordering::SeqCst)
+        );
+
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
+        assert_eq!(
+            radio_worker_limit(12),
+            12,
+            "YOLO mode must lift software radio worker cap"
+        );
+
+        memory_budget::apply_shared_config(prev);
     }
 }

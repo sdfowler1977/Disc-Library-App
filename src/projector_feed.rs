@@ -582,7 +582,7 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window | SourceKind::GameCapture => {
+            SourceKind::Window => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
@@ -1202,5 +1202,34 @@ mod feed_unit_tests {
 
         let mut net_feed = make_feed(SourceKind::NetworkStream, "ftp://unsupported.invalid/stream");
         assert!(net_feed.raw_picture_for("program").is_err());
+    }
+
+    #[test]
+    fn game_capture_spec_opens_dedicated_game_capture_source_not_window_rect() {
+        let mut scene = Scene::new("GameStage", 32, 32);
+        let spec = SourceSpec {
+            kind: SourceKind::GameCapture,
+            id: "exe:nonexistent-game-target.exe".into(),
+        };
+        scene
+            .layers
+            .push(Layer::full_canvas("Game", spec.clone(), 32, 32));
+        let feed = ProjectorFeed::from_scenes(
+            SceneSet {
+                scenes: vec![scene],
+                active: 0,
+            },
+            None,
+        );
+        // `resolve_window_rect` would fail for an unmatched `exe:` target, whereas
+        // the dedicated `GameCaptureSource` opens with `capture_rect: None` and
+        // dynamically tracks the matching process/window on capture ticks.
+        let handle = feed
+            .open_live_handle(&spec)
+            .expect("GameCapture must construct GameCaptureSource");
+        assert!(
+            handle.capture_rect.is_none(),
+            "GameCaptureSource must not route through static DisplaySource capture_rect"
+        );
     }
 }

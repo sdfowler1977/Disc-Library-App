@@ -456,6 +456,7 @@ pub(crate) struct BudgetReservation {
     pub(crate) surface_pool_bytes: u64,
     pub(crate) adapter_luid: Option<String>,
     pub(crate) usable_budget_bytes: u64,
+    pub(crate) unified_memory: bool,
 }
 
 impl Drop for BudgetReservation {
@@ -559,6 +560,7 @@ pub(crate) fn reserve_surface_budget(
             surface_pool_bytes: pool_bytes,
             adapter_luid: luid.map(str::to_owned),
             usable_budget_bytes: usable_budget,
+            unified_memory: caps.unified_memory,
         }),
         Err(failure) => {
             let mode = active_policy.mode.label();
@@ -574,46 +576,87 @@ pub(crate) fn reserve_surface_budget(
 }
 
 /// Update an active R16 ledger reservation when live driver row-pitch or OS
-/// `QueryVideoMemoryInfo` residency exceeds the pre-open aligned estimate.
+/// `QueryVideoMemoryInfo` residency exceeds the pre-open aligned estimate, or
+/// when live process residency exceeds the active Standard 50% / Performance
+/// OS video-memory ceiling.
 pub(crate) fn update_surface_budget(
     reservation: &mut BudgetReservation,
     measured_bytes: u64,
 ) -> Result<(), String> {
-    // Re-check live OS residency against the active Standard 50% ceiling.
+    let live_mem = video_decode::query_adapter_memory(reservation.adapter_luid.as_deref());
+    update_surface_budget_with_live_memory(reservation, measured_bytes, live_mem)
+}
+
+pub(crate) fn update_surface_budget_with_live_memory(
+    reservation: &mut BudgetReservation,
+    measured_bytes: u64,
+    live_mem: Option<video_decode::VideoMemoryBudget>,
+) -> Result<(), String> {
     let active_policy = memory_budget::shared_policy();
-    if active_policy.mode == memory_budget::ResourceMode::Standard
-        && reservation.usable_budget_bytes > 0
-    {
-        if let Some(live_mem) =
-            video_decode::query_adapter_memory(reservation.adapter_luid.as_deref())
-        {
-            if live_mem.live_os_budget {
-                let current_usage = live_mem.usable_current_usage_bytes();
-                let ceiling = reservation.usable_budget_bytes / 2;
-                if current_usage > ceiling {
-                    return Err(format!(
-                        "measured hardware video decoder process residency ({current_usage} bytes) exceeds Standard 50% live OS video-memory ceiling ({ceiling} bytes)"
-                    ));
+    if let Some(live) = live_mem {
+        if live.live_os_budget {
+            let live_budget = live.usable_budget_bytes(
+                reservation.usable_budget_bytes,
+                reservation.usable_budget_bytes,
+                reservation.unified_memory,
+            );
+            let effective_budget = if live_budget > 0 {
+                reservation.usable_budget_bytes = live_budget;
+                live_budget
+            } else {
+                reservation.usable_budget_bytes
+            };
+            let current_usage = live.usable_current_usage_bytes();
+            let live_available = live.usable_available_bytes(
+                effective_budget,
+                effective_budget,
+                reservation.unified_memory,
+            );
+            memory_budget::register_shared_accelerator_usage(
+                effective_budget,
+                live_available,
+                current_usage,
+                reservation.unified_memory,
+            );
+            if effective_budget > 0 && !active_policy.mode.is_yolo() {
+                match active_policy.mode {
+                    memory_budget::ResourceMode::Standard => {
+                        let ceiling = effective_budget / 2;
+                        if current_usage > ceiling {
+                            return Err(format!(
+                                "measured hardware video decoder process residency ({current_usage} bytes) exceeds Standard 50% live OS video-memory ceiling ({ceiling} bytes)"
+                            ));
+                        }
+                    }
+                    memory_budget::ResourceMode::Performance => {
+                        if current_usage > effective_budget {
+                            return Err(format!(
+                                "measured hardware video decoder process residency ({current_usage} bytes) exceeds Performance live OS video-memory budget ({effective_budget} bytes)"
+                            ));
+                        }
+                    }
+                    memory_budget::ResourceMode::Yolo => {}
                 }
             }
         }
     }
-    if measured_bytes <= reservation.surface_pool_bytes {
+    let target_bytes = measured_bytes.max(reservation.surface_pool_bytes);
+    if target_bytes == reservation.surface_pool_bytes && active_policy.mode.is_yolo() {
         return Ok(());
     }
     match memory_budget::resize_shared(
         &reservation.module_name,
         reservation.host_frame_bytes,
-        measured_bytes,
+        target_bytes,
     ) {
         Ok(_) => {
-            reservation.surface_pool_bytes = measured_bytes;
+            reservation.surface_pool_bytes = target_bytes;
             Ok(())
         }
         Err(failure) => {
             let mode = memory_budget::shared_policy().mode.label();
             Err(format!(
-                "measured hardware video decoder residency ({measured_bytes} bytes) exceeds {mode} memory budget (ceiling {} bytes)",
+                "measured hardware video decoder residency ({target_bytes} bytes) exceeds {mode} memory budget (ceiling {} bytes)",
                 failure.ceiling
             ))
         }
@@ -849,8 +892,26 @@ impl HardwareH264 {
         let first_pps = first.pps.clone();
         let first_sh = first.sh.clone();
 
-        // Open or reconfigure session to match this picture's active SPS.
-        self.open_session_for(&first_sps)?;
+        let mut bitstream = Vec::new();
+        let mut slice_places: Vec<(u32, u32)> = Vec::with_capacity(slice_nals.len());
+        for &nal in &slice_nals {
+            let start = bitstream.len() as u32;
+            bitstream.extend_from_slice(&[0, 0, 1]);
+            bitstream.extend_from_slice(nal);
+            slice_places.push((start, bitstream.len() as u32 - start));
+        }
+
+        // Pad compressed bitstream to a 128-byte boundary as required by DXVA.
+        let padding = (128 - bitstream.len() % 128) % 128;
+        if padding > 0 {
+            bitstream.extend(std::iter::repeat(0u8).take(padding));
+            if let Some(last) = slice_places.last_mut() {
+                last.1 += padding as u32;
+            }
+        }
+
+        // Open or reconfigure session to match this picture's active SPS and bitstream size.
+        self.open_session_for(&first_sps, bitstream.len(), first_sh.is_idr)?;
 
         // Compute POC and target surface without mutating state until decode succeeds.
         let mut next_order = self.order;
@@ -872,24 +933,6 @@ impl HardwareH264 {
         );
         let qmatrix = qmatrix_buffer(&first_pps);
 
-        let mut bitstream = Vec::new();
-        let mut slice_places: Vec<(u32, u32)> = Vec::with_capacity(slice_nals.len());
-        for &nal in &slice_nals {
-            let start = bitstream.len() as u32;
-            bitstream.extend_from_slice(&[0, 0, 1]);
-            bitstream.extend_from_slice(nal);
-            slice_places.push((start, bitstream.len() as u32 - start));
-        }
-
-        // Pad compressed bitstream to a 128-byte boundary as required by DXVA.
-        let padding = (128 - bitstream.len() % 128) % 128;
-        if padding > 0 {
-            bitstream.extend(std::iter::repeat(0u8).take(padding));
-            if let Some(last) = slice_places.last_mut() {
-                last.1 += padding as u32;
-            }
-        }
-
         let mut slice_control = Vec::with_capacity(slice_places.len() * 10);
         for &(location, length) in &slice_places {
             slice_control.extend_from_slice(&slice_control_entry(location, length));
@@ -908,7 +951,12 @@ impl HardwareH264 {
         let frame = decoder.decode(u32::from(place), &buffers)?;
         let footprint = decoder.surface_footprint();
         if let Some(ref mut reservation) = self.budget {
-            let _ = update_surface_budget(reservation, footprint.effective_reserved_bytes());
+            if let Err(err) =
+                update_surface_budget(reservation, footprint.effective_reserved_bytes())
+            {
+                self.release_session();
+                return Err(err);
+            }
         }
         let picture = to_yuv_frame(&frame)?;
 
@@ -948,8 +996,21 @@ impl HardwareH264 {
         Ok(())
     }
 
+    fn release_session(&mut self) {
+        self.decoder = None;
+        self.budget = None;
+        self.dpb.clear();
+        self.surfaces = 0;
+        self.next_surface_hint = 0;
+    }
+
     /// Open or reconfigure the decoder session to match `sps`.
-    fn open_session_for(&mut self, sps: &SpsData) -> Result<(), String> {
+    fn open_session_for(
+        &mut self,
+        sps: &SpsData,
+        min_bitstream_bytes: usize,
+        allow_bitstream_reopen: bool,
+    ) -> Result<(), String> {
         if !sps.frame_mbs_only {
             return Err("the hardware decoder does not take field pictures".into());
         }
@@ -987,19 +1048,23 @@ impl HardwareH264 {
 
         if let Some(existing) = &self.decoder {
             let req = existing.request();
+            let (surf_w, surf_h) = existing.surface_dimensions();
+            let surf_bs_cap = u64::from(surf_w)
+                .saturating_mul(u64::from(surf_h))
+                .saturating_mul(3)
+                / 2;
+            let bitstream_fits =
+                !allow_bitstream_reopen || (min_bitstream_bytes as u64) <= surf_bs_cap;
             if req.coded_width == coded_width
                 && req.coded_height == coded_height
                 && req.crop == crop
                 && self.surfaces >= needed_surfaces
+                && bitstream_fits
             {
                 return Ok(());
             }
             // Mid-stream SPS geometry/reference change: release old session & budget.
-            self.decoder = None;
-            self.budget = None;
-            self.dpb.clear();
-            self.surfaces = 0;
-            self.next_surface_hint = 0;
+            self.release_session();
         }
 
         let request = DecodeRequest {
@@ -1019,16 +1084,18 @@ impl HardwareH264 {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter(&request, target_luid)?;
+        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+            &request,
+            target_luid,
+            min_bitstream_bytes,
+        )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
         let effective_bytes = footprint.effective_reserved_bytes();
-        if actual_surfaces > needed_surfaces || effective_bytes > reservation.surface_pool_bytes {
-            // Re-reserve if driver raised surface_count or OS residency exceeded estimate.
-            let actual_req = *decoder.request();
+        if let Err(err) = update_surface_budget(&mut reservation, effective_bytes) {
+            drop(decoder);
             drop(reservation);
-            reservation = reserve_surface_budget(&actual_req, &selected_caps)?;
-            update_surface_budget(&mut reservation, effective_bytes)?;
+            return Err(err);
         }
 
         self.surfaces = actual_surfaces;
@@ -1891,5 +1958,66 @@ mod tests {
         assert_eq!(bridged.u[0], 128);
         // Round-trip back to PlanarFrame is bit-exact.
         assert_eq!(bridged.to_planar_frame(), planar);
+    }
+
+    #[test]
+    fn update_surface_budget_rejects_standard_live_residency_over_50_percent_ceiling() {
+        use memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let prev = memory_budget::shared_config();
+
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
+        let module_name = "hw_video_decode:test_live_budget_enforcement".to_owned();
+        memory_budget::register_shared_accelerator_usage(1000, 900, 100, false);
+        let _ = memory_budget::load_shared(&module_name, 0, 100).expect("initial load");
+        let mut reservation = BudgetReservation {
+            module_name: module_name.clone(),
+            host_frame_bytes: 0,
+            surface_pool_bytes: 100,
+            adapter_luid: None,
+            usable_budget_bytes: 1000,
+            unified_memory: false,
+        };
+
+        // Live OS residency jumps to 600 > 50% of 1000 (500) -> MUST error!
+        let over_half = video_decode::VideoMemoryBudget {
+            os_budget_bytes: 1000,
+            current_usage_bytes: 600,
+            available_bytes: 400,
+            live_os_budget: true,
+            ..video_decode::VideoMemoryBudget::default()
+        };
+        let err = update_surface_budget_with_live_memory(&mut reservation, 100, Some(over_half))
+            .expect_err("Standard live residency > 50% must fail");
+        assert!(
+            err.contains("Standard 50%"),
+            "unexpected Standard budget error: {err}"
+        );
+
+        // Within 50% ceiling (450 <= 500) succeeds.
+        let within_half = video_decode::VideoMemoryBudget {
+            os_budget_bytes: 1000,
+            current_usage_bytes: 450,
+            available_bytes: 550,
+            live_os_budget: true,
+            ..video_decode::VideoMemoryBudget::default()
+        };
+        update_surface_budget_with_live_memory(&mut reservation, 100, Some(within_half))
+            .expect("within Standard 50% ceiling must succeed");
+
+        // YOLO mode lifts software caps even when live usage > 50%.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
+        update_surface_budget_with_live_memory(&mut reservation, 100, Some(over_half))
+            .expect("YOLO mode lifts Standard 50% cap");
+
+        drop(reservation);
+        memory_budget::apply_shared_config(prev);
     }
 }
