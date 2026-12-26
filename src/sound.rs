@@ -1011,7 +1011,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
                     gain_db,
                 )
             };
-            let worked = if limit {
+            let mut worked = if limit {
                 let limiter = crate::planner::LimiterSettings {
                     attack_ms,
                     release_ms,
@@ -1028,8 +1028,19 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
             } else {
                 worked
             };
+            let mut out = Soundtrack::new(
+                input.sample_rate,
+                input.channels,
+                worked.iter().map(|&value| value as f32).collect(),
+            );
+            // Measure the PCM handed to the writer. Measuring the intermediate
+            // gain calculation can give different peaks for identical output
+            // samples. Reuse its buffer for the meter's f64 input.
+            for (value, &sample) in worked.iter_mut().zip(&out.samples) {
+                *value = f64::from(sample);
+            }
             let after =
-                crate::planner::measure_soundtrack(&worked, input.channels, input.sample_rate)
+                crate::planner::measure_soundtrack(&worked, out.channels, out.sample_rate)
                     .map_err(|e| e.to_string())?;
             if limit && after.true_peak.is_finite() && after.true_peak > ceiling_db + 1e-6 {
                 return Err(format!(
@@ -1037,11 +1048,6 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
                     after.true_peak
                 ));
             }
-            let mut out = Soundtrack::new(
-                input.sample_rate,
-                input.channels,
-                worked.iter().map(|&value| value as f32).collect(),
-            );
             out.language = input.language;
             out.name = input.name.clone();
             let lang_str = std::str::from_utf8(&out.language).unwrap_or("und");

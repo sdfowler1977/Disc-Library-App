@@ -608,9 +608,18 @@ fn an_interrupted_recording_is_listed_and_recovered() {
         Some(held_video_samples),
         "{result}"
     );
+    let filtered = fs::read(&decoded).unwrap();
+    assert_eq!(video_track_samples(&filtered), held_video_samples);
+    assert!(
+        trak_handlers(&filtered)
+            .iter()
+            .all(|(kind, count)| kind != b"soun" || *count == 0),
+        "decoding the pictures must not manufacture soundtrack samples"
+    );
     assert_eq!(
-        video_track_samples(&fs::read(&decoded).unwrap()),
-        held_video_samples
+        fs::read(&rec).unwrap(),
+        bytes,
+        "editing changed the recovered tracks"
     );
     assert!(recovered_tracks
         .iter()
@@ -837,7 +846,11 @@ fn settings_rejections_and_the_declaration_hold() {
     // A stale optional widget must not disable CLI, MCP or settings.
     let widgets = dir.join("design/widgets");
     fs::create_dir_all(&widgets).unwrap();
-    fs::write(widgets.join("widget.disc-library.capture-monitor-picker.dzv3"), b"{}").unwrap();
+    fs::write(
+        widgets.join("widget.disc-library.capture-monitor-picker.dzv3"),
+        b"{}",
+    )
+    .unwrap();
 
     // The three settings carry their built-in defaults.
     let enabled = cli(
@@ -946,6 +959,12 @@ fn settings_rejections_and_the_declaration_hold() {
         json!(["list", "recover", "keep_partial", "discard", "restore"])
     );
     assert_eq!(schema["additionalProperties"], false);
+    let invalid = server.call("recording_recovery_prompt", json!({"bogus":1}));
+    assert_eq!(invalid["isError"], true);
+    assert!(invalid["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown field \"bogus\""));
     let bad_action = server.call(
         "recording_recovery_prompt",
         json!({"input": {"action": "bogus"}}),

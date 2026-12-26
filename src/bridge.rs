@@ -5502,6 +5502,12 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "crash_safe_recover" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string", "minLength": 1}
+                });
             } else if name == "recording_recovery_prompt" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6429,6 +6435,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "output_projector"
+                            | "crash_safe_recover"
                             | "recording_recovery_prompt"
                             | "captions"
                             | "restore_presets"

@@ -464,6 +464,20 @@ fn commands_and_served_operations_share_settings_and_results() {
         );
         expected["output"] = json!(served_path);
         assert_eq!(served_output, &expected, "{name}: {served}");
+        if name == "audio_loudness" {
+            // The output meter must describe the exact floating-point WAV
+            // samples that a subsequent operation reads back.
+            let measured = cli(&dir, &[
+                "--audio-loudness",
+                &json!({"source": served_path, "output": dir.join("measured.wav"),
+                    "dialogue": false, "limit": false}).to_string(),
+            ]);
+            let detail = &measured["detail"];
+            assert!(detail["true_peak_before_dbtp"].is_number());
+            assert!(detail["measured_lufs"].is_number());
+            assert_eq!(detail["true_peak_before_dbtp"], output["detail"]["true_peak_after_dbtp"]);
+            assert_eq!(detail["measured_lufs"], output["detail"]["output_lufs"]);
+        }
     }
     for track in [9, 10, 12, i64::MAX] {
         assert_eq!(call("audio_mute", json!({"track":track}))["isError"], false);

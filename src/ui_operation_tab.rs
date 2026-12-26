@@ -293,10 +293,8 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
             if recordings.is_empty() {
                 push_wrapped(&mut lines, "No unfinished recordings found");
             } else {
-                push_wrapped(
-                    &mut lines,
-                    format!("{} unfinished recording(s):", recordings.len()),
-                );
+                let noun = if recordings.len() == 1 { "recording" } else { "recordings" };
+                push_wrapped(&mut lines, format!("{} unfinished {noun}", recordings.len()));
             }
             for recording in recordings {
                 let path = recording["path"].as_str().unwrap_or("(recording)");
@@ -311,7 +309,7 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
                     other => other,
                 };
                 let journal_note = if recording["orphan"].as_bool().unwrap_or(false) {
-                    "  ·  not journaled"
+                    "  ·  Found by folder scan"
                 } else {
                     ""
                 };
@@ -8524,6 +8522,7 @@ mod operation_tests {
         assert_eq!(response["count"], 1);
         assert_eq!(response["recordings"][0]["path"], first.to_str().unwrap());
         let lines = format_recording_recovery_prompt_lines(response);
+        assert!(lines.iter().any(|line| line == "1 unfinished recording"));
         assert!(lines.iter().any(|line| line.contains("first.ts")));
         assert!(lines.iter().all(|l| !l.starts_with('{')));
     }

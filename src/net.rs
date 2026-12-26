@@ -795,6 +795,11 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                 return Err((-32602, format!("{key} must not be empty")));
             }
         } else if d.is_null() {
+            // A direct recovery request should identify the offending key
+            // just as the CLI and the wrapped operation do.
+            if matches!(k, "crash_safe_recover" | "recording_recovery_prompt") {
+                return Err((-32602, format!("{k}: unknown field {key:?}")));
+            }
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
         let ok = matches_schema_type(d, v);
