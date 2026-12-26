@@ -367,8 +367,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        // Fan-out keeps this socket idle while negotiating the other targets.
+        // Use the same allowance as the loopback listener and RPC client.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");

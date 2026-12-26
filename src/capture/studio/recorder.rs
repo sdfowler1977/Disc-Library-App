@@ -1221,6 +1221,13 @@ fn run(
     // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
     // drops automatically, marking the session stopped and clearing `CURRENT`.
     session.finish()?;
+    drop(session);
+    #[cfg(windows)]
+    if trailing_markers.is_some() {
+        // Only this writer uses the platform MP4 muxer. Release its file
+        // handle before cleaning the output and embedding live chapters.
+        live_chapter_markers::clear_recording_identifiers(&output)?;
+    }
     let mut chapters_sidecar = None;
     let mut warnings = Vec::new();
     if auto_chapter_markers && !chapter_markers.is_empty() {

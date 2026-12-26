@@ -1189,7 +1189,9 @@ pub fn spawn_loopback_whip_server(
         let mut sent_hvr = false;
         let mut video_rtp_packets = Vec::new();
         let mut audio_rtp_packets = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Keep the receiver alive through the other simultaneous handshakes
+        // and software encoding, including unoptimized builds on busy hosts.
+        let deadline = Instant::now() + Duration::from_secs(120);
 
         while Instant::now() < deadline {
             if *deleted.lock().unwrap() && video_rtp_packets.len() >= expected_video_packets {

@@ -130,11 +130,14 @@ impl LiveServer {
             .trim()
             .to_owned();
         let server = Self { port, key, child };
+        server.ok("settings.set", json!({"key": "capture.mode", "value": "professional"}));
+        server.ok("settings.set", json!({"key": "cap.pro.fps", "value": 5}));
+        server.ok("settings.set", json!({"key": "output.replay_buffer_enabled", "value": false}));
         // Exercise the recorder and container writers with a deterministic
         // source independent of the host's desktop size and display session.
         server.ok(
             "scene_new",
-            json!({"name": format!("Chapters {port}"), "width": 160, "height": 90}),
+            json!({"name": format!("Chapters-{port}"), "width": 64, "height": 64}),
         );
         server
     }
@@ -179,6 +182,20 @@ impl LiveServer {
         let res = self.call(name, args);
         assert_ne!(res["isError"], json!(true), "{name} failed: {res}");
         res["structuredContent"].clone()
+    }
+
+    /// A marker uses the recording clock. On a busy host a constant-rate
+    /// encoder may still have fewer frames than that timestamp represents.
+    fn stop_after_markers(&self) -> Value {
+        let status = self.ok("live_chapter_markers", json!({"action": "status"}));
+        if let Some(last) = status["markers"].as_array().and_then(|items| items.last()) {
+            let at = last["at_ms"].as_u64().unwrap();
+            let studio = self.ok("studio_status", json!({}));
+            let fps = studio["capture_settings"]["fps"].as_u64().unwrap();
+            let frames = (at * fps).div_ceil(1000) + 2;
+            wait_for_capture_frames(self, frames, Duration::from_secs(90));
+        }
+        self.ok("capture_stop", json!({}))
     }
 
     /// The error a refused call carries, as text.
@@ -259,7 +276,7 @@ fn record_with_markers(server: &LiveServer, labels: &[&str], beat: Duration) -> 
     // Leave the recording running past the last marker so the chapter index
     // covers the whole file rather than cutting it short.
     std::thread::sleep(beat);
-    let receipt = server.ok("capture_stop", json!({}));
+    let receipt = server.stop_after_markers();
     let output = receipt
         .get("output")
         .and_then(Value::as_str)
@@ -536,6 +553,30 @@ fn ffprobe_chapters(path: &Path) -> Value {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn recording_identifiers_become_padding_without_moving_media() {
+    let scratch = Scratch::new("recording-padding");
+    let path = scratch.path().join("recording.mp4");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&24u32.to_be_bytes());
+    bytes.extend_from_slice(b"uuid");
+    bytes.extend_from_slice(&[7; 16]);
+    bytes.extend_from_slice(&12u32.to_be_bytes());
+    bytes.extend_from_slice(b"mdatuuid");
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(b"uuid");
+    bytes.extend_from_slice(&32u64.to_be_bytes());
+    bytes.extend_from_slice(&[9; 16]);
+    fs::write(&path, &bytes).unwrap();
+    disc_library::live_chapter_markers::clear_recording_identifiers(&path).unwrap();
+    bytes[4..8].copy_from_slice(b"free");
+    bytes[8..24].fill(0);
+    bytes[40..44].copy_from_slice(b"free");
+    bytes[52..68].fill(0);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
 
 /// A recording carries the markers dropped on it into every container the
 /// product can finish in, read back by this test's own parser and cross-checked
@@ -1417,7 +1458,7 @@ fn mcp_direct_schema_supports_embed_recover_pause_resume_and_refuses_mixed_input
     let resumed = server.ok("live_chapter_markers", json!({"action": "resume"}));
     assert_eq!(resumed["action"], json!("resume"));
     std::thread::sleep(Duration::from_millis(400));
-    let receipt = server.ok("capture_stop", json!({}));
+    let receipt = server.stop_after_markers();
     let output = PathBuf::from(receipt["output"].as_str().unwrap());
     let journal = output.with_file_name(format!(
         "{}.markers.json",
@@ -1506,7 +1547,7 @@ fn duplicate_timestamp_while_paused_does_not_fail_stop_or_stick_session() {
     );
     server.ok("live_chapter_markers", json!({"action": "resume"}));
     std::thread::sleep(Duration::from_millis(400));
-    let receipt = server.ok("capture_stop", json!({}));
+    let receipt = server.stop_after_markers();
     let output = PathBuf::from(receipt["output"].as_str().unwrap());
     assert_eq!(
         chapters_of(&output)
@@ -1672,7 +1713,7 @@ fn recording_pause_and_live_chapter_markers_stay_in_sync_end_to_end() {
     );
 
     std::thread::sleep(Duration::from_millis(400));
-    let receipt = server.ok("capture_stop", json!({}));
+    let receipt = server.stop_after_markers();
     let output = PathBuf::from(receipt["output"].as_str().unwrap());
     assert_ffmpeg_decodes_cleanly(&output);
     let chapters = chapters_of(&output);
@@ -1777,8 +1818,11 @@ fn crashed_hybrid_mp4_and_torn_tail_recover_finalize_preserves_all_chapters() {
 
     // Wait until a durable `moof` fragment covering `m2_ms` has flushed to disk.
     let captures = scratch.path().join("captures");
-    let crashed_mp4 = captures.join("crash-hybrid.mp4");
-    let crashed_journal = captures.join("crash-hybrid.markers.json");
+    let status = server.ok("live_chapter_markers", json!({"action": "status"}));
+    let crashed_mp4 = PathBuf::from(status["output"].as_str().unwrap());
+    let crashed_journal = PathBuf::from(status["journal"].as_str().unwrap());
+    assert_eq!(crashed_mp4.extension().unwrap(), "mp4");
+    assert_eq!(crashed_mp4.parent(), Some(captures.as_path()));
     let frames_at_m2 = wait_for_capture_frames(&server, 1, Duration::from_secs(20));
     let target_frames = frames_at_m2 + 7;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1883,8 +1927,11 @@ fn crashed_mkv_and_zero_frame_media_recover_finalize_behavior() {
 
     // Wait until durable Matroska Clusters covering `m2_ms` are flushed on disk.
     let captures = scratch.path().join("captures");
-    let crashed_mkv = captures.join("crash-mkv.mkv");
-    let crashed_journal = captures.join("crash-mkv.markers.json");
+    let status = server.ok("live_chapter_markers", json!({"action": "status"}));
+    let crashed_mkv = PathBuf::from(status["output"].as_str().unwrap());
+    let crashed_journal = PathBuf::from(status["journal"].as_str().unwrap());
+    assert_eq!(crashed_mkv.extension().unwrap(), "mkv");
+    assert_eq!(crashed_mkv.parent(), Some(captures.as_path()));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let dur_ok = disc_library::live_chapter_markers::media_duration_ms(&crashed_mkv)
