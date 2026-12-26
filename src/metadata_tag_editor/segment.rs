@@ -272,6 +272,9 @@ fn ebml_crc32(bytes: &[u8]) -> u32 {
 }
 
 fn ebml_crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    if let Some(updated) = active_ebml_crc32_update(crc, bytes) {
+        return updated;
+    }
     for byte in bytes {
         crc ^= *byte as u32;
         for _ in 0..8 {

@@ -19,19 +19,6 @@ fn run_operation(
     in_workspace(Some(space), || execute_request(input, default_tags, budget))
 }
 
-fn extended_fields(container: Container, path: &Path, budget: &IoBudget) -> R<Value> {
-    match container {
-        Container::Flac => flac_fields(path, budget),
-        Container::Mkv | Container::Webm => mkv_fields(path, budget),
-        Container::Opus => opus_fields(path, budget),
-        Container::Packed => packed_fields(path, budget),
-        Container::Wav => wav_fields(path, budget),
-        Container::Aiff => aiff_fields(path, budget),
-        Container::Mp3 => mp3_fields(path, budget),
-        Container::Mp4 | Container::M4a | Container::Mov => mp4_fields(path, budget),
-    }
-}
-
 // Charge the tree before cloning or serializing it. Keys, values, and collection
 // nodes all count, including many small objects inside an inventory.
 fn field_bytes(value: &Value, depth: u8) -> R<u64> {
@@ -118,17 +105,15 @@ fn execute_request(
     let mut results = if action == "inspect" {
         run_batch_indexed(&sources, workers, |_, source| {
             let (container, _) = detect_file(source, &budget)?;
-            let module = acquire_container_module(container)?;
-            debug_assert_eq!(module.get().family, container.family());
-            debug_assert_eq!(module.get().crc_table.len(), 256);
-            let tags = read_tags_path(container, source, &budget)?;
+            let engine = acquire_container_engine(container)?;
+            let tags = engine.read_tags(source, &budget)?;
             let mut result = json!({
                 "operation": "metadata_tag_editor", "action": action,
                 "container": container.name(), "source": source.display().to_string(),
                 "tags": tags_json(&tags), "tag_count": tags.len(),
             });
             if extended {
-                result["fields"] = extended_fields(container, source, &budget)?;
+                result["fields"] = engine.extended_fields(source, &budget)?;
             }
             check_cancelled()?;
             Ok(result)
@@ -137,15 +122,15 @@ fn execute_request(
         let source = &sources[0];
         let original = FileState::source(source)?;
         let (container, _) = detect_file(source, &budget)?;
-        let _module = acquire_container_module(container)?;
+        let engine = acquire_container_engine(container)?;
         let sidecar = require_path(input, "sidecar")?;
-        let tags = read_tags_path(container, source, &budget)?;
+        let tags = engine.read_tags(source, &budget)?;
         let (target, format) = resolve_sidecar_target(&sidecar, &options)?;
         if extended && format != "json" {
             return Err("Extended export requires a JSON sidecar".into());
         }
         let fields = extended
-            .then(|| extended_fields(container, source, &budget))
+            .then(|| engine.extended_fields(source, &budget))
             .transpose()?;
         let staged = stage_sidecar(
             &target,
@@ -231,30 +216,29 @@ fn execute_request(
                 None
             };
             let (container, _) = detect_file(source, &budget)?;
-            let _module = acquire_container_module(container)?;
+            let engine = acquire_container_engine(container)?;
+            let _ = engine.resident_bytes();
             let mut effective = changes.clone();
             if action == "write" {
                 effective.retain(|tag, _| {
-                    !default_tags.contains(tag) || (fields.is_none() && container.supports(tag))
+                    !default_tags.contains(tag) || (fields.is_none() && engine.supports_tag(tag))
                 });
             }
-            reject_unsupported(container, &effective)?;
+            engine.validate_changes(container, &effective)?;
             let target = resolve_output(source, container, output, batch)?;
             refuse_existing_output(source, &target, &options)?;
             let nfo = prepare_auto_nfo(&target, &options)?;
             let (mut media, mut file) =
                 StagedFile::create(&target, source == target || options.overwrite)?;
             let present = if preview || action == "strip" {
-                read_tags_path(container, source, &budget)?
+                engine.read_tags(source, &budget)?
             } else {
                 TagMap::new()
             };
             let written = if action == "strip" {
-                strip_tags_stream(container, source, &mut file, &budget)?
+                engine.strip_stream(source, &mut file, &budget)?
             } else {
-                apply_tags_stream(
-                    container, source, &mut file, &effective, &options, &budget, fields,
-                )?
+                engine.write_stream(source, &mut file, &effective, &options, &budget, fields)?
             };
             file.flush()
                 .map_err(|e| format!("{}: {e}", target.display()))?;
@@ -271,10 +255,24 @@ fn execute_request(
                     "Expected {written} output bytes but read back {length}"
                 ));
             }
-            let tags = if action == "strip" {
-                verify_stripped_path(destination, &media.temporary, &present, &budget)?
+            let verify_engine = if ContainerCodecFamily::from_container(destination)
+                == engine.family()
+            {
+                None
             } else {
-                verify_written_path(destination, &media.temporary, &effective, &budget)?
+                Some(acquire_container_engine(destination)?)
+            };
+            let dest_engine = verify_engine.as_ref().unwrap_or(&engine);
+            let tags = if action == "strip" {
+                verify_stripped_path(dest_engine, destination, &media.temporary, &present, &budget)?
+            } else {
+                verify_written_path(
+                    dest_engine,
+                    destination,
+                    &media.temporary,
+                    &effective,
+                    &budget,
+                )?
             };
             if let Some(times) = times {
                 file.set_times(times).map_err(|e| {
@@ -289,7 +287,8 @@ fn execute_request(
                 "output": target.display().to_string(), "output_bytes": length,
             });
             if fields.is_some() {
-                result["fields"] = extended_fields(destination, &outputs[0].temporary, &budget)?;
+                result["fields"] =
+                    dest_engine.extended_fields(&outputs[0].temporary, &budget)?;
             }
             if preview {
                 result["preview"] = json!(true);

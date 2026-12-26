@@ -57,7 +57,7 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[path = "camera_ring.rs"]
 mod camera_ring;
@@ -130,7 +130,19 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(Box::new(sink))
     }
 
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+    fn has_live_program_source(&self) -> bool {
+        self.live_studio
+            .and_then(|studio| studio.latest_program_frame())
+            .is_some_and(|frame| frame.width >= 2 && frame.height >= 2)
+    }
+
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+    ) -> R<(Frame, String)> {
         if let Some(studio) = self.live_studio {
             if let Some(bgra_frame) = studio.latest_program_frame() {
                 if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
@@ -146,16 +158,36 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                             height as usize,
                         )
                     };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+                    return Ok((
+                        Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                        "live_studio_program".to_string(),
+                    ));
                 }
             }
         }
-        Ok(generate_structured_i420_frame(sequence, width, height))
+        if allow_test_pattern {
+            Ok((
+                generate_structured_i420_frame(sequence, width, height),
+                "test_pattern".to_string(),
+            ))
+        } else {
+            Err(
+                "No live studio capture source is active; start a live capture session or pass test_pattern: true for diagnostic transport testing"
+                    .into(),
+            )
+        }
     }
 
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+    fn publish_vcam(&self, config: &CameraConfig, allow_test_pattern: bool) -> R<VcamPublishReport> {
         let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
-        let source = if live_bgra.is_some() {
+        if live_bgra.is_none() && !allow_test_pattern {
+            return Err(
+                "No live studio capture source is active for virtual camera publish; start a live capture session or pass test_pattern: true for diagnostic output"
+                    .into(),
+            );
+        }
+        let production_capture = live_bgra.is_some();
+        let source = if production_capture {
             "live_studio_program"
         } else {
             "test_pattern"
@@ -302,6 +334,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             os_sink_active,
             sink_status,
             source: source.to_string(),
+            production_capture,
         })
     }
 
@@ -2150,5 +2183,72 @@ mod tests {
             &t1_frames[0][7..],
             "Track 0 and Track 1 must encode their distinct live studio buses"
         );
+    }
+
+    #[test]
+    fn headless_streaming_refuses_synthetic_fallback_unless_test_pattern_requested() {
+        let headless = ProductStreamingRuntime::new(None, 1);
+        assert!(!headless.has_live_program_source());
+        let err = headless
+            .capture_program_frame(0, 64, 48, false)
+            .expect_err("headless fan-out without test_pattern must refuse");
+        assert!(err.contains("test_pattern"), "{err}");
+
+        let (diag_frame, diag_source) = headless
+            .capture_program_frame(0, 64, 48, true)
+            .expect("explicit test_pattern succeeds as diagnostic");
+        assert_eq!(diag_source, "test_pattern");
+        assert_eq!(diag_frame.width, 64);
+
+        let cam_cfg = CameraConfig::new(
+            64,
+            48,
+            30,
+            2,
+            PixelFormat::I420,
+            vec![PixelFormat::I420],
+        )
+        .unwrap();
+        let vcam_err = headless
+            .publish_vcam(&cam_cfg, false)
+            .expect_err("headless vcam publish without test_pattern must refuse");
+        assert!(vcam_err.contains("test_pattern"), "{vcam_err}");
+
+        let vcam_diag = headless
+            .publish_vcam(&cam_cfg, true)
+            .expect("explicit test_pattern vcam succeeds as diagnostic");
+        assert_eq!(vcam_diag.source, "test_pattern");
+        assert!(!vcam_diag.production_capture);
+
+        struct MockLiveStudio(StudioBgraFrame);
+        impl LiveStudioBridge for MockLiveStudio {
+            fn latest_program_frame(&self) -> Option<StudioBgraFrame> {
+                Some(self.0.clone())
+            }
+            fn live_audio_feed(&self) -> Option<LiveStudioAudioFeed> {
+                None
+            }
+            fn record_vcam_publish(&self, _status: String) {}
+            fn dispatch_hotkey_live(
+                &self,
+                _action: HotkeyAction,
+                _phase: DispatchPhase,
+            ) -> R<Option<(String, Value)>> {
+                Ok(None)
+            }
+        }
+        let real_frame = StudioBgraFrame::from_bgra(64, 48, 0, vec![0x80; 64 * 48 * 4]).unwrap();
+        let bridge = MockLiveStudio(real_frame);
+        let live = ProductStreamingRuntime::new(Some(&bridge), 1);
+        assert!(live.has_live_program_source());
+        let (_, live_source) = live
+            .capture_program_frame(0, 64, 48, false)
+            .expect("live studio frame succeeds without test_pattern");
+        assert_eq!(live_source, "live_studio_program");
+        let live_vcam = live
+            .publish_vcam(&cam_cfg, false)
+            .expect("live studio vcam succeeds without test_pattern");
+        assert_eq!(live_vcam.source, "live_studio_program");
+        assert!(live_vcam.production_capture);
     }
 }

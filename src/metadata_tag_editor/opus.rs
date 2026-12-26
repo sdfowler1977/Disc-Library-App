@@ -9,6 +9,9 @@ struct OpusHeaders {
 }
 
 fn ogg_crc(bytes: &[u8]) -> u32 {
+    if let Some(crc) = active_ogg_crc32(bytes) {
+        return crc;
+    }
     let mut crc = 0u32;
     for &byte in bytes {
         crc ^= (byte as u32) << 24;

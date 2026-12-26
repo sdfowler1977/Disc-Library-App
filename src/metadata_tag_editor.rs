@@ -1250,18 +1250,6 @@ where
 
 include!("metadata_tag_editor/request.rs");
 
-fn reject_unsupported(container: Container, changes: &TagChanges) -> R<()> {
-    for tag in changes.keys() {
-        if !container.supports(tag) {
-            return Err(format!(
-                "The {} container does not carry the {tag} tag",
-                container.name()
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Refuse to replace a file the request did not name as its source unless the
 /// request asks for the replacement.
 fn refuse_existing_output(source: &Path, target: &Path, options: &Options) -> R<()> {
@@ -1275,12 +1263,13 @@ fn refuse_existing_output(source: &Path, target: &Path, options: &Options) -> R<
 /// it carries the tags the request asked for, so a file is never replaced by
 /// bytes this editor cannot read again.
 fn verify_written_path(
+    engine: &ContainerCodecLease,
     container: Container,
     written_path: &Path,
     changes: &TagChanges,
     budget: &IoBudget,
 ) -> R<TagMap> {
-    let tags = read_tags_path(container, written_path, budget).map_err(|error| {
+    let tags = engine.read_tags(written_path, budget).map_err(|error| {
         format!(
             "The written {} file cannot be read back: {error}",
             container.name()
@@ -1313,12 +1302,13 @@ fn verify_written_path(
 
 /// Confirm that a stripped temporary file carries none of the tags it carried.
 fn verify_stripped_path(
+    engine: &ContainerCodecLease,
     container: Container,
     stripped_path: &Path,
     present: &TagMap,
     budget: &IoBudget,
 ) -> R<TagMap> {
-    let tags = read_tags_path(container, stripped_path, budget).map_err(|error| {
+    let tags = engine.read_tags(stripped_path, budget).map_err(|error| {
         format!(
             "The stripped {} file cannot be read back: {error}",
             container.name()
@@ -1433,89 +1423,9 @@ fn prepare_auto_nfo(target: &Path, options: &Options) -> R<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-// ---------------------------------------------------------------------------
-// Per-container dispatch
-// ---------------------------------------------------------------------------
-
-fn read_tags_path(container: Container, path: &Path, budget: &IoBudget) -> R<TagMap> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
-    match container {
-        Container::Opus => read_opus_tags_file(&mut file, file_len, budget),
-        Container::Aiff => read_aiff_tags_file(&mut file, file_len, budget),
-        Container::Packed => read_packed_tags_file(&mut file, file_len, budget),
-        Container::Wav => read_wav_tags_file(&mut file, file_len, budget),
-        Container::Flac => read_flac_tags_file(&mut file, file_len, budget),
-        Container::Mp3 => read_mp3_tags_file(&mut file, file_len, budget),
-        Container::Mp4 | Container::M4a | Container::Mov => {
-            read_mp4_tags_file(&mut file, file_len, budget)
-        }
-        Container::Mkv | Container::Webm => read_mkv_tags_file(&mut file, file_len, budget),
-    }
-}
-
-fn apply_tags_stream(
-    container: Container,
-    source: &Path,
-    dst: &mut File,
-    changes: &TagChanges,
-    options: &Options,
-    budget: &IoBudget,
-    fields: Option<&Value>,
-) -> R<u64> {
-    let mut src = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let file_len = src
-        .metadata()
-        .map_err(|e| format!("{}: {e}", source.display()))?
-        .len();
-    match container {
-        Container::Opus => write_opus_stream(&mut src, file_len, dst, changes, budget, fields),
-        Container::Aiff => {
-            write_aiff_stream(&mut src, file_len, dst, changes, &options.language, budget, fields)
-        }
-        Container::Packed => write_packed_stream(&mut src, file_len, dst, changes, budget, fields),
-        Container::Wav => write_wav_stream(&mut src, file_len, dst, changes, budget, fields),
-        Container::Flac => write_flac_stream(&mut src, file_len, dst, changes, budget, fields),
-        Container::Mp3 => {
-            write_mp3_stream(&mut src, file_len, dst, changes, &options.language, budget, fields)
-        }
-        Container::Mp4 | Container::M4a | Container::Mov => {
-            write_mp4_stream(&mut src, file_len, dst, changes, budget, fields)
-        }
-        Container::Mkv | Container::Webm => {
-            write_mkv_stream(&mut src, file_len, dst, changes, budget, fields)
-        }
-    }
-}
-
-fn strip_tags_stream(
-    container: Container,
-    source: &Path,
-    dst: &mut File,
-    budget: &IoBudget,
-) -> R<u64> {
-    let mut src = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let file_len = src
-        .metadata()
-        .map_err(|e| format!("{}: {e}", source.display()))?
-        .len();
-    match container {
-        Container::Opus => strip_opus_stream(&mut src, file_len, dst, budget),
-        Container::Aiff => strip_aiff_stream(&mut src, file_len, dst, budget),
-        Container::Packed => strip_packed_stream(&mut src, file_len, dst, budget),
-        Container::Wav => strip_wav_stream(&mut src, file_len, dst, budget),
-        Container::Flac => strip_flac_stream(&mut src, file_len, dst, budget),
-        Container::Mp3 => strip_mp3_stream(&mut src, file_len, dst, budget),
-        Container::Mp4 | Container::M4a | Container::Mov => {
-            strip_mp4_stream(&mut src, file_len, dst, budget)
-        }
-        Container::Mkv | Container::Webm => strip_mkv_stream(&mut src, file_len, dst, budget),
-    }
-}
-
+// Per-container format implementations are bound on demand via
+// `ContainerCodecEngine` (`resources.rs`) and executed exclusively through
+// `ContainerCodecLease` in `request.rs`.
 include!("metadata_tag_editor/audio.rs");
 include!("metadata_tag_editor/interleaved.rs");
 include!("metadata_tag_editor/opus.rs");
@@ -1931,5 +1841,128 @@ mod unit_tests {
         })
         .expect_err("failing batch returns error");
         assert_eq!(err, "Source 3: slow fail");
+    }
+
+    #[test]
+    fn on_demand_codec_engines_load_per_family_use_crc_tables_and_reclaim_on_drop() {
+        let _lock = crate::overrides::test_env_lock();
+        let opus_key = codec_module_key_for_family("opus").unwrap();
+        let mkv_key = codec_module_key_for_family("matroska").unwrap();
+        let mp4_key = codec_module_key_for_family("mp4").unwrap();
+
+        let rec_before = codec_engine_reclamations();
+        let (ogg_before, ebml_before) = codec_crc_table_hits();
+
+        // 1. Acquiring Opus loads ONLY the Opus codec engine (not MKV or MP4)
+        //    and routes Ogg CRC-32 through its loaded 256-entry lookup table.
+        {
+            let opus = acquire_container_engine(Container::Opus).expect("load opus engine");
+            assert!(memory_budget::is_module_loaded_shared(opus_key));
+            assert!(!memory_budget::is_module_loaded_shared(mkv_key));
+            assert!(!memory_budget::is_module_loaded_shared(mp4_key));
+            assert!(opus.supports_tag("title"));
+            assert!(!opus.supports_tag("show"));
+
+            let sample = b"OggS\x00\x02sample-opus-page-payload-0123456789";
+            let expected_bitwise = {
+                let mut crc = 0u32;
+                for &byte in sample {
+                    crc ^= (byte as u32) << 24;
+                    for _ in 0..8 {
+                        crc = (crc << 1)
+                            ^ if crc & 0x8000_0000 != 0 {
+                                0x04c1_1db7
+                            } else {
+                                0
+                            };
+                    }
+                }
+                crc
+            };
+            let via_engine = with_active_engine(&opus.engine, || ogg_crc(sample));
+            assert_eq!(via_engine, expected_bitwise);
+            assert!(codec_crc_table_hits().0 > ogg_before);
+        }
+        assert!(
+            !memory_budget::is_module_loaded_shared(opus_key),
+            "opus codec engine must unload when last lease drops"
+        );
+        assert!(
+            codec_engine_reclamations() > rec_before,
+            "opus codec engine drop must reclaim heap allocations"
+        );
+
+        // 2. Acquiring Matroska loads ONLY the Matroska engine and routes EBML
+        //    CRC-32 through its loaded 256-entry lookup table.
+        let rec_mid = codec_engine_reclamations();
+        {
+            let mkv = acquire_container_engine(Container::Mkv).expect("load mkv engine");
+            assert!(memory_budget::is_module_loaded_shared(mkv_key));
+            assert!(!memory_budget::is_module_loaded_shared(opus_key));
+            assert!(mkv.supports_tag("show"));
+            assert!(mkv.supports_tag("language"));
+
+            let sample = b"EBML-matroska-segment-payload-9876543210";
+            let expected_bitwise = {
+                let mut crc = !0u32;
+                for &byte in sample {
+                    crc ^= byte as u32;
+                    for _ in 0..8 {
+                        crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+                    }
+                }
+                !crc
+            };
+            let via_engine = with_active_engine(&mkv.engine, || ebml_crc32(sample));
+            assert_eq!(via_engine, expected_bitwise);
+            assert!(codec_crc_table_hits().1 > ebml_before);
+        }
+        assert!(!memory_budget::is_module_loaded_shared(mkv_key));
+        assert!(codec_engine_reclamations() > rec_mid);
+
+        // 3. Under a tight R16 budget that holds only one codec engine at a time,
+        //    loading a second engine via memory_budget genuinely LRU-evicts and
+        //    drops the first engine.
+        let saved = memory_budget::shared_config();
+        struct Restore(memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+        let opus_bytes = ContainerCodecEngine::estimated_bytes(ContainerCodecFamily::Opus);
+        let mkv_bytes = ContainerCodecEngine::estimated_bytes(ContainerCodecFamily::Matroska);
+        let single_slot_ceiling = opus_bytes.max(mkv_bytes).saturating_add(128);
+        memory_budget::apply_shared_config(memory_budget::BudgetConfig {
+            mode: memory_budget::ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(single_slot_ceiling),
+            reserve: None,
+        });
+        let rec_before_evict = codec_engine_reclamations();
+        let (e1, _) = memory_budget::load_module_shared(opus_key, opus_bytes, 0, || {
+            ContainerCodecEngine::build(ContainerCodecFamily::Opus)
+        })
+        .expect("opus fits in single-engine ceiling");
+        drop(e1);
+        assert!(memory_budget::is_module_loaded_shared(opus_key));
+
+        let (e2, report) = memory_budget::load_module_shared(mkv_key, mkv_bytes, 0, || {
+            ContainerCodecEngine::build(ContainerCodecFamily::Matroska)
+        })
+        .expect("mkv evicts opus and loads cleanly");
+        assert!(
+            report.evicted.iter().any(|k| k == opus_key),
+            "tight R16 budget must LRU-evict opus when loading mkv: {:?}",
+            report.evicted
+        );
+        assert!(!memory_budget::is_module_loaded_shared(opus_key));
+        assert!(memory_budget::is_module_loaded_shared(mkv_key));
+        assert!(
+            codec_engine_reclamations() > rec_before_evict,
+            "LRU-evicted opus engine must drop and reclaim its tables"
+        );
+        drop(e2);
+        let _ = memory_budget::unload_shared(mkv_key);
     }
 }

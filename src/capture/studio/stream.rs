@@ -2208,6 +2208,9 @@ impl PacketSink for SrtStreamSink {
     }
 
     fn finish(&mut self) -> R<()> {
+        if let Some(link) = self.link.as_mut() {
+            let _ = link.drain_acks(self.connection.timeout.min(Duration::from_secs(10)));
+        }
         Ok(())
     }
 }

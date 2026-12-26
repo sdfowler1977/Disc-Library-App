@@ -415,6 +415,13 @@ impl ContainerEncodeOptions {
         if let Ok(vc) = reg.get_text("output.video_encoder") {
             if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
                 self.video_codec = RecordingVideoCodec::parse(&vc)?;
+                if matches!(
+                    vc.trim().to_ascii_lowercase().as_str(),
+                    "h264_intra" | "h264-intra" | "avc_intra" | "avc-intra"
+                ) {
+                    self.keyframe_interval_frames = 1;
+                    self.bframes = 0;
+                }
             }
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
@@ -1432,8 +1439,11 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
@@ -1441,6 +1451,13 @@ impl ContainerMediaSink {
                         }
                         _ => RateControlMode::Vbr,
                     };
+                    if matches!(
+                        options.rate_control.to_ascii_lowercase().as_str(),
+                        "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "twopass"
+                    ) {
+                        hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
+                        hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                    }
                     match options.preset.to_ascii_lowercase().as_str() {
                         "ultrafast" | "low_latency" => {
                             hcfg.max_ref_frames = 1;

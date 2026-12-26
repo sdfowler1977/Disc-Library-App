@@ -3496,6 +3496,31 @@ fn open_recording(
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
+        if let Some(max_kbps) = settings.studio.video_max_bitrate_kbps {
+            opts.max_bitrate_kbps = Some(max_kbps);
+        }
+        if let Some(crf) = settings.studio.crf_quality {
+            opts.qp_crf = crf.min(51);
+        }
+        if settings.studio.vbr_passes >= 2
+            || settings
+                .studio
+                .rate_control
+                .eq_ignore_ascii_case("vbr_2pass")
+        {
+            opts.multipass = "full_res".to_owned();
+        }
+        let parsed_codec_info =
+            disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&settings.studio.video_codec);
+        if parsed_codec_info.is_some_and(|c| c.is_intraframe()) {
+            opts.keyframe_interval_frames = 1;
+            opts.bframes = 0;
+        } else {
+            if settings.studio.keyframe_interval_frames > 0 {
+                opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+            }
+            opts.bframes = settings.studio.bframes.min(8) as u8;
+        }
         opts.video_codec =
             crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
         let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;

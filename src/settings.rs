@@ -480,6 +480,27 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             s.video_bitrate_kbps = n;
         }
     }
+    if let Some(v) = top_layer("capture_max_bitrate_kbps", "DISC_CAPTURE_MAX_BITRATE") {
+        if let Ok(n) = v.parse::<u32>() {
+            let max_opt = (n > 0).then_some(n);
+            b.video_max_bitrate_kbps = max_opt;
+            s.video_max_bitrate_kbps = max_opt;
+        }
+    }
+    if let Some(v) = top_layer("capture_vbr_passes", "DISC_CAPTURE_VBR_PASSES") {
+        if let Ok(n) = v.parse::<u8>() {
+            let passes = n.clamp(1, 2);
+            b.vbr_passes = passes;
+            s.vbr_passes = passes;
+        }
+    }
+    if let Some(v) = top_layer("capture_crf", "DISC_CAPTURE_CRF") {
+        if let Ok(n) = v.parse::<u8>() {
+            let crf = Some(n.min(51));
+            b.crf_quality = crf;
+            s.crf_quality = crf;
+        }
+    }
     if let Some(v) = top_layer("capture_fps", "DISC_CAPTURE_FPS") {
         if let Ok(n) = v.parse::<u32>() {
             b.fps = n;
@@ -617,8 +638,13 @@ pub fn video_settings(
             engine.studio.lookahead_frames,
         ),
     };
-    let parsed_rc = EncodeRateControl::parse(rate_control)
-        .unwrap_or(EncodeRateControl::VariableBitrate);
+    let parsed_rc = match (
+        EncodeRateControl::parse(rate_control).unwrap_or(EncodeRateControl::VariableBitrate),
+        vbr_passes,
+    ) {
+        (EncodeRateControl::VariableBitrate, 2..) => EncodeRateControl::VariableBitrate2Pass,
+        (other, _) => other,
+    };
     let parsed_codec = EncodeVideoCodec::parse(codec).unwrap_or(EncodeVideoCodec::H264);
     VideoEncodeSettings {
         width,

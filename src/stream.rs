@@ -119,6 +119,20 @@ impl LiveLink {
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
+
+    /// Pump retransmissions and acknowledgements until all sent packets have
+    /// been acknowledged by the peer or `timeout` elapses.
+    pub fn drain_acks(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while !self.socket.link().sender().is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self.socket.receive(left.min(Duration::from_millis(25)))?;
+        }
+        Ok(())
+    }
 }
 
 fn field<'a>(x: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -508,6 +522,7 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
                 payload,
             })?;
         }
+        let _ = link.drain_acks(timeout.min(Duration::from_secs(10)));
         Ok(json!({"packets": packets.len(), "datagrams": datagrams,
             "local_addr": link.local_addr()?.to_string()}))
     } else {

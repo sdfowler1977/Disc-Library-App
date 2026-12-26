@@ -1662,6 +1662,10 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
         .map_err(|e| format!("DTLS ClientHello send failed: {e}"))?;
 
     let mut transcript: Vec<u8> = ch_msg.clone();
+    let mut server_flight_msgs: std::collections::BTreeMap<u16, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut server_hello_mseq: Option<u16> = None;
+    let mut server_hello_done_mseq: Option<u16> = None;
     let mut server_random: Option<[u8; 32]> = None;
     let mut server_use_srtp = false;
     let mut server_pub_ecdhe: Option<Vec<u8>> = None;
@@ -1669,7 +1673,6 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
     let mut server_ske_sig: Option<Vec<u8>> = None;
     let mut server_cert_der: Option<Vec<u8>> = None;
     let mut server_requested_cert = false;
-    let mut got_server_hello_done = false;
     // The handshake message sequence number restarts at 0 after a
     // HelloVerifyRequest, so received messages are keyed by type and
     // sequence together (RFC 6347 §4.2.1).
@@ -1677,10 +1680,21 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
         std::collections::BTreeMap::new();
     let mut processed_seqs: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
     let mut last_retransmit = Instant::now();
-    let mut retransmit_interval = Duration::from_millis(500);
+    // RFC 6347 §4.2.4.1 recommends an initial 1 s retransmission timer.
+    let mut retransmit_interval = Duration::from_secs(1);
     let mut rx_buf = [0u8; 4096];
 
-    while !got_server_hello_done {
+    let server_flight_complete = |start: Option<u16>,
+                                  end: Option<u16>,
+                                  msgs: &std::collections::BTreeMap<u16, Vec<u8>>|
+     -> bool {
+        match (start, end) {
+            (Some(s), Some(e)) if s <= e => (s..=e).all(|seq| msgs.contains_key(&seq)),
+            _ => false,
+        }
+    };
+
+    while !server_flight_complete(server_hello_mseq, server_hello_done_mseq, &server_flight_msgs) {
         if Instant::now() >= deadline {
             return Err("Timed out waiting for DTLS 1.2 ServerHelloDone from the DTLS server".into());
         }
@@ -1750,11 +1764,14 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                                     tx_msg_seq += 1;
                                     // RFC 6347 §4.2.1: transcript restarts with cookie ClientHello.
                                     transcript = ch_msg.clone();
+                                    server_flight_msgs.clear();
+                                    server_hello_mseq = None;
+                                    server_hello_done_mseq = None;
                                     socket
                                         .send_to(&rec_out, remote)
                                         .map_err(|e| format!("DTLS cookie ClientHello send failed: {e}"))?;
                                     last_retransmit = Instant::now();
-                                    retransmit_interval = Duration::from_millis(500);
+                                    retransmit_interval = Duration::from_secs(1);
                                 }
                             }
                         }
@@ -1762,7 +1779,8 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                             let (sr, has_srtp) = parse_dtls_server_hello(&body)?;
                             server_random = Some(sr);
                             server_use_srtp = has_srtp;
-                            transcript.extend_from_slice(&full_msg);
+                            server_hello_mseq = Some(mseq);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_CERTIFICATE => {
                             if body.len() < 6 {
@@ -1781,7 +1799,7 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                                 return Err("Truncated DTLS server Certificate entry".into());
                             }
                             server_cert_der = Some(body[6..6 + first_len].to_vec());
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_SERVER_KEY_EXCHANGE => {
                             // ServerECDHParams: curve_type(1)=3, named_curve(2)=0x0017, pub_len(1)=65, pub(65)
@@ -1813,22 +1831,22 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                             server_ske_params = Some(body[..params_end].to_vec());
                             server_ske_sig =
                                 Some(body[params_end + 4..params_end + 4 + sig_len].to_vec());
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_CERTIFICATE_REQUEST => {
                             validate_dtls_certificate_request(&body)?;
                             server_requested_cert = true;
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         HS_SERVER_HELLO_DONE => {
                             if !body.is_empty() {
                                 return Err("Non-empty DTLS ServerHelloDone body".into());
                             }
-                            transcript.extend_from_slice(&full_msg);
-                            got_server_hello_done = true;
+                            server_hello_done_mseq = Some(mseq);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                         _ => {
-                            transcript.extend_from_slice(&full_msg);
+                            server_flight_msgs.insert(mseq, full_msg);
                         }
                     }
                 }
@@ -1841,6 +1859,14 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
                     last_retransmit = Instant::now();
                     retransmit_interval = (retransmit_interval * 2).min(Duration::from_secs(4));
                 }
+            }
+        }
+    }
+
+    if let (Some(start_seq), Some(end_seq)) = (server_hello_mseq, server_hello_done_mseq) {
+        for seq in start_seq..=end_seq {
+            if let Some(msg) = server_flight_msgs.get(&seq) {
+                transcript.extend_from_slice(msg);
             }
         }
     }
@@ -2001,7 +2027,7 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
     let mut got_server_ccs = false;
     let mut got_server_fin = false;
     last_retransmit = Instant::now();
-    retransmit_interval = Duration::from_millis(500);
+    retransmit_interval = Duration::from_secs(1);
 
     while !got_server_fin {
         if Instant::now() >= deadline {

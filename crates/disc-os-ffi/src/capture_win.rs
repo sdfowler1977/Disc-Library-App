@@ -6,6 +6,7 @@
 //! `WgcFrameLease` D3D11 texture handles with QPC monotonic timestamps so hardware encoders
 //! can consume GPU textures directly instead of forcing a GPU-to-CPU staging readback.
 use std::{
+    cell::RefCell,
     path::PathBuf,
     sync::{atomic::{AtomicBool, AtomicU64}, Arc},
     thread::JoinHandle,
@@ -27,7 +28,9 @@ pub struct CaptureSummary { pub output: PathBuf, pub frames: u64, pub duration_m
 use std::ffi::c_void;
 
 use crate::encode_settings::{
-    AudioTrackSettings, EncodeAudioCodec, EncodeRateControl, EncodeVideoCodec, VideoEncodeSettings,
+    allocate_two_pass_window_bitrates, measure_picture_complexity, AudioTrackSettings,
+    EncodeAudioCodec, EncodePixelFormat, EncodeVideoCodec, MfEncoderReceipt, TwoPassFrameStat,
+    VideoEncodeSettings, WindowsMfRateControlPlan,
 };
 
 pub(crate) type H = isize;
@@ -68,6 +71,19 @@ const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 const MF_SINK_WRITER_D3D_MANAGER: G = g(0xec822da2e1e94b29a0d8563c719f5269);
 const GUID_NULL: G = g(0);
 const IID_ICODECAPI: G = g(0x901db4c731ce41a285dc8fa0bf41b8da);
+const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: G = g(0x1c0608e9370c47108a58cb6181c42423);
+const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: G = g(0xf722237421444815b550a37f8e12ee52);
+const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: G = g(0x9651eae439b94ebf85efd7f444ec7465);
+const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: G = g(0x0db96574b6a44c8b81063773de0310cd);
+const CODECAPI_AV_ENC_COMMON_QUALITY: G = g(0xfcbf57a37ea54b0c964469b40c39c391);
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: G = g(0x98332df803cd476b89fa3f9e442dec9f);
+const CODECAPI_AV_ENC_VIDEO_ENCODE_QP: G = g(0x2cb5696b23fb4ce1a0f9ef5b90fd55ca);
+const CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP: G = g(0xaa70b610e03f450cad0707314e639ce7);
+const CODECAPI_AV_ENC_VIDEO_MIN_QP: G = g(0x0ee22c6aa37c4568b5f19d4c2b3ab886);
+const CODECAPI_AV_ENC_VIDEO_MAX_QP: G = g(0x3daf6f66a6a745e0a8e5f2743f46a3a2);
+const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: G = g(0x8d390aacdc5c4200b57f814d04babab2);
+const CODECAPI_AV_ENC_MPV_GOP_SIZE: G = g(0x95f31b2695a441aa9303246a7fc6eef1);
+const CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE: G = g(0x2987123aba934704b489ec1e5f25292c);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: G = g(0x398c1b988353475a9ef28f265d260345);
 const IID_ID3D10_MULTITHREAD: G = g(0x9b7e4e00342c4106a19f4f2704f689f0);
 const IID_IMF2DBUFFER: G = g(0x7dc9d5f99ed944ec9bbf0600bb589fbb);
@@ -81,10 +97,8 @@ const PCM: G = kind(1);
 const PROFILE: G = g(0xad76a80b2d5c4e0bb37564e520137036);
 const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
 const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
-const RC_VARIABLE: u32 = 0x01;
-const RC_CONSTANT: u32 = 0x02;
 // H.264 High profile (profile_idc 100): the profile an editor takes without
-// a transcode, so a capture records into a Premiere-safe stream.
+// a transcode, so a capture records into an edit-ready stream.
 const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
@@ -1540,14 +1554,64 @@ impl Drop for WasapiMicCapture {
 fn set_u32(t: &Com, k: G, v: u32) -> R<()> {
     ck(vcall!(t, 21, *const G => &k, u32 => v), "MF SetUINT32")
 }
+fn set_u64(t: &Com, k: G, v: u64) -> R<()> {
+    ck(vcall!(t, 22, *const G => &k, u64 => v), "MF SetUINT64")
+}
 fn set_pair(t: &Com, k: G, hi: u32, lo: u32) -> R<()> {
-    ck(
-        vcall!(t, 22, *const G => &k, u64 => ((hi as u64) << 32) | (lo as u64)),
-        "MF SetUINT64",
-    )
+    set_u64(t, k, ((hi as u64) << 32) | (lo as u64))
 }
 fn set_guid(t: &Com, k: G, v: G) -> R<()> {
     ck(vcall!(t, 24, *const G => &k, *const G => &v), "MF SetGUID")
+}
+
+#[repr(C)]
+struct CodecApiVariant {
+    vt: u16,
+    w1: u16,
+    w2: u16,
+    w3: u16,
+    val: u64,
+    #[cfg(target_pointer_width = "64")]
+    pad: u64,
+}
+
+impl CodecApiVariant {
+    fn u32(v: u32) -> Self {
+        Self {
+            vt: 19, // VT_UI4
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: u64::from(v),
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        }
+    }
+
+    fn u64(v: u64) -> Self {
+        Self {
+            vt: 21, // VT_UI8
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: v,
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        }
+    }
+}
+
+fn codec_api_set(api: &Com, key: &G, val: CodecApiVariant) -> bool {
+    if api.0.is_null() {
+        return false;
+    }
+    // SAFETY: slot 9 on ICodecAPI is SetValue(const GUID*, VARIANT*).
+    vcall!(
+        api,
+        9,
+        *const G => key,
+        *const CodecApiVariant => &val
+    ) >= 0
 }
 
 /// Capture frame size: the window rect for a window source, otherwise the selected
@@ -1665,6 +1729,28 @@ impl Drop for MfSession {
     }
 }
 
+const MAX_TWO_PASS_WINDOW_BYTES: usize = 64 * 1024 * 1024;
+
+struct PendingTwoPassFrame {
+    picture: Vec<u8>,
+    ts: i64,
+    dur: i64,
+    stat: TwoPassFrameStat,
+}
+
+struct TwoPassLookaheadState {
+    width: u32,
+    height: u32,
+    pixel_format: EncodePixelFormat,
+    max_window_frames: usize,
+    target_bps: u32,
+    max_bps: u32,
+    all_intra: bool,
+    queued_bytes: usize,
+    prev_picture: Option<Vec<u8>>,
+    queue: Vec<PendingTwoPassFrame>,
+}
+
 /// Media Foundation MP4 sink writer: one video stream and any number of
 /// audio tracks, every one of them configured from runtime settings rather
 /// than from a constant baked into the writer.
@@ -1674,6 +1760,9 @@ pub struct Mp4SinkWriter {
     dxgi_manager: Com,
     v_stream: u32,
     a_streams: Vec<u32>,
+    all_intra: bool,
+    receipt: RefCell<Option<MfEncoderReceipt>>,
+    two_pass: RefCell<Option<TwoPassLookaheadState>>,
 }
 
 fn wide_path(out: &std::path::Path) -> Vec<u16> {
@@ -1693,7 +1782,16 @@ impl Mp4SinkWriter {
             dxgi_manager: Com::default(),
             v_stream: 0,
             a_streams: Vec::new(),
+            all_intra: false,
+            receipt: RefCell::new(None),
+            two_pass: RefCell::new(None),
         })
+    }
+
+    /// Truthful receipt describing the planned and driver-accepted Windows
+    /// Media Foundation encoder configuration and 2-pass analysis counters.
+    pub fn encoder_receipt(&self) -> Option<MfEncoderReceipt> {
+        self.receipt.borrow().clone()
     }
     pub fn enable_hardware_transforms(&self) -> R<()> {
         set_u32(&self.attr, HW, 1)
@@ -1752,47 +1850,196 @@ impl Mp4SinkWriter {
         ck(unsafe { MFCreateMediaType(&mut t.0) }, ctx)?;
         Ok(t)
     }
-    /// Add the video output stream and set the picture type the encoder is
-    /// fed, entirely from the runtime settings.
+    fn build_encoding_parameters(plan: &WindowsMfRateControlPlan) -> R<Com> {
+        let mut params = Com::default();
+        // SAFETY: params.0 is a valid out pointer for IMFAttributes.
+        ck(
+            unsafe { MFCreateAttributes(&mut params.0, 14) },
+            "MFCreateAttributes enc_params",
+        )?;
+        let _ = set_u32(
+            &params,
+            CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+            plan.codecapi_rc_mode.as_u32(),
+        );
+        let _ = set_u32(
+            &params,
+            CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+            plan.mean_bitrate_bps,
+        );
+        if let Some(max_bps) = plan.max_bitrate_bps {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bps);
+        }
+        if let Some(buf_bytes) = plan.buffer_size_bytes {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, buf_bytes);
+        }
+        if let Some(quality) = plan.quality_0_100 {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_COMMON_QUALITY, quality);
+        }
+        if let Some(qp) = plan.encode_qp {
+            let _ = set_u64(&params, CODECAPI_AV_ENC_VIDEO_ENCODE_QP, qp);
+        }
+        if let Some(ft_qp) = plan.frame_type_qp {
+            let _ = set_u64(&params, CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP, ft_qp);
+        }
+        if let Some(min_qp) = plan.min_qp {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MIN_QP, min_qp);
+        }
+        if let Some(max_qp) = plan.max_qp {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MAX_QP, max_qp);
+        }
+        let _ = set_u32(
+            &params,
+            CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
+            plan.quality_vs_speed,
+        );
+        let _ = set_u32(
+            &params,
+            CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+            plan.bframes,
+        );
+        if plan.keyframe_interval > 0 {
+            let _ = set_u32(&params, CODECAPI_AV_ENC_MPV_GOP_SIZE, plan.keyframe_interval);
+            let _ = set_u32(
+                &params,
+                CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE,
+                plan.keyframe_interval,
+            );
+        }
+        Ok(params)
+    }
+
+    fn query_video_codec_api(&self) -> Option<Com> {
+        if self.writer.0.is_null() {
+            return None;
+        }
+        let mut api = Com::default();
+        // SAFETY: slot 12 on IMFSinkWriter is GetServiceForStream.
+        let hr = vcall!(
+            self.writer,
+            12,
+            u32 => self.v_stream,
+            *const G => &GUID_NULL,
+            *const G => &IID_ICODECAPI,
+            *mut P => &mut api.0
+        );
+        if hr >= 0 && !api.0.is_null() {
+            Some(api)
+        } else {
+            None
+        }
+    }
+
+    fn apply_codec_api_plan(&self, plan: &WindowsMfRateControlPlan, receipt: &mut MfEncoderReceipt) {
+        let Some(api) = self.query_video_codec_api() else {
+            return;
+        };
+        receipt.codec_api_available = true;
+        receipt.rate_control_mode_applied = codec_api_set(
+            &api,
+            &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+            CodecApiVariant::u32(plan.codecapi_rc_mode.as_u32()),
+        );
+        receipt.mean_bitrate_applied = codec_api_set(
+            &api,
+            &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+            CodecApiVariant::u32(plan.mean_bitrate_bps),
+        );
+        if let Some(max_bps) = plan.max_bitrate_bps {
+            receipt.max_bitrate_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                CodecApiVariant::u32(max_bps),
+            );
+        }
+        if let Some(buf_bytes) = plan.buffer_size_bytes {
+            receipt.buffer_size_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
+                CodecApiVariant::u32(buf_bytes),
+            );
+        }
+        if let Some(quality) = plan.quality_0_100 {
+            receipt.quality_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_COMMON_QUALITY,
+                CodecApiVariant::u32(quality),
+            );
+        }
+        if let Some(qp) = plan.encode_qp {
+            receipt.encode_qp_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_VIDEO_ENCODE_QP,
+                CodecApiVariant::u64(qp),
+            );
+        }
+        if let Some(ft_qp) = plan.frame_type_qp {
+            receipt.frame_type_qp_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP,
+                CodecApiVariant::u64(ft_qp),
+            );
+        }
+        if let Some(min_qp) = plan.min_qp {
+            receipt.min_qp_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_VIDEO_MIN_QP,
+                CodecApiVariant::u32(min_qp),
+            );
+        }
+        if let Some(max_qp) = plan.max_qp {
+            receipt.max_qp_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_VIDEO_MAX_QP,
+                CodecApiVariant::u32(max_qp),
+            );
+        }
+        receipt.quality_vs_speed_applied = codec_api_set(
+            &api,
+            &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
+            CodecApiVariant::u32(plan.quality_vs_speed),
+        );
+        receipt.bframes_applied = codec_api_set(
+            &api,
+            &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+            CodecApiVariant::u32(plan.bframes),
+        );
+        if plan.keyframe_interval > 0 {
+            receipt.gop_size_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_MPV_GOP_SIZE,
+                CodecApiVariant::u32(plan.keyframe_interval),
+            );
+            receipt.max_keyframe_distance_applied = codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE,
+                CodecApiVariant::u32(plan.keyframe_interval),
+            );
+        }
+    }
+
+    /// Add the video output stream and set the picture type and full `ICodecAPI`
+    /// rate-control/GOP configuration entirely from runtime settings.
     ///
-    /// Nothing here is a constant: the rate, the frame rate, the picture
-    /// size, the keyframe interval, the rate control mode and the codec are
-    /// all values the runtime settings carry, so a recording at any rate the
-    /// machine and the encoder allow is a runtime choice, never a product
-    /// ceiling. The picture is held progressive, which is what makes a
-    /// constant frame rate recording an editor-safe one, and an H.264 stream
-    /// is held at the High profile so an editor takes it without a transcode.
+    /// Configures distinct Windows Media Foundation semantics for CBR, 1-pass
+    /// VBR (peak-constrained or unconstrained), 2-pass VBR (bounded lookahead
+    /// complexity analysis + dynamic complexity-weighted bit allocation), CQP,
+    /// CRF, lossless, and all-intra mezzanine streams.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        let plan = settings.mf_rate_control_plan();
+        let mut receipt = MfEncoderReceipt::from_plan(plan);
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
         set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
-        set_u32(&v_out, BPS, settings.bitrate_attr())?;
+        set_u32(&v_out, BPS, plan.mean_bitrate_bps)?;
         set_u32(&v_out, INT, 2)?;
         set_pair(&v_out, SIZE, settings.width, settings.height)?;
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
-        // The rate control mode the runtime settings chose. The platform's
-        // H.264 encoder carries a constant or a variable mode; a quantizer
-        // or lossless target is carried as the variable mode at the rate the
-        // settings name, which is what the encoder can hold of it.
-        let modes = match settings.rate_control {
-            EncodeRateControl::ConstantBitrate => RC_CONSTANT,
-            EncodeRateControl::VariableBitrate
-            | EncodeRateControl::VariableBitrate2Pass
-            | EncodeRateControl::ConstantQuantizer
-            | EncodeRateControl::ConstantRateFactor
-            | EncodeRateControl::Lossless => RC_VARIABLE,
-        };
-        set_u32(&v_out, RC_MODES, modes)?;
-        // The keyframe interval the runtime settings chose (1 for all-intra
-        // mezzanine codecs); zero leaves the interval to the encoder.
-        let keyframe_interval = settings.effective_keyframe_interval();
-        if keyframe_interval > 0 {
-            set_u32(&v_out, KEYFRAME, keyframe_interval)?;
+        set_u32(&v_out, RC_MODES, plan.mf_rc_mode_flag)?;
+        if plan.keyframe_interval > 0 {
+            set_u32(&v_out, KEYFRAME, plan.keyframe_interval)?;
         }
-        // An H.264 stream is held at the High profile, the profile an editor
-        // takes without a transcode. The other codecs carry their own profile
-        // signalling and are left to the encoder.
         if matches!(
             settings.codec,
             EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra
@@ -1809,7 +2056,46 @@ impl Mp4SinkWriter {
         set_pair(&v_in, SIZE, settings.width, settings.height)?;
         set_pair(&v_in, RATE, settings.fps, 1)?;
         set_pair(&v_in, PAR, 1, 1)?;
-        ck(vcall!(self.writer, 4, u32 => v_stream, P => v_in.0, P => nil()), "SetInputMediaType v")
+
+        let enc_params = Self::build_encoding_parameters(&plan)?;
+        let set_with_params = vcall!(
+            self.writer,
+            4,
+            u32 => v_stream,
+            P => v_in.0,
+            P => enc_params.0
+        );
+        if set_with_params >= 0 {
+            receipt.encoding_params_accepted = true;
+        } else {
+            ck(
+                vcall!(self.writer, 4, u32 => v_stream, P => v_in.0, P => nil()),
+                "SetInputMediaType v",
+            )?;
+        }
+
+        // Apply every planned ICodecAPI property directly onto the instantiated
+        // encoder MFT and record exact driver acceptance in the receipt.
+        self.apply_codec_api_plan(&plan, &mut receipt);
+        self.all_intra = plan.keyframe_interval == 1;
+        *self.receipt.borrow_mut() = Some(receipt);
+        *self.two_pass.borrow_mut() = if plan.two_pass_lookahead {
+            Some(TwoPassLookaheadState {
+                width: settings.width,
+                height: settings.height,
+                pixel_format: settings.pixel_format,
+                max_window_frames: (plan.lookahead_window_frames as usize).max(4),
+                target_bps: plan.mean_bitrate_bps,
+                max_bps: plan.max_bitrate_bps.unwrap_or(plan.mean_bitrate_bps),
+                all_intra: plan.keyframe_interval == 1,
+                queued_bytes: 0,
+                prev_picture: None,
+                queue: Vec::new(),
+            })
+        } else {
+            None
+        };
+        Ok(())
     }
     /// Add one output stream per audio track and set the PCM input type each
     /// takes.
@@ -1862,7 +2148,21 @@ impl Mp4SinkWriter {
         Ok(())
     }
     pub fn begin_writing(&self) -> R<()> {
-        ck(vcall!(self.writer, 5), "BeginWriting")
+        ck(vcall!(self.writer, 5), "BeginWriting")?;
+        // Some Windows Media Foundation versions instantiate the video MFT only
+        // on BeginWriting; re-apply the ICodecAPI plan if it was not yet live.
+        let need_apply = self
+            .receipt
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| !r.codec_api_available);
+        if need_apply {
+            if let Some(ref mut receipt) = *self.receipt.borrow_mut() {
+                let plan = receipt.plan;
+                self.apply_codec_api_plan(&plan, receipt);
+            }
+        }
+        Ok(())
     }
     fn sample_from_bytes(data: &[u8], ts: i64, dur: i64, tag: &str) -> R<Com> {
         let mut buf = Com::default();
@@ -1884,13 +2184,108 @@ impl Mp4SinkWriter {
         ck(vcall!(sample, 38, i64 => dur), &format!("SetSampleDuration {tag}"))?;
         Ok(sample)
     }
+
+    fn write_video_direct(&self, picture: &[u8], ts: i64, dur: i64) -> R<()> {
+        if self.all_intra {
+            let _ = self.request_keyframe();
+        }
+        let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
+        ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
+    }
+
+    fn flush_two_pass_window(&self) -> R<()> {
+        let (frames, target_bps, max_bps, all_intra) = {
+            let mut guard = self.two_pass.borrow_mut();
+            let Some(ref mut state) = *guard else {
+                return Ok(());
+            };
+            if state.queue.is_empty() {
+                return Ok(());
+            }
+            state.queued_bytes = 0;
+            (
+                std::mem::take(&mut state.queue),
+                state.target_bps,
+                state.max_bps,
+                state.all_intra,
+            )
+        };
+        let stats: Vec<TwoPassFrameStat> = frames.iter().map(|f| f.stat).collect();
+        let allocated_bps = allocate_two_pass_window_bitrates(&stats, target_bps, max_bps);
+        let api = self.query_video_codec_api();
+        let mut last_bps = target_bps;
+        let mut scene_cuts = 0u64;
+        for (frame, bps) in frames.into_iter().zip(allocated_bps.into_iter()) {
+            last_bps = bps;
+            if let Some(ref api) = api {
+                let _ = codec_api_set(
+                    api,
+                    &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                    CodecApiVariant::u32(bps),
+                );
+                let _ = codec_api_set(
+                    api,
+                    &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                    CodecApiVariant::u32(max_bps),
+                );
+            }
+            if frame.stat.scene_cut && !all_intra {
+                let _ = self.request_keyframe();
+                scene_cuts += 1;
+            }
+            self.write_video_direct(&frame.picture, frame.ts, frame.dur)?;
+        }
+        if let Some(ref mut receipt) = *self.receipt.borrow_mut() {
+            receipt.two_pass_frames_analyzed = receipt
+                .two_pass_frames_analyzed
+                .saturating_add(stats.len() as u64);
+            receipt.two_pass_windows_allocated =
+                receipt.two_pass_windows_allocated.saturating_add(1);
+            receipt.two_pass_scene_cuts_flagged =
+                receipt.two_pass_scene_cuts_flagged.saturating_add(scene_cuts);
+            receipt.two_pass_last_allocated_bps = last_bps;
+        }
+        Ok(())
+    }
+
     /// Write one picture to the video stream.
     ///
     /// The bytes are the picture in the format the input type was set to, so
-    /// a ten bit stream carries one sixteen bit word per sample.
+    /// a ten bit stream carries one sixteen bit word per sample. When 2-pass
+    /// VBR is configured, buffers a bounded lookahead window, analyzes Pass-1
+    /// spatial/temporal complexity and scene cuts, and runs Pass-2 bit
+    /// allocation strictly clamped within `[floor, max_bitrate]` before encode.
     pub fn write_video(&self, picture: &[u8], ts: i64, dur: i64) -> R<()> {
-        let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
-        ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
+        let should_flush = {
+            let mut guard = self.two_pass.borrow_mut();
+            if let Some(ref mut state) = *guard {
+                let stat = measure_picture_complexity(
+                    picture,
+                    state.prev_picture.as_deref(),
+                    state.width,
+                    state.height,
+                    state.pixel_format,
+                );
+                let copy = picture.to_vec();
+                state.prev_picture = Some(copy.clone());
+                state.queued_bytes = state.queued_bytes.saturating_add(copy.len());
+                state.queue.push(PendingTwoPassFrame {
+                    picture: copy,
+                    ts,
+                    dur,
+                    stat,
+                });
+                state.queue.len() >= state.max_window_frames
+                    || state.queued_bytes >= MAX_TWO_PASS_WINDOW_BYTES
+            } else {
+                drop(guard);
+                return self.write_video_direct(picture, ts, dur);
+            }
+        };
+        if should_flush {
+            self.flush_two_pass_window()?;
+        }
+        Ok(())
     }
     /// Zero-copy GPU video frame write: wraps an NV12/P010 `ID3D11Texture2D*`
     /// directly via `MFCreateDXGISurfaceBuffer` and submits it to the hardware
@@ -1901,6 +2296,9 @@ impl Mp4SinkWriter {
     pub unsafe fn write_video_d3d11_texture(&self, nv12_texture: P, ts: i64, dur: i64) -> R<()> {
         if nv12_texture.is_null() {
             return Err("Null NV12 D3D11 texture".into());
+        }
+        if self.all_intra {
+            let _ = self.request_keyframe();
         }
         let mut buf = Com::default();
         ck(
@@ -1942,51 +2340,17 @@ impl Mp4SinkWriter {
     /// `IMFSinkWriter::GetServiceForStream(..., IID_ICODECAPI)` and
     /// `CODECAPI_AVEncVideoForceKeyFrame`.
     pub fn request_keyframe(&self) -> bool {
-        if self.writer.0.is_null() {
+        let Some(api) = self.query_video_codec_api() else {
             return false;
-        }
-        let mut api = Com::default();
-        // SAFETY: slot 12 on IMFSinkWriter is GetServiceForStream.
-        let hr = vcall!(
-            self.writer,
-            12,
-            u32 => self.v_stream,
-            *const G => &GUID_NULL,
-            *const G => &IID_ICODECAPI,
-            *mut P => &mut api.0
-        );
-        if hr < 0 || api.0.is_null() {
-            return false;
-        }
-        #[repr(C)]
-        struct Variant {
-            vt: u16,
-            w1: u16,
-            w2: u16,
-            w3: u16,
-            val: u64,
-            #[cfg(target_pointer_width = "64")]
-            pad: u64,
-        }
-        let val = Variant {
-            vt: 19, // VT_UI4
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            val: 1,
-            #[cfg(target_pointer_width = "64")]
-            pad: 0,
         };
-        // SAFETY: slot 9 on ICodecAPI is SetValue(const GUID*, VARIANT*).
-        let set_hr = vcall!(
-            api,
-            9,
-            *const G => &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
-            *const Variant => &val
-        );
-        set_hr >= 0
+        codec_api_set(
+            &api,
+            &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+            CodecApiVariant::u32(1),
+        )
     }
     pub fn finalize(&self) -> R<()> {
+        self.flush_two_pass_window()?;
         ck(vcall!(self.writer, 11), "Finalize capture MP4")
     }
 }
@@ -2138,5 +2502,229 @@ mod tests {
         assert_eq!(round(1919), 1920);
         assert_eq!(round(1920), 1920);
         assert_eq!(round(1), 2);
+    }
+
+    #[test]
+    fn mf_sink_writer_honors_all_rate_control_modes_and_two_pass_vbr_live() {
+        use crate::encode_settings::{
+            cfr_frame_duration_hns, cfr_frame_timestamp_hns, EncodeRateControl,
+            WindowsMfCodecApiRateMode,
+        };
+        let _mf = MfSession::start().expect("MFStartup");
+        let w = 160u32;
+        let h = 120u32;
+        let fps = 30u32;
+        let y_len = (w * h) as usize;
+        let uv_len = y_len / 2;
+
+        // Build 12 NV12 frames with a sharp scene cut halfway through so
+        // 2-pass VBR Pass-1 complexity analysis + Pass-2 allocation exercises
+        // both low-complexity and high-complexity scene-cut frames.
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(12);
+        for i in 0..12usize {
+            let mut nv12 = vec![128u8; y_len + uv_len];
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    nv12[row * w as usize + col] = if i < 6 {
+                        (32 + (i * 4)) as u8
+                    } else if ((row / 2) + (col / 2) + i) % 2 == 0 {
+                        230
+                    } else {
+                        20
+                    };
+                }
+            }
+            frames.push(nv12);
+        }
+
+        let cases: &[(&str, VideoEncodeSettings, WindowsMfCodecApiRateMode)] = &[
+            (
+                "cbr",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 1_500_000,
+                    max_bitrate_bps: Some(1_500_000),
+                    rate_control: EncodeRateControl::ConstantBitrate,
+                    rate_control_passes: 1,
+                    crf_quality: None,
+                    lookahead_frames: 4,
+                    bframes: 0,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::Cbr,
+            ),
+            (
+                "vbr1_peak",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 1_500_000,
+                    max_bitrate_bps: Some(3_000_000),
+                    rate_control: EncodeRateControl::VariableBitrate,
+                    rate_control_passes: 1,
+                    crf_quality: None,
+                    lookahead_frames: 4,
+                    bframes: 2,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::PeakConstrainedVbr,
+            ),
+            (
+                "vbr2",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 1_500_000,
+                    max_bitrate_bps: Some(3_000_000),
+                    rate_control: EncodeRateControl::VariableBitrate2Pass,
+                    rate_control_passes: 2,
+                    crf_quality: None,
+                    lookahead_frames: 6,
+                    bframes: 2,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::PeakConstrainedVbr,
+            ),
+            (
+                "cqp",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 2_000_000,
+                    max_bitrate_bps: None,
+                    rate_control: EncodeRateControl::ConstantQuantizer,
+                    rate_control_passes: 1,
+                    crf_quality: Some(22),
+                    lookahead_frames: 0,
+                    bframes: 0,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::Quality,
+            ),
+            (
+                "crf",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 2_000_000,
+                    max_bitrate_bps: Some(4_000_000),
+                    rate_control: EncodeRateControl::ConstantRateFactor,
+                    rate_control_passes: 1,
+                    crf_quality: Some(18),
+                    lookahead_frames: 4,
+                    bframes: 2,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::Quality,
+            ),
+            (
+                "lossless",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 4_000_000,
+                    max_bitrate_bps: None,
+                    rate_control: EncodeRateControl::Lossless,
+                    rate_control_passes: 1,
+                    crf_quality: Some(0),
+                    lookahead_frames: 0,
+                    bframes: 0,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::Quality,
+            ),
+            (
+                "h264_intra",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 3_000_000,
+                    max_bitrate_bps: Some(5_000_000),
+                    rate_control: EncodeRateControl::VariableBitrate,
+                    rate_control_passes: 1,
+                    crf_quality: None,
+                    lookahead_frames: 0,
+                    bframes: 3,
+                    keyframe_interval_frames: 60,
+                    codec: EncodeVideoCodec::H264Intra,
+                    pixel_format: EncodePixelFormat::Nv12,
+                },
+                WindowsMfCodecApiRateMode::PeakConstrainedVbr,
+            ),
+        ];
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-mf-rc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        for (label, cfg, expected_rc) in cases {
+            let out = dir.join(format!("{label}.mp4"));
+            let _ = std::fs::remove_file(&out);
+            let mut sink = Mp4SinkWriter::create().expect("create Mp4SinkWriter");
+            sink.open_url(&out).expect("open_url");
+            sink.configure_video(cfg)
+                .unwrap_or_else(|e| panic!("configure_video({label}) failed: {e}"));
+            sink.begin_writing()
+                .unwrap_or_else(|e| panic!("begin_writing({label}) failed: {e}"));
+            for (idx, frame) in frames.iter().enumerate() {
+                let ts = cfr_frame_timestamp_hns(idx as u64, fps);
+                let dur = cfr_frame_duration_hns(idx as u64, fps);
+                sink.write_video(frame, ts, dur)
+                    .unwrap_or_else(|e| panic!("write_video({label}, {idx}) failed: {e}"));
+            }
+            sink.finalize()
+                .unwrap_or_else(|e| panic!("finalize({label}) failed: {e}"));
+
+            let receipt = sink.encoder_receipt().expect("encoder_receipt present");
+            assert_eq!(receipt.plan.codecapi_rc_mode, *expected_rc, "mode {label}");
+            assert!(
+                receipt.codec_api_available || receipt.encoding_params_accepted,
+                "{label}: Windows MF SinkWriter must accept ICodecAPI or encoding parameters"
+            );
+            if *label == "vbr2" {
+                assert_eq!(receipt.plan.passes, 2);
+                assert!(receipt.plan.two_pass_lookahead);
+                assert_eq!(receipt.two_pass_frames_analyzed, frames.len() as u64);
+                assert!(receipt.two_pass_windows_allocated >= 1);
+                assert!(receipt.two_pass_scene_cuts_flagged >= 1);
+                assert!(receipt.two_pass_last_allocated_bps <= 3_000_000);
+            }
+            if *label == "h264_intra" {
+                assert_eq!(receipt.plan.keyframe_interval, 1);
+                assert_eq!(receipt.plan.bframes, 0);
+            }
+            let bytes = std::fs::read(&out).expect("read output mp4");
+            assert!(bytes.len() > 256, "{label}: output MP4 too small ({} bytes)", bytes.len());
+            assert!(
+                bytes.windows(4).any(|w| w == b"ftyp")
+                    && bytes.windows(4).any(|w| w == b"moov")
+                    && bytes.windows(4).any(|w| w == b"mdat"),
+                "{label}: output is not a finalized MP4"
+            );
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -322,6 +322,41 @@ impl VideoEncodeSettings {
             .map(|bps| u32::try_from(bps).unwrap_or(u32::MAX))
     }
 
+    /// Effective number of rate-control encoding passes (1 or 2).
+    pub const fn effective_passes(&self) -> u8 {
+        match self.rate_control {
+            EncodeRateControl::VariableBitrate2Pass => 2,
+            EncodeRateControl::VariableBitrate => {
+                if self.rate_control_passes >= 2 {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    /// Effective rate-control mode after reconciling `VariableBitrate` + `rate_control_passes == 2`.
+    pub const fn effective_rate_control(&self) -> EncodeRateControl {
+        match self.rate_control {
+            EncodeRateControl::VariableBitrate if self.rate_control_passes >= 2 => {
+                EncodeRateControl::VariableBitrate2Pass
+            }
+            other => other,
+        }
+    }
+
+    /// Effective consecutive B-frame count: 0 for all-intra mezzanine codecs,
+    /// otherwise the caller's configured B-frame count.
+    pub const fn effective_bframes(&self) -> u32 {
+        if self.codec.is_intraframe() {
+            0
+        } else {
+            self.bframes
+        }
+    }
+
     /// Effective keyframe interval: 1 for all-intra mezzanine codecs, otherwise
     /// the caller's configured interval.
     pub const fn effective_keyframe_interval(&self) -> u32 {
@@ -329,6 +364,193 @@ impl VideoEncodeSettings {
             1
         } else {
             self.keyframe_interval_frames
+        }
+    }
+
+    /// Map CRF / QP (`0..=51`, lower = higher quality) onto Media Foundation
+    /// `CODECAPI_AVEncCommonQuality` (`0..=100`, higher = higher quality).
+    pub const fn crf_to_mf_quality(crf: u8) -> u32 {
+        let clamped = if crf > 51 { 51 } else { crf } as u32;
+        ((51 - clamped) * 100 + 25) / 51
+    }
+
+    /// Pack four 16-bit QP lanes for `CODECAPI_AVEncVideoEncodeQP` (`VT_UI8`):
+    /// bits 0..15 default, 16..31 I, 32..47 P, 48..63 B.
+    pub const fn pack_encode_qp(default_qp: u8, i_qp: u8, p_qp: u8, b_qp: u8) -> u64 {
+        let d = (if default_qp > 51 { 51 } else { default_qp }) as u64;
+        let i = (if i_qp > 51 { 51 } else { i_qp }) as u64;
+        let p = (if p_qp > 51 { 51 } else { p_qp }) as u64;
+        let b = (if b_qp > 51 { 51 } else { b_qp }) as u64;
+        d | (i << 16) | (p << 32) | (b << 48)
+    }
+
+    /// Pack three 16-bit QP lanes for `CODECAPI_AVEncVideoEncodeFrameTypeQP` (`VT_UI8`):
+    /// bits 0..15 I, 16..31 P, 32..47 B.
+    pub const fn pack_frame_type_qp(i_qp: u8, p_qp: u8, b_qp: u8) -> u64 {
+        let i = (if i_qp > 51 { 51 } else { i_qp }) as u64;
+        let p = (if p_qp > 51 { 51 } else { p_qp }) as u64;
+        let b = (if b_qp > 51 { 51 } else { b_qp }) as u64;
+        i | (p << 16) | (b << 32)
+    }
+
+    /// Build the exact Windows Media Foundation `IMFMediaType` + `ICodecAPI`
+    /// rate-control and GOP configuration plan for these runtime settings.
+    pub fn mf_rate_control_plan(&self) -> WindowsMfRateControlPlan {
+        let effective_rc = self.effective_rate_control();
+        let mean_bps = self.bitrate_attr();
+        let explicit_max = self.max_bitrate_attr().map(|m| m.max(mean_bps));
+        let keyframe_interval = self.effective_keyframe_interval();
+        let bframes = self.effective_bframes();
+        match effective_rc {
+            EncodeRateControl::ConstantBitrate => {
+                let max_bps = explicit_max.unwrap_or(mean_bps).max(mean_bps);
+                let buf_bytes = (u64::from(mean_bps) / 8).clamp(4_096, u64::from(u32::MAX)) as u32;
+                WindowsMfRateControlPlan {
+                    effective_rate_control: effective_rc,
+                    mf_rc_mode_flag: 0x02, // RC_CONSTANT
+                    codecapi_rc_mode: WindowsMfCodecApiRateMode::Cbr,
+                    mean_bitrate_bps: mean_bps,
+                    max_bitrate_bps: Some(max_bps),
+                    buffer_size_bytes: Some(buf_bytes),
+                    quality_0_100: None,
+                    encode_qp: None,
+                    frame_type_qp: None,
+                    min_qp: None,
+                    max_qp: None,
+                    quality_vs_speed: 70,
+                    bframes,
+                    keyframe_interval,
+                    passes: 1,
+                    two_pass_lookahead: false,
+                    lookahead_window_frames: 0,
+                }
+            }
+            EncodeRateControl::VariableBitrate => {
+                let (rc_mode, buf_base) = match explicit_max {
+                    Some(max_bps) => (WindowsMfCodecApiRateMode::PeakConstrainedVbr, max_bps),
+                    None => (WindowsMfCodecApiRateMode::UnconstrainedVbr, mean_bps),
+                };
+                let buf_bytes =
+                    ((u64::from(buf_base) * 2) / 8).clamp(4_096, u64::from(u32::MAX)) as u32;
+                WindowsMfRateControlPlan {
+                    effective_rate_control: effective_rc,
+                    mf_rc_mode_flag: 0x01, // RC_VARIABLE
+                    codecapi_rc_mode: rc_mode,
+                    mean_bitrate_bps: mean_bps,
+                    max_bitrate_bps: explicit_max,
+                    buffer_size_bytes: Some(buf_bytes),
+                    quality_0_100: None,
+                    encode_qp: None,
+                    frame_type_qp: None,
+                    min_qp: None,
+                    max_qp: None,
+                    quality_vs_speed: 75,
+                    bframes,
+                    keyframe_interval,
+                    passes: 1,
+                    two_pass_lookahead: false,
+                    lookahead_window_frames: 0,
+                }
+            }
+            EncodeRateControl::VariableBitrate2Pass => {
+                let max_bps = explicit_max
+                    .unwrap_or_else(|| mean_bps.saturating_add(mean_bps / 2))
+                    .max(mean_bps);
+                let buf_bytes =
+                    ((u64::from(max_bps) * 2) / 8).clamp(4_096, u64::from(u32::MAX)) as u32;
+                let window = self
+                    .lookahead_frames
+                    .max(self.fps.min(30))
+                    .clamp(4, 60);
+                WindowsMfRateControlPlan {
+                    effective_rate_control: effective_rc,
+                    mf_rc_mode_flag: 0x01, // RC_VARIABLE
+                    codecapi_rc_mode: WindowsMfCodecApiRateMode::PeakConstrainedVbr,
+                    mean_bitrate_bps: mean_bps,
+                    max_bitrate_bps: Some(max_bps),
+                    buffer_size_bytes: Some(buf_bytes),
+                    quality_0_100: None,
+                    encode_qp: None,
+                    frame_type_qp: None,
+                    min_qp: None,
+                    max_qp: None,
+                    quality_vs_speed: 100,
+                    bframes,
+                    keyframe_interval,
+                    passes: 2,
+                    two_pass_lookahead: true,
+                    lookahead_window_frames: window,
+                }
+            }
+            EncodeRateControl::ConstantQuantizer => {
+                let qp = self.crf_quality.unwrap_or(20).min(51);
+                WindowsMfRateControlPlan {
+                    effective_rate_control: effective_rc,
+                    mf_rc_mode_flag: 0x01, // RC_VARIABLE
+                    codecapi_rc_mode: WindowsMfCodecApiRateMode::Quality,
+                    mean_bitrate_bps: mean_bps,
+                    max_bitrate_bps: explicit_max,
+                    buffer_size_bytes: explicit_max.map(|m| {
+                        ((u64::from(m) * 2) / 8).clamp(4_096, u64::from(u32::MAX)) as u32
+                    }),
+                    quality_0_100: Some(Self::crf_to_mf_quality(qp)),
+                    encode_qp: Some(Self::pack_encode_qp(qp, qp, qp, qp)),
+                    frame_type_qp: Some(Self::pack_frame_type_qp(qp, qp, qp)),
+                    min_qp: Some(u32::from(qp)),
+                    max_qp: Some(u32::from(qp)),
+                    quality_vs_speed: 85,
+                    bframes,
+                    keyframe_interval,
+                    passes: 1,
+                    two_pass_lookahead: false,
+                    lookahead_window_frames: 0,
+                }
+            }
+            EncodeRateControl::ConstantRateFactor => {
+                let crf = self.crf_quality.unwrap_or(18).min(51);
+                let min_qp = u32::from(crf.saturating_sub(6));
+                let max_qp = u32::from(crf.saturating_add(8).min(51));
+                WindowsMfRateControlPlan {
+                    effective_rate_control: effective_rc,
+                    mf_rc_mode_flag: 0x01, // RC_VARIABLE
+                    codecapi_rc_mode: WindowsMfCodecApiRateMode::Quality,
+                    mean_bitrate_bps: mean_bps,
+                    max_bitrate_bps: explicit_max,
+                    buffer_size_bytes: explicit_max.map(|m| {
+                        ((u64::from(m) * 2) / 8).clamp(4_096, u64::from(u32::MAX)) as u32
+                    }),
+                    quality_0_100: Some(Self::crf_to_mf_quality(crf)),
+                    encode_qp: None,
+                    frame_type_qp: None,
+                    min_qp: Some(min_qp),
+                    max_qp: Some(max_qp),
+                    quality_vs_speed: 85,
+                    bframes,
+                    keyframe_interval,
+                    passes: 1,
+                    two_pass_lookahead: false,
+                    lookahead_window_frames: 0,
+                }
+            }
+            EncodeRateControl::Lossless => WindowsMfRateControlPlan {
+                effective_rate_control: effective_rc,
+                mf_rc_mode_flag: 0x01, // RC_VARIABLE
+                codecapi_rc_mode: WindowsMfCodecApiRateMode::Quality,
+                mean_bitrate_bps: mean_bps,
+                max_bitrate_bps: None,
+                buffer_size_bytes: None,
+                quality_0_100: Some(100),
+                encode_qp: Some(Self::pack_encode_qp(0, 0, 0, 0)),
+                frame_type_qp: Some(Self::pack_frame_type_qp(0, 0, 0)),
+                min_qp: Some(0),
+                max_qp: Some(0),
+                quality_vs_speed: 100,
+                bframes,
+                keyframe_interval,
+                passes: 1,
+                two_pass_lookahead: false,
+                lookahead_window_frames: 0,
+            },
         }
     }
 
@@ -352,6 +574,284 @@ impl VideoEncodeSettings {
     pub fn frame_timestamp_hns(&self, frame_index: u64) -> i64 {
         cfr_frame_timestamp_hns(frame_index, self.fps)
     }
+}
+
+/// Exact `eAVEncCommonRateControlMode` values from Windows `codecapi.h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum WindowsMfCodecApiRateMode {
+    /// `eAVEncCommonRateControlMode_CBR = 0`
+    Cbr = 0,
+    /// `eAVEncCommonRateControlMode_PeakConstrainedVBR = 1`
+    PeakConstrainedVbr = 1,
+    /// `eAVEncCommonRateControlMode_UnconstrainedVBR = 2`
+    UnconstrainedVbr = 2,
+    /// `eAVEncCommonRateControlMode_Quality = 3`
+    Quality = 3,
+}
+
+impl WindowsMfCodecApiRateMode {
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Complete Windows Media Foundation `IMFMediaType` + `ICodecAPI` rate-control
+/// and GOP configuration plan derived from [`VideoEncodeSettings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsMfRateControlPlan {
+    pub effective_rate_control: EncodeRateControl,
+    /// `MF_MT_H264_RATE_CONTROL_MODES` flag (`0x01` variable, `0x02` constant).
+    pub mf_rc_mode_flag: u32,
+    /// `CODECAPI_AVEncCommonRateControlMode` value (`0..=3`).
+    pub codecapi_rc_mode: WindowsMfCodecApiRateMode,
+    /// `CODECAPI_AVEncCommonMeanBitRate` / `MF_MT_AVG_BITRATE` in bits/s.
+    pub mean_bitrate_bps: u32,
+    /// Optional `CODECAPI_AVEncCommonMaxBitRate` peak cap in bits/s.
+    pub max_bitrate_bps: Option<u32>,
+    /// Optional `CODECAPI_AVEncCommonBufferSize` HRD/VBV buffer in bytes.
+    pub buffer_size_bytes: Option<u32>,
+    /// Optional `CODECAPI_AVEncCommonQuality` (`0..=100`, higher = better).
+    pub quality_0_100: Option<u32>,
+    /// Optional `CODECAPI_AVEncVideoEncodeQP` packed 64-bit QP (CQP / Lossless).
+    pub encode_qp: Option<u64>,
+    /// Optional `CODECAPI_AVEncVideoEncodeFrameTypeQP` packed I/P/B QP.
+    pub frame_type_qp: Option<u64>,
+    /// Optional `CODECAPI_AVEncVideoMinQP` lower QP bound.
+    pub min_qp: Option<u32>,
+    /// Optional `CODECAPI_AVEncVideoMaxQP` upper QP bound.
+    pub max_qp: Option<u32>,
+    /// `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`).
+    pub quality_vs_speed: u32,
+    /// `CODECAPI_AVEncMPVDefaultBPictureCount` (0 for all-intra).
+    pub bframes: u32,
+    /// `MF_MT_MAX_KEYFRAME_SPACING` / `CODECAPI_AVEncMPVGOPSize` (1 for all-intra).
+    pub keyframe_interval: u32,
+    /// Number of rate-control passes (1 or 2).
+    pub passes: u8,
+    /// True when the writer executes bounded lookahead Pass-1 complexity
+    /// analysis and Pass-2 complexity-weighted bit allocation before encode.
+    pub two_pass_lookahead: bool,
+    /// Bounded lookahead window depth in frames for 2-pass VBR analysis.
+    pub lookahead_window_frames: u32,
+}
+
+/// Truthful receipt capturing both the planned Windows Media Foundation
+/// encoder settings and which `ICodecAPI` properties the active Windows
+/// encoder transform accepted at runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MfEncoderReceipt {
+    pub plan: WindowsMfRateControlPlan,
+    pub encoding_params_accepted: bool,
+    pub codec_api_available: bool,
+    pub rate_control_mode_applied: bool,
+    pub mean_bitrate_applied: bool,
+    pub max_bitrate_applied: bool,
+    pub buffer_size_applied: bool,
+    pub quality_applied: bool,
+    pub encode_qp_applied: bool,
+    pub frame_type_qp_applied: bool,
+    pub min_qp_applied: bool,
+    pub max_qp_applied: bool,
+    pub quality_vs_speed_applied: bool,
+    pub bframes_applied: bool,
+    pub gop_size_applied: bool,
+    pub max_keyframe_distance_applied: bool,
+    pub two_pass_frames_analyzed: u64,
+    pub two_pass_windows_allocated: u64,
+    pub two_pass_scene_cuts_flagged: u64,
+    pub two_pass_last_allocated_bps: u32,
+}
+
+impl MfEncoderReceipt {
+    pub fn from_plan(plan: WindowsMfRateControlPlan) -> Self {
+        Self {
+            plan,
+            encoding_params_accepted: false,
+            codec_api_available: false,
+            rate_control_mode_applied: false,
+            mean_bitrate_applied: false,
+            max_bitrate_applied: false,
+            buffer_size_applied: false,
+            quality_applied: false,
+            encode_qp_applied: false,
+            frame_type_qp_applied: false,
+            min_qp_applied: false,
+            max_qp_applied: false,
+            quality_vs_speed_applied: false,
+            bframes_applied: false,
+            gop_size_applied: false,
+            max_keyframe_distance_applied: false,
+            two_pass_frames_analyzed: 0,
+            two_pass_windows_allocated: 0,
+            two_pass_scene_cuts_flagged: 0,
+            two_pass_last_allocated_bps: plan.mean_bitrate_bps,
+        }
+    }
+}
+
+/// Pass-1 spatial and temporal complexity measurement for one NV12 or P010 picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwoPassFrameStat {
+    /// Combined perceptual complexity weight (always >= 1.0).
+    pub complexity: f64,
+    /// Mean absolute temporal luma difference from the preceding picture.
+    pub temporal_mad: f64,
+    /// True when the picture marks a scene cut that warrants an IDR keyframe.
+    pub scene_cut: bool,
+}
+
+/// Measure Pass-1 spatial gradient energy and temporal luma MAD on an NV12
+/// (8-bit luma) or P010 (16-bit luma, top 10 bits) frame buffer.
+pub fn measure_picture_complexity(
+    picture: &[u8],
+    prev_picture: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    pixel_format: EncodePixelFormat,
+) -> TwoPassFrameStat {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 2 || h < 2 {
+        return TwoPassFrameStat {
+            complexity: 1.0,
+            temporal_mad: 0.0,
+            scene_cut: false,
+        };
+    }
+    let bpp = match pixel_format {
+        EncodePixelFormat::Nv12 => 1usize,
+        EncodePixelFormat::P010 => 2usize,
+    };
+    let y_bytes = w.saturating_mul(h).saturating_mul(bpp);
+    if picture.len() < y_bytes {
+        return TwoPassFrameStat {
+            complexity: 1.0,
+            temporal_mad: 0.0,
+            scene_cut: false,
+        };
+    }
+    let sample_luma = |buf: &[u8], x: usize, y: usize| -> i32 {
+        let idx = (y * w + x) * bpp;
+        if bpp == 1 {
+            i32::from(buf[idx])
+        } else {
+            let word = u16::from_le_bytes([buf[idx], buf[idx + 1]]);
+            i32::from(word >> 8)
+        }
+    };
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 64).max(1);
+    let prev_valid = prev_picture.filter(|p| p.len() >= y_bytes);
+    let mut grad_sum = 0u64;
+    let mut mad_sum = 0u64;
+    let mut count = 0u64;
+    let mut y = 0usize;
+    while y + 1 < h {
+        let mut x = 0usize;
+        while x + 1 < w {
+            let c = sample_luma(picture, x, y);
+            let r = sample_luma(picture, x + 1, y);
+            let d = sample_luma(picture, x, y + 1);
+            grad_sum += (c - r).unsigned_abs() as u64 + (c - d).unsigned_abs() as u64;
+            if let Some(prev) = prev_valid {
+                let pc = sample_luma(prev, x, y);
+                mad_sum += (c - pc).unsigned_abs() as u64;
+            }
+            count += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let spatial = if count > 0 {
+        (grad_sum as f64) / (count as f64 * 2.0)
+    } else {
+        0.0
+    };
+    let temporal_mad = if count > 0 && prev_valid.is_some() {
+        (mad_sum as f64) / (count as f64)
+    } else {
+        0.0
+    };
+    let scene_cut = prev_valid.is_some() && temporal_mad >= 36.0;
+    let complexity = (1.0 + spatial * 0.65 + temporal_mad * 0.85).max(1.0);
+    TwoPassFrameStat {
+        complexity,
+        temporal_mad,
+        scene_cut,
+    }
+}
+
+/// Pass-2 VBR bit-rate allocation across a lookahead window: distributes the
+/// window's target bitrate proportionally to Pass-1 complexity weights
+/// (`complexity^0.65`) while strictly clamping every frame bitrate within
+/// `[floor_bps, max_bitrate_bps]` and preserving the window average budget.
+pub fn allocate_two_pass_window_bitrates(
+    stats: &[TwoPassFrameStat],
+    target_bitrate_bps: u32,
+    max_bitrate_bps: u32,
+) -> Vec<u32> {
+    if stats.is_empty() {
+        return Vec::new();
+    }
+    let target = u64::from(target_bitrate_bps.max(1));
+    let ceiling = u64::from(max_bitrate_bps.max(target_bitrate_bps).max(1));
+    let floor = (target / 3).max(64_000).min(target);
+
+    let weights: Vec<f64> = stats
+        .iter()
+        .map(|s| {
+            let scene_boost = if s.scene_cut { 1.35 } else { 1.0 };
+            (s.complexity.max(1.0) * scene_boost).powf(0.65)
+        })
+        .collect();
+    let total_weight: f64 = weights.iter().sum::<f64>().max(f64::MIN_POSITIVE);
+    let total_budget = (target as f64) * (stats.len() as f64);
+
+    let mut allocated: Vec<f64> = weights
+        .iter()
+        .map(|w| (total_budget * (*w / total_weight)).clamp(floor as f64, ceiling as f64))
+        .collect();
+
+    // Redistribute surplus/deficit from ceiling/floor clamping across unclamped frames
+    // so the window average tracks target_bitrate_bps without ever exceeding ceiling.
+    for _ in 0..3 {
+        let current_sum: f64 = allocated.iter().sum();
+        let diff = total_budget - current_sum;
+        if diff.abs() < (target as f64) * 0.01 {
+            break;
+        }
+        let adjustable_indices: Vec<usize> = allocated
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &val)| {
+                if (diff > 0.0 && val < ceiling as f64 - 1.0)
+                    || (diff < 0.0 && val > floor as f64 + 1.0)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if adjustable_indices.is_empty() {
+            break;
+        }
+        let adj_weight: f64 = adjustable_indices
+            .iter()
+            .map(|&i| weights[i])
+            .sum::<f64>()
+            .max(f64::MIN_POSITIVE);
+        for i in adjustable_indices {
+            let next = allocated[i] + diff * (weights[i] / adj_weight);
+            allocated[i] = next.clamp(floor as f64, ceiling as f64);
+        }
+    }
+
+    allocated
+        .into_iter()
+        .map(|v| (v.round() as u64).clamp(floor, ceiling).min(u64::from(u32::MAX)) as u32)
+        .collect()
 }
 
 /// The start of picture `frame_index` of a constant frame rate recording, in
@@ -425,6 +925,7 @@ mod tests {
         assert_eq!(settings.effective_keyframe_interval(), 60);
         settings.codec = EncodeVideoCodec::H264Intra;
         assert_eq!(settings.effective_keyframe_interval(), 1);
+        assert_eq!(settings.effective_bframes(), 0);
         settings.codec = EncodeVideoCodec::H264;
         // A rate beyond the 32-bit attribute field is carried at the maximum,
         // never refused and never wrapped.
@@ -432,6 +933,160 @@ mod tests {
         assert_eq!(settings.bitrate_attr(), u32::MAX);
         settings.bitrate_bps = u64::MAX;
         assert_eq!(settings.bitrate_attr(), u32::MAX);
+    }
+
+    #[test]
+    fn mf_rate_control_plans_preserve_distinct_semantics_for_every_mode() {
+        let base = VideoEncodeSettings {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+            max_bitrate_bps: Some(12_000_000),
+            rate_control: EncodeRateControl::ConstantBitrate,
+            rate_control_passes: 1,
+            crf_quality: Some(18),
+            lookahead_frames: 8,
+            bframes: 2,
+            keyframe_interval_frames: 60,
+            codec: EncodeVideoCodec::H264,
+            pixel_format: EncodePixelFormat::Nv12,
+        };
+
+        let cbr = base.mf_rate_control_plan();
+        assert_eq!(cbr.codecapi_rc_mode, WindowsMfCodecApiRateMode::Cbr);
+        assert_eq!(cbr.mf_rc_mode_flag, 0x02);
+        assert_eq!(cbr.mean_bitrate_bps, 8_000_000);
+        assert_eq!(cbr.max_bitrate_bps, Some(12_000_000));
+        assert!(!cbr.two_pass_lookahead);
+
+        let vbr1_peak = VideoEncodeSettings {
+            rate_control: EncodeRateControl::VariableBitrate,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(
+            vbr1_peak.codecapi_rc_mode,
+            WindowsMfCodecApiRateMode::PeakConstrainedVbr
+        );
+        assert_eq!(vbr1_peak.max_bitrate_bps, Some(12_000_000));
+        assert_eq!(vbr1_peak.passes, 1);
+        assert!(!vbr1_peak.two_pass_lookahead);
+
+        let vbr1_unconstrained = VideoEncodeSettings {
+            rate_control: EncodeRateControl::VariableBitrate,
+            max_bitrate_bps: None,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(
+            vbr1_unconstrained.codecapi_rc_mode,
+            WindowsMfCodecApiRateMode::UnconstrainedVbr
+        );
+        assert_eq!(vbr1_unconstrained.max_bitrate_bps, None);
+
+        let vbr2 = VideoEncodeSettings {
+            rate_control: EncodeRateControl::VariableBitrate2Pass,
+            rate_control_passes: 2,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(
+            vbr2.codecapi_rc_mode,
+            WindowsMfCodecApiRateMode::PeakConstrainedVbr
+        );
+        assert_eq!(vbr2.passes, 2);
+        assert!(vbr2.two_pass_lookahead);
+        assert!(vbr2.lookahead_window_frames >= 8);
+        assert_eq!(vbr2.quality_vs_speed, 100);
+        assert_eq!(vbr2.max_bitrate_bps, Some(12_000_000));
+
+        // VariableBitrate + rate_control_passes == 2 reconciles to 2-pass VBR.
+        let vbr2_via_passes = VideoEncodeSettings {
+            rate_control: EncodeRateControl::VariableBitrate,
+            rate_control_passes: 2,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(vbr2_via_passes, vbr2);
+
+        let cqp = VideoEncodeSettings {
+            rate_control: EncodeRateControl::ConstantQuantizer,
+            crf_quality: Some(22),
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(cqp.codecapi_rc_mode, WindowsMfCodecApiRateMode::Quality);
+        assert_eq!(cqp.encode_qp, Some(VideoEncodeSettings::pack_encode_qp(22, 22, 22, 22)));
+        assert_eq!(cqp.frame_type_qp, Some(VideoEncodeSettings::pack_frame_type_qp(22, 22, 22)));
+        assert_eq!(cqp.min_qp, Some(22));
+        assert_eq!(cqp.max_qp, Some(22));
+
+        let crf = VideoEncodeSettings {
+            rate_control: EncodeRateControl::ConstantRateFactor,
+            crf_quality: Some(18),
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(crf.codecapi_rc_mode, WindowsMfCodecApiRateMode::Quality);
+        assert_eq!(crf.quality_0_100, Some(VideoEncodeSettings::crf_to_mf_quality(18)));
+        assert_eq!(crf.encode_qp, None);
+        assert_eq!(crf.min_qp, Some(12));
+        assert_eq!(crf.max_qp, Some(26));
+        assert_eq!(crf.max_bitrate_bps, Some(12_000_000));
+
+        let lossless = VideoEncodeSettings {
+            rate_control: EncodeRateControl::Lossless,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(lossless.codecapi_rc_mode, WindowsMfCodecApiRateMode::Quality);
+        assert_eq!(lossless.quality_0_100, Some(100));
+        assert_eq!(lossless.encode_qp, Some(0));
+        assert_eq!(lossless.min_qp, Some(0));
+        assert_eq!(lossless.max_qp, Some(0));
+        assert_eq!(lossless.max_bitrate_bps, None);
+
+        let all_intra = VideoEncodeSettings {
+            codec: EncodeVideoCodec::H264Intra,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(all_intra.keyframe_interval, 1);
+        assert_eq!(all_intra.bframes, 0);
+    }
+
+    #[test]
+    fn two_pass_complexity_and_allocation_weight_complex_frames_within_max_bitrate() {
+        let w = 64u32;
+        let h = 48u32;
+        let frame_bytes = (w * h * 3 / 2) as usize;
+        let flat = vec![64u8; frame_bytes];
+        let mut detailed = vec![128u8; frame_bytes];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                detailed[y * w as usize + x] = if (x + y) % 2 == 0 { 235 } else { 16 };
+            }
+        }
+        let s0 = measure_picture_complexity(&flat, None, w, h, EncodePixelFormat::Nv12);
+        let s1 = measure_picture_complexity(&flat, Some(&flat), w, h, EncodePixelFormat::Nv12);
+        let s2 = measure_picture_complexity(&detailed, Some(&flat), w, h, EncodePixelFormat::Nv12);
+        assert!(s2.complexity > s1.complexity * 5.0);
+        assert!(s2.scene_cut);
+        assert!(!s1.scene_cut);
+
+        let stats = vec![s0, s1, s2, s1];
+        let alloc = allocate_two_pass_window_bitrates(&stats, 6_000_000, 9_000_000);
+        assert_eq!(alloc.len(), 4);
+        assert!(alloc[2] > alloc[1], "complex scene-cut frame must receive more bitrate");
+        for &bps in &alloc {
+            assert!(bps <= 9_000_000, "2-pass bitrate {bps} exceeded max ceiling");
+        }
+        let avg = alloc.iter().map(|&b| u64::from(b)).sum::<u64>() / alloc.len() as u64;
+        assert!(
+            (5_400_000..=6_600_000).contains(&avg),
+            "2-pass window average {avg} should track 6_000_000 bps target"
+        );
     }
 
     #[test]

@@ -1954,6 +1954,26 @@ fn open_basic_recorder(
             let _ = opts.apply_registry(reg);
         }
         opts.container = parsed_container;
+        opts.rate_control = video.effective_rate_control().as_str().to_owned();
+        if let Some(max_bps) = video.max_bitrate_bps {
+            opts.max_bitrate_kbps = Some((max_bps / 1_000).max(1) as u32);
+        }
+        if let Some(crf) = video.crf_quality {
+            opts.qp_crf = crf.min(51);
+        }
+        if video.effective_passes() >= 2 {
+            opts.multipass = "full_res".to_owned();
+        }
+        opts.bframes = video.effective_bframes().min(8) as u8;
+        let kf = video.effective_keyframe_interval();
+        if kf > 0 {
+            opts.keyframe_interval_frames = kf;
+        }
+        if let Ok(parsed_vc) =
+            crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())
+        {
+            opts.video_codec = parsed_vc;
+        }
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let markers = live_chapter_markers::LiveMarkerSession::start(
             out.clone(),

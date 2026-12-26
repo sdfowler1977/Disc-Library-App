@@ -8,8 +8,12 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+// Coordinates global `memory_budget` idle-residency assertions against parallel
+// container tests in the same process without serializing container tests.
+static CODEC_RESIDENCY_GATE: RwLock<()> = RwLock::new(());
 
 fn scratch(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -274,6 +278,7 @@ fn assert_sidecar_roundtrip(dir: &Path, source: &Path, ext: &str) {
 
 #[test]
 fn canonical_28_tags_round_trip_across_all_supported_containers() {
+    let _shared = CODEC_RESIDENCY_GATE.read().unwrap();
     let dir = scratch("canonical-28");
 
     // 1. MKV & WebM support all 28 canonical tags.
@@ -487,6 +492,7 @@ fn canonical_28_tags_round_trip_across_all_supported_containers() {
 
 #[test]
 fn universal_extended_fields_and_artwork_round_trip_across_every_container() {
+    let _shared = CODEC_RESIDENCY_GATE.read().unwrap();
     let dir = scratch("extended-all");
     let png = sample_png_hex();
 
@@ -697,6 +703,276 @@ fn universal_extended_fields_and_artwork_round_trip_across_every_container() {
         flac_fields
     );
     assert_sidecar_roundtrip(&dir, &flac, "flac");
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ingest_ready_rate_control_cfr_mezzanine_audio_resync_and_metadata_preservation() {
+    let _shared = CODEC_RESIDENCY_GATE.read().unwrap();
+    use disc_library::media_pipeline::{
+        ac3,
+        analysis::video_track_digest,
+        audio_sync::{resync_mp4_audio, ResyncOptions},
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{self, AudioTrackSpec, Mp4Writer},
+        types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("ingest-resync-meta");
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let w = 64usize;
+    let h = 48usize;
+    let fps = 25u32;
+
+    // Build 10 frames: 5 low-detail flat frames followed by 5 high-detail checkerboard frames.
+    let mut y_planes = Vec::with_capacity(10);
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    for i in 0..10usize {
+        let mut y = vec![64u8; w * h];
+        if i >= 5 {
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = if ((row / 2) + (col / 2) + i) % 2 == 0 {
+                        232
+                    } else {
+                        20
+                    };
+                }
+            }
+        }
+        y_planes.push(y);
+    }
+
+    // 1. Verify distinct pure-Rust encoder behavior across CBR, VBR 1-pass (peak-capped),
+    //    true 2-pass VBR, CQP, CRF (complexity-adaptive), and All-Intra mezzanine.
+    let mut crf_cfg = H264EncoderConfig::new(w, h, fps, 1_500);
+    crf_cfg.rate_control = RateControlMode::Crf { crf: 20 };
+    crf_cfg.max_bitrate_kbps = Some(2_500);
+    let mut crf_enc = RealH264Encoder::with_config(crf_cfg);
+    let mut crf_qps = Vec::new();
+    for (i, y) in y_planes.iter().enumerate() {
+        let (s, _) = crf_enc.encode_yuv420p(&topo, y, &uv, &uv, i as u64 * 40_000, i == 0);
+        crf_qps.push(s.qp_used);
+    }
+    assert!(
+        crf_qps[6] > crf_qps[2],
+        "CRF must raise QP on busy frame relative to flat frame: {crf_qps:?}"
+    );
+
+    let mut cqp_cfg = H264EncoderConfig::new(w, h, fps, 1_500);
+    cqp_cfg.rate_control = RateControlMode::Cqp { qp: 22 };
+    let mut cqp_enc = RealH264Encoder::with_config(cqp_cfg);
+    let mut cqp_non_idr = Vec::new();
+    for (i, y) in y_planes.iter().enumerate() {
+        let (s, _) = cqp_enc.encode_yuv420p(&topo, y, &uv, &uv, i as u64 * 40_000, i == 0);
+        if !s.keyframe {
+            cqp_non_idr.push(s.qp_used);
+        }
+    }
+    assert!(
+        !cqp_non_idr.is_empty() && cqp_non_idr.iter().all(|&q| q == 22),
+        "CQP must keep non-IDR QP fixed at 22: {cqp_non_idr:?}"
+    );
+
+    let mut vbr2_cfg = H264EncoderConfig::new(w, h, fps, 1_200);
+    vbr2_cfg.max_bitrate_kbps = Some(2_000);
+    let mut vbr2_enc = RealH264Encoder::with_config(vbr2_cfg);
+    let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = y_planes
+        .iter()
+        .enumerate()
+        .map(|(i, y)| (y.as_slice(), uv.as_slice(), uv.as_slice(), i as u64 * 40_000))
+        .collect();
+    let vbr2_out = vbr2_enc.encode_two_pass_vbr(&topo, &frame_refs);
+    assert_eq!(vbr2_out.len(), 10);
+    assert!(vbr2_out[0].0.keyframe);
+    let flat_bytes: usize = vbr2_out[1..5].iter().map(|(s, _)| s.avcc_sample.len()).sum();
+    let busy_bytes: usize = vbr2_out[6..10].iter().map(|(s, _)| s.avcc_sample.len()).sum();
+    assert!(
+        busy_bytes > flat_bytes,
+        "2-pass VBR must allocate more bits to complex frames (busy={busy_bytes}, flat={flat_bytes})"
+    );
+
+    // 2. Export an edit-ready All-Intra CFR MP4 (every frame is an IDR keyframe)
+    //    with AC-3 audio, verify sync samples, run audio resync, then edit tags.
+    let mezzanine = dir.join("mezzanine_intra.mp4");
+    let mut intra_cfg = H264EncoderConfig::new(w, h, fps, 2_500);
+    intra_cfg.rate_control = RateControlMode::Cbr;
+    intra_cfg.max_bitrate_kbps = Some(2_500);
+    intra_cfg.keyframe_interval = 1;
+    intra_cfg.b_frames = 0;
+    let mut intra_enc = RealH264Encoder::with_config(intra_cfg);
+    let mut writer = Mp4Writer::create(
+        &mezzanine,
+        w as u32,
+        h as u32,
+        fps,
+        &MediaTags {
+            title: "Original Master".into(),
+            ..MediaTags::default()
+        },
+        &[MarkerSpan {
+            start_ms: 0,
+            end_ms: 400,
+            kind: MarkerKind::Chapter,
+            label: "Take 1".into(),
+        }],
+    )
+    .expect("create Mp4Writer");
+    writer.set_video_config(intra_enc.avcc_record());
+    for (i, y) in y_planes.iter().enumerate() {
+        let (s, _) = intra_enc.encode_yuv420p(&topo, y, &uv, &uv, i as u64 * 40_000, false);
+        assert!(s.keyframe, "All-Intra frame {i} must be an IDR keyframe");
+        writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+    }
+    let raw_ac3 = ac3::generate_ac3_stream(20, ac3::Ac3Role::Main);
+    let ac3_frames = ac3::split_syncframes(&raw_ac3).frames;
+    let a_track = writer.add_audio(AudioTrackSpec::ac3("Master Audio", *b"eng", 48_000, 2));
+    for frame in &ac3_frames {
+        writer.set_audio_frame_samples(a_track, 1536);
+        writer.write_audio_sample(a_track, frame).unwrap();
+    }
+    writer.finish().expect("finish mezzanine MP4");
+
+    let orig_video_digest = video_track_digest(&mezzanine).expect("video digest");
+
+    // 3. Apply lossless audio resync (+325 ms -> 10 silent AC-3 frames + 5 ms elst lead).
+    let resynced = dir.join("mezzanine_resynced.mp4");
+    let resync_rep = resync_mp4_audio(
+        &mezzanine,
+        &resynced,
+        &ResyncOptions {
+            offset_ms: 325,
+            video_speed_ratio: 1.0,
+            audio_track: None,
+        },
+        |_| Ok(()),
+    )
+    .expect("lossless audio resync");
+    assert_eq!(resync_rep.silent_ac3_frames_added, 10);
+    assert_eq!(resync_rep.elst_lead_ms, 5);
+    assert_eq!(video_track_digest(&resynced).unwrap(), orig_video_digest);
+
+    // 4. Edit metadata tags on the resynced mezzanine MP4 and prove that BOTH
+    //    the video bitstream AND the resynced audio track & elst edit list survive intact!
+    let tagged = dir.join("mezzanine_resynced_tagged.mp4");
+    ok(json!({
+        "action": "write",
+        "source": resynced,
+        "output": tagged,
+        "title": "Ingest Master Synced",
+        "artist": "Studio Desk",
+        "album_artist": "Production House",
+        "isrc": "USRC26000042"
+    }));
+    let inspected = ok(json!({"action": "inspect", "source": tagged}));
+    assert_eq!(inspected["tags"]["title"], "Ingest Master Synced");
+    assert_eq!(inspected["tags"]["artist"], "Studio Desk");
+    assert_eq!(inspected["tags"]["album_artist"], "Production House");
+    assert_eq!(inspected["tags"]["isrc"], "USRC26000042");
+    assert_eq!(
+        video_track_digest(&tagged).unwrap(),
+        orig_video_digest,
+        "metadata write must preserve All-Intra video bitstream bit-for-bit"
+    );
+    let tracks_after = mp4::read_tracks(&tagged).expect("read tagged tracks");
+    let audio_after = tracks_after.iter().find(|t| t.is_audio()).expect("audio track");
+    assert_eq!(audio_after.sizes.len(), 30, "resynced audio frame count preserved");
+    assert_eq!(audio_after.start_delay_ms, 5, "resynced elst edit list preserved");
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn on_demand_codec_residency_and_crc_tables_across_operations() {
+    let _exclusive = CODEC_RESIDENCY_GATE.write().unwrap();
+    use disc_library::memory_budget;
+    use disc_library::metadata_tag_editor::{
+        codec_crc_table_hits, codec_engine_reclamations, codec_module_key_for_family,
+    };
+
+    let dir = scratch("on-demand-codec-e2e");
+    let opus = dir.join("sample.opus");
+    fs::write(&opus, opus_bytes()).unwrap();
+
+    let (ogg_before, _) = codec_crc_table_hits();
+    let rec_before = codec_engine_reclamations();
+    ok(json!({
+        "action": "write",
+        "source": opus,
+        "title": "On-Demand Opus"
+    }));
+    let inspected = ok(json!({"action": "inspect", "source": opus}));
+    assert_eq!(inspected["tags"]["title"], "On-Demand Opus");
+    assert!(
+        codec_crc_table_hits().0 > ogg_before,
+        "Opus operation must execute Ogg CRC-32 through the on-demand Opus codec engine"
+    );
+    assert!(
+        codec_engine_reclamations() > rec_before,
+        "Opus codec engine must be reclaimed after operation completes"
+    );
+    assert!(
+        !memory_budget::is_module_loaded_shared(codec_module_key_for_family("opus").unwrap()),
+        "Opus codec engine must not stay resident after idle completion"
+    );
+
+    // Also exercise Matroska EBML CRC-32 through the on-demand Matroska codec engine.
+    let mkv = dir.join("sample.mkv");
+    // Minimal EBML + Segment with a CRC-32 element inside Tags/Info.
+    let ebml_hdr = {
+        let mut dt = vec![0x42, 0x82, 0x88];
+        dt.extend_from_slice(b"matroska");
+        let mut h = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80 | (dt.len() as u8)];
+        h.extend_from_slice(&dt);
+        h
+    };
+    let info_title = {
+        let mut t = vec![0x7B, 0xA9, 0x83];
+        t.extend_from_slice(b"Old");
+        let mut crc_elem = vec![0xBF, 0x84, 0, 0, 0, 0];
+        // Compute valid IEEE CRC-32 of `t`
+        let mut c = !0u32;
+        for &b in &t {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(c & 1)));
+            }
+        }
+        crc_elem[2..6].copy_from_slice(&(!c).to_le_bytes());
+        let mut info_body = crc_elem;
+        info_body.extend_from_slice(&t);
+        let mut info = vec![0x15, 0x49, 0xA9, 0x66, 0x80 | (info_body.len() as u8)];
+        info.extend_from_slice(&info_body);
+        info
+    };
+    let cluster = vec![0x1F, 0x43, 0xB6, 0x75, 0x84, 0xDE, 0xAD, 0xBE, 0xEF];
+    let mut seg_body = info_title;
+    seg_body.extend_from_slice(&cluster);
+    let mut mkv_bytes = ebml_hdr;
+    mkv_bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | (seg_body.len() as u8)]);
+    mkv_bytes.extend_from_slice(&seg_body);
+    fs::write(&mkv, mkv_bytes).unwrap();
+
+    let (_, ebml_before) = codec_crc_table_hits();
+    let rec_mid = codec_engine_reclamations();
+    ok(json!({
+        "action": "write",
+        "source": mkv,
+        "title": "On-Demand Matroska"
+    }));
+    let mkv_inspected = ok(json!({"action": "inspect", "source": mkv}));
+    assert_eq!(mkv_inspected["tags"]["title"], "On-Demand Matroska");
+    assert!(
+        codec_crc_table_hits().1 > ebml_before,
+        "Matroska operation must execute EBML CRC-32 through the on-demand Matroska codec engine"
+    );
+    assert!(codec_engine_reclamations() > rec_mid);
+    assert!(
+        !memory_budget::is_module_loaded_shared(codec_module_key_for_family("matroska").unwrap()),
+        "Matroska codec engine must not stay resident after idle completion"
+    );
 
     fs::remove_dir_all(dir).unwrap();
 }

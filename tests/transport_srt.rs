@@ -1318,3 +1318,39 @@ fn the_socket_path_meets_in_the_middle_as_a_rendezvous() {
     assert_eq!(other.socket_id, 1, "the other end states the number of its socket");
     assert_eq!(received, payload, "the payload arrives whole");
 }
+
+#[test]
+fn passphrase_negotiation_establishes_encrypted_bidirectional_link() {
+    let config = socket_settings();
+    let listener_options = SocketOptions::new(PeerRole::Listener, loopback(), 31, 0x3131);
+    let mut listener = SocketLink::bind(listener_options, config.clone()).expect("listener");
+    let address = listener.local_addr().expect("listener addr");
+
+    let caller_options =
+        SocketOptions::new(PeerRole::Caller, loopback(), 32, 0x3232).with_peer(address);
+    let mut caller = SocketLink::connect(caller_options, config.clone()).expect("caller");
+
+    let listener_thread = thread::spawn(move || {
+        listener
+            .handshake(Duration::from_secs(15))
+            .expect("listener handshake");
+        listener
+            .negotiate_passphrase("shared-passphrase-test", Duration::from_secs(15))
+            .expect("listener passphrase");
+        take_body(&mut listener, 4, Duration::from_secs(10))
+    });
+
+    caller
+        .handshake(Duration::from_secs(15))
+        .expect("caller handshake");
+    caller
+        .negotiate_passphrase("shared-passphrase-test", Duration::from_secs(15))
+        .expect("caller passphrase");
+    caller.send_message(b"ping").expect("send encrypted ping");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !caller.link().sender().is_empty() && Instant::now() < deadline {
+        caller.receive(Duration::from_millis(50)).expect("caller pump");
+    }
+    let got = listener_thread.join().expect("listener join");
+    assert_eq!(got, b"ping");
+}

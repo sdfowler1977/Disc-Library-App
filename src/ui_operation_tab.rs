@@ -2844,13 +2844,21 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         "fanout" => {
+            let source_label = if response["production_capture"].as_bool().unwrap_or(false) {
+                response["video_source"]
+                    .as_str()
+                    .unwrap_or("live_studio_program")
+            } else {
+                "test_pattern (diagnostic)"
+            };
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Fan-out: {} pictures  ·  {} delivered  ·  coverage {}%",
+                    "Fan-out: {} pictures  ·  {} delivered  ·  coverage {}%  ·  source {}",
                     response["frames"].as_u64().unwrap_or(0),
                     response["published"].as_u64().unwrap_or(0),
-                    response["coverage_percent"].as_f64().unwrap_or(0.0)
+                    response["coverage_percent"].as_f64().unwrap_or(0.0),
+                    source_label
                 ),
             );
             push_wrapped(
@@ -11624,15 +11632,25 @@ mod operation_tests {
         assert!(add_lines.iter().all(|l| !l.contains(secret)));
         assert!(!app.operation.result.contains(secret));
 
-        // 4. Fan-out 2 frames over the real loopback WHIP socket.
+        // 4. Fan-out refuses headless execution without a live studio source
+        //    unless diagnostic test_pattern is explicitly enabled.
         app.action("op:action:fanout").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:frames").unwrap();
         app.input("2");
         execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none()
+                && app.operation.result.contains("test_pattern"),
+            "headless fanout without test_pattern must refuse: {}",
+            app.operation.result
+        );
+        app.action("op:toggle:test_pattern").unwrap();
+        execute(&mut app, &mut canvas);
         let fanout_lines = assert_clean_lines(&app, "fanout");
         assert!(
-            fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered"),
+            fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered")
+                && fanout_lines[0].contains("test_pattern (diagnostic)"),
             "fan-out lines {fanout_lines:?} from {}",
             app.operation.result
         );

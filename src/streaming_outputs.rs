@@ -2847,7 +2847,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
         "remove" => &["id", "name"],
         "list" => &[],
         "status" => &["id"],
-        "fanout" => &["targets", "frames"],
+        "fanout" => &["targets", "frames", "test_pattern"],
         "rate_step" => &[
             "direction",
             "rung",
@@ -2876,6 +2876,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "preferred_format",
             "supported_formats",
             "publish",
+            "test_pattern",
         ],
         "hotkey" => &[
             "chord",
@@ -2955,6 +2956,7 @@ pub struct VcamPublishReport {
     pub os_sink_active: bool,
     pub sink_status: String,
     pub source: String,
+    pub production_capture: bool,
 }
 
 /// Truthful result returned after executing a bound hotkey action against the
@@ -2982,12 +2984,29 @@ pub trait StreamingRuntime: Sync {
         fps: u32,
     ) -> R<Box<dyn FrameSink>>;
 
-    /// Capture or synthesize the master program I420 frame at `(width, height)`.
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame>;
+    /// True when a live studio capture frame source is active and can supply
+    /// real program frames without falling back to a diagnostic test pattern.
+    fn has_live_program_source(&self) -> bool {
+        false
+    }
+
+    /// Capture the master program I420 frame at `(width, height)`, returning
+    /// `(frame, source_label)`. When no live capture source is active and
+    /// `allow_test_pattern` is `false`, implementations MUST return `Err(...)`
+    /// rather than substituting a synthetic test pattern.
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+    ) -> R<(Frame, String)>;
 
     /// Publish one live program frame into the persistent virtual camera ring
     /// and any active OS virtual camera device (`v4l2loopback` / Windows IPC).
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport>;
+    /// Must refuse when no live studio frame is available unless
+    /// `allow_test_pattern` is explicitly enabled.
+    fn publish_vcam(&self, config: &CameraConfig, allow_test_pattern: bool) -> R<VcamPublishReport>;
 
     /// Execute one allowed hotkey action against the live studio session or
     /// persistent studio state.
@@ -4604,6 +4623,7 @@ pub struct FanoutPlan {
     pub default_fps: u32,
     pub reconnect: ReconnectRecord,
     pub targets: Vec<TargetRecord>,
+    pub test_pattern: bool,
 }
 
 /// Per-target delta recorded by [`execute_fanout`] and merged back under
@@ -4630,6 +4650,8 @@ pub struct FanoutExecution {
     pub published: u64,
     pub bytes: u64,
     pub wire_bytes: u64,
+    pub video_source: String,
+    pub production_capture: bool,
     pub per_target: Vec<TargetFanoutResult>,
     pub refused: Vec<(String, String)>,
     pub telemetry: TelemetrySnapshot,
@@ -5211,6 +5233,7 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
             "the streaming_outputs fan-out 'frames' must be between 1 and {MAX_FANOUT_FRAMES}"
         ));
     }
+    let test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
     let targets: Vec<TargetRecord> = match &wanted {
         None => state
             .targets
@@ -5245,12 +5268,19 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
         default_fps: state.vcam.frame_rate.max(1),
         reconnect: state.reconnect.clone(),
         targets,
+        test_pattern,
     })
 }
 
 /// Execute a prepared fan-out over real parallel destination connections and
 /// parallel multicore encoding/transmission without holding `studio.lock`.
 pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<FanoutExecution> {
+    if !runtime.has_live_program_source() && !plan.test_pattern {
+        return Err(
+            "the streaming_outputs fan-out requires an active live capture source; start a live studio capture or explicitly set test_pattern: true for diagnostic transport testing"
+                .into(),
+        );
+    }
     let mut manager = FanOutManager::new(ReconnectController::new(
         plan.reconnect.to_policy()?,
         plan.reconnect.seed,
@@ -5341,10 +5371,23 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let mut published = 0u64;
     let mut bytes = 0u64;
     let mut wire_bytes = 0u64;
+    let mut video_source = String::new();
+    let mut any_test_pattern = false;
 
     for sequence in 0..u64::from(plan.frames) {
         let frame_start = Instant::now();
-        let frame = runtime.capture_program_frame(sequence, master_width, master_height)?;
+        let (frame, frame_source) = runtime.capture_program_frame(
+            sequence,
+            master_width,
+            master_height,
+            plan.test_pattern,
+        )?;
+        if frame_source == "test_pattern" {
+            any_test_pattern = true;
+            video_source = "test_pattern".to_string();
+        } else if video_source.is_empty() {
+            video_source = frame_source;
+        }
         let bytes_before: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
         let report = manager.publish(&frame);
         let bytes_after: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
@@ -5400,12 +5443,23 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     // session teardown (e.g., RFC 9725 DELETE on WHIP, AAC flush on RTMP).
     drop(manager);
 
+    if video_source.is_empty() {
+        video_source = if plan.test_pattern {
+            "test_pattern".to_string()
+        } else {
+            "live_studio_program".to_string()
+        };
+    }
+    let production_capture = !any_test_pattern && video_source != "test_pattern";
+
     Ok(FanoutExecution {
         frames: plan.frames,
         selected_count: plan.targets.len(),
         published,
         bytes,
         wire_bytes,
+        video_source,
+        production_capture,
         per_target,
         refused,
         telemetry: telemetry.snapshot(),
@@ -5491,6 +5545,9 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         "published": execution.published,
         "bytes": execution.bytes,
         "wire_bytes": execution.wire_bytes,
+        "video_source": execution.video_source,
+        "test_pattern": !execution.production_capture,
+        "production_capture": execution.production_capture,
         "coverage_percent": (coverage * 10.0).round() / 10.0,
         "targets": per_target_json,
         "refused": execution
@@ -5883,6 +5940,7 @@ fn action_vcam(
     runtime: &dyn StreamingRuntime,
 ) -> R<Value> {
     let publish = optional_bool(object, "publish")?.unwrap_or(false);
+    let test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
     let width = match optional_u32(object, "width")? {
         None => None,
         Some(v) => Some(validate_dimension(v, "width")?),
@@ -5995,7 +6053,7 @@ fn action_vcam(
     }
     let config = state.vcam.to_camera_config()?;
     if publish {
-        let report = runtime.publish_vcam(&config)?;
+        let report = runtime.publish_vcam(&config, test_pattern)?;
         state.vcam.published = report.accepted;
         Ok(json!({
             "action": "vcam",
@@ -6010,6 +6068,8 @@ fn action_vcam(
             "os_sink_active": report.os_sink_active,
             "sink_status": report.sink_status,
             "source": report.source,
+            "test_pattern": !report.production_capture,
+            "production_capture": report.production_capture,
             "vcam": state.vcam.to_value(),
         }))
     } else {

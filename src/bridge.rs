@@ -6110,6 +6110,7 @@ impl Desktop {
                         json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BUFFER_FRAMES}),
                     ),
                     ("publish", json!({"type": "boolean"})),
+                    ("test_pattern", json!({"type": "boolean"})),
                     ("chord", json!({"type": "string", "minLength": 1})),
                     (
                         "binding",
