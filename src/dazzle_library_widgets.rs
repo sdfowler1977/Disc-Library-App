@@ -1672,7 +1672,7 @@ fn stream_json(stream: &NavStream) -> Value {
 mod tests {
     use super::*;
     use crate::dvd_nav::{NavAngle, NavCell};
-    use crate::library_catalog::DuplicateGroup;
+    use crate::library_catalog::{DuplicateGroup, ScanOptions};
     use crate::layout_scaling::{NavKey, NavOutcome};
     use std::fs;
     use std::path::PathBuf;
@@ -2393,7 +2393,7 @@ mod tests {
         fs::write(root.join("South Park - S01E03.mp4"), b"third").unwrap();
 
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!(report.added, 4);
         assert_eq!(catalog.digest_missing().unwrap(), 4);
 

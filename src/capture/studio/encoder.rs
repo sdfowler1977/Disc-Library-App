@@ -577,6 +577,11 @@ pub trait PacketSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()>;
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
+    /// Ask the next encoded picture to be a keyframe, where the sink encodes.
+    fn request_keyframe(&mut self) {}
+    /// Tell a sink how much wall time the recording has spent paused so a
+    /// wall-clock stamped timeline can subtract it.
+    fn set_paused_offset_ms(&mut self, _offset_ms: u64) {}
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of

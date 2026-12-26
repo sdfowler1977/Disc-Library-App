@@ -14,7 +14,9 @@ use std::{
 pub type R<T> = Result<T, String>;
 
 const SECTOR_SIZE: usize = 2048;
-const BULK_SECTORS: usize = 64;
+/// 1 MB optical read chunks keep modern 16x DVD drives streaming continuously
+/// without spin-down stalls between I/O commands.
+const BULK_SECTORS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfoAudioTrack {
@@ -51,12 +53,19 @@ pub struct ExtractOptions {
     pub seek_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
     pub keep_all_audio: bool,
+    /// Preserve all DVD subpicture/subtitle substreams (`0x20..=0x3F`) in the
+    /// extracted MPEG-2 PS so selectable subtitle tracks can be muxed into MP4.
+    pub keep_all_subpictures: bool,
     pub selected_audio_substream: Option<u8>,
     /// Selected DVD subpicture substream (0x20..=0x3f); none keeps subtitles off.
     pub selected_subpicture_substream: Option<u8>,
     pub angle_cells: Option<Vec<usize>>,
     pub max_sector_retries: usize,
     pub max_consecutive_skips: usize,
+    /// When true (chapter-rescue probing), bail early if the opening of a
+    /// requested segment hits consecutive physical CRC errors without reading
+    /// meaningful data, preventing 10-minute USB stalls inside dead zones.
+    pub fast_dead_zone_bail: bool,
 }
 
 impl Default for ExtractOptions {
@@ -67,11 +76,13 @@ impl Default for ExtractOptions {
             seek_ms: None,
             max_duration_ms: None,
             keep_all_audio: true,
+            keep_all_subpictures: false,
             selected_audio_substream: None,
             selected_subpicture_substream: None,
             angle_cells: None,
             max_sector_retries: 3,
             max_consecutive_skips: 256,
+            fast_dead_zone_bail: false,
         }
     }
 }
@@ -80,9 +91,12 @@ impl Default for ExtractOptions {
 pub struct ExtractStats {
     pub bytes_written: u64,
     pub sectors_written: u64,
+    /// One-based PGC cell numbers in the order the reader extracted them.
+    pub cells_read: Vec<u32>,
     pub descrambled_sectors: u64,
     pub retried_sectors: u64,
     pub skipped_sectors: u64,
+    pub rescued_sectors: u64,
     pub scrambled_remaining: u64,
     pub audio_substreams_seen: Vec<u8>,
     /// "none" (no scrambled sectors), "drive-auth" or "known-plaintext".
@@ -263,7 +277,9 @@ fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>
         if sub_pos < sector.len() {
             let sub_id = sector[sub_pos];
             if (0x20..=0x3F).contains(&sub_id) {
-                return (opts.selected_subpicture_substream == Some(sub_id), Some(sub_id));
+                let keep = opts.keep_all_subpictures
+                    || opts.selected_subpicture_substream == Some(sub_id);
+                return (keep, None);
             }
             if (0x80..=0x8F).contains(&sub_id) || (0xA0..=0xA7).contains(&sub_id) {
                 if !opts.keep_all_audio {
@@ -417,12 +433,23 @@ impl SectorSource for VobFileSource {
                 let raw_count = to_read.min(contig as usize);
                 match io_dev.read_raw_sectors(lba, &mut buf[..raw_count * SECTOR_SIZE]) {
                     Ok(n) if n >= SECTOR_SIZE => return Ok(n / SECTOR_SIZE),
-                    Ok(_) => {}
-                    Err(e) if !self.raw_read_error_logged => {
-                        self.raw_read_error_logged = true;
-                        eprintln!("DVD raw sector read failed at LBA {lba} ({raw_count} sectors): {e}");
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("DVD raw sector read returned short data at LBA {lba}"),
+                        ));
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        if !self.raw_read_error_logged {
+                            self.raw_read_error_logged = true;
+                            eprintln!(
+                                "DVD raw sector read failed at LBA {lba} ({raw_count} sectors): {e}"
+                            );
+                        }
+                        // Never fall through into Windows UDF file ReadFile on an optical CRC/media
+                        // error: that triggers multi-minute USB CDROM retries and locks up slim drives.
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -439,6 +466,16 @@ impl SectorSource for VobFileSource {
         if let Some(cached) = self.vobs[vob_idx].cached_title_key {
             return cached;
         }
+        // All VOBs in one DVD Video Title Set (VTS_xx_1..9.VOB) share a single
+        // CSS title key. Reuse any already-authenticated VOB key immediately.
+        if let Some(tk) = self
+            .vobs
+            .iter()
+            .find_map(|v| v.cached_title_key.flatten())
+        {
+            self.vobs[vob_idx].cached_title_key = Some(Some(tk));
+            return Some(tk);
+        }
         let io_dev = self.drive_io.as_ref()?;
         if !self.disc_key_attempted {
             self.disc_key_attempted = true;
@@ -451,17 +488,43 @@ impl SectorSource for VobFileSource {
             }
         }
         let dk = self.disc_key?;
-        let start_lba = self.vobs[vob_idx].physical_extents.first().map(|e| e.0)?;
-        let tk = match crate::css::authenticate_title_key(io_dev, &dk, start_lba) {
-            Ok(tk) => Some(tk),
-            Err(e) => {
-                eprintln!("DVD CSS title key read failed at LBA {start_lba}: {e}");
-                self.auth_error = Some(e);
-                None
+        // Prefer VTS_xx_1.VOB (index 0, Layer 0) first because outer Layer-1
+        // VOBs are far more likely to have a scratched first LBA; fall back
+        // through the requested VOB and any remaining VOBs in the VTS.
+        let mut order = Vec::with_capacity(self.vobs.len());
+        order.push(0);
+        if vob_idx != 0 {
+            order.push(vob_idx);
+        }
+        for i in 1..self.vobs.len() {
+            if i != vob_idx {
+                order.push(i);
             }
-        };
-        self.vobs[vob_idx].cached_title_key = Some(tk);
-        tk
+        }
+        let mut found = None;
+        for idx in order {
+            let Some(start_lba) = self.vobs[idx].physical_extents.first().map(|e| e.0) else {
+                continue;
+            };
+            match crate::css::authenticate_title_key(io_dev, &dk, start_lba) {
+                Ok(tk) => {
+                    found = Some(tk);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("DVD CSS title key read failed at LBA {start_lba}: {e}");
+                    self.auth_error = Some(e);
+                }
+            }
+        }
+        if let Some(tk) = found {
+            for v in &mut self.vobs {
+                v.cached_title_key = Some(Some(tk));
+            }
+        } else {
+            self.vobs[vob_idx].cached_title_key = Some(None);
+        }
+        found
     }
 
     fn drive_status(&self) -> (String, Option<String>) {
@@ -469,8 +532,11 @@ impl SectorSource for VobFileSource {
     }
 }
 
-/// Select the ordered list of cells to extract based on angle path, chapter range, and seek/duration options.
-fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> {
+/// Select the ordered list of `(cell_index, first_sector, last_sector)` spans
+/// to extract based on angle path, chapter range, and seek/duration options.
+/// When `seek_ms` falls mid-cell, advances `first_sector` proportionally so
+/// recovery seeks jump past mid-cell scratches instead of re-reading them.
+fn select_cells(pgc: &IfoPgc, opts: &ExtractOptions) -> Vec<(usize, u32, u32)> {
     let base_indices: Vec<usize> = if let Some(ref angle_cells) = opts.angle_cells {
         angle_cells
             .iter()
@@ -510,13 +576,24 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> 
             continue;
         }
         let cell = &pgc.cells[idx];
+        let cell_start_ms = elapsed_ms;
         let cell_end_ms = elapsed_ms.saturating_add(cell.duration_ms);
         elapsed_ms = cell_end_ms;
         if seek_ms > 0 && cell_end_ms <= seek_ms {
             continue;
         }
-        chosen.push(cell);
-        kept_ms = kept_ms.saturating_add(cell.duration_ms);
+        let mut first = cell.first_sector;
+        let last = cell.last_sector;
+        let mut eff_dur = cell.duration_ms;
+        if seek_ms > cell_start_ms && cell.duration_ms > 0 && last > first {
+            let into_ms = seek_ms - cell_start_ms;
+            let span = u64::from(last - first);
+            let offset = (span.saturating_mul(into_ms) / cell.duration_ms).min(span);
+            first = first.saturating_add(offset as u32);
+            eff_dur = cell.duration_ms.saturating_sub(into_ms);
+        }
+        chosen.push((idx, first, last));
+        kept_ms = kept_ms.saturating_add(eff_dur);
         if let Some(max_ms) = opts.max_duration_ms {
             if kept_ms >= max_ms {
                 break;
@@ -531,7 +608,7 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> 
 /// and try recovery on each one, accepting only a key that verifies on other packs.
 fn scan_plaintext_title_key(
     source: &mut dyn SectorSource,
-    cells: &[&IfoCell],
+    cells: &[(usize, u32, u32)],
     from_sector: u64,
 ) -> R<Option<[u8; 5]>> {
     const PLAINTEXT_SCAN_SECTORS: u64 = 16384;
@@ -539,20 +616,31 @@ fn scan_plaintext_title_key(
     let mut samples: Vec<[u8; SECTOR_SIZE]> = Vec::new();
     let mut buf = vec![0u8; BATCH * SECTOR_SIZE];
     let mut scanned = 0u64;
+    let mut consecutive_errors = 0usize;
     let mut started = false;
-    'cells: for cell in cells {
-        let mut sec = (cell.first_sector as u64).max(if started { 0 } else { from_sector });
-        if sec > cell.last_sector as u64 {
+    'cells: for &(_, first_sector, last_sector) in cells {
+        let mut sec = (first_sector as u64).max(if started { 0 } else { from_sector });
+        if sec > last_sector as u64 {
             continue;
         }
         started = true;
-        while sec <= cell.last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
-            let want = ((cell.last_sector as u64 - sec + 1) as usize).min(BATCH);
+        while sec <= last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
+            let want = ((last_sector as u64 - sec + 1) as usize).min(BATCH);
             let n = match source.read_sectors(sec, want, &mut buf[..want * SECTOR_SIZE]) {
-                Ok(n) if n > 0 => n,
+                Ok(n) if n > 0 => {
+                    consecutive_errors = 0;
+                    n
+                }
                 _ => match source.read_sectors(sec, 1, &mut buf[..SECTOR_SIZE]) {
-                    Ok(1) => 1,
+                    Ok(1) => {
+                        consecutive_errors = 0;
+                        1
+                    }
                     _ => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 3 {
+                            break 'cells;
+                        }
                         sec += 1;
                         scanned += 1;
                         continue;
@@ -612,158 +700,414 @@ pub fn extract_from_source(
     }
     let total_sectors: u64 = cells
         .iter()
-        .map(|c| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
+        .map(|&(_, first, last)| last.saturating_sub(first) as u64 + 1)
         .sum();
     let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
+    let mut out = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
     let mut stats = ExtractStats {
         key_method: "none".into(),
+        cells_read: cells.iter().map(|&(idx, _, _)| (idx + 1) as u32).collect(),
         ..Default::default()
     };
     let mut active_title_key: Option<[u8; 5]> = None;
     let mut consecutive_skips = 0usize;
-    let mut bulk_buf = vec![0u8; BULK_SECTORS * SECTOR_SIZE];
     let mut single_buf = [0u8; SECTOR_SIZE];
     let mut processed_sectors = 0u64;
 
-    for cell in &cells {
-        let mut sec = cell.first_sector as u64;
-        let last = cell.last_sector as u64;
-        while sec <= last {
-            let remaining = (last - sec + 1) as usize;
-            let chunk_want = remaining.min(BULK_SECTORS);
-            let bulk_res = source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
+    // Double-buffered pipelined extraction: the reader thread continuously
+    // saturates a 16x optical drive with 1 MB reads into recycled buffers while
+    // a dedicated writer thread performs CSS descrambling, stream filtering,
+    // and 4 MB buffered writes to `feature.mpg` concurrently.
+    struct WriteChunk {
+        buf: Vec<u8>,
+        len: usize,
+        title_key: Option<[u8; 5]>,
+        flush_after: bool,
+    }
+    struct WriterStats {
+        descrambled_sectors: u64,
+        scrambled_remaining: u64,
+        sectors_written: u64,
+        bytes_written: u64,
+        audio_substreams_seen: Vec<u8>,
+    }
 
-            let read_sectors_list: Vec<(u64, [u8; SECTOR_SIZE])> = match bulk_res {
-                Ok(n) if n > 0 => {
-                    consecutive_skips = 0;
-                    (0..n)
-                        .map(|i| {
-                            let mut s = [0u8; SECTOR_SIZE];
-                            s.copy_from_slice(&bulk_buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
-                            (sec + i as u64, s)
-                        })
-                        .collect()
-                }
-                _ => {
-                    // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
-                    let mut got = None;
-                    for attempt in 0..=opts.max_sector_retries {
-                        if attempt > 0 {
-                            stats.retried_sectors += 1;
-                            thread::sleep(Duration::from_millis(20));
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<WriteChunk>(4);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = recycle_tx.send(vec![0u8; BULK_SECTORS * SECTOR_SIZE]);
+    }
+    let reader_recycle_tx = recycle_tx.clone();
+    let writer_opts = opts.clone();
+
+    let writer_result: R<WriterStats> = thread::scope(|scope| {
+        let writer_handle = scope.spawn(move || -> R<WriterStats> {
+            let mut ws = WriterStats {
+                descrambled_sectors: 0,
+                scrambled_remaining: 0,
+                sectors_written: 0,
+                bytes_written: 0,
+                audio_substreams_seen: Vec::new(),
+            };
+            while let Ok(mut chunk) = chunk_rx.recv() {
+                for sector in chunk.buf[..chunk.len].chunks_exact_mut(SECTOR_SIZE) {
+                    if sector_is_css_scrambled(sector) {
+                        let Some(tk) = chunk.title_key else {
+                            return Err(
+                                "DVD sector is CSS-scrambled and title key could not be obtained from drive or plaintext recovery"
+                                    .into(),
+                            );
+                        };
+                        let sector_array: &mut [u8; SECTOR_SIZE] = sector.try_into().unwrap();
+                        if crate::css::descramble_sector(&tk, sector_array) {
+                            ws.descrambled_sectors += 1;
                         }
-                        if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
-                            if n == 1 {
-                                got = Some(single_buf);
-                                break;
+                        if sector_is_css_scrambled(sector) {
+                            ws.scrambled_remaining += 1;
+                            return Err(
+                                "CSS descramble invariant violated: scrambled pack remained".into(),
+                            );
+                        }
+                    }
+
+                    let (keep, audio_sub) = filter_pack_stream(sector, &writer_opts);
+                    if !keep {
+                        continue;
+                    }
+                    if let Some(sub) = audio_sub {
+                        if !ws.audio_substreams_seen.contains(&sub) {
+                            ws.audio_substreams_seen.push(sub);
+                        }
+                    }
+                    out.write_all(sector)
+                        .map_err(|e| format!("Write feature.mpg: {e}"))?;
+                    ws.sectors_written += 1;
+                    ws.bytes_written += SECTOR_SIZE as u64;
+                }
+                if chunk.flush_after {
+                    out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
+                }
+                if chunk.buf.capacity() >= BULK_SECTORS * SECTOR_SIZE {
+                    let _ = recycle_tx.try_send(chunk.buf);
+                }
+            }
+            out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
+            Ok(ws)
+        });
+
+        let mut reader_err: Option<String> = None;
+        let mut initial_probe_errors: usize = 0;
+        let mut window_errors: usize = 0;
+        let mut window_clean_sectors: usize = 0;
+        // When probing a recovery jump (fast_dead_zone_bail), start with a
+        // 1-sector probe so landing inside a wide dead zone avoids 4 wasted
+        // multi-second bulk bisections, then jump straight to full bulk speed
+        // on the first clean sector read.
+        let mut current_bulk: usize = if opts.fast_dead_zone_bail {
+            1
+        } else {
+            BULK_SECTORS
+        };
+        let mut max_bulk_cap: usize = BULK_SECTORS;
+        let mut clean_since_error: usize = 0;
+        let mut unflushed_sectors: usize = 0;
+        let mut pending_bad: Vec<u64> = Vec::new();
+        'cells: for &(_, first_sector, last_sector) in &cells {
+            let mut sec = first_sector as u64;
+            let last = last_sector as u64;
+            pending_bad.clear();
+            while sec <= last {
+                let remaining = (last - sec + 1) as usize;
+                let chunk_want = remaining.min(current_bulk);
+                let mut bulk_buf = recycle_rx
+                    .recv()
+                    .unwrap_or_else(|_| vec![0u8; BULK_SECTORS * SECTOR_SIZE]);
+                if bulk_buf.len() < BULK_SECTORS * SECTOR_SIZE {
+                    bulk_buf.resize(BULK_SECTORS * SECTOR_SIZE, 0);
+                }
+                let bulk_res =
+                    source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
+                let count = match bulk_res {
+                    Ok(n) if n > 0 => {
+                        consecutive_skips = 0;
+                        clean_since_error = clean_since_error.saturating_add(n);
+                        window_clean_sectors = window_clean_sectors.saturating_add(n);
+                        if window_clean_sectors >= 512 {
+                            window_errors = 0;
+                            window_clean_sectors = 0;
+                        }
+                        if opts.fast_dead_zone_bail && current_bulk < max_bulk_cap {
+                            // Graduated ramp (1 -> 16 -> 512) so an isolated
+                            // readable sector inside a dead scratch zone does
+                            // not trigger 4x bulk bisections, while clean
+                            // chapters hit full 1 MB speed within 18 sectors.
+                            if current_bulk == 1 && clean_since_error >= 2 {
+                                current_bulk = 16.min(max_bulk_cap);
+                            } else if current_bulk >= 16 && clean_since_error >= 18 {
+                                current_bulk = max_bulk_cap;
+                                clean_since_error = 0;
+                            }
+                        } else if current_bulk < max_bulk_cap && clean_since_error >= 256 {
+                            current_bulk = (current_bulk * 2).min(max_bulk_cap);
+                            clean_since_error = 0;
+                        }
+                        n
+                    }
+                    Err(e) if chunk_want > 1 => {
+                        // Some USB bridges reject >128 KB transfers with InvalidInput/87/122;
+                        // remember that cap permanently for this read.
+                        if chunk_want > 64
+                            && (e.kind() == io::ErrorKind::InvalidInput
+                                || matches!(e.raw_os_error(), Some(87 | 122)))
+                        {
+                            max_bulk_cap = 64;
+                            current_bulk = 64;
+                        } else {
+                            // Exponential bisection (512 -> 128 -> 32 -> 8 -> 1) isolates a
+                            // scratched sector in ~4 probes instead of hammering it 400x with
+                            // repeated 1 MB reads.
+                            if processed_sectors < 2048 {
+                                initial_probe_errors += 1;
+                            }
+                            window_errors += 1;
+                            current_bulk = (chunk_want / 4).max(1);
+                        }
+                        clean_since_error = 0;
+                        let _ = reader_recycle_tx.send(bulk_buf);
+                        continue;
+                    }
+                    _ => {
+                        clean_since_error = 0;
+                        // Single-sector read failed. Once inside a multi-sector
+                        // physical scratch, avoid redundant retries because the
+                        // optical drive's own firmware already retried ~10s per
+                        // call; ramp skip stride exponentially (1 -> 2 -> 4 ->
+                        // 8 -> 16 -> 32) so layer-break/scratch zones cross in
+                        // ~30-45s instead of stalling the USB drive for minutes.
+                        let retries = if consecutive_skips == 0
+                            && !(opts.fast_dead_zone_bail && processed_sectors <= 64)
+                        {
+                            opts.max_sector_retries
+                        } else {
+                            0
+                        };
+                        let mut got = false;
+                        for attempt in 1..=retries {
+                            stats.retried_sectors += 1;
+                            thread::sleep(Duration::from_millis(20 * attempt as u64));
+                            if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
+                                if n == 1 {
+                                    got = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !got {
+                            let _ = reader_recycle_tx.send(bulk_buf);
+                            if processed_sectors < 2048 {
+                                initial_probe_errors += 1;
+                            }
+                            window_errors += 1;
+                            let skip_step = if opts.fast_dead_zone_bail
+                                && processed_sectors <= 32
+                                && consecutive_skips == 0
+                            {
+                                // Probe 16 sectors (32 KB) ahead so a single-sector speck at a
+                                // chapter boundary still recovers, while a wide dead zone bails
+                                // on the second probe (~2 drive calls instead of 10).
+                                16usize
+                            } else {
+                                match consecutive_skips {
+                                    0 => 1usize,
+                                    1..=2 => 2,
+                                    3..=6 => 4,
+                                    7..=14 => 8,
+                                    15..=30 => 16,
+                                    _ => 32,
+                                }
+                            }
+                            .min(remaining);
+                            // Only queue reverse-approach optical re-reads for
+                            // short scratches (<=4 sectors) outside initial
+                            // dead-zone probes; never re-read a 16-sector probe
+                            // skip one-by-one on a slim USB drive.
+                            if skip_step <= 4
+                                && !(opts.fast_dead_zone_bail && processed_sectors <= 64)
+                                && pending_bad.len() + skip_step <= 16
+                            {
+                                for offset in 0..skip_step as u64 {
+                                    pending_bad.push(sec + offset);
+                                }
+                            } else {
+                                pending_bad.clear();
+                            }
+                            stats.skipped_sectors += skip_step as u64;
+                            consecutive_skips += skip_step;
+                            let dead_zone_hit = opts.fast_dead_zone_bail
+                                && ((processed_sectors <= 64 && consecutive_skips >= 17)
+                                    || (processed_sectors < 2048
+                                        && (initial_probe_errors >= 4
+                                            || stats.skipped_sectors >= 64)));
+                            let patchy_crawl_hit =
+                                opts.fast_dead_zone_bail && window_errors >= 12;
+                            if dead_zone_hit
+                                || patchy_crawl_hit
+                                || consecutive_skips > opts.max_consecutive_skips
+                            {
+                                reader_err = Some(format!(
+                                    "Too many consecutive unreadable DVD sectors ({consecutive_skips}, {initial_probe_errors} probe errors) at sector {sec}"
+                                ));
+                                break 'cells;
+                            }
+                            sec += skip_step as u64;
+                            processed_sectors += skip_step as u64;
+                            continue;
+                        }
+                        consecutive_skips = 0;
+                        bulk_buf[..SECTOR_SIZE].copy_from_slice(&single_buf);
+                        1
+                    }
+                };
+                // ddrescue-style reverse-approach optical re-read: right after
+                // re-locking onto a clean sector past a short scratch (<=16
+                // sectors), sweep the skipped sectors in reverse LBA order once
+                // and emit any rescued sectors in exact ascending order BEFORE
+                // the post-scratch chunk so MPEG-2 pack order stays intact.
+                if !pending_bad.is_empty() {
+                    let mut rescued: Vec<(u64, [u8; SECTOR_SIZE])> = Vec::new();
+                    for &bad_sec in pending_bad.iter().rev() {
+                        stats.retried_sectors += 1;
+                        if let Ok(1) = source.read_sectors(bad_sec, 1, &mut single_buf) {
+                            rescued.push((bad_sec, single_buf));
+                        }
+                    }
+                    pending_bad.clear();
+                    if !rescued.is_empty() {
+                        rescued.sort_by_key(|(s, _)| *s);
+                        let n_rescued = rescued.len();
+                        let mut rescue_buf = Vec::with_capacity(n_rescued * SECTOR_SIZE);
+                        for (_, data) in &rescued {
+                            rescue_buf.extend_from_slice(data);
+                        }
+                        stats.rescued_sectors += n_rescued as u64;
+                        stats.skipped_sectors = stats.skipped_sectors.saturating_sub(n_rescued as u64);
+                        if chunk_tx
+                            .send(WriteChunk {
+                                buf: rescue_buf,
+                                len: n_rescued * SECTOR_SIZE,
+                                title_key: active_title_key,
+                                flush_after: true,
+                            })
+                            .is_err()
+                        {
+                            let _ = reader_recycle_tx.send(bulk_buf);
+                            break 'cells;
+                        }
+                    }
+                }
+                let step = count as u64;
+                let chunk_len = count * SECTOR_SIZE;
+                let batch = &bulk_buf[..chunk_len];
+
+                // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
+                // acquire via drive authentication first, then fall back to known-plaintext recovery.
+                if active_title_key.is_none()
+                    && batch
+                        .chunks_exact(SECTOR_SIZE)
+                        .any(|s| sector_is_css_scrambled(s))
+                {
+                    let sample: Vec<[u8; SECTOR_SIZE]> = batch
+                        .chunks_exact(SECTOR_SIZE)
+                        .map(|s| s.try_into().unwrap())
+                        .collect();
+                    if let Some(tk) = source.drive_title_key(sec) {
+                        if crate::css::title_key_verifies(&tk, &sample)
+                            || sample.iter().filter(|s| sector_is_css_scrambled(&s[..])).count() < 2
+                        {
+                            active_title_key = Some(tk);
+                            stats.key_method = "drive-auth".into();
+                        } else {
+                            eprintln!("DVD CSS drive title key did not verify against scrambled sectors; trying plaintext recovery");
+                        }
+                    }
+                    if active_title_key.is_none() {
+                        if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
+                            if crate::css::title_key_verifies(&tk, &sample) {
+                                active_title_key = Some(tk);
+                                stats.key_method = "known-plaintext".into();
                             }
                         }
                     }
-                    if let Some(s) = got {
-                        consecutive_skips = 0;
-                        vec![(sec, s)]
-                    } else {
-                        stats.skipped_sectors += 1;
-                        consecutive_skips += 1;
-                        if consecutive_skips > opts.max_consecutive_skips {
-                            let _ = fs::remove_file(out_mpg);
-                            return Err(format!(
-                                "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
-                            ));
-                        }
-                        sec += 1;
-                        processed_sectors += 1;
-                        continue;
-                    }
-                }
-            };
-
-            let step = read_sectors_list.len() as u64;
-
-            // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
-            // acquire via drive authentication first, then fall back to known-plaintext recovery.
-            if active_title_key.is_none()
-                && read_sectors_list
-                    .iter()
-                    .any(|(_, s)| sector_is_css_scrambled(s))
-            {
-                if let Some(tk) = source.drive_title_key(sec) {
-                    if crate::css::title_key_verifies(&tk, &read_sectors_list.iter().map(|(_, s)| *s).collect::<Vec<_>>())
-                        || read_sectors_list.iter().filter(|(_, s)| sector_is_css_scrambled(s)).count() < 2
-                    {
-                        active_title_key = Some(tk);
-                        stats.key_method = "drive-auth".into();
-                    } else {
-                        eprintln!("DVD CSS drive title key did not verify against scrambled sectors; trying plaintext recovery");
-                    }
-                }
-                if active_title_key.is_none() {
-                    let sample: Vec<[u8; SECTOR_SIZE]> =
-                        read_sectors_list.iter().map(|(_, s)| *s).collect();
-                    if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
-                        if crate::css::title_key_verifies(&tk, &sample) {
-                            active_title_key = Some(tk);
-                            stats.key_method = "known-plaintext".into();
+                    if active_title_key.is_none() {
+                        // Scan further scrambled packs across the remaining title cells.
+                        match scan_plaintext_title_key(source, &cells, sec) {
+                            Ok(Some(tk)) => {
+                                active_title_key = Some(tk);
+                                stats.key_method = "known-plaintext".into();
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                reader_err = Some(e);
+                                break 'cells;
+                            }
                         }
                     }
                 }
-                if active_title_key.is_none() {
-                    // Scan further scrambled packs across the remaining title cells.
-                    if let Some(tk) = scan_plaintext_title_key(source, &cells, sec)? {
-                        active_title_key = Some(tk);
-                        stats.key_method = "known-plaintext".into();
-                    }
-                }
-            }
 
-            for (_s_idx, mut sector) in read_sectors_list {
-                if sector_is_css_scrambled(&sector) {
-                    let Some(tk) = active_title_key else {
-                        let _ = fs::remove_file(out_mpg);
-                        return Err(
-                            "DVD sector is CSS-scrambled and title key could not be obtained from drive or plaintext recovery"
-                                .into(),
-                        );
-                    };
-                    if crate::css::descramble_sector(&tk, &mut sector) {
-                        stats.descrambled_sectors += 1;
-                    }
-                    if sector_is_css_scrambled(&sector) {
-                        stats.scrambled_remaining += 1;
-                        let _ = fs::remove_file(out_mpg);
-                        return Err("CSS descramble invariant violated: scrambled pack remained".into());
-                    }
+                unflushed_sectors += count;
+                let flush_after = current_bulk < max_bulk_cap || unflushed_sectors >= 1024;
+                if flush_after {
+                    unflushed_sectors = 0;
+                }
+                if chunk_tx
+                    .send(WriteChunk {
+                        buf: bulk_buf,
+                        len: chunk_len,
+                        title_key: active_title_key,
+                        flush_after,
+                    })
+                    .is_err()
+                {
+                    break 'cells;
                 }
 
-                let (keep, audio_sub) = filter_pack_stream(&sector, opts);
-                if !keep {
-                    continue;
-                }
-                if let Some(sub) = audio_sub {
-                    if !stats.audio_substreams_seen.contains(&sub) {
-                        stats.audio_substreams_seen.push(sub);
+                sec += step;
+                processed_sectors += step;
+                if processed_sectors % 512 < step {
+                    if let Err(e) = on_progress(processed_sectors, total_sectors.max(1)) {
+                        reader_err = Some(e);
+                        break 'cells;
                     }
                 }
-                out.write_all(&sector)
-                    .map_err(|e| format!("Write feature.mpg: {e}"))?;
-                stats.sectors_written += 1;
-                stats.bytes_written += SECTOR_SIZE as u64;
-            }
-
-            sec += step;
-            processed_sectors += step;
-            if processed_sectors % 512 < step {
-                on_progress(processed_sectors, total_sectors.max(1))?;
             }
         }
-    }
+        drop(chunk_tx);
+        let ws = writer_handle
+            .join()
+            .map_err(|_| "DVD extraction writer thread stopped unexpectedly".to_string())?;
+        if let Some(err) = reader_err {
+            return Err(err);
+        }
+        ws
+    });
+
+    let ws = match writer_result {
+        Ok(ws) => ws,
+        Err(err) => {
+            let _ = fs::remove_file(out_mpg);
+            return Err(err);
+        }
+    };
+    stats.descrambled_sectors = ws.descrambled_sectors;
+    stats.scrambled_remaining = ws.scrambled_remaining;
+    stats.sectors_written = ws.sectors_written;
+    stats.bytes_written = ws.bytes_written;
+    stats.audio_substreams_seen = ws.audio_substreams_seen;
 
     let (drive_status, auth_error) = source.drive_status();
     stats.drive_status = drive_status;
     stats.auth_error = auth_error;
-    out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
     on_progress(total_sectors.max(1), total_sectors.max(1))?;
     Ok(stats)
 }
@@ -1081,5 +1425,259 @@ mod tests {
         assert_eq!(picked.track.channels, 6);
         assert_eq!(picked.track.role, crate::disc_optical::ifo::AudioRole::Normal);
         assert_eq!(picked.substream_id, 0x80);
+    }
+
+    #[test]
+    fn bad_sector_bisection_avoids_repeated_bulk_crc_hammering() {
+        // Simulate a 1024-sector title with a single scratched sector at index 400.
+        // Without bisection, 512-sector bulk reads would hit sector 400 ~400 times.
+        struct CountingSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            bad_sector: u64,
+            failed_reads: usize,
+        }
+        impl SectorSource for CountingSource {
+            fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                let end = logical_sector + count as u64;
+                if self.bad_sector >= logical_sector && self.bad_sector < end {
+                    self.failed_reads += 1;
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                let avail = (self.sectors.len() as u64).saturating_sub(logical_sector) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[logical_sector as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let sectors: Vec<[u8; SECTOR_SIZE]> = (0..1024).map(|_| make_pack(0xE0, None, false)).collect();
+        let mut src = CountingSource {
+            sectors,
+            bad_sector: 400,
+            failed_reads: 0,
+        };
+        let pgc = dummy_pgc(1023);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-bisect-test-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 2,
+            max_consecutive_skips: 16,
+            ..Default::default()
+        };
+        let stats = extract_from_source(&mut src, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("bisection extraction must succeed");
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.skipped_sectors, 1);
+        assert_eq!(stats.sectors_written, 1023);
+        // 4 bulk bisection failures (512, 128, 32, 8) + 1 initial single-sector fail + 2 retries = 7 total!
+        assert!(
+            src.failed_reads <= 12,
+            "bisection should isolate scratched sector in <=12 failed reads, got {}",
+            src.failed_reads
+        );
+    }
+
+    #[test]
+    fn reverse_approach_rescues_sectors_and_preserves_order() {
+        // Simulate an optical tracking servo slip on sectors 20..=22 that fails
+        // on forward approach and succeeds once the drive reads past sector 22.
+        struct ReverseRecoverableSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            unlocked: bool,
+        }
+        impl SectorSource for ReverseRecoverableSource {
+            fn read_sectors(
+                &mut self,
+                logical_sector: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
+                let end = logical_sector + count as u64;
+                if !self.unlocked && logical_sector <= 22 && end > 20 {
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                if logical_sector >= 23 {
+                    self.unlocked = true;
+                }
+                let avail = (self.sectors.len() as u64).saturating_sub(logical_sector) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[logical_sector as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let sectors: Vec<[u8; SECTOR_SIZE]> = (0..40u32)
+            .map(|i| {
+                let mut p = make_pack(0xE0, None, false);
+                p[100..104].copy_from_slice(&i.to_be_bytes());
+                p
+            })
+            .collect();
+        let mut src = ReverseRecoverableSource {
+            sectors,
+            unlocked: false,
+        };
+        let pgc = dummy_pgc(39);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-reverse-rescue-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 1,
+            max_consecutive_skips: 16,
+            ..Default::default()
+        };
+        let stats = extract_from_source(&mut src, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("reverse rescue extraction must succeed");
+        let bytes = fs::read(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.rescued_sectors, 3);
+        assert_eq!(stats.skipped_sectors, 0);
+        assert_eq!(stats.sectors_written, 40);
+        // Every single sector 0..40 must appear in exact ascending order!
+        for i in 0..40u32 {
+            let off = i as usize * SECTOR_SIZE + 100;
+            let got = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+            assert_eq!(got, i, "sector order broken at index {i}");
+        }
+    }
+
+    #[test]
+    fn fast_dead_zone_bail_exits_in_two_probes_and_ramps_clean_chapters() {
+        struct DeadSource {
+            failed_calls: usize,
+        }
+        impl SectorSource for DeadSource {
+            fn read_sectors(&mut self, _: u64, _: usize, _: &mut [u8]) -> io::Result<usize> {
+                self.failed_calls += 1;
+                Err(io::Error::from_raw_os_error(23))
+            }
+        }
+        let mut dead = DeadSource { failed_calls: 0 };
+        let pgc = dummy_pgc(1023);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-fast-bail-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 2,
+            max_consecutive_skips: 64,
+            fast_dead_zone_bail: true,
+            ..Default::default()
+        };
+        let err = extract_from_source(&mut dead, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect_err("dead zone must bail immediately");
+        let _ = fs::remove_file(&out_path);
+        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert_eq!(
+            dead.failed_calls, 2,
+            "fast dead-zone bail must exit in exactly 2 probes, got {}",
+            dead.failed_calls
+        );
+
+        // Verify a clean chapter immediately ramps from 1-sector probe to full bulk speed.
+        struct BulkTrackingSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            max_count_seen: usize,
+        }
+        impl SectorSource for BulkTrackingSource {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                self.max_count_seen = self.max_count_seen.max(count);
+                let avail = (self.sectors.len() as u64).saturating_sub(sec) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[sec as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let mut clean = BulkTrackingSource {
+            sectors: (0..1024).map(|_| make_pack(0xE0, None, false)).collect(),
+            max_count_seen: 0,
+        };
+        let stats = extract_from_source(&mut clean, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("clean chapter must read");
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.sectors_written, 1024);
+        assert_eq!(clean.max_count_seen, BULK_SECTORS);
+
+        // Verify an isolated lone readable sector inside a dead scratch zone
+        // (like Chapter 14/17) still bails in <=3 failed probes without bulk
+        // bisections or 16-sector reverse-sweep hammering!
+        struct IsolatedSpeckInDeadZone {
+            good_sec: u64,
+            failed_calls: usize,
+            max_failed_count: usize,
+        }
+        impl SectorSource for IsolatedSpeckInDeadZone {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                if sec == self.good_sec && count == 1 {
+                    buf[..SECTOR_SIZE].copy_from_slice(&make_pack(0xE0, None, false));
+                    return Ok(1);
+                }
+                self.failed_calls += 1;
+                self.max_failed_count = self.max_failed_count.max(count);
+                Err(io::Error::from_raw_os_error(23))
+            }
+        }
+        for good_sec in [0u64, 16u64] {
+            let mut speck = IsolatedSpeckInDeadZone {
+                good_sec,
+                failed_calls: 0,
+                max_failed_count: 0,
+            };
+            let err = extract_from_source(&mut speck, &pgc, &out_path, &opts, |_, _| Ok(()))
+                .expect_err("dead zone with isolated readable sector must bail");
+            let _ = fs::remove_file(&out_path);
+            assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+            assert!(
+                speck.failed_calls <= 3,
+                "isolated speck at {good_sec} must bail in <=3 failed calls (no 16x reverse sweep!), got {}",
+                speck.failed_calls
+            );
+            assert_eq!(
+                speck.max_failed_count, 1,
+                "isolated speck at {good_sec} must not trigger 512-sector bulk bisections, got {}",
+                speck.max_failed_count
+            );
+        }
+
+        // Verify a patchy dying-sector ring (where 2 out of every 3 sectors read
+        // cleanly and reset consecutive_skips, like VTS_03_5.VOB Chapter 19)
+        // bails cleanly after 4 CRC errors instead of crawling for days.
+        struct PatchyBandSource {
+            failed_calls: usize,
+        }
+        impl SectorSource for PatchyBandSource {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                let end = sec + count as u64;
+                if (sec..end).any(|s| s > 0 && s % 3 == 0) {
+                    self.failed_calls += 1;
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                for i in 0..count {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&make_pack(0xE0, None, false));
+                }
+                Ok(count)
+            }
+        }
+        let mut patchy = PatchyBandSource { failed_calls: 0 };
+        let err = extract_from_source(&mut patchy, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect_err("patchy dying-sector band must bail instead of crawling");
+        let _ = fs::remove_file(&out_path);
+        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert!(
+            patchy.failed_calls <= 8,
+            "patchy band must bail quickly, got {} failed calls",
+            patchy.failed_calls
+        );
     }
 }

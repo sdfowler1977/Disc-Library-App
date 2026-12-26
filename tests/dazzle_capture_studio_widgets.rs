@@ -1447,7 +1447,7 @@ fn start_serve_process(
             .unwrap_or_default();
         panic!("--serve failed to advertise /mcp (got {line:?}, stderr={err:?})");
     }
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+    let key = std::fs::read_to_string(data_dir.join("server.key")).unwrap();
     (child, port, key.trim().to_owned())
 }
 

@@ -84,7 +84,7 @@ impl Serve {
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
-        let key = fs::read_to_string(data.join("harness-v2.key")).expect("the harness key exists");
+        let key = fs::read_to_string(data.join("server.key")).expect("the harness key exists");
         Self { child, port, key }
     }
 
@@ -769,13 +769,13 @@ fn provenance_unknown_fields_settings_validation_and_operations_widget_contract(
     assert_eq!(fs::read_to_string(&studio_path).unwrap(), bad_studio);
     fs::remove_file(&studio_path).unwrap();
 
-    // 4. Orphan disc_mastering control is absent from operations.dzv3 and digest self-verifies.
+    // 4. Wired disc_mastering control is present in operations.dzv3 and digest self-verifies.
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     assert!(
-        ops["controls"].get("disc_mastering").is_none(),
-        "orphan disc_mastering must not exist in operations.dzv3"
+        ops["controls"].get("disc_mastering").is_some(),
+        "wired disc_mastering control must exist in operations.dzv3"
     );
     let declared = ops["content_digest"].as_str().expect("content_digest");
     let mut body = ops.clone();

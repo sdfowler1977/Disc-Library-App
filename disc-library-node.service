@@ -1,5 +1,5 @@
 [Unit]
-Description=Disc Library MCP media worker
+Description=Disc Library Pure-Rust AI VSR & MCP Offload Worker
 After=network-online.target
 
 [Service]
@@ -8,16 +8,13 @@ WorkingDirectory=%h/Disc-Library
 EnvironmentFile=-%h/Disc-Library/worker.env
 ExecStart=%h/Disc-Library/engine/disc-node
 Restart=on-failure
-RestartSec=15
+RestartSec=10
 UMask=0077
 NoNewPrivileges=yes
-Nice=10
-CPUQuota=400%
-MemoryMax=5G
-TasksMax=160
 PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=%h/Disc-Library/state
+Environment=DISC_MEMORY_BUDGET_MODE=performance
 Environment=PYTHONDONTWRITEBYTECODE=1
 
 [Install]
