@@ -28,36 +28,61 @@ use sha2::{Digest, Sha256};
 // The contracts the declarations are written against
 // ---------------------------------------------------------------------------
 
-/// The declaration format the binding reads.
-pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
-/// The host contract format the declarations claim.
-pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
-/// The universal host the declarations are bound to.
-pub const HOST_ID: &str = "host.dazzle.universal";
-/// The host version the declarations claim.
-pub const HOST_VERSION: &str = "1.0.0";
+/// Active neutral, versionless declaration format.
+pub const WIDGET_FORMAT: &str = "widget.declaration";
+/// Active neutral, versionless host contract format.
+pub const HOST_FORMAT: &str = "widget.host";
+/// Active neutral universal host identifier.
+pub const HOST_ID: &str = "host.widget";
 /// The slot catalog the declarations claim.
 pub const SLOT_CATALOG_ID: &str = "slot_catalog.widget";
-/// The slot catalog schema version.
-pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
+
+/// Read-only compatibility mapping confined exclusively to inherited legacy
+/// declaration files (never emitted by active widget declarations).
+pub mod legacy_compat {
+    pub const LEGACY_WIDGET_FORMAT: &str = "dazzle.source.v3";
+    pub const LEGACY_HOST_FORMAT: &str = "dazzle.universal-host.v1";
+    pub const LEGACY_HOST_ID: &str = "host.dazzle.universal";
+    pub const LEGACY_HOST_VERSION: &str = "1.0.0";
+    pub const LEGACY_SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
+    pub const LEGACY_MACRO_PAD_WIDGET: &str = concat!("widget.disc-library.", "stream-deck-pad");
+
+    pub fn normalize_node_type(node_type: &str) -> &str {
+        match node_type {
+            "component.v3.layout.group" => "component.layout.group",
+            "component.v3.control.button" => "component.control.button",
+            "component.v3.control.toggle" => "component.control.toggle",
+            "component.v3.control.switch" => "component.control.switch",
+            "component.v3.control.choice_list" => "component.control.choice_list",
+            "component.v3.control.stepper" => "component.control.stepper",
+            "component.v3.control.text_field" => "component.control.text_field",
+            "component.v3.control.bounded_collection" => "component.control.bounded_collection",
+            "component.v3.data.readout" => "component.data.readout",
+            "component.v3.feedback.state_surface" => "component.feedback.state_surface",
+            other => other,
+        }
+    }
+}
 
 /// The capture studio widget identity.
 pub const CAPTURE_STUDIO_WIDGET: &str = "widget.disc-library.capture-studio";
 /// The capture studio declaration's path in the work tree.
 pub const CAPTURE_STUDIO_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-studio.dzv3");
+    concat!("design", "/widgets/widget.disc-library.capture-studio.json");
 /// The capture studio declaration, embedded at build time.
 pub const CAPTURE_STUDIO_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.dzv3"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.json"));
 
-/// The macro pad widget identity.
-pub const STREAM_DECK_PAD_WIDGET: &str = "widget.disc-library.stream-deck-pad";
+/// The macro pad widget identity (neutral active identifier).
+pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
+/// Backwards-compatible constant alias for the macro pad widget identity.
+pub const STREAM_DECK_PAD_WIDGET: &str = MACRO_PAD_WIDGET;
 /// The macro pad declaration's path in the work tree.
 pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.stream-deck-pad.dzv3");
+    concat!("design", "/widgets/widget.disc-library.macro-pad.json");
 /// The macro pad declaration, embedded at build time.
 pub const STREAM_DECK_PAD_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.stream-deck-pad.dzv3"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.macro-pad.json"));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
@@ -106,18 +131,18 @@ pub const PAD_KEY_COMMANDS: [&str; 15] = [
 /// The fields the capture studio's text controls bind.
 pub const CAPTURE_STUDIO_FIELDS: [&str; 2] = ["frame_rate", "bitrate"];
 
-/// The node types the two declarations may carry.
+/// The active neutral, versionless node types the two declarations carry.
 pub const NODE_TYPES: [&str; 10] = [
-    "component.v3.layout.group",
-    "component.v3.control.button",
-    "component.v3.control.toggle",
-    "component.v3.control.switch",
-    "component.v3.control.choice_list",
-    "component.v3.control.stepper",
-    "component.v3.control.text_field",
-    "component.v3.control.bounded_collection",
-    "component.v3.data.readout",
-    "component.v3.feedback.state_surface",
+    "component.layout.group",
+    "component.control.button",
+    "component.control.toggle",
+    "component.control.switch",
+    "component.control.choice_list",
+    "component.control.stepper",
+    "component.control.text_field",
+    "component.control.bounded_collection",
+    "component.data.readout",
+    "component.feedback.state_surface",
 ];
 
 /// The control values the two declarations may carry.
@@ -280,17 +305,17 @@ pub const WIDGET_SLOT_CATALOG: [CatalogSlot; 5] = [
 /// is a group that carries the widget class, exactly as the template
 /// declarations carry it.
 pub fn classes_for(node_type: &str) -> &'static [&'static str] {
-    match node_type {
-        "component.v3.layout.group" => &["group", "widget"],
-        "component.v3.control.button" => &["button"],
-        "component.v3.control.toggle" => &["toggle"],
-        "component.v3.control.switch" => &["switch"],
-        "component.v3.control.choice_list" => &["choice_list"],
-        "component.v3.control.stepper" => &["stepper"],
-        "component.v3.control.text_field" => &["text_field"],
-        "component.v3.control.bounded_collection" => &["bounded_collection"],
-        "component.v3.data.readout" => &["readout"],
-        "component.v3.feedback.state_surface" => &["state_surface"],
+    match legacy_compat::normalize_node_type(node_type) {
+        "component.layout.group" => &["group", "widget"],
+        "component.control.button" => &["button"],
+        "component.control.toggle" => &["toggle"],
+        "component.control.switch" => &["switch"],
+        "component.control.choice_list" => &["choice_list"],
+        "component.control.stepper" => &["stepper"],
+        "component.control.text_field" => &["text_field"],
+        "component.control.bounded_collection" => &["bounded_collection"],
+        "component.data.readout" => &["readout"],
+        "component.feedback.state_surface" => &["state_surface"],
         _ => &[],
     }
 }
@@ -557,7 +582,9 @@ fn sorted_str_array(value: Option<&Value>) -> Vec<String> {
 /// The rules the declaration must satisfy before the binding reads it: the
 /// format, the host, the identity and the catalog claim.
 fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), BindingError> {
-    if expect_str(document, "format")? != WIDGET_FORMAT {
+    let fmt = expect_str(document, "format")?;
+    let is_legacy = fmt == legacy_compat::LEGACY_WIDGET_FORMAT;
+    if fmt != WIDGET_FORMAT && !is_legacy {
         return Err(BindingError::Field {
             field: "format".to_owned(),
             message: format!("expected {WIDGET_FORMAT:?}"),
@@ -594,22 +621,35 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             field: "host_contract".to_owned(),
             message: "missing".to_owned(),
         })?;
-    if expect_str(host, "host_id")? != HOST_ID {
+    let expected_host_id = if is_legacy { legacy_compat::LEGACY_HOST_ID } else { HOST_ID };
+    if expect_str(host, "host_id")? != expected_host_id {
         return Err(BindingError::Field {
             field: "host_contract.host_id".to_owned(),
-            message: format!("expected {HOST_ID:?}"),
+            message: format!("expected {expected_host_id:?}"),
         });
     }
-    if expect_str(host, "format")? != HOST_FORMAT {
+    let expected_host_fmt = if is_legacy {
+        legacy_compat::LEGACY_HOST_FORMAT
+    } else {
+        HOST_FORMAT
+    };
+    if expect_str(host, "format")? != expected_host_fmt {
         return Err(BindingError::Field {
             field: "host_contract.format".to_owned(),
-            message: format!("expected {HOST_FORMAT:?}"),
+            message: format!("expected {expected_host_fmt:?}"),
         });
     }
-    if expect_str(host, "host_version")? != HOST_VERSION {
+    if is_legacy {
+        if expect_str(host, "host_version")? != legacy_compat::LEGACY_HOST_VERSION {
+            return Err(BindingError::Field {
+                field: "host_contract.host_version".to_owned(),
+                message: format!("expected {:?}", legacy_compat::LEGACY_HOST_VERSION),
+            });
+        }
+    } else if host.get("host_version").is_some() {
         return Err(BindingError::Field {
             field: "host_contract.host_version".to_owned(),
-            message: format!("expected {HOST_VERSION:?}"),
+            message: "active neutral declarations must omit versioned host_version".to_owned(),
         });
     }
     let catalog = host
@@ -624,11 +664,22 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {SLOT_CATALOG_ID:?}"),
         });
     }
-    if catalog.get("schema_version").and_then(|v| v.as_u64()) != Some(SLOT_CATALOG_SCHEMA_VERSION)
-    {
+    if is_legacy {
+        if catalog.get("schema_version").and_then(|v| v.as_u64())
+            != Some(legacy_compat::LEGACY_SLOT_CATALOG_SCHEMA_VERSION)
+        {
+            return Err(BindingError::Field {
+                field: "host_contract.slot_catalog.schema_version".to_owned(),
+                message: format!(
+                    "expected {}",
+                    legacy_compat::LEGACY_SLOT_CATALOG_SCHEMA_VERSION
+                ),
+            });
+        }
+    } else if catalog.get("schema_version").is_some() {
         return Err(BindingError::Field {
             field: "host_contract.slot_catalog.schema_version".to_owned(),
-            message: format!("expected {SLOT_CATALOG_SCHEMA_VERSION}"),
+            message: "active neutral declarations must omit numbered schema_version".to_owned(),
         });
     }
     let declared_slots = sorted_str_array(catalog.get("slots"));
@@ -759,12 +810,13 @@ fn walk_node(
             message: format!("the node {id:?} carries no layout order"),
         });
     }
-    if !NODE_TYPES.contains(&node_type) {
+    let normalized_type = legacy_compat::normalize_node_type(node_type);
+    if !NODE_TYPES.contains(&normalized_type) {
         return Err(BindingError::Node {
             message: format!("the node {id:?} carries the unknown type {node_type:?}"),
         });
     }
-    if !classes_for(node_type).contains(&widget_class) {
+    if !classes_for(normalized_type).contains(&widget_class) {
         return Err(BindingError::Node {
             message: format!(
                 "the node {id:?} carries the class {widget_class:?} for the type {node_type:?}"
@@ -806,13 +858,13 @@ fn walk_node(
                     message: format!("the node {id:?} carries the control {control:?}"),
                 });
             }
-            let expected = match node_type {
-                "component.v3.control.bounded_collection" => Some("bounded_collection"),
-                "component.v3.data.readout" => Some("readout"),
-                "component.v3.control.choice_list" => Some("choice_list"),
-                "component.v3.control.stepper" => Some("stepper"),
-                "component.v3.control.text_field" => Some("text_field"),
-                "component.v3.layout.group" => Some("exclusive_pair"),
+            let expected = match normalized_type {
+                "component.control.bounded_collection" => Some("bounded_collection"),
+                "component.data.readout" => Some("readout"),
+                "component.control.choice_list" => Some("choice_list"),
+                "component.control.stepper" => Some("stepper"),
+                "component.control.text_field" => Some("text_field"),
+                "component.layout.group" => Some("exclusive_pair"),
                 _ => None,
             };
             if let Some(want) = expected {
@@ -2432,7 +2484,10 @@ fn state_map<'a>(document: &'a Value) -> Result<Option<&'a serde_json::Map<Strin
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(map)) => {
             for key in map.keys() {
-                if key != CAPTURE_STUDIO_WIDGET && key != STREAM_DECK_PAD_WIDGET {
+                if key != CAPTURE_STUDIO_WIDGET
+                    && key != STREAM_DECK_PAD_WIDGET
+                    && key != legacy_compat::LEGACY_MACRO_PAD_WIDGET
+                {
                     return Err(format!("the saved widget state names unknown widget {key:?}"));
                 }
             }
@@ -2453,7 +2508,10 @@ pub fn states_from_document(
         .and_then(|m| m.get(CAPTURE_STUDIO_WIDGET))
         .unwrap_or(&Value::Null);
     let pad_doc = map
-        .and_then(|m| m.get(STREAM_DECK_PAD_WIDGET))
+        .and_then(|m| {
+            m.get(STREAM_DECK_PAD_WIDGET)
+                .or_else(|| m.get(legacy_compat::LEGACY_MACRO_PAD_WIDGET))
+        })
         .unwrap_or(&Value::Null);
     let studio = CaptureStudioState::from_state(studio_doc)?;
     let pad = StreamDeckPadState::from_state(pad_doc)?;
@@ -2726,7 +2784,7 @@ fn run_widget_command(
                     })?,
             }
         }
-        STREAM_DECK_PAD_WIDGET => {
+        STREAM_DECK_PAD_WIDGET | legacy_compat::LEGACY_MACRO_PAD_WIDGET => {
             if !allow_live && is_live_only_command(name) {
                 return Err(live_only_cli_error(name));
             }

@@ -889,7 +889,7 @@ fn run(
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
-    let mut audio = AudioSource::open(!audio_dsp.mic_1_disabled);
+    let mut audio = AudioSource::open(!audio_dsp.mic_1_disabled, audio_dsp.channel_count);
     if let Some(note) = audio.backend_note() {
         backend.push_str("; ");
         backend.push_str(&note);
@@ -1447,9 +1447,547 @@ struct AudioMixDspConfig {
     /// below full scale.
     ceiling_db: f64,
     eq_enabled: bool,
+    eq_bands: Vec<ParametricEqBand>,
+    source_filters: std::collections::BTreeMap<String, SourceFilterChainConfig>,
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+}
+
+/// Filter topology for a parametric equalizer biquad band (Robert Bristow-Johnson cookbook).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParametricEqFilterType {
+    Off,
+    HighPass,
+    LowShelf,
+    Peaking,
+    HighShelf,
+    LowPass,
+}
+
+impl ParametricEqFilterType {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high_pass" | "highpass" | "hpf" => Self::HighPass,
+            "low_shelf" | "lowshelf" => Self::LowShelf,
+            "peaking" | "peak" | "bell" => Self::Peaking,
+            "high_shelf" | "highshelf" => Self::HighShelf,
+            "low_pass" | "lowpass" | "lpf" => Self::LowPass,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// One independently tunable band of the parametric channel equalizer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParametricEqBand {
+    #[serde(default = "default_eq_band_enabled")]
+    pub enabled: bool,
+    pub filter_type: ParametricEqFilterType,
+    pub freq_hz: f64,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default = "default_eq_q")]
+    pub q: f64,
+}
+
+fn default_eq_band_enabled() -> bool {
+    true
+}
+
+fn default_eq_q() -> f64 {
+    0.707
+}
+
+fn default_parametric_eq_bands() -> Vec<ParametricEqBand> {
+    vec![
+        ParametricEqBand {
+            enabled: true,
+            filter_type: ParametricEqFilterType::HighPass,
+            freq_hz: 80.0,
+            gain_db: 0.0,
+            q: 0.707,
+        },
+        ParametricEqBand {
+            enabled: true,
+            filter_type: ParametricEqFilterType::LowShelf,
+            freq_hz: 250.0,
+            gain_db: 0.0,
+            q: 0.707,
+        },
+        ParametricEqBand {
+            enabled: true,
+            filter_type: ParametricEqFilterType::Peaking,
+            freq_hz: 2_500.0,
+            gain_db: 2.5,
+            q: 1.2,
+        },
+        ParametricEqBand {
+            enabled: true,
+            filter_type: ParametricEqFilterType::HighShelf,
+            freq_hz: 8_000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        },
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BiquadCoeffs {
+    const IDENTITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    fn from_band(band: &ParametricEqBand, sample_rate: f64) -> Self {
+        if !band.enabled || band.filter_type == ParametricEqFilterType::Off {
+            return Self::IDENTITY;
+        }
+        let sr = sample_rate.max(8_000.0);
+        let nyquist = sr * 0.49;
+        let freq = band.freq_hz.clamp(20.0, nyquist.min(20_000.0));
+        let q = band.q.clamp(0.1, 24.0);
+        let gain_db = band.gain_db.clamp(-24.0, 24.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq / sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+        let a_amp = 10.0_f64.powf(gain_db / 40.0);
+
+        let (b0, b1, b2, a0, a1, a2) = match band.filter_type {
+            ParametricEqFilterType::Off => return Self::IDENTITY,
+            ParametricEqFilterType::HighPass => (
+                (1.0 + cos_w0) * 0.5,
+                -(1.0 + cos_w0),
+                (1.0 + cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            ParametricEqFilterType::LowPass => (
+                (1.0 - cos_w0) * 0.5,
+                1.0 - cos_w0,
+                (1.0 - cos_w0) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            ParametricEqFilterType::Peaking => {
+                if gain_db.abs() < 1e-6 {
+                    return Self::IDENTITY;
+                }
+                (
+                    1.0 + alpha * a_amp,
+                    -2.0 * cos_w0,
+                    1.0 - alpha * a_amp,
+                    1.0 + alpha / a_amp,
+                    -2.0 * cos_w0,
+                    1.0 - alpha / a_amp,
+                )
+            }
+            ParametricEqFilterType::LowShelf => {
+                if gain_db.abs() < 1e-6 {
+                    return Self::IDENTITY;
+                }
+                let beta = 2.0 * a_amp.sqrt() * alpha;
+                (
+                    a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + beta),
+                    2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0),
+                    a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - beta),
+                    (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + beta,
+                    -2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0),
+                    (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - beta,
+                )
+            }
+            ParametricEqFilterType::HighShelf => {
+                if gain_db.abs() < 1e-6 {
+                    return Self::IDENTITY;
+                }
+                let beta = 2.0 * a_amp.sqrt() * alpha;
+                (
+                    a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + beta),
+                    -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0),
+                    a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - beta),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + beta,
+                    2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0),
+                    (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - beta,
+                )
+            }
+        };
+        if a0.abs() < 1e-12 {
+            return Self::IDENTITY;
+        }
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+}
+
+/// Direct Form II Transposed per-band, per-channel state for up to 16 bands x 8 channels.
+#[derive(Clone, Debug, Default)]
+struct ParametricEqState {
+    z1: Vec<[f64; 8]>,
+    z2: Vec<[f64; 8]>,
+}
+
+fn apply_parametric_eq(
+    samples: &mut [f64],
+    channels: usize,
+    sample_rate: f64,
+    bands: &[ParametricEqBand],
+    state: &mut ParametricEqState,
+) {
+    let ch = channels.clamp(1, 8);
+    if samples.len() < ch || bands.is_empty() {
+        return;
+    }
+    let count = bands.len().min(16);
+    if state.z1.len() != count {
+        state.z1.resize(count, [0.0; 8]);
+        state.z2.resize(count, [0.0; 8]);
+    }
+    for (band_idx, band) in bands.iter().take(count).enumerate() {
+        if !band.enabled || band.filter_type == ParametricEqFilterType::Off {
+            continue;
+        }
+        let c = BiquadCoeffs::from_band(band, sample_rate);
+        if (c.b0 - 1.0).abs() < 1e-12
+            && c.b1.abs() < 1e-12
+            && c.b2.abs() < 1e-12
+            && c.a1.abs() < 1e-12
+            && c.a2.abs() < 1e-12
+        {
+            continue;
+        }
+        let z1 = &mut state.z1[band_idx];
+        let z2 = &mut state.z2[band_idx];
+        for frame in samples.chunks_exact_mut(ch) {
+            for k in 0..ch {
+                let x = frame[k];
+                let y = c.b0 * x + z1[k];
+                z1[k] = c.b1 * x - c.a1 * y + z2[k];
+                z2[k] = c.b2 * x - c.a2 * y;
+                frame[k] = y;
+            }
+        }
+    }
+}
+
+/// Independent per-source OBS-style filter chain (`audio.source_filters_json`),
+/// keyed by source ID (`"desktop"`, `"mic"`, `"track:N"`, or scene audio source ID).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceFilterChainConfig {
+    pub gain_db: f64,
+    pub invert_polarity: bool,
+    pub noise_suppression_enabled: bool,
+    pub noise_suppression_method: String,
+    pub noise_suppression_level_db: f64,
+    pub noise_gate_enabled: bool,
+    pub noise_gate_close_db: f64,
+    pub noise_gate_open_db: f64,
+    pub noise_gate_attack_ms: f64,
+    pub noise_gate_hold_ms: f64,
+    pub noise_gate_release_ms: f64,
+    pub expander_enabled: bool,
+    pub expander_preset: String,
+    pub expander_threshold_db: f64,
+    pub expander_ratio: f64,
+    pub expander_attack_ms: f64,
+    pub expander_release_ms: f64,
+    pub expander_output_gain_db: f64,
+    pub expander_detector: String,
+    pub eq_enabled: bool,
+    pub eq_bands: Vec<ParametricEqBand>,
+    pub compressor_enabled: bool,
+    pub compressor_threshold_db: f64,
+    pub compressor_ratio: f64,
+    pub compressor_attack_ms: f64,
+    pub compressor_release_ms: f64,
+    pub compressor_output_gain_db: f64,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f64,
+    pub limiter_attack_ms: f64,
+    pub limiter_release_ms: f64,
+}
+
+impl Default for SourceFilterChainConfig {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            invert_polarity: false,
+            noise_suppression_enabled: false,
+            noise_suppression_method: "adaptive".into(),
+            noise_suppression_level_db: -30.0,
+            noise_gate_enabled: false,
+            noise_gate_close_db: -45.0,
+            noise_gate_open_db: -32.0,
+            noise_gate_attack_ms: 25.0,
+            noise_gate_hold_ms: 200.0,
+            noise_gate_release_ms: 150.0,
+            expander_enabled: false,
+            expander_preset: "expander".into(),
+            expander_threshold_db: -40.0,
+            expander_ratio: 2.0,
+            expander_attack_ms: 10.0,
+            expander_release_ms: 50.0,
+            expander_output_gain_db: 0.0,
+            expander_detector: "rms".into(),
+            eq_enabled: false,
+            eq_bands: Vec::new(),
+            compressor_enabled: false,
+            compressor_threshold_db: -18.0,
+            compressor_ratio: 4.0,
+            compressor_attack_ms: 6.0,
+            compressor_release_ms: 60.0,
+            compressor_output_gain_db: 0.0,
+            limiter_enabled: false,
+            limiter_ceiling_db: -1.0,
+            limiter_attack_ms: 1.0,
+            limiter_release_ms: 60.0,
+        }
+    }
+}
+
+struct SourceFilterChainState {
+    ns_band_floor: [f64; 4],
+    ns_band_env: [f64; 4],
+    ns_band_gain: [f64; 4],
+    ns_lp1: [f64; 8],
+    ns_lp2: [f64; 8],
+    ns_lp3: [f64; 8],
+    ns_initialized: bool,
+    gate_open: bool,
+    gate_hold_remaining: usize,
+    gate_gain: f64,
+    exp_rms_sq: f64,
+    exp_gain_db: f64,
+    eq_state: ParametricEqState,
+    comp_gain_db: f64,
+    limiter_gain_db: f64,
+}
+
+impl Default for SourceFilterChainState {
+    fn default() -> Self {
+        Self {
+            ns_band_floor: [1e-4; 4],
+            ns_band_env: [0.0; 4],
+            ns_band_gain: [1.0; 4],
+            ns_lp1: [0.0; 8],
+            ns_lp2: [0.0; 8],
+            ns_lp3: [0.0; 8],
+            ns_initialized: false,
+            gate_open: false,
+            gate_hold_remaining: 0,
+            gate_gain: 0.0,
+            exp_rms_sq: 0.0,
+            exp_gain_db: 0.0,
+            eq_state: ParametricEqState::default(),
+            comp_gain_db: 0.0,
+            limiter_gain_db: 0.0,
+        }
+    }
+}
+
+fn apply_source_filter_chain(
+    chunk: AudioChunk,
+    cfg: &SourceFilterChainConfig,
+    state: &mut SourceFilterChainState,
+) -> AudioChunk {
+    let ch = usize::from(chunk.channels).clamp(1, 8);
+    if chunk.samples.len() < ch {
+        return chunk;
+    }
+    let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
+
+    // 1. Gain + Polarity Invert
+    let gain_lin = 10.0_f64.powf(cfg.gain_db.clamp(-60.0, 30.0) / 20.0)
+        * if cfg.invert_polarity { -1.0 } else { 1.0 };
+    if (gain_lin - 1.0).abs() > 1e-9 {
+        for s in &mut buf {
+            *s *= gain_lin;
+        }
+    }
+
+    // 2. Per-source 4-band adaptive noise suppression
+    if cfg.noise_suppression_enabled {
+        let mut ns_state = AudioMixDspState {
+            ns_band_floor: state.ns_band_floor,
+            ns_band_env: state.ns_band_env,
+            ns_band_gain: state.ns_band_gain,
+            ns_lp1: state.ns_lp1,
+            ns_lp2: state.ns_lp2,
+            ns_lp3: state.ns_lp3,
+            ns_initialized: state.ns_initialized,
+            ..AudioMixDspState::default()
+        };
+        let mut ns_cfg = AudioMixDspConfig::from_registry(None);
+        ns_cfg.noise_suppression_enabled = true;
+        ns_cfg.noise_suppression_method = cfg.noise_suppression_method.clone();
+        ns_cfg.noise_suppression_level_db = cfg.noise_suppression_level_db;
+        apply_live_noise_suppression(&mut buf, ch, &ns_cfg, &mut ns_state);
+        state.ns_band_floor = ns_state.ns_band_floor;
+        state.ns_band_env = ns_state.ns_band_env;
+        state.ns_band_gain = ns_state.ns_band_gain;
+        state.ns_lp1 = ns_state.ns_lp1;
+        state.ns_lp2 = ns_state.ns_lp2;
+        state.ns_lp3 = ns_state.ns_lp3;
+        state.ns_initialized = ns_state.ns_initialized;
+    }
+
+    // 3. Per-source noise gate
+    if cfg.noise_gate_enabled {
+        let close_lin = 10.0_f64.powf(cfg.noise_gate_close_db / 20.0);
+        let open_lin = 10.0_f64.powf(cfg.noise_gate_open_db.max(cfg.noise_gate_close_db) / 20.0);
+        let peak_norm = buf.iter().fold(0.0f64, |m, &s| m.max(s.abs() / 32768.0));
+        let hold_frames = (cfg.noise_gate_hold_ms.max(0.0) * 48.0).round() as usize;
+        let block_frames = buf.len() / ch;
+        if state.gate_open {
+            if peak_norm >= close_lin {
+                state.gate_hold_remaining = hold_frames;
+            } else if state.gate_hold_remaining > block_frames {
+                state.gate_hold_remaining -= block_frames;
+            } else {
+                state.gate_hold_remaining = 0;
+                state.gate_open = false;
+            }
+        } else if peak_norm >= open_lin {
+            state.gate_open = true;
+            state.gate_hold_remaining = hold_frames;
+        }
+        let target = if state.gate_open { 1.0 } else { 0.0 };
+        let coeff = if target > state.gate_gain {
+            one_pole_coefficient(cfg.noise_gate_attack_ms)
+        } else {
+            one_pole_coefficient(cfg.noise_gate_release_ms)
+        };
+        for frame in buf.chunks_exact_mut(ch) {
+            state.gate_gain = (state.gate_gain + (target - state.gate_gain) * coeff).clamp(0.0, 1.0);
+            for s in frame.iter_mut() {
+                *s *= state.gate_gain;
+            }
+        }
+    }
+
+    // 4. Per-source downward expander
+    if cfg.expander_enabled {
+        let thresh = 10.0_f64.powf(cfg.expander_threshold_db / 20.0) * 32768.0;
+        let eff_ratio = if cfg.expander_preset.eq_ignore_ascii_case("gate") {
+            cfg.expander_ratio.max(10.0)
+        } else {
+            cfg.expander_ratio.clamp(1.0, 20.0)
+        };
+        let use_rms = !cfg.expander_detector.eq_ignore_ascii_case("peak");
+        let rms_coeff = one_pole_coefficient(10.0);
+        let attack = one_pole_coefficient(cfg.expander_attack_ms);
+        let release = one_pole_coefficient(cfg.expander_release_ms);
+        let out_gain = 10.0_f64.powf(cfg.expander_output_gain_db / 20.0);
+        for frame in buf.chunks_exact_mut(ch) {
+            let level = if use_rms {
+                let mean_sq = frame.iter().map(|&s| s * s).sum::<f64>() / ch as f64;
+                state.exp_rms_sq += (mean_sq - state.exp_rms_sq) * rms_coeff;
+                state.exp_rms_sq.max(0.0).sqrt()
+            } else {
+                frame.iter().fold(0.0f64, |m, &s| m.max(s.abs()))
+            };
+            let target_db = if thresh > 0.0 && level < thresh {
+                let safe_lvl = level.max(thresh * 1e-4);
+                let below_db = 20.0 * (safe_lvl / thresh).log10();
+                (below_db * (eff_ratio - 1.0)).clamp(-60.0, 0.0)
+            } else {
+                0.0
+            };
+            let coeff = if target_db > state.exp_gain_db { attack } else { release };
+            state.exp_gain_db += (target_db - state.exp_gain_db) * coeff;
+            let gain = 10.0_f64.powf(state.exp_gain_db / 20.0) * out_gain;
+            for s in frame.iter_mut() {
+                *s *= gain;
+            }
+        }
+    }
+
+    // 5. Per-source multi-band parametric EQ
+    if cfg.eq_enabled && !cfg.eq_bands.is_empty() {
+        apply_parametric_eq(
+            &mut buf,
+            ch,
+            f64::from(chunk.sample_rate.max(8_000)),
+            &cfg.eq_bands,
+            &mut state.eq_state,
+        );
+    }
+
+    // 6. Per-source compressor
+    if cfg.compressor_enabled {
+        let thresh = 10.0_f64.powf(cfg.compressor_threshold_db / 20.0) * 32768.0;
+        let inv_ratio = 1.0 / cfg.compressor_ratio.max(1.0);
+        let attack = one_pole_coefficient(cfg.compressor_attack_ms);
+        let release = one_pole_coefficient(cfg.compressor_release_ms);
+        let out_gain = 10.0_f64.powf(cfg.compressor_output_gain_db / 20.0);
+        for frame in buf.chunks_exact_mut(ch) {
+            let av = frame.iter().fold(0.0f64, |m, &s| m.max(s.abs()));
+            let target_db = if av > thresh && thresh > 0.0 {
+                20.0 * ((thresh + (av - thresh) * inv_ratio) / av).log10()
+            } else {
+                0.0
+            };
+            let coeff = if target_db < state.comp_gain_db { attack } else { release };
+            state.comp_gain_db += (target_db - state.comp_gain_db) * coeff;
+            let gain = 10.0_f64.powf(state.comp_gain_db / 20.0) * out_gain;
+            for s in frame.iter_mut() {
+                *s *= gain;
+            }
+        }
+    }
+
+    // 7. Per-source brickwall peak limiter
+    let clamp_lim = if cfg.limiter_enabled {
+        let ceiling_lin = limiter_ceiling(cfg.limiter_ceiling_db);
+        let attack = one_pole_coefficient(cfg.limiter_attack_ms);
+        let release = one_pole_coefficient(cfg.limiter_release_ms);
+        for frame in buf.chunks_exact_mut(ch) {
+            let peak = frame.iter().fold(0.0f64, |m, &s| m.max(s.abs()));
+            let target_db = if peak > ceiling_lin {
+                20.0 * (ceiling_lin / peak).log10()
+            } else {
+                0.0
+            };
+            let coeff = if target_db < state.limiter_gain_db { attack } else { release };
+            state.limiter_gain_db += (target_db - state.limiter_gain_db) * coeff;
+            let gain = 10.0_f64.powf(state.limiter_gain_db / 20.0);
+            for s in frame.iter_mut() {
+                *s *= gain;
+            }
+        }
+        ceiling_lin
+    } else {
+        f64::from(i16::MAX)
+    };
+
+    AudioChunk {
+        sample_rate: chunk.sample_rate,
+        channels: chunk.channels,
+        samples: buf
+            .into_iter()
+            .map(|v| v.round().clamp(-clamp_lim, clamp_lim) as i16)
+            .collect(),
+    }
 }
 
 fn parse_channel_layout_count(layout: &str) -> usize {
@@ -1530,6 +2068,8 @@ impl AudioMixDspConfig {
                 lookahead_ms: 5.0,
                 ceiling_db: -1.0,
                 eq_enabled: false,
+                eq_bands: default_parametric_eq_bands(),
+                source_filters: Default::default(),
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
@@ -1616,6 +2156,60 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
+        let eq_bands: Vec<ParametricEqBand> = r
+            .get_text("audio.eq_bands_json")
+            .ok()
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<Vec<ParametricEqBand>>(trimmed)
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                }
+            })
+            .unwrap_or_else(|| {
+                let defaults = default_parametric_eq_bands();
+                (1..=4)
+                    .map(|idx| {
+                        let d = &defaults[idx - 1];
+                        let filter_type = r
+                            .get_text(&format!("audio.eq_band_{idx}_type"))
+                            .ok()
+                            .map(|s| ParametricEqFilterType::parse(&s))
+                            .unwrap_or(d.filter_type);
+                        let freq_hz = r
+                            .get_float(&format!("audio.eq_band_{idx}_freq_hz"))
+                            .unwrap_or(d.freq_hz);
+                        let gain_db = r
+                            .get_float(&format!("audio.eq_band_{idx}_gain_db"))
+                            .unwrap_or(d.gain_db);
+                        let q = r
+                            .get_float(&format!("audio.eq_band_{idx}_q"))
+                            .unwrap_or(d.q);
+                        ParametricEqBand {
+                            enabled: filter_type != ParametricEqFilterType::Off,
+                            filter_type,
+                            freq_hz,
+                            gain_db,
+                            q,
+                        }
+                    })
+                    .collect()
+            });
+        let source_filters: std::collections::BTreeMap<String, SourceFilterChainConfig> = r
+            .get_text("audio.source_filters_json")
+            .ok()
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str(trimmed).ok()
+                }
+            })
+            .unwrap_or_default();
         Self {
             enabled_tracks,
             channel_count,
@@ -1667,6 +2261,8 @@ impl AudioMixDspConfig {
             lookahead_ms: r.get_float("audio.lookahead_ms").unwrap_or(5.0),
             ceiling_db: r.get_float("audio.ceiling_db").unwrap_or(-1.0),
             eq_enabled: r.get_bool("audio.eq_enabled").unwrap_or(false),
+            eq_bands,
+            source_filters,
             restoration_preset: r
                 .get_text("audio.restoration_preset")
                 .unwrap_or_else(|_| "off".into()),
@@ -1696,8 +2292,8 @@ struct AudioMixDspState {
     exp_gain_db: f64,
     /// The compressor's current gain reduction in decibels (0 transparent).
     comp_gain_db: f64,
-    hp_prev_in: [f64; 8],
-    hp_prev_out: [f64; 8],
+    eq_state: ParametricEqState,
+    source_states: std::collections::BTreeMap<String, SourceFilterChainState>,
     program_limiter: LimiterState,
     stream_limiter: LimiterState,
 }
@@ -1718,8 +2314,8 @@ impl Default for AudioMixDspState {
             exp_rms_sq: 0.0,
             exp_gain_db: 0.0,
             comp_gain_db: 0.0,
-            hp_prev_in: [0.0; 8],
-            hp_prev_out: [0.0; 8],
+            eq_state: ParametricEqState::default(),
+            source_states: std::collections::BTreeMap::new(),
             program_limiter: LimiterState::default(),
             stream_limiter: LimiterState::default(),
         }
@@ -2272,7 +2868,21 @@ fn mix_scene_audio(
         }
         Ok(())
     };
-    if let Some(audio) = loopback {
+    let apply_per_source = |chunk: AudioChunk,
+                            keys: &[&str],
+                            dsp: &AudioMixDspConfig,
+                            state: &mut AudioMixDspState|
+     -> AudioChunk {
+        for &k in keys {
+            if let Some(cfg) = dsp.source_filters.get(k) {
+                let st = state.source_states.entry(k.to_string()).or_default();
+                return apply_source_filter_chain(chunk, cfg, st);
+            }
+        }
+        chunk
+    };
+    if let Some(raw_audio) = loopback {
+        let audio = apply_per_source(raw_audio, &["desktop", "track:1", "track:3"], dsp, dsp_state);
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1))
         {
@@ -2292,7 +2902,8 @@ fn mix_scene_audio(
     }
     // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     let mut next_scene_track_id = 2u64;
-    if let Some(mic_audio) = mic_input {
+    if let Some(raw_mic) = mic_input {
+        let mic_audio = apply_per_source(raw_mic, &["mic", "track:2"], dsp, dsp_state);
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain)?;
@@ -2318,9 +2929,11 @@ fn mix_scene_audio(
         let Some(source) = session.registry_mut().get_mut(&id) else {
             continue;
         };
-        let Some(audio) = source.take_audio(pts_ms)? else {
+        let Some(raw_audio) = source.take_audio(pts_ms)? else {
             continue;
         };
+        let track_key = format!("track:{track_id}");
+        let audio = apply_per_source(raw_audio, &[id.as_str(), track_key.as_str()], dsp, dsp_state);
         let tr_gain = gain(track_id);
         measured.insert(track_id, measure_pcm_meter(&audio.samples, tr_gain, &dsp.meter_type));
         add_to(&mut samples, &audio, tr_gain)?;
@@ -2454,20 +3067,16 @@ fn mix_scene_audio(
         }
     }
 
-    // Stage 4: Rumble high-pass + presence EQ across all channels.
+    // Stage 4: True multi-band parametric channel equalizer (64-bit RBJ biquad cascade)
+    // across all 1..=8 output channels with per-band type, frequency, gain dB, and Q.
     if dsp.eq_enabled {
-        // 80 Hz rumble high-pass (`alpha = 0.9896` at 48 kHz) + gentle presence lift.
-        let alpha = 0.9896f64;
-        for frame in samples.chunks_exact_mut(out_channels) {
-            for ch in 0..out_channels {
-                let x = frame[ch];
-                let hp = alpha * (dsp_state.hp_prev_out[ch] + x - dsp_state.hp_prev_in[ch]);
-                let diff = x - dsp_state.hp_prev_in[ch];
-                dsp_state.hp_prev_in[ch] = x;
-                dsp_state.hp_prev_out[ch] = hp;
-                frame[ch] = hp + diff * 0.12;
-            }
-        }
+        apply_parametric_eq(
+            &mut samples,
+            out_channels,
+            48_000.0,
+            &dsp.eq_bands,
+            &mut dsp_state.eq_state,
+        );
     }
 
     // Stage 5: Channel-linked downward compressor with independent attack/release,
@@ -2995,9 +3604,17 @@ impl MediaFileSource {
         let clip = crate::footage::read(path)?;
         if clip.frames.is_empty() { return Err("Media source has no video frames".into()); }
         let mut clip = clip;
-        clip.audio = clip.audio.into_iter().map(|sound|
-            crate::audio_mastering::fold_to_channels(&sound, 2,
-                crate::audio_mastering::LowFrequencyRouting::Drop)).collect();
+        clip.audio = clip.audio.into_iter().map(|sound| {
+            if (1..=8).contains(&sound.channels) {
+                sound
+            } else {
+                crate::audio_mastering::fold_to_channels(
+                    &sound,
+                    2,
+                    crate::audio_mastering::LowFrequencyRouting::Drop,
+                )
+            }
+        }).collect();
         Ok(Self { clip, clock, audio_at: 0 })
     }
 }
@@ -3015,31 +3632,32 @@ impl FrameSource for MediaFileSource {
 
     fn take_audio(&mut self, pts_ms: u64) -> R<Option<AudioChunk>> {
         let Some(sound) = self.clip.audio.first() else { return Ok(None) };
+        let ch = sound.channels.clamp(1, 8);
         if sound.frames() == 0 || pts_ms <= self.audio_at { return Ok(None) }
         let start = (u128::from(self.audio_at) * 48_000 / 1000) as usize;
         let end = (u128::from(pts_ms) * 48_000 / 1000) as usize;
         self.audio_at = pts_ms;
-        let mut samples = Vec::with_capacity((end - start) * 2);
+        let mut samples = Vec::with_capacity((end - start) * ch);
         let video_frames_at_48k = (self.clip.frames.len() as u128 * 48_000
             * u128::from(self.clip.fps.1) / u128::from(self.clip.fps.0)).max(1);
         for output_frame in start..end {
             let within_video = output_frame as u128 % video_frames_at_48k;
             let source_pos = within_video as f64 * f64::from(sound.sample_rate) / 48_000.0;
             if source_pos >= sound.frames() as f64 {
-                samples.extend_from_slice(&[0, 0]);
+                samples.extend(std::iter::repeat_n(0i16, ch));
                 continue;
             }
             let first = source_pos.floor() as usize;
             let next = (first + 1).min(sound.frames() - 1);
             let fraction = (source_pos - first as f64) as f32;
-            for channel in 0..2 {
-                let left = sound.samples[first * 2 + channel];
-                let right = sound.samples[next * 2 + channel];
+            for channel in 0..ch {
+                let left = sound.samples[first * ch + channel];
+                let right = sound.samples[next * ch + channel];
                 let value = left + (right - left) * fraction;
                 samples.push((value.clamp(-1.0, 1.0) * 32767.0).round() as i16);
             }
         }
-        Ok(Some(AudioChunk { sample_rate: 48_000, channels: 2, samples }))
+        Ok(Some(AudioChunk { sample_rate: 48_000, channels: ch as u16, samples }))
     }
 }
 
@@ -4132,9 +4750,11 @@ struct AudioSource {
 }
 
 impl AudioSource {
-    fn open(enable_mic: bool) -> Self {
+    fn open(enable_mic: bool, requested_channels: usize) -> Self {
+        let req_ch = requested_channels.clamp(1, 8) as u8;
         #[cfg(windows)]
         {
+            let _ = req_ch;
             Self {
                 loopback: disc_os_ffi::capture_win::WasapiLoopback::open(),
                 mic: if enable_mic {
@@ -4147,9 +4767,9 @@ impl AudioSource {
         #[cfg(target_os = "linux")]
         {
             Self {
-                loopback: disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback(),
+                loopback: disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch),
                 mic: if enable_mic {
-                    disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone()
+                    disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_channels(req_ch)
                 } else {
                     None
                 },
@@ -4157,32 +4777,39 @@ impl AudioSource {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = enable_mic;
+            let _ = (enable_mic, req_ch);
             Self {}
         }
     }
 
-    /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA).
+    /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA)
+    /// along with their native captured channel counts (1..=8ch).
     fn backend_note(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            match (self.loopback.is_some(), self.mic.is_some()) {
-                (true, true) => Some("WASAPI Desktop + Mic".into()),
-                (true, false) => Some("WASAPI Desktop".into()),
-                (false, true) => Some("WASAPI Mic".into()),
-                (false, false) => None,
+            match (self.loopback.as_ref(), self.mic.as_ref()) {
+                (Some(l), Some(m)) => Some(format!(
+                    "WASAPI Desktop ({}ch) + Mic ({}ch)",
+                    l.channels(),
+                    m.channels()
+                )),
+                (Some(l), None) => Some(format!("WASAPI Desktop ({}ch)", l.channels())),
+                (None, Some(m)) => Some(format!("WASAPI Mic ({}ch)", m.channels())),
+                (None, None) => None,
             }
         }
         #[cfg(target_os = "linux")]
         {
             match (self.loopback.as_ref(), self.mic.as_ref()) {
                 (Some(l), Some(m)) => Some(format!(
-                    "{} Desktop + {} Mic",
+                    "{} Desktop ({}ch) + {} Mic ({}ch)",
                     l.backend().label(),
-                    m.backend().label()
+                    l.channels(),
+                    m.backend().label(),
+                    m.channels()
                 )),
-                (Some(l), None) => Some(format!("{} Desktop", l.backend().label())),
-                (None, Some(m)) => Some(format!("{} Mic", m.backend().label())),
+                (Some(l), None) => Some(format!("{} Desktop ({}ch)", l.backend().label(), l.channels())),
+                (None, Some(m)) => Some(format!("{} Mic ({}ch)", m.backend().label(), m.channels())),
                 (None, None) => None,
             }
         }
@@ -4192,45 +4819,52 @@ impl AudioSource {
         }
     }
 
-    /// Whatever desktop loopback and microphone audio were captured since the last read.
+    /// Whatever desktop loopback and microphone audio were captured since the last read,
+    /// preserving all native device channels (`1..=8`) end-to-end without stereo folding.
     fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
         #[cfg(any(windows, target_os = "linux"))]
-        let decode_chunk = |bytes: Vec<u8>| -> Option<AudioChunk> {
+        let decode_chunk = |channels: u16, bytes: Vec<u8>| -> Option<AudioChunk> {
+            let ch = channels.clamp(1, 8);
             if bytes.is_empty() {
                 return None;
             }
-            let samples = bytes
+            let samples: Vec<i16> = bytes
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect();
+            if samples.len() < usize::from(ch) {
+                return None;
+            }
             Some(AudioChunk {
                 sample_rate: 48_000,
-                channels: 2,
+                channels: ch,
                 samples,
             })
         };
         #[cfg(windows)]
         {
-            let loop_chunk = self
-                .loopback
-                .as_ref()
-                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
-            let mic_chunk = self
-                .mic
-                .as_ref()
-                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
+            let loop_chunk = self.loopback.as_ref().and_then(|l| {
+                let (ch, bytes) =
+                    l.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
+                decode_chunk(ch, bytes)
+            });
+            let mic_chunk = self.mic.as_ref().and_then(|m| {
+                let (ch, bytes) =
+                    m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
+                decode_chunk(ch, bytes)
+            });
             (loop_chunk, mic_chunk)
         }
         #[cfg(target_os = "linux")]
         {
-            let loop_chunk = self
-                .loopback
-                .as_ref()
-                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm()));
-            let mic_chunk = self
-                .mic
-                .as_ref()
-                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm()));
+            let loop_chunk = self.loopback.as_ref().and_then(|l| {
+                let (ch, bytes) = l.read_multichannel_48k_pcm();
+                decode_chunk(ch, bytes)
+            });
+            let mic_chunk = self.mic.as_ref().and_then(|m| {
+                let (ch, bytes) = m.read_multichannel_48k_pcm();
+                decode_chunk(ch, bytes)
+            });
             (loop_chunk, mic_chunk)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -6125,6 +6759,142 @@ mod tests {
         assert!(
             rms_out < 120.0,
             "noise suppression + expander must strongly attenuate quiet hiss, got rms={rms_out:.1}"
+        );
+    }
+
+    #[test]
+    fn parametric_eq_shapes_frequency_response_accurately_with_band_type_freq_gain_and_q() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let measure_gain_db = |reg: &SettingsRegistry, freq_hz: f64| -> f64 {
+            let dsp = AudioMixDspConfig::from_registry(Some(reg));
+            let mut st = AudioMixDspState::default();
+            let total_frames = 9_600usize; // 200 ms at 48 kHz for clean steady-state response
+            let amp = 4_000.0f64;
+            let mut buf = vec![0.0f64; total_frames * 2];
+            for f in 0..total_frames {
+                let v = (2.0 * std::f64::consts::PI * freq_hz * f as f64 / 48_000.0).sin() * amp;
+                buf[f * 2] = v;
+                buf[f * 2 + 1] = v;
+            }
+            apply_parametric_eq(&mut buf, 2, 48_000.0, &dsp.eq_bands, &mut st.eq_state);
+            // Measure RMS over second half (steady state)
+            let start = total_frames / 2;
+            let mut sum_sq = 0.0f64;
+            for f in start..total_frames {
+                let s = buf[f * 2];
+                sum_sq += s * s;
+            }
+            let out_rms = (sum_sq / (total_frames - start) as f64).sqrt();
+            let in_rms = amp / std::f64::consts::SQRT_2;
+            20.0 * (out_rms / in_rms).max(1e-6).log10()
+        };
+
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.eq_enabled", SettingValue::Bool(true)).unwrap();
+        // Band 1: 150 Hz high-pass (Q=0.707)
+        reg.set_user("audio.eq_band_1_type", SettingValue::Text("high_pass".into())).unwrap();
+        reg.set_user("audio.eq_band_1_freq_hz", SettingValue::Float(150.0)).unwrap();
+        reg.set_user("audio.eq_band_1_q", SettingValue::Float(0.707)).unwrap();
+        // Band 2: Off
+        reg.set_user("audio.eq_band_2_type", SettingValue::Text("off".into())).unwrap();
+        // Band 3: +10 dB narrow peaking bell at 1000 Hz (Q=4.0)
+        reg.set_user("audio.eq_band_3_type", SettingValue::Text("peaking".into())).unwrap();
+        reg.set_user("audio.eq_band_3_freq_hz", SettingValue::Float(1000.0)).unwrap();
+        reg.set_user("audio.eq_band_3_gain_db", SettingValue::Float(10.0)).unwrap();
+        reg.set_user("audio.eq_band_3_q", SettingValue::Float(4.0)).unwrap();
+        // Band 4: -8 dB high-shelf at 4500 Hz (Q=0.707)
+        reg.set_user("audio.eq_band_4_type", SettingValue::Text("high_shelf".into())).unwrap();
+        reg.set_user("audio.eq_band_4_freq_hz", SettingValue::Float(4500.0)).unwrap();
+        reg.set_user("audio.eq_band_4_gain_db", SettingValue::Float(-8.0)).unwrap();
+        reg.set_user("audio.eq_band_4_q", SettingValue::Float(0.707)).unwrap();
+
+        let g_40 = measure_gain_db(&reg, 40.0);
+        let g_400 = measure_gain_db(&reg, 400.0);
+        let g_1000 = measure_gain_db(&reg, 1000.0);
+        let g_10000 = measure_gain_db(&reg, 10000.0);
+
+        assert!(g_40 < -18.0, "150 Hz 2nd-order HPF must attenuate 40 Hz >18 dB, got {g_40:.2} dB");
+        assert!(g_400.abs() < 1.5, "400 Hz passband away from narrow Q=4 1kHz bell must stay near 0 dB, got {g_400:.2} dB");
+        assert!((8.5..=11.5).contains(&g_1000), "+10 dB peaking at 1 kHz must boost ~+10 dB, got {g_1000:.2} dB");
+        assert!((-9.5..=-6.5).contains(&g_10000), "-8 dB high-shelf at 4.5 kHz must cut 10 kHz ~-8 dB, got {g_10000:.2} dB");
+    }
+
+    #[test]
+    fn per_source_filter_chains_apply_independently_to_desktop_and_mic_in_8ch_mix() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.channels", SettingValue::Text("surround_7_1".into())).unwrap();
+        reg.set_user("audio.limiter_enabled", SettingValue::Bool(false)).unwrap();
+        reg.set_user("output.record_audio_tracks", SettingValue::Text("1,2,3".into())).unwrap();
+        let filters_json = serde_json::json!({
+            "desktop": {
+                "gain_db": -6.0,
+                "invert_polarity": true
+            },
+            "mic": {
+                "gain_db": 6.0,
+                "eq_enabled": true,
+                "eq_bands": [
+                    { "enabled": true, "filter_type": "high_pass", "freq_hz": 200.0, "gain_db": 0.0, "q": 0.707 }
+                ]
+            }
+        })
+        .to_string();
+        reg.set_user("audio.source_filters_json", SettingValue::Text(filters_json)).unwrap();
+
+        let dsp = AudioMixDspConfig::from_registry(Some(&reg));
+        assert_eq!(dsp.channel_count, 8);
+        assert!(dsp.source_filters.contains_key("desktop"));
+        assert!(dsp.source_filters.contains_key("mic"));
+
+        // Feed discrete 8-channel desktop chunk where each channel carries a distinct positive amplitude
+        // (1000, 2000, ..., 8000) and stereo mic with 1 kHz tone.
+        let frames = 960usize;
+        let mut desktop_8ch = Vec::with_capacity(frames * 8);
+        for _ in 0..frames {
+            for c in 0..8 {
+                desktop_8ch.push(((c + 1) * 1000) as i16);
+            }
+        }
+        let mut mic_stereo = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = ((2.0 * std::f64::consts::PI * 1000.0 * f as f64 / 48_000.0).sin() * 2000.0).round() as i16;
+            mic_stereo.push(s);
+            mic_stereo.push(s);
+        }
+
+        let mut session = session();
+        let mut state = AudioMixDspState::default();
+        let mixed = mix_scene_audio(
+            &mut session,
+            0,
+            Some(AudioChunk { sample_rate: 48_000, channels: 8, samples: desktop_8ch }),
+            Some(AudioChunk { sample_rate: 48_000, channels: 2, samples: mic_stereo }),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+
+        // Isolated desktop stem (Track 3): all 8 channels must be distinct, polarity-inverted, and ~-6 dB (~0.501x)!
+        let desk = mixed.isolated_desktop.expect("isolated desktop stem");
+        assert_eq!(desk.channels, 8);
+        for c in 0..8 {
+            let expected = -((c + 1) as f64 * 1000.0 * 10.0_f64.powf(-6.0 / 20.0));
+            let actual = f64::from(desk.samples[100 * 8 + c]);
+            assert!(
+                (actual - expected).abs() < 4.0,
+                "desktop ch {c} must preserve discrete channel with -6 dB + polarity invert: expected {expected:.1}, got {actual:.1}"
+            );
+        }
+
+        // Isolated mic stem (Track 2): +6 dB (~2.0x) on 1 kHz tone -> peak near 4000, NOT inverted/attenuated like desktop!
+        let mic = mixed.isolated_mic.expect("isolated mic stem");
+        let mic_peak = mic.samples.iter().map(|&s| s.abs()).max().unwrap_or(0);
+        assert!(
+            mic_peak > 3_500 && mic_peak < 4_500,
+            "mic filter chain (+6 dB + 200 Hz HPF) must boost 1 kHz tone to ~4000 peak independently of desktop, got {mic_peak}"
         );
     }
 

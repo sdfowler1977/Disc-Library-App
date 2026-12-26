@@ -1201,22 +1201,22 @@ impl Av1MsacEncoder {
     }
 
     fn finish(mut self) -> Vec<u8> {
-        // Choose a value strictly inside [low, low + rng) with clean low zeros.
-        let mut l = (self.low + 0x3FFF) & !0x3FFF;
-        if l < self.low {
-            l += 0x4000;
+        // Choose a value strictly inside [low, low + rng) with bit 14 (the
+        // `exit_symbol` trailing bit at `trailingBitPosition`) equal to 1 and
+        // all lower bits equal to 0. Because `rng >= 0x8000`, `e` always lies
+        // strictly within `[low, low + rng)`.
+        let mut e = (self.low + 0x3FFF) & !0x3FFF;
+        if (e & 0x4000) == 0 {
+            e += 0x4000;
         }
-        // Flush all remaining buffered bits plus two guard bytes for 15-bit refill.
-        l <<= 16;
+        e <<= 16;
         self.cnt += 16;
-        while self.cnt >= 0 {
+        while self.cnt >= 7 {
             let shift = (self.cnt + 16) as u32;
-            self.precarry.push((l >> shift) as u16);
-            l &= (1u64 << shift) - 1;
+            self.precarry.push((e >> shift) as u16);
+            e &= (1u64 << shift) - 1;
             self.cnt -= 8;
         }
-        self.precarry.push(0);
-        self.precarry.push(0);
         let mut out = vec![0u8; self.precarry.len()];
         let mut carry = 0u16;
         for i in (0..self.precarry.len()).rev() {
@@ -1237,20 +1237,28 @@ const AV1_PART_8X8_CDF: [[u16; 3]; 4] = [
     [9_896, 18_783, 25_853],
 ];
 const AV1_PART_16X16_CDF: [[u16; 9]; 4] = [
-    [15_597, 18_388, 20_601, 27_694, 28_495, 29_296, 29_930, 30_564, 31_365],
-    [7_374, 9_152, 12_753, 27_271, 27_885, 28_499, 29_555, 30_611, 31_225],
-    [6_337, 10_842, 12_111, 26_362, 28_062, 29_762, 30_143, 30_524, 32_224],
-    [1_923, 2_831, 3_559, 31_032, 31_388, 31_744, 32_023, 32_302, 32_658],
+    [15_597, 20_929, 24_571, 26_706, 27_664, 28_821, 29_601, 30_571, 31_902],
+    [7_925, 11_043, 16_785, 22_470, 23_971, 25_043, 26_651, 28_701, 29_834],
+    [5_414, 13_269, 15_111, 20_488, 22_360, 24_500, 25_537, 26_336, 32_117],
+    [2_662, 6_362, 8_614, 20_860, 23_053, 24_778, 26_436, 27_829, 31_171],
 ];
-const AV1_PART_32_64_CDF: [[u16; 9]; 4] = [
-    [28_236, 28_625, 28_919, 32_194, 32_311, 32_428, 32_511, 32_594, 32_711],
-    [8_950, 9_845, 12_152, 29_994, 30_278, 30_562, 31_254, 31_946, 32_230],
-    [7_103, 8_887, 9_467, 30_561, 31_141, 31_721, 31_914, 32_107, 32_687],
-    [1_184, 1_632, 2_011, 31_952, 32_111, 32_270, 32_400, 32_530, 32_689],
+const AV1_PART_32X32_CDF: [[u16; 9]; 4] = [
+    [18_462, 20_920, 23_124, 27_647, 28_227, 29_049, 29_519, 30_178, 31_544],
+    [7_689, 9_060, 12_056, 24_992, 25_660, 26_182, 26_951, 28_041, 29_052],
+    [6_015, 9_009, 10_062, 24_544, 25_409, 26_545, 27_071, 27_526, 32_047],
+    [1_394, 2_208, 2_796, 28_614, 29_061, 29_466, 29_840, 30_185, 31_899],
 ];
-const AV1_SKIP_CDF: [u16; 3] = [24_576, 16_384, 8_192];
-const AV1_KF_Y_DC_CDF0: u16 = 12_016;
-const AV1_UV_DC_CFL_ALLOWED_CDF0: u16 = 18_377;
+const AV1_PART_64X64_CDF: [[u16; 9]; 4] = [
+    [20_137, 21_547, 23_078, 29_566, 29_837, 30_261, 30_524, 30_892, 31_724],
+    [6_732, 7_490, 9_497, 27_944, 28_250, 28_515, 28_969, 29_630, 30_104],
+    [5_945, 7_663, 8_348, 28_683, 29_117, 29_749, 30_064, 30_298, 32_238],
+    [870, 1_212, 1_487, 31_198, 31_394, 31_574, 31_743, 31_881, 32_332],
+];
+const AV1_SKIP_CDF: [u16; 3] = [31_671, 16_515, 4_576];
+// Default_Intra_Frame_Y_Mode_Cdf[0][0] (above=DC_PRED, left=DC_PRED, Intra_Mode_Context[DC_PRED]=0)
+const AV1_KF_Y_DC_CDF0: u16 = 15_588;
+// Default_Uv_Mode_Cfl_Allowed_Cdf[DC_PRED][0] (Lossless=1 && BLOCK_8X8 chroma residual is BLOCK_4X4)
+const AV1_UV_DC_CFL_ALLOWED_CDF0: u16 = 10_407;
 const AV1_TXB_SKIP_4X4_Q0_CDF: [u16; 13] = [
     31_849, 5_892, 12_112, 21_935, 20_289, 27_473, 32_487, 7_654, 19_473, 29_984, 9_961, 30_242,
     32_117,
@@ -1259,41 +1267,337 @@ const AV1_EOB_PT_16_Q0_CDF: [[u16; 4]; 2] = [
     [840, 1_039, 1_980, 4_895],
     [3_247, 4_950, 9_688, 14_563],
 ];
-const AV1_COEFF_BASE_EOB_4X4_Q0_CTX0: [[u16; 2]; 2] = [[17_837, 29_055], [17_837, 29_055]];
-const AV1_COEFF_BR_4X4_Q0_CTX0: [[u16; 3]; 2] = [
-    [14_298, 20_718, 24_174],
-    [14_298, 20_718, 24_174],
+// Default_Eob_Extra_Cdf[qctx=0][txSz=TX_4X4][ptype][0..3]
+const AV1_EOB_EXTRA_4X4_Q0_CDF: [[u16; 3]; 2] = [
+    [16_961, 17_223, 7_621],
+    [19_069, 22_525, 13_377],
 ];
-const AV1_DC_SIGN_Q0_CDF: [[u16; 3]; 2] = [[16_000, 13_056, 18_816], [18_816, 15_232, 12_928]];
+// Default_Dc_Sign_Cdf[qctx=0][ptype][ctx]
+const AV1_DC_SIGN_Q0_CDF: [[u16; 3]; 2] = [
+    [16_000, 13_056, 18_816],
+    [15_232, 12_928, 17_280],
+];
+// Default_Coeff_Base_Eob_Cdf[qctx=0][txSz=TX_4X4][ptype][0..4]
+const AV1_COEFF_BASE_EOB_4X4_Q0_CDF: [[[u16; 2]; 4]; 2] = [
+    [
+        [17_837, 29_055],
+        [29_600, 31_446],
+        [30_844, 31_878],
+        [24_926, 28_948],
+    ],
+    [
+        [21_365, 30_026],
+        [30_512, 32_423],
+        [31_658, 32_621],
+        [29_630, 31_881],
+    ],
+];
+// Default_Coeff_Base_Cdf[qctx=0][txSz=TX_4X4][ptype][0..26] (2D TX_4X4 uses contexts 0..=25)
+const AV1_COEFF_BASE_4X4_Q0_CDF: [[[u16; 3]; 26]; 2] = [
+    [
+        [4_034, 8_930, 12_727],
+        [18_082, 29_741, 31_877],
+        [12_596, 26_124, 30_493],
+        [9_446, 21_118, 27_005],
+        [6_308, 15_141, 21_279],
+        [2_463, 6_357, 9_783],
+        [20_667, 30_546, 31_929],
+        [13_043, 26_123, 30_134],
+        [8_151, 18_757, 24_778],
+        [5_255, 12_839, 18_632],
+        [2_820, 7_206, 11_161],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [15_736, 27_553, 30_604],
+        [11_210, 23_794, 28_787],
+        [5_947, 13_874, 19_701],
+        [4_215, 9_323, 13_891],
+        [2_833, 6_462, 10_059],
+    ],
+    [
+        [6_302, 16_444, 21_761],
+        [23_040, 31_538, 32_475],
+        [15_196, 28_452, 31_496],
+        [10_020, 22_946, 28_514],
+        [6_533, 16_862, 23_501],
+        [3_538, 9_816, 15_076],
+        [24_444, 31_875, 32_525],
+        [15_881, 28_924, 31_635],
+        [9_922, 22_873, 28_466],
+        [6_527, 16_966, 23_691],
+        [4_114, 11_303, 17_220],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [8_192, 16_384, 24_576],
+        [20_201, 30_770, 32_209],
+        [14_754, 28_071, 31_258],
+        [8_378, 20_186, 26_517],
+        [5_916, 15_299, 21_978],
+        [4_268, 11_583, 17_901],
+    ],
+];
+// Default_Coeff_Br_Cdf[qctx=0][txSz=TX_4X4][ptype][0..21]
+const AV1_COEFF_BR_4X4_Q0_CDF: [[[u16; 3]; 21]; 2] = [
+    [
+        [14_298, 20_718, 24_174],
+        [12_536, 19_601, 23_789],
+        [8_712, 15_051, 19_503],
+        [6_170, 11_327, 15_434],
+        [4_742, 8_926, 12_538],
+        [3_803, 7_317, 10_546],
+        [1_696, 3_317, 4_871],
+        [14_392, 19_951, 22_756],
+        [15_978, 23_218, 26_818],
+        [12_187, 19_474, 23_889],
+        [9_176, 15_640, 20_259],
+        [7_068, 12_655, 17_028],
+        [5_656, 10_442, 14_472],
+        [2_580, 4_992, 7_244],
+        [12_136, 18_049, 21_426],
+        [13_784, 20_721, 24_481],
+        [10_836, 17_621, 21_900],
+        [8_372, 14_444, 18_847],
+        [6_523, 11_779, 16_000],
+        [5_337, 9_898, 13_760],
+        [3_034, 5_860, 8_462],
+    ],
+    [
+        [15_967, 22_905, 26_286],
+        [13_534, 20_654, 24_579],
+        [9_504, 16_092, 20_535],
+        [6_975, 12_568, 16_903],
+        [5_364, 10_091, 14_020],
+        [4_357, 8_370, 11_857],
+        [2_506, 4_934, 7_218],
+        [23_032, 28_815, 30_936],
+        [19_540, 26_704, 29_719],
+        [15_158, 22_969, 27_097],
+        [11_408, 18_865, 23_650],
+        [8_885, 15_448, 20_250],
+        [7_108, 12_853, 17_416],
+        [4_231, 8_041, 11_480],
+        [19_823, 26_490, 29_156],
+        [18_890, 25_929, 28_932],
+        [15_660, 23_491, 27_433],
+        [12_147, 19_776, 24_488],
+        [9_728, 16_774, 21_649],
+        [7_919, 14_277, 19_066],
+        [5_440, 10_170, 14_185],
+    ],
+];
+const AV1_DEFAULT_SCAN_4X4: [usize; 16] = [
+    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+];
+const AV1_COEFF_BASE_CTX_OFFSET_4X4: [[usize; 4]; 4] = [
+    [0, 1, 6, 6],
+    [1, 6, 6, 21],
+    [6, 6, 21, 21],
+    [6, 21, 21, 21],
+];
+const AV1_SIG_REF_DIFF_OFFSET_2D: [(isize, isize); 5] = [(0, 1), (1, 0), (1, 1), (0, 2), (2, 0)];
+const AV1_MAG_REF_OFFSET_2D: [(isize, isize); 3] = [(0, 1), (1, 0), (1, 1)];
 
+/// AV1 Spec §8.3.2 `split_or_horz` / `split_or_vert` derived binary CDF0.
+/// `horizontal_edge == true` means `!has_rows && has_cols` (`split_or_horz`);
+/// `horizontal_edge == false` means `has_rows && !has_cols` (`split_or_vert`).
 fn av1_part_split_prob(cdf: &[u16; 9], horizontal_edge: bool) -> u16 {
-    let p_none = cdf[0];
     let p_horz = cdf[1].saturating_sub(cdf[0]);
     let p_vert = cdf[2].saturating_sub(cdf[1]);
+    let p_split = cdf[3].saturating_sub(cdf[2]);
     let p_horz_a = cdf[4].saturating_sub(cdf[3]);
     let p_horz_b = cdf[5].saturating_sub(cdf[4]);
     let p_vert_a = cdf[6].saturating_sub(cdf[5]);
     let p_vert_b = cdf[7].saturating_sub(cdf[6]);
     let p_horz_4 = cdf[8].saturating_sub(cdf[7]);
     let p_vert_4 = 32_768u16.saturating_sub(cdf[8]);
-    let sum = if horizontal_edge {
-        p_none
-            .saturating_add(p_horz)
+    let psum = if horizontal_edge {
+        // split_or_horz
+        p_vert
+            .saturating_add(p_split)
             .saturating_add(p_horz_a)
-            .saturating_add(p_horz_b)
-            .saturating_add(p_horz_4)
-    } else {
-        p_none
-            .saturating_add(p_vert)
             .saturating_add(p_vert_a)
             .saturating_add(p_vert_b)
             .saturating_add(p_vert_4)
+    } else {
+        // split_or_vert
+        p_horz
+            .saturating_add(p_split)
+            .saturating_add(p_horz_a)
+            .saturating_add(p_horz_b)
+            .saturating_add(p_vert_a)
+            .saturating_add(p_horz_4)
     };
-    sum.clamp(1, 32_767)
+    32_768u16.saturating_sub(psum).clamp(1, 32_767)
+}
+
+/// Exact reversible 1D forward 4-point Walsh-Hadamard transform (exact integer
+/// inverse of AOMedia AV1 Specification §7.13.2.10 `iwht1d(shift = 0)`).
+#[inline]
+fn av1_fwht1d_4(x: [i32; 4]) -> [i32; 4] {
+    let a1 = x[0] + x[1];
+    let d1 = x[3] - x[2];
+    let e = (a1 - d1) >> 1;
+    let q3 = e - x[1];
+    let q1 = e - x[2];
+    let q0 = a1 - q1;
+    let q2 = d1 + q3;
+    [q0, q1, q2, q3]
+}
+
+/// Exact AOMedia AV1 Specification §7.13.2.10 1D inverse 4-point Walsh-Hadamard transform.
+#[inline]
+fn av1_iwht1d_4(t: [i32; 4], shift: u32) -> [i32; 4] {
+    let mut a = t[0] >> shift;
+    let mut c = t[1] >> shift;
+    let mut d = t[2] >> shift;
+    let mut b = t[3] >> shift;
+    a += c;
+    d -= b;
+    let e = (a - d) >> 1;
+    b = e - b;
+    c = e - c;
+    a -= b;
+    d += c;
+    [a, b, c, d]
+}
+
+/// Exact 2D forward 4×4 reversible Walsh-Hadamard transform for AV1 lossless
+/// mode (`CodedLossless = 1`). Because AV1 §7.13.3 applies row `iwht(shift=2)`
+/// on `Quant * 4` followed by column `iwht(shift=0)`, the exact inverse applies
+/// column `fwht` first and row `fwht` second.
+fn av1_fwht4x4_lossless(residual: &[i32; 16]) -> [i32; 16] {
+    let mut tmp = [0i32; 16];
+    for col in 0..4 {
+        let out = av1_fwht1d_4([
+            residual[col],
+            residual[4 + col],
+            residual[8 + col],
+            residual[12 + col],
+        ]);
+        tmp[col] = out[0];
+        tmp[4 + col] = out[1];
+        tmp[8 + col] = out[2];
+        tmp[12 + col] = out[3];
+    }
+    let mut quant = [0i32; 16];
+    for row in 0..4 {
+        let out = av1_fwht1d_4([
+            tmp[row * 4],
+            tmp[row * 4 + 1],
+            tmp[row * 4 + 2],
+            tmp[row * 4 + 3],
+        ]);
+        quant[row * 4] = out[0];
+        quant[row * 4 + 1] = out[1];
+        quant[row * 4 + 2] = out[2];
+        quant[row * 4 + 3] = out[3];
+    }
+    quant
+}
+
+/// Exact AOMedia AV1 Specification §7.13.3 2D inverse 4×4 Walsh-Hadamard
+/// transform for lossless mode (`dc_q(0) = ac_q(0) = 4`, row `shift = 2`,
+/// column `shift = 0`).
+fn av1_iwht4x4_lossless(quant: &[i32; 16]) -> [i32; 16] {
+    let mut tmp = [0i32; 16];
+    for row in 0..4 {
+        let deq = [
+            (quant[row * 4] * 4).clamp(-32_768, 32_767),
+            (quant[row * 4 + 1] * 4).clamp(-32_768, 32_767),
+            (quant[row * 4 + 2] * 4).clamp(-32_768, 32_767),
+            (quant[row * 4 + 3] * 4).clamp(-32_768, 32_767),
+        ];
+        let out = av1_iwht1d_4(deq, 2);
+        for col in 0..4 {
+            tmp[row * 4 + col] = out[col].clamp(-32_768, 32_767);
+        }
+    }
+    let mut residual = [0i32; 16];
+    for col in 0..4 {
+        let out = av1_iwht1d_4(
+            [tmp[col], tmp[4 + col], tmp[8 + col], tmp[12 + col]],
+            0,
+        );
+        residual[col] = out[0];
+        residual[4 + col] = out[1];
+        residual[8 + col] = out[2];
+        residual[12 + col] = out[3];
+    }
+    residual
+}
+
+#[inline]
+fn av1_coeff_base_eob_ctx_4x4(c: usize) -> usize {
+    if c == 0 {
+        0
+    } else if c <= 2 {
+        1
+    } else if c <= 4 {
+        2
+    } else {
+        3
+    }
+}
+
+#[inline]
+fn av1_coeff_base_ctx_4x4(pos: usize, levels: &[u32; 16]) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let row = (pos >> 2) as isize;
+    let col = (pos & 3) as isize;
+    let mut mag = 0u32;
+    for &(dr, dc) in &AV1_SIG_REF_DIFF_OFFSET_2D {
+        let nr = row + dr;
+        let nc = col + dc;
+        if (0..4).contains(&nr) && (0..4).contains(&nc) {
+            mag += levels[(nr as usize) * 4 + (nc as usize)].min(3);
+        }
+    }
+    let ctx = ((mag + 1) >> 1).min(4) as usize;
+    ctx + AV1_COEFF_BASE_CTX_OFFSET_4X4[row as usize][col as usize]
+}
+
+#[inline]
+fn av1_coeff_br_ctx_4x4(pos: usize, levels: &[u32; 16]) -> usize {
+    let row = (pos >> 2) as isize;
+    let col = (pos & 3) as isize;
+    let mut mag = 0u32;
+    for &(dr, dc) in &AV1_MAG_REF_OFFSET_2D {
+        let nr = row + dr;
+        let nc = col + dc;
+        if (0..4).contains(&nr) && (0..4).contains(&nc) {
+            mag += levels[(nr as usize) * 4 + (nc as usize)].min(15);
+        }
+    }
+    let mag_ctx = ((mag + 1) >> 1).min(6) as usize;
+    if pos == 0 {
+        mag_ctx
+    } else if row < 2 && col < 2 {
+        mag_ctx + 7
+    } else {
+        mag_ctx + 14
+    }
 }
 
 /// Pure-Rust AV1 Main Profile (8-bit 4:2:0) all-intra encoder emitting spec-compliant
-/// `OBU_SEQUENCE_HEADER`, `av1C`, `OBU_TEMPORAL_DELIMITER`, and lossless `TX_4X4` `OBU_FRAME`s.
+/// `OBU_SEQUENCE_HEADER`, `av1C`, `OBU_TEMPORAL_DELIMITER`, and bit-exact lossless
+/// `TX_4X4` `WHT_WHT` `OBU_FRAME`s preserving every source luma and chroma sample.
 struct Av1IntraEncoder {
     width: usize,
     height: usize,
@@ -1446,42 +1750,102 @@ impl Av1IntraEncoder {
         b.finish_aligned()
     }
 
-    fn encode_dc_tx4x4(
+    /// Encode all 16 Walsh-Hadamard transform coefficients of a lossless `TX_4X4`
+    /// block per AOMedia AV1 Specification v1.0.0 §5.11.39 (`coeffs()`), returning
+    /// `(cul_level, dc_category)` for neighbor context updates.
+    fn encode_tx4x4_lossless(
         ec: &mut Av1MsacEncoder,
         ptype: usize,
         txb_skip_ctx: usize,
         dc_sign_ctx: usize,
-        dc_q: i32,
-    ) {
-        if dc_q == 0 {
+        quant: &[i32; 16],
+    ) -> (u8, u8) {
+        let mut eob = 0usize;
+        for (c, &pos) in AV1_DEFAULT_SCAN_4X4.iter().enumerate() {
+            if quant[pos] != 0 {
+                eob = c + 1;
+            }
+        }
+        if eob == 0 {
             ec.put_bool_cdf(AV1_TXB_SKIP_4X4_Q0_CDF[txb_skip_ctx], true);
-            return;
+            return (0, 0);
         }
         ec.put_bool_cdf(AV1_TXB_SKIP_4X4_Q0_CDF[txb_skip_ctx], false);
-        // eob_pt = 1 (symbol 0 -> eob = 1, DC coefficient only)
-        ec.put_symbol(&AV1_EOB_PT_16_Q0_CDF[ptype], 0, 5);
-        let abs_v = dc_q.unsigned_abs();
-        let base_sym = (abs_v.saturating_sub(1)).min(2) as usize;
-        ec.put_symbol(&AV1_COEFF_BASE_EOB_4X4_Q0_CTX0[ptype], base_sym, 3);
-        if abs_v > 3 {
-            let mut rem = abs_v - 4;
-            for _ in 0..4 {
-                let br = rem.min(3) as usize;
-                ec.put_symbol(&AV1_COEFF_BR_4X4_Q0_CTX0[ptype], br, 4);
-                if br < 3 {
-                    rem = 0;
-                    break;
-                }
-                rem -= 3;
-            }
-            ec.put_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx], dc_q < 0);
-            if rem > 0 || abs_v >= 16 {
-                let golomb_val = abs_v.saturating_sub(16);
-                ec.put_golomb(golomb_val);
-            }
+
+        // Signal `eob_pt_16` and optional `eob_extra` + equiprobable `eob_extra_bit`s.
+        let (eob_pt, base_eob, extra_bits) = if eob == 1 {
+            (1usize, 1usize, 0usize)
+        } else if eob == 2 {
+            (2, 2, 0)
+        } else if eob <= 4 {
+            (3, 3, 1)
+        } else if eob <= 8 {
+            (4, 5, 2)
         } else {
-            ec.put_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx], dc_q < 0);
+            (5, 9, 3)
+        };
+        ec.put_symbol(&AV1_EOB_PT_16_Q0_CDF[ptype], eob_pt - 1, 5);
+        if extra_bits > 0 {
+            let offset = eob - base_eob;
+            let top_bit = ((offset >> (extra_bits - 1)) & 1) != 0;
+            ec.put_bool_cdf(AV1_EOB_EXTRA_4X4_Q0_CDF[ptype][eob_pt - 3], top_bit);
+            for shift in (0..(extra_bits - 1)).rev() {
+                ec.put_bit_equiprobable(((offset >> shift) & 1) != 0);
+            }
         }
+
+        // Reverse-scan magnitude pass: `coeff_base_eob` / `coeff_base` + `coeff_br`.
+        let mut coded_levels = [0u32; 16];
+        for c in (0..eob).rev() {
+            let pos = AV1_DEFAULT_SCAN_4X4[c];
+            let abs_v = quant[pos].unsigned_abs();
+            let mut level = if c == eob - 1 {
+                let ctx = av1_coeff_base_eob_ctx_4x4(c);
+                let sym = (abs_v.saturating_sub(1)).min(2) as usize;
+                ec.put_symbol(&AV1_COEFF_BASE_EOB_4X4_Q0_CDF[ptype][ctx], sym, 3);
+                (sym as u32) + 1
+            } else {
+                let ctx = av1_coeff_base_ctx_4x4(pos, &coded_levels);
+                let sym = abs_v.min(3) as usize;
+                ec.put_symbol(&AV1_COEFF_BASE_4X4_Q0_CDF[ptype][ctx], sym, 4);
+                sym as u32
+            };
+            if level > 2 {
+                let br_ctx = av1_coeff_br_ctx_4x4(pos, &coded_levels);
+                for _ in 0..4 {
+                    let rem = abs_v.saturating_sub(level);
+                    let br = rem.min(3) as usize;
+                    ec.put_symbol(&AV1_COEFF_BR_4X4_Q0_CDF[ptype][br_ctx], br, 4);
+                    level += br as u32;
+                    if br < 3 {
+                        break;
+                    }
+                }
+            }
+            coded_levels[pos] = level;
+        }
+
+        // Forward-scan signs + exp-Golomb remainder for levels > NUM_BASE_LEVELS + COEFF_BASE_RANGE (14).
+        let mut cul_level = 0u32;
+        let mut dc_category = 0u8;
+        for c in 0..eob {
+            let pos = AV1_DEFAULT_SCAN_4X4[c];
+            let val = quant[pos];
+            let abs_v = val.unsigned_abs();
+            if abs_v != 0 {
+                if c == 0 {
+                    ec.put_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx], val < 0);
+                    dc_category = if val < 0 { 1 } else { 2 };
+                } else {
+                    ec.put_bit_equiprobable(val < 0);
+                }
+            }
+            if coded_levels[pos] > 14 {
+                ec.put_golomb(abs_v - 15);
+            }
+            cul_level = cul_level.saturating_add(abs_v & 0xFFFFF);
+        }
+        (cul_level.min(63) as u8, dc_category)
     }
 
     fn dc_predict_4x4(plane: &[u8], stride: usize, x: usize, y: usize) -> i32 {
@@ -1516,6 +1880,40 @@ impl Av1IntraEncoder {
         }
     }
 
+    #[inline]
+    fn luma_txb_skip_ctx_4x4(top: u8, left: u8) -> usize {
+        if top == 0 && left == 0 {
+            1
+        } else if top == 0 || left == 0 {
+            2 + usize::from(top.max(left) > 3)
+        } else if top.max(left) <= 3 {
+            4
+        } else if top.min(left) <= 3 {
+            5
+        } else {
+            6
+        }
+    }
+
+    #[inline]
+    fn dc_sign_ctx_from_categories(above_cat: u8, left_cat: u8) -> usize {
+        let mut dc_sign = 0i32;
+        for cat in [above_cat, left_cat] {
+            if cat == 1 {
+                dc_sign -= 1;
+            } else if cat == 2 {
+                dc_sign += 1;
+            }
+        }
+        if dc_sign < 0 {
+            1
+        } else if dc_sign > 0 {
+            2
+        } else {
+            0
+        }
+    }
+
     fn encode_partition_8x8_tree(
         ec: &mut Av1MsacEncoder,
         r: usize,
@@ -1533,12 +1931,12 @@ impl Av1IntraEncoder {
         rec_v: &mut [u8],
         rec_w: usize,
         rec_cw: usize,
-        nz_y: &mut [u8],
-        nz_u: &mut [u8],
-        nz_v: &mut [u8],
-        sign_y: &mut [i8],
-        sign_u: &mut [i8],
-        sign_v: &mut [i8],
+        lvl_y: &mut [u8],
+        lvl_u: &mut [u8],
+        lvl_v: &mut [u8],
+        dc_y: &mut [u8],
+        dc_u: &mut [u8],
+        dc_v: &mut [u8],
         y4_cols: usize,
         c4_cols: usize,
     ) {
@@ -1550,16 +1948,16 @@ impl Av1IntraEncoder {
         let has_rows = r + half < mi_rows;
         let has_cols = c + half < mi_cols;
         if bsl == 1 {
-            // 8x8 block: always emit PARTITION_NONE (symbol 0)
+            // 8x8 block: always emit PARTITION_NONE (symbol 0), ctx = 0 because every neighbor is 8x8 (width_log2 == bsl).
             ec.put_symbol(&AV1_PART_8X8_CDF[0], 0, 4);
-            // skip = 0 (always code 4x4 residual blocks), y_mode = DC_PRED, uv_mode = UV_DC_PRED
+            // skip = 0 (ctx = 0 because no previous block skipped), y_mode = DC_PRED, uv_mode = UV_DC_PRED.
             ec.put_bool_cdf(AV1_SKIP_CDF[0], false);
             let y_cdf = [AV1_KF_Y_DC_CDF0];
             ec.put_symbol(&y_cdf, 0, 13);
             let uv_cdf = [AV1_UV_DC_CFL_ALLOWED_CDF0];
             ec.put_symbol(&uv_cdf, 0, 14);
 
-            // Four 4x4 luma TUs inside this 8x8 block
+            // Four 4x4 lossless WHT_WHT luma TUs inside this 8x8 block.
             let bx_px = c * 4;
             let by_px = r * 4;
             for ty in 0..2 {
@@ -1569,91 +1967,83 @@ impl Av1IntraEncoder {
                     let t4x = px / 4;
                     let t4y = py / 4;
                     let pred = Self::dc_predict_4x4(rec_y, rec_w, px, py);
-                    let mut mean = 0i32;
+                    let mut residual = [0i32; 16];
                     for dy in 0..4 {
                         let sy = (py + dy).min(h - 1);
                         for dx in 0..4 {
                             let sx = (px + dx).min(w - 1);
-                            mean += i32::from(src_y[sy * w + sx]);
+                            let sample = i32::from(src_y[sy * w + sx]);
+                            residual[dy * 4 + dx] = sample - pred;
+                            rec_y[(py + dy) * rec_w + (px + dx)] = sample as u8;
                         }
                     }
-                    let avg = (mean + 8) >> 4;
-                    let diff = avg - pred;
-                    // 4x4 WHT DC gain = 4x (forward WHT scales by 2 horizontally and 2 vertically; inverse shifts >> 2)
-                    let dc_q = diff * 4;
-                    let above_nz = t4y > 0 && nz_y[(t4y - 1) * y4_cols + t4x] != 0;
-                    let left_nz = t4x > 0 && nz_y[t4y * y4_cols + (t4x - 1)] != 0;
-                    let skip_ctx = 1 + usize::from(above_nz) + usize::from(left_nz);
-                    let above_s = if t4y > 0 { sign_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
-                    let left_s = if t4x > 0 { sign_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
-                    let sum_s = i32::from(above_s) + i32::from(left_s);
-                    let dc_sign_ctx = if sum_s < 0 { 1 } else if sum_s > 0 { 2 } else { 0 };
-                    Self::encode_dc_tx4x4(ec, 0, skip_ctx, dc_sign_ctx, dc_q);
-                    let recon = (pred + diff).clamp(0, 255) as u8;
-                    for dy in 0..4 {
-                        for dx in 0..4 {
-                            rec_y[(py + dy) * rec_w + (px + dx)] = recon;
-                        }
-                    }
-                    nz_y[t4y * y4_cols + t4x] = u8::from(dc_q != 0);
-                    sign_y[t4y * y4_cols + t4x] = if dc_q < 0 { -1 } else if dc_q > 0 { 1 } else { 0 };
+                    let quant = av1_fwht4x4_lossless(&residual);
+                    let top_lvl = if t4y > 0 { lvl_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
+                    let left_lvl = if t4x > 0 { lvl_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
+                    let skip_ctx = Self::luma_txb_skip_ctx_4x4(top_lvl, left_lvl);
+                    let above_dc = if t4y > 0 { dc_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
+                    let left_dc = if t4x > 0 { dc_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
+                    let dc_sign_ctx = Self::dc_sign_ctx_from_categories(above_dc, left_dc);
+                    let (cul, dc_cat) =
+                        Self::encode_tx4x4_lossless(ec, 0, skip_ctx, dc_sign_ctx, &quant);
+                    lvl_y[t4y * y4_cols + t4x] = cul;
+                    dc_y[t4y * y4_cols + t4x] = dc_cat;
                 }
             }
-            // One 4x4 U TU and one 4x4 V TU
+            // One 4x4 U TU and one 4x4 V TU (lossless WHT_WHT).
             let cx_px = bx_px / 2;
             let cy_px = by_px / 2;
             let c4x = cx_px / 4;
             let c4y = cy_px / 4;
             let cw = w / 2;
             let ch = h / 2;
-            for (src_c, rec_c, nz_c, sign_c) in [
-                (src_u, rec_u, nz_u, sign_u),
-                (src_v, rec_v, nz_v, sign_v),
+            for (src_c, rec_c, lvl_c, dc_c) in [
+                (src_u, rec_u, lvl_u, dc_u),
+                (src_v, rec_v, lvl_v, dc_v),
             ] {
                 let pred = Self::dc_predict_4x4(rec_c, rec_cw, cx_px, cy_px);
-                let mut mean = 0i32;
+                let mut residual = [0i32; 16];
                 for dy in 0..4 {
                     let sy = (cy_px + dy).min(ch - 1);
                     for dx in 0..4 {
                         let sx = (cx_px + dx).min(cw - 1);
-                        mean += i32::from(src_c[sy * cw + sx]);
+                        let sample = i32::from(src_c[sy * cw + sx]);
+                        residual[dy * 4 + dx] = sample - pred;
+                        rec_c[(cy_px + dy) * rec_cw + (cx_px + dx)] = sample as u8;
                     }
                 }
-                let avg = (mean + 8) >> 4;
-                let diff = avg - pred;
-                let dc_q = diff * 4;
-                let above_nz = c4y > 0 && nz_c[(c4y - 1) * c4_cols + c4x] != 0;
-                let left_nz = c4x > 0 && nz_c[c4y * c4_cols + (c4x - 1)] != 0;
+                let quant = av1_fwht4x4_lossless(&residual);
+                let above_nz =
+                    c4y > 0 && (lvl_c[(c4y - 1) * c4_cols + c4x] | dc_c[(c4y - 1) * c4_cols + c4x]) != 0;
+                let left_nz =
+                    c4x > 0 && (lvl_c[c4y * c4_cols + (c4x - 1)] | dc_c[c4y * c4_cols + (c4x - 1)]) != 0;
                 let skip_ctx = 7 + usize::from(above_nz) + usize::from(left_nz);
-                let above_s = if c4y > 0 { sign_c[(c4y - 1) * c4_cols + c4x] } else { 0 };
-                let left_s = if c4x > 0 { sign_c[c4y * c4_cols + (c4x - 1)] } else { 0 };
-                let sum_s = i32::from(above_s) + i32::from(left_s);
-                let dc_sign_ctx = if sum_s < 0 { 1 } else if sum_s > 0 { 2 } else { 0 };
-                Self::encode_dc_tx4x4(ec, 1, skip_ctx, dc_sign_ctx, dc_q);
-                let recon = (pred + diff).clamp(0, 255) as u8;
-                for dy in 0..4 {
-                    for dx in 0..4 {
-                        rec_c[(cy_px + dy) * rec_cw + (cx_px + dx)] = recon;
-                    }
-                }
-                nz_c[c4y * c4_cols + c4x] = u8::from(dc_q != 0);
-                sign_c[c4y * c4_cols + c4x] = if dc_q < 0 { -1 } else if dc_q > 0 { 1 } else { 0 };
+                let above_dc = if c4y > 0 { dc_c[(c4y - 1) * c4_cols + c4x] } else { 0 };
+                let left_dc = if c4x > 0 { dc_c[c4y * c4_cols + (c4x - 1)] } else { 0 };
+                let dc_sign_ctx = Self::dc_sign_ctx_from_categories(above_dc, left_dc);
+                let (cul, dc_cat) =
+                    Self::encode_tx4x4_lossless(ec, 1, skip_ctx, dc_sign_ctx, &quant);
+                lvl_c[c4y * c4_cols + c4x] = cul;
+                dc_c[c4y * c4_cols + c4x] = dc_cat;
             }
             return;
         }
 
         // Larger blocks (16x16, 32x32, 64x64): always emit PARTITION_SPLIT (symbol 3).
-        let ctx = usize::from(c > 0) + 2 * usize::from(r > 0);
-        let cdf = if bsl == 2 {
-            &AV1_PART_16X16_CDF[ctx]
-        } else {
-            &AV1_PART_32_64_CDF[ctx]
+        // Per AV1 §8.3.2: ctx = left * 2 + above.
+        let ctx = 2 * usize::from(c > 0) + usize::from(r > 0);
+        let cdf = match bsl {
+            2 => &AV1_PART_16X16_CDF[ctx],
+            3 => &AV1_PART_32X32_CDF[ctx],
+            _ => &AV1_PART_64X64_CDF[ctx],
         };
         if has_rows && has_cols {
             ec.put_symbol(cdf, 3, 10);
         } else if has_rows {
+            // split_or_vert: symbol 1 == PARTITION_SPLIT
             ec.put_bool_cdf(av1_part_split_prob(cdf, false), true);
         } else if has_cols {
+            // split_or_horz: symbol 1 == PARTITION_SPLIT
             ec.put_bool_cdf(av1_part_split_prob(cdf, true), true);
         }
         // Recurse into the four sub-quadrants in raster order.
@@ -1675,12 +2065,12 @@ impl Av1IntraEncoder {
                 rec_v,
                 rec_w,
                 rec_cw,
-                nz_y,
-                nz_u,
-                nz_v,
-                sign_y,
-                sign_u,
-                sign_v,
+                lvl_y,
+                lvl_u,
+                lvl_v,
+                dc_y,
+                dc_u,
+                dc_v,
                 y4_cols,
                 c4_cols,
             );
@@ -1702,12 +2092,12 @@ impl Av1IntraEncoder {
         let mut rec_y = vec![128u8; rec_w * rec_h];
         let mut rec_u = vec![128u8; rec_cw * rec_ch];
         let mut rec_v = vec![128u8; rec_cw * rec_ch];
-        let mut nz_y = vec![0u8; y4_cols * y4_rows];
-        let mut nz_u = vec![0u8; c4_cols * c4_rows];
-        let mut nz_v = vec![0u8; c4_cols * c4_rows];
-        let mut sign_y = vec![0i8; y4_cols * y4_rows];
-        let mut sign_u = vec![0i8; c4_cols * c4_rows];
-        let mut sign_v = vec![0i8; c4_cols * c4_rows];
+        let mut lvl_y = vec![0u8; y4_cols * y4_rows];
+        let mut lvl_u = vec![0u8; c4_cols * c4_rows];
+        let mut lvl_v = vec![0u8; c4_cols * c4_rows];
+        let mut dc_y = vec![0u8; y4_cols * y4_rows];
+        let mut dc_u = vec![0u8; c4_cols * c4_rows];
+        let mut dc_v = vec![0u8; c4_cols * c4_rows];
 
         let mut ec = Av1MsacEncoder::new();
         let sb_rows = mi_rows.div_ceil(16);
@@ -1731,12 +2121,12 @@ impl Av1IntraEncoder {
                     &mut rec_v,
                     rec_w,
                     rec_cw,
-                    &mut nz_y,
-                    &mut nz_u,
-                    &mut nz_v,
-                    &mut sign_y,
-                    &mut sign_u,
-                    &mut sign_v,
+                    &mut lvl_y,
+                    &mut lvl_u,
+                    &mut lvl_v,
+                    &mut dc_y,
+                    &mut dc_u,
+                    &mut dc_v,
                     y4_cols,
                     c4_cols,
                 );
@@ -2116,7 +2506,7 @@ impl ProResIntraEncoder {
         out.extend_from_slice(&frame_header_size.to_be_bytes());
         out.push(0); // bitstream version
         out.push(0); // reserved
-        out.extend_from_slice(b"dlmc"); // neutral creator id
+        out.extend_from_slice(&[0u8; 4]); // unspecified creator id (no provenance)
         out.extend_from_slice(&(w as u16).to_be_bytes());
         out.extend_from_slice(&(h as u16).to_be_bytes());
         out.push(0x80); // chroma_format=2 (4:2:2), progressive (0)
@@ -3109,11 +3499,8 @@ impl ContainerMediaSink {
                             options.video_bitrate_kbps
                         },
                     );
-                    hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
-                        options
-                            .buffer_size_kbps
-                            .map(|buf| options.video_bitrate_kbps.max(buf))
-                    });
+                    hcfg.max_bitrate_kbps = options.max_bitrate_kbps;
+                    hcfg.vbv_buffer_size_kbps = options.buffer_size_kbps;
                     hcfg.keyframe_interval = if is_avc_intra {
                         1
                     } else {
@@ -4900,9 +5287,8 @@ impl ContainerMediaSink {
                     win_sum = win_sum.saturating_sub(old);
                 }
             }
-            let norm_1s = win_sum.saturating_mul(u64::from(fps)) / (win_bits.len().max(1) as u64);
-            if norm_1s > peak_1s_bits {
-                peak_1s_bits = norm_1s;
+            if win_sum > peak_1s_bits {
+                peak_1s_bits = win_sum;
             }
 
             self.write_video_sample_to_backend(
@@ -6340,7 +6726,7 @@ impl MatroskaWriter {
             img_desc.extend_from_slice(&1u16.to_be_bytes());
             img_desc.extend_from_slice(&0u16.to_be_bytes());
             img_desc.extend_from_slice(&0u16.to_be_bytes());
-            img_desc.extend_from_slice(b"dlmc");
+            img_desc.extend_from_slice(&[0u8; 4]); // unspecified QuickTime vendor (no provenance)
             img_desc.extend_from_slice(&0u32.to_be_bytes());
             img_desc.extend_from_slice(&0x0000_0200u32.to_be_bytes());
             img_desc.extend_from_slice(&(options.width as u16).to_be_bytes());
@@ -7658,6 +8044,7 @@ mod tests {
         rng: u16,
         val: u32,
         cnt: i16,
+        renorm_bits: usize,
     }
 
     impl<'a> Av1MsacDecoder<'a> {
@@ -7668,6 +8055,7 @@ mod tests {
                 rng: 0x8000,
                 val: 0,
                 cnt: -15,
+                renorm_bits: 0,
             };
             dec.refill();
             dec
@@ -7715,6 +8103,7 @@ mod tests {
             self.rng = prev - cur;
             let d = self.rng.leading_zeros() as i16;
             self.rng <<= d;
+            self.renorm_bits += d as usize;
             let low_mask = (1u32 << shift) - 1;
             let unread_low = self.val & low_mask;
             self.val = (diff << shift) | unread_low;
@@ -7722,6 +8111,422 @@ mod tests {
             self.refill();
             sym
         }
+
+        fn get_bool_cdf(&mut self, cdf0: u16) -> bool {
+            let c = [cdf0];
+            self.get_symbol(&c, 2) != 0
+        }
+
+        fn get_bit_equiprobable(&mut self) -> bool {
+            self.get_bool_cdf(16_384)
+        }
+
+        fn get_golomb(&mut self) -> u32 {
+            let mut length = 0u32;
+            loop {
+                length += 1;
+                if self.get_bit_equiprobable() {
+                    break;
+                }
+            }
+            let mut x = 1u32;
+            for _ in 0..(length - 1) {
+                x = (x << 1) | u32::from(self.get_bit_equiprobable());
+            }
+            x - 1
+        }
+
+        /// Verify AV1 Specification §8.2.4 `exit_symbol()` conformance:
+        /// `SymbolMaxBits >= -14`, bit at `trailingBitPosition` is `1`, and all
+        /// remaining padding bits to byte boundary are `0`.
+        fn verify_exit_symbol(&self) {
+            let total_bits = self.data.len() * 8;
+            let symbol_max_bits = (total_bits as isize) - (self.renorm_bits as isize) - 15;
+            assert!(
+                symbol_max_bits >= -14,
+                "AV1 exit_symbol violation: SymbolMaxBits={symbol_max_bits} < -14"
+            );
+            let trail_bit_pos = self.renorm_bits;
+            assert!(
+                trail_bit_pos < total_bits,
+                "AV1 exit_symbol trailingBitPosition {trail_bit_pos} out of range ({total_bits})"
+            );
+            let byte_idx = trail_bit_pos / 8;
+            let bit_in_byte = 7 - (trail_bit_pos % 8);
+            assert_eq!(
+                (self.data[byte_idx] >> bit_in_byte) & 1,
+                1,
+                "AV1 exit_symbol trailing bit at bit {trail_bit_pos} must be 1"
+            );
+            for bit_pos in (trail_bit_pos + 1)..total_bits {
+                let bi = bit_pos / 8;
+                let bb = 7 - (bit_pos % 8);
+                assert_eq!(
+                    (self.data[bi] >> bb) & 1,
+                    0,
+                    "AV1 exit_symbol padding bit at bit {bit_pos} must be 0"
+                );
+            }
+        }
+    }
+
+    fn read_av1_leb128(data: &[u8]) -> (usize, usize) {
+        let mut val = 0usize;
+        let mut shift = 0usize;
+        for (i, &b) in data.iter().enumerate() {
+            val |= usize::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return (val, i + 1);
+            }
+            shift += 7;
+        }
+        panic!("truncated AV1 LEB128");
+    }
+
+    fn decode_av1_tx4x4_lossless(
+        dec: &mut Av1MsacDecoder<'_>,
+        ptype: usize,
+        txb_skip_ctx: usize,
+        dc_sign_ctx: usize,
+    ) -> ([i32; 16], u8, u8) {
+        if dec.get_bool_cdf(AV1_TXB_SKIP_4X4_Q0_CDF[txb_skip_ctx]) {
+            return ([0i32; 16], 0, 0);
+        }
+        let eob_pt = dec.get_symbol(&AV1_EOB_PT_16_Q0_CDF[ptype], 5) + 1;
+        let mut eob = if eob_pt < 2 {
+            eob_pt
+        } else {
+            (1usize << (eob_pt - 2)) + 1
+        };
+        let eob_shift = (eob_pt as isize) - 3;
+        if eob_shift >= 0 {
+            if dec.get_bool_cdf(AV1_EOB_EXTRA_4X4_Q0_CDF[ptype][eob_pt - 3]) {
+                eob += 1usize << (eob_shift as usize);
+            }
+            for i in 1..(eob_pt - 2) {
+                let s = (eob_pt - 2) - 1 - i;
+                if dec.get_bit_equiprobable() {
+                    eob += 1usize << s;
+                }
+            }
+        }
+        assert!((1..=16).contains(&eob), "invalid TX_4X4 eob {eob}");
+        let mut levels = [0u32; 16];
+        for c in (0..eob).rev() {
+            let pos = AV1_DEFAULT_SCAN_4X4[c];
+            let mut level = if c == eob - 1 {
+                let ctx = av1_coeff_base_eob_ctx_4x4(c);
+                (dec.get_symbol(&AV1_COEFF_BASE_EOB_4X4_Q0_CDF[ptype][ctx], 3) as u32) + 1
+            } else {
+                let ctx = av1_coeff_base_ctx_4x4(pos, &levels);
+                dec.get_symbol(&AV1_COEFF_BASE_4X4_Q0_CDF[ptype][ctx], 4) as u32
+            };
+            if level > 2 {
+                let br_ctx = av1_coeff_br_ctx_4x4(pos, &levels);
+                for _ in 0..4 {
+                    let br = dec.get_symbol(&AV1_COEFF_BR_4X4_Q0_CDF[ptype][br_ctx], 4) as u32;
+                    level += br;
+                    if br < 3 {
+                        break;
+                    }
+                }
+            }
+            levels[pos] = level;
+        }
+        let mut quant = [0i32; 16];
+        let mut cul_level = 0u32;
+        let mut dc_cat = 0u8;
+        for c in 0..eob {
+            let pos = AV1_DEFAULT_SCAN_4X4[c];
+            let mut mag = levels[pos];
+            let neg = if mag != 0 {
+                if c == 0 {
+                    dec.get_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx])
+                } else {
+                    dec.get_bit_equiprobable()
+                }
+            } else {
+                false
+            };
+            if mag > 14 {
+                mag = dec.get_golomb() + 15;
+            }
+            if pos == 0 && mag > 0 {
+                dc_cat = if neg { 1 } else { 2 };
+            }
+            mag &= 0xFFFFF;
+            cul_level = cul_level.saturating_add(mag);
+            quant[pos] = if neg { -(mag as i32) } else { mag as i32 };
+        }
+        (quant, cul_level.min(63) as u8, dc_cat)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_av1_partition_tree(
+        dec: &mut Av1MsacDecoder<'_>,
+        r: usize,
+        c: usize,
+        bsl: usize,
+        mi_rows: usize,
+        mi_cols: usize,
+        rec_y: &mut [u8],
+        rec_u: &mut [u8],
+        rec_v: &mut [u8],
+        rec_w: usize,
+        rec_cw: usize,
+        lvl_y: &mut [u8],
+        lvl_u: &mut [u8],
+        lvl_v: &mut [u8],
+        dc_y: &mut [u8],
+        dc_u: &mut [u8],
+        dc_v: &mut [u8],
+        y4_cols: usize,
+        c4_cols: usize,
+    ) {
+        if r >= mi_rows || c >= mi_cols {
+            return;
+        }
+        let step = 1usize << bsl;
+        let half = step >> 1;
+        let has_rows = r + half < mi_rows;
+        let has_cols = c + half < mi_cols;
+        if bsl == 1 {
+            let part = dec.get_symbol(&AV1_PART_8X8_CDF[0], 4);
+            assert_eq!(part, 0, "expected PARTITION_NONE at 8x8");
+            let skip = dec.get_bool_cdf(AV1_SKIP_CDF[0]);
+            assert!(!skip, "expected skip=0");
+            let y_mode = dec.get_symbol(&[AV1_KF_Y_DC_CDF0], 13);
+            assert_eq!(y_mode, 0, "expected DC_PRED");
+            let uv_mode = dec.get_symbol(&[AV1_UV_DC_CFL_ALLOWED_CDF0], 14);
+            assert_eq!(uv_mode, 0, "expected UV_DC_PRED");
+
+            let bx_px = c * 4;
+            let by_px = r * 4;
+            for ty in 0..2 {
+                for tx in 0..2 {
+                    let px = bx_px + tx * 4;
+                    let py = by_px + ty * 4;
+                    let t4x = px / 4;
+                    let t4y = py / 4;
+                    let pred = Av1IntraEncoder::dc_predict_4x4(rec_y, rec_w, px, py);
+                    let top_lvl = if t4y > 0 { lvl_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
+                    let left_lvl = if t4x > 0 { lvl_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
+                    let skip_ctx = Av1IntraEncoder::luma_txb_skip_ctx_4x4(top_lvl, left_lvl);
+                    let above_dc = if t4y > 0 { dc_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
+                    let left_dc = if t4x > 0 { dc_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
+                    let dc_sign_ctx =
+                        Av1IntraEncoder::dc_sign_ctx_from_categories(above_dc, left_dc);
+                    let (quant, cul, dc_cat) =
+                        decode_av1_tx4x4_lossless(dec, 0, skip_ctx, dc_sign_ctx);
+                    let residual = av1_iwht4x4_lossless(&quant);
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            rec_y[(py + dy) * rec_w + (px + dx)] =
+                                (pred + residual[dy * 4 + dx]).clamp(0, 255) as u8;
+                        }
+                    }
+                    lvl_y[t4y * y4_cols + t4x] = cul;
+                    dc_y[t4y * y4_cols + t4x] = dc_cat;
+                }
+            }
+            let cx_px = bx_px / 2;
+            let cy_px = by_px / 2;
+            let c4x = cx_px / 4;
+            let c4y = cy_px / 4;
+            for (rec_c, lvl_c, dc_c) in [(rec_u, lvl_u, dc_u), (rec_v, lvl_v, dc_v)] {
+                let pred = Av1IntraEncoder::dc_predict_4x4(rec_c, rec_cw, cx_px, cy_px);
+                let above_nz = c4y > 0
+                    && (lvl_c[(c4y - 1) * c4_cols + c4x] | dc_c[(c4y - 1) * c4_cols + c4x]) != 0;
+                let left_nz = c4x > 0
+                    && (lvl_c[c4y * c4_cols + (c4x - 1)] | dc_c[c4y * c4_cols + (c4x - 1)]) != 0;
+                let skip_ctx = 7 + usize::from(above_nz) + usize::from(left_nz);
+                let above_dc = if c4y > 0 { dc_c[(c4y - 1) * c4_cols + c4x] } else { 0 };
+                let left_dc = if c4x > 0 { dc_c[c4y * c4_cols + (c4x - 1)] } else { 0 };
+                let dc_sign_ctx =
+                    Av1IntraEncoder::dc_sign_ctx_from_categories(above_dc, left_dc);
+                let (quant, cul, dc_cat) =
+                    decode_av1_tx4x4_lossless(dec, 1, skip_ctx, dc_sign_ctx);
+                let residual = av1_iwht4x4_lossless(&quant);
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        rec_c[(cy_px + dy) * rec_cw + (cx_px + dx)] =
+                            (pred + residual[dy * 4 + dx]).clamp(0, 255) as u8;
+                    }
+                }
+                lvl_c[c4y * c4_cols + c4x] = cul;
+                dc_c[c4y * c4_cols + c4x] = dc_cat;
+            }
+            return;
+        }
+        let ctx = 2 * usize::from(c > 0) + usize::from(r > 0);
+        let cdf = match bsl {
+            2 => &AV1_PART_16X16_CDF[ctx],
+            3 => &AV1_PART_32X32_CDF[ctx],
+            _ => &AV1_PART_64X64_CDF[ctx],
+        };
+        if has_rows && has_cols {
+            let sym = dec.get_symbol(cdf, 10);
+            assert_eq!(sym, 3, "expected PARTITION_SPLIT");
+        } else if has_rows {
+            assert!(
+                dec.get_bool_cdf(av1_part_split_prob(cdf, false)),
+                "expected split_or_vert=1"
+            );
+        } else if has_cols {
+            assert!(
+                dec.get_bool_cdf(av1_part_split_prob(cdf, true)),
+                "expected split_or_horz=1"
+            );
+        }
+        for &(dr, dc) in &[(0, 0), (0, half), (half, 0), (half, half)] {
+            decode_av1_partition_tree(
+                dec,
+                r + dr,
+                c + dc,
+                bsl - 1,
+                mi_rows,
+                mi_cols,
+                rec_y,
+                rec_u,
+                rec_v,
+                rec_w,
+                rec_cw,
+                lvl_y,
+                lvl_u,
+                lvl_v,
+                dc_y,
+                dc_u,
+                dc_v,
+                y4_cols,
+                c4_cols,
+            );
+        }
+    }
+
+    /// Decode an emitted AV1 lossless `OBU_FRAME` sample (skipping leading
+    /// `OBU_TEMPORAL_DELIMITER` / `OBU_SEQUENCE_HEADER`), parse its uncompressed
+    /// header, decode its MSAC tile via `iwht4x4`, verify `exit_symbol()`, and
+    /// return cropped `(Y, U, V)` planes matching `(width, height)`.
+    fn decode_av1_lossless_sample(
+        sample: &[u8],
+        width: usize,
+        height: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut cursor = 0usize;
+        let mut frame_payload: Option<&[u8]> = None;
+        while cursor < sample.len() {
+            let hdr = sample[cursor];
+            let obu_type = (hdr >> 3) & 0x0F;
+            let has_size = (hdr & 0x02) != 0;
+            cursor += 1;
+            let len = if has_size {
+                let (sz, consumed) = read_av1_leb128(&sample[cursor..]);
+                cursor += consumed;
+                sz
+            } else {
+                sample.len() - cursor
+            };
+            let payload = &sample[cursor..cursor + len];
+            cursor += len;
+            if obu_type == 6 {
+                frame_payload = Some(payload);
+            }
+        }
+        let payload = frame_payload.expect("AV1 sample must contain OBU_FRAME (type 6)");
+        let mut br = BitReader::new(payload);
+        assert_eq!(br.u(1).unwrap(), 0, "show_existing_frame=0");
+        assert_eq!(br.u(2).unwrap(), 0, "frame_type=KEY_FRAME");
+        assert_eq!(br.u(1).unwrap(), 1, "show_frame=1");
+        assert_eq!(br.u(1).unwrap(), 1, "disable_cdf_update=1");
+        assert_eq!(br.u(1).unwrap(), 0, "frame_size_override_flag=0");
+        assert_eq!(br.u(1).unwrap(), 0, "render_and_frame_size_different=0");
+        assert_eq!(br.u(1).unwrap(), 1, "uniform_tile_spacing_flag=1");
+        let mi_cols = 2 * ((width + 7) >> 3);
+        let mi_rows = 2 * ((height + 7) >> 3);
+        let sb_cols = mi_cols.div_ceil(16);
+        let sb_rows = mi_rows.div_ceil(16);
+        if sb_cols.min(64) > 1 {
+            assert_eq!(br.u(1).unwrap(), 0);
+        }
+        if sb_rows.min(64) > 1 {
+            assert_eq!(br.u(1).unwrap(), 0);
+        }
+        assert_eq!(br.u(8).unwrap(), 0, "base_q_idx=0 (CodedLossless)");
+        assert_eq!(br.u(1).unwrap(), 0);
+        assert_eq!(br.u(1).unwrap(), 0);
+        assert_eq!(br.u(1).unwrap(), 0);
+        assert_eq!(br.u(1).unwrap(), 0);
+        assert_eq!(br.u(1).unwrap(), 0, "segmentation_enabled=0");
+        assert_eq!(br.u(1).unwrap(), 0, "reduced_tx_set=0");
+        while br.bit_pos % 8 != 0 {
+            assert_eq!(br.u(1).unwrap(), 0);
+        }
+        let tile_start = br.bit_pos / 8;
+        let tile_data = &payload[tile_start..];
+
+        let rec_w = mi_cols * 4;
+        let rec_h = mi_rows * 4;
+        let rec_cw = rec_w / 2;
+        let rec_ch = rec_h / 2;
+        let y4_cols = rec_w / 4;
+        let y4_rows = rec_h / 4;
+        let c4_cols = rec_cw / 4;
+        let c4_rows = rec_ch / 4;
+
+        let mut rec_y = vec![128u8; rec_w * rec_h];
+        let mut rec_u = vec![128u8; rec_cw * rec_ch];
+        let mut rec_v = vec![128u8; rec_cw * rec_ch];
+        let mut lvl_y = vec![0u8; y4_cols * y4_rows];
+        let mut lvl_u = vec![0u8; c4_cols * c4_rows];
+        let mut lvl_v = vec![0u8; c4_cols * c4_rows];
+        let mut dc_y = vec![0u8; y4_cols * y4_rows];
+        let mut dc_u = vec![0u8; c4_cols * c4_rows];
+        let mut dc_v = vec![0u8; c4_cols * c4_rows];
+
+        let mut dec = Av1MsacDecoder::new(tile_data);
+        for sbr in 0..sb_rows {
+            for sbc in 0..sb_cols {
+                decode_av1_partition_tree(
+                    &mut dec,
+                    sbr * 16,
+                    sbc * 16,
+                    4,
+                    mi_rows,
+                    mi_cols,
+                    &mut rec_y,
+                    &mut rec_u,
+                    &mut rec_v,
+                    rec_w,
+                    rec_cw,
+                    &mut lvl_y,
+                    &mut lvl_u,
+                    &mut lvl_v,
+                    &mut dc_y,
+                    &mut dc_u,
+                    &mut dc_v,
+                    y4_cols,
+                    c4_cols,
+                );
+            }
+        }
+        dec.verify_exit_symbol();
+
+        let mut out_y = vec![0u8; width * height];
+        for row in 0..height {
+            out_y[row * width..(row + 1) * width]
+                .copy_from_slice(&rec_y[row * rec_w..row * rec_w + width]);
+        }
+        let cw = width / 2;
+        let ch = height / 2;
+        let mut out_u = vec![0u8; cw * ch];
+        let mut out_v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            out_u[row * cw..(row + 1) * cw]
+                .copy_from_slice(&rec_u[row * rec_cw..row * rec_cw + cw]);
+            out_v[row * cw..(row + 1) * cw]
+                .copy_from_slice(&rec_v[row * rec_cw..row * rec_cw + cw]);
+        }
+        (out_y, out_u, out_v)
     }
 
     struct BitReader<'a> {
@@ -7967,8 +8772,8 @@ mod tests {
             assert_eq!(report.max_bitrate_kbps, Some(650));
             assert!(report.pass2_avg_bitrate_kbps > 0);
             assert!(
-                report.pass2_peak_1s_kbps <= 900,
-                "{label} peak 1s bitrate {} kbps must stay controlled under max_bitrate cap",
+                report.pass2_peak_1s_kbps <= 650,
+                "{label} peak 1s bitrate {} kbps must strictly obey max_bitrate cap 650 kbps",
                 report.pass2_peak_1s_kbps
             );
 
@@ -8035,51 +8840,129 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let audio = test_tone_f32(1600, 2);
-        for container in [
-            RecordingContainer::Mp4,
-            RecordingContainer::HybridMp4,
-            RecordingContainer::Matroska,
-        ] {
-            let out = dir.join(format!("sample_av1_{}.{}", container.key(), container.extension()));
-            let mut opts = ContainerEncodeOptions::basic_default(
-                container,
-                64,
-                48,
-                (30, 1),
-                1_200,
-                Some((48_000, 2)),
-            );
-            opts.video_codec = RecordingVideoCodec::Av1;
-            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
-            for f in 0..6 {
-                sink.push_bgra(&test_frame_bgra(64, 48, f * 5)).unwrap();
-                sink.push_audio(&audio).unwrap();
+        // Build a high-frequency textured frame with fine 1px checkerboard, sharp
+        // diagonals, and within-4x4 detail that a DC-only encoder would destroy.
+        let make_detailed_frame = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let checker = if ((x + y + seed) & 1) == 0 { 220u8 } else { 24u8 };
+                    let edge = if (x % 4) == 0 || (y % 4) == 3 { 245u8 } else { ((x * 13 + y * 29 + seed * 17) % 256) as u8 };
+                    let b = checker.wrapping_add(((x * 7 + seed * 3) % 64) as u8);
+                    let g = edge;
+                    let r = ((x * 37 + y * 53 + seed * 11) % 256) as u8;
+                    bgra[idx] = b;
+                    bgra[idx + 1] = g;
+                    bgra[idx + 2] = r;
+                    bgra[idx + 3] = 255;
+                }
             }
-            sink.finish().unwrap();
+            bgra
+        };
+        // Direct mathematical bijection check on av1_fwht4x4_lossless <-> av1_iwht4x4_lossless.
+        for seed in 0..32i32 {
+            let mut residual = [0i32; 16];
+            for i in 0..16 {
+                residual[i] = ((seed * 37 + (i as i32) * 73) % 511) - 255;
+            }
+            let q = av1_fwht4x4_lossless(&residual);
+            let inv = av1_iwht4x4_lossless(&q);
+            assert_eq!(inv, residual, "4x4 WHT roundtrip must be bit-exact");
+        }
 
-            let bytes = std::fs::read(&out).unwrap();
-            let audit = crate::output_audit::audit_file(&out).unwrap();
-            assert!(audit.clean, "AV1 {container:?} must audit clean: {:?}", audit.findings);
-            match container {
-                RecordingContainer::Mp4 | RecordingContainer::HybridMp4 => {
-                    assert!(bytes.windows(4).any(|w| w == b"av01"));
-                    assert!(bytes.windows(4).any(|w| w == b"av1C"));
-                    let parsed = crate::hevc_av1::parse_bitstream(&bytes).unwrap();
-                    match parsed {
-                        crate::hevc_av1::ParsedBitstream::Av1(stream) => {
-                            let seq = stream.sequence_header.expect("AV1 sequence header");
-                            assert_eq!(seq.width, 64);
-                            assert_eq!(seq.height, 48);
-                            assert_eq!(seq.bit_depth, 8);
-                            assert_eq!(seq.profile_name(), "main");
-                        }
-                        other => panic!("expected AV1 bitstream, got {other:?}"),
+        for (w, h) in [(64usize, 48usize), (72usize, 52usize)] {
+            let frames_bgra: Vec<Vec<u8>> = (0..4)
+                .map(|f| make_detailed_frame(w, h, f * 5 + 1))
+                .collect();
+            let expected_yuv: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = frames_bgra
+                .iter()
+                .map(|bgra| {
+                    let mut rgb = Vec::with_capacity(w * h * 3);
+                    for px in bgra.chunks_exact(4) {
+                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
                     }
+                    rgb24_to_yuv420p_bt709(&rgb, w, h).unwrap()
+                })
+                .collect();
+
+            for container in [
+                RecordingContainer::Mp4,
+                RecordingContainer::HybridMp4,
+                RecordingContainer::Matroska,
+            ] {
+                let out = dir.join(format!(
+                    "sample_av1_{w}x{h}_{}.{}",
+                    container.key(),
+                    container.extension()
+                ));
+                let mut opts = ContainerEncodeOptions::basic_default(
+                    container,
+                    w,
+                    h,
+                    (30, 1),
+                    1_200,
+                    Some((48_000, 2)),
+                );
+                opts.video_codec = RecordingVideoCodec::Av1;
+                let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+                for bgra in &frames_bgra {
+                    sink.push_bgra(bgra).unwrap();
+                    sink.push_audio(&audio).unwrap();
                 }
-                RecordingContainer::Matroska => {
-                    assert!(bytes.windows(5).any(|w| w == b"V_AV1"));
+                sink.finish().unwrap();
+
+                let bytes = std::fs::read(&out).unwrap();
+                let audit = crate::output_audit::audit_file(&out).unwrap();
+                assert!(audit.clean, "AV1 {container:?} must audit clean: {:?}", audit.findings);
+                match container {
+                    RecordingContainer::Mp4 | RecordingContainer::HybridMp4 => {
+                        assert!(bytes.windows(4).any(|win| win == b"av01"));
+                        assert!(bytes.windows(4).any(|win| win == b"av1C"));
+                        let parsed = crate::hevc_av1::parse_bitstream(&bytes).unwrap();
+                        match parsed {
+                            crate::hevc_av1::ParsedBitstream::Av1(stream) => {
+                                let seq = stream.sequence_header.expect("AV1 sequence header");
+                                assert_eq!(seq.width as usize, w);
+                                assert_eq!(seq.height as usize, h);
+                                assert_eq!(seq.bit_depth, 8);
+                                assert_eq!(seq.profile_name(), "main");
+                            }
+                            other => panic!("expected AV1 bitstream, got {other:?}"),
+                        }
+                        // Decode every emitted AV1 sample from the standard MP4 and prove
+                        // 100% bit-exact lossless Y/U/V reconstruction (0 max sample error).
+                        if container == RecordingContainer::Mp4 {
+                            let tracks = crate::media_pipeline::mp4::read_tracks(&out).unwrap();
+                            let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+                            assert_eq!(vtrack.sizes.len(), frames_bgra.len());
+                            let mut f = File::open(&out).unwrap();
+                            for idx in 0..frames_bgra.len() {
+                                let sample =
+                                    crate::media_pipeline::mp4::read_sample(&mut f, vtrack, idx)
+                                        .unwrap();
+                                let (dec_y, dec_u, dec_v) =
+                                    decode_av1_lossless_sample(&sample, w, h);
+                                assert_eq!(
+                                    dec_y, expected_yuv[idx].0,
+                                    "AV1 {w}x{h} frame {idx} Y plane must reconstruct bit-exact"
+                                );
+                                assert_eq!(
+                                    dec_u, expected_yuv[idx].1,
+                                    "AV1 {w}x{h} frame {idx} U plane must reconstruct bit-exact"
+                                );
+                                assert_eq!(
+                                    dec_v, expected_yuv[idx].2,
+                                    "AV1 {w}x{h} frame {idx} V plane must reconstruct bit-exact"
+                                );
+                            }
+                        }
+                    }
+                    RecordingContainer::Matroska => {
+                        assert!(bytes.windows(5).any(|win| win == b"V_AV1"));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 

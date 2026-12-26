@@ -3678,7 +3678,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "capture_studio_widgets",
         "Capture studio and macro pad widgets (state, commands)",
-        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
+        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.macro-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
         "layout_scaling",
@@ -4813,6 +4813,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "cc1",
             &["cc1", "cc2", "cc3", "cc4", "708"],
         ),
+        (
+            "audio.eq_band_1_type",
+            "Parametric EQ band 1 filter type",
+            "high_pass",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_2_type",
+            "Parametric EQ band 2 filter type",
+            "peaking",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_3_type",
+            "Parametric EQ band 3 filter type",
+            "peaking",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_4_type",
+            "Parametric EQ band 4 filter type",
+            "high_shelf",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "stream.whip_audio_mode",
+            "WHIP audio negotiation policy (Auto negotiates multistream with RFC 7587 stereo fallback)",
+            "auto",
+            &["auto", "rfc7587_stereo", "multiopus"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4880,6 +4910,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
+        ("podcast.auto_download", "Automatically download newly discovered podcast episodes", false),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -4933,6 +4965,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -4964,6 +4997,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_attack_ms", "Compressor attack time", 6.0, Unit::Milliseconds, Rule::LimiterAttackMs),
         ("audio.compressor_release_ms", "Compressor release time", 60.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
         ("audio.compressor_output_gain_db", "Compressor output gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_1_freq_hz", "Parametric EQ band 1 frequency", 80.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_1_gain_db", "Parametric EQ band 1 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_1_q", "Parametric EQ band 1 Q factor", 0.707, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_2_freq_hz", "Parametric EQ band 2 frequency", 250.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_2_gain_db", "Parametric EQ band 2 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_2_q", "Parametric EQ band 2 Q factor", 1.0, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_3_freq_hz", "Parametric EQ band 3 frequency", 3000.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_3_gain_db", "Parametric EQ band 3 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_3_q", "Parametric EQ band 3 Q factor", 1.2, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_4_freq_hz", "Parametric EQ band 4 frequency", 10000.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_4_gain_db", "Parametric EQ band 4 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_4_q", "Parametric EQ band 4 Q factor", 0.707, Unit::Ratio, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -4995,6 +5040,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.eq_bands_json", "Custom parametric EQ bands JSON (optional override for up to 16 bands)", ""),
+        ("audio.source_filters_json", "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
@@ -5168,6 +5215,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
+        || key.starts_with("radio.")
+        || key.starts_with("podcast.")
         || key == MODE_KEY
     {
         "broadcast_output"

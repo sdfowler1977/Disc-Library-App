@@ -708,11 +708,11 @@ impl P256KeyPair {
             0x30,
             &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
         );
-        // CN=DiscLibrary-WebRTC
+        // Neutral CN=WebRTC (zero product digital trail in DTLS certificate)
         let cn_oid = [0x06, 0x03, 0x55, 0x04, 0x03];
         let mut atv = Vec::new();
         atv.extend_from_slice(&cn_oid);
-        atv.extend_from_slice(&der_wrap(0x0C, b"DiscLibrary-WebRTC"));
+        atv.extend_from_slice(&der_wrap(0x0C, b"WebRTC"));
         let rdn = der_wrap(0x31, &der_wrap(0x30, &atv));
         let name = der_wrap(0x30, &rdn);
         // Validity: 2024-01-01 to 2035-12-31 (UTCTime)

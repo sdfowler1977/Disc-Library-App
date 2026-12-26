@@ -5403,7 +5403,10 @@ impl Desktop {
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
- tool("radio_capture","Capture one or more internet radio streams in parallel with automatic ICY/acoustic song segmentation, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n write_tags?:b write_track_sheet?:b"),
+ tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
+ tool("radio_catalog","Search, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? favorite?:b catalog_path?"),
+ tool("radio_wishlist","List, add, or remove wanted-song radio wishlist rules with cross-station deduplication.","action?:list|add|remove id? artist? title? genre? query? match_mode?:contains|exact|prefix max_captures?:n wishlist_path?"),
+ tool("podcast_subscriptions","Subscribe to RSS/Atom podcast feeds, refresh new episodes, download and tag episodes, and search across subscribed shows.","action?:list|subscribe|unsubscribe|refresh|download|search url? id? feed? output_dir? query? show? max_episodes?:n write_tags?:b limit?:n store_path?"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
@@ -7104,6 +7107,9 @@ impl App for Desktop {
                 Ok(result)
             },
             "radio_capture" => crate::stream_ingest::radio_capture_operation(x),
+            "radio_catalog" => crate::stream_ingest::radio_catalog_operation(x),
+            "radio_wishlist" => crate::stream_ingest::radio_wishlist_operation(x),
+            "podcast_subscriptions" => crate::stream_ingest::podcast_subscriptions_operation(x),
             "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
                 field(x, "scene")?,
                 x["transition"].as_str().filter(|v| !v.is_empty()),

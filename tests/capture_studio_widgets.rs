@@ -228,7 +228,25 @@ fn both_declarations_carry_the_five_positional_slots() {
             catalog.get("catalog").and_then(|v| v.as_str()),
             Some("slot_catalog.widget")
         );
-        assert_eq!(catalog.get("schema_version").and_then(|v| v.as_u64()), Some(2));
+        assert!(
+            catalog.get("schema_version").is_none(),
+            "{widget} active neutral declaration must not carry numbered schema_version"
+        );
+        assert!(
+            document
+                .get("host_contract")
+                .and_then(|h| h.get("host_version"))
+                .is_none(),
+            "{widget} active neutral declaration must not carry versioned host_version"
+        );
+        assert_eq!(
+            document.get("format").and_then(|v| v.as_str()),
+            Some(capture_studio_widgets::WIDGET_FORMAT)
+        );
+        let low = source.to_ascii_lowercase();
+        assert!(!low.contains("dazzle"), "{widget} active source must not carry branded format tokens");
+        assert!(!low.contains("component.v3"), "{widget} active source must not carry numbered component.v3 tokens");
+        assert!(!low.contains("stream-deck"), "{widget} active source must not carry stream-deck identifier");
         // The host contract binds the catalog's five slots, in order.
         let bound: Vec<String> = catalog
             .get("slots")
@@ -1248,14 +1266,14 @@ fn the_product_modes_parse_and_label() {
 #[test]
 fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
-    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
+    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.macro-pad");
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.capture-studio.dzv3"
+        "design/widgets/widget.disc-library.capture-studio.json"
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.json"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1499,7 +1517,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1866,12 +1884,12 @@ fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files()
     let reloc_bin = reloc.join(src_bin.file_name().unwrap());
     std::fs::copy(src_bin, &reloc_bin).unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+        widgets_dir.join("widget.disc-library.capture-studio.json"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.macro-pad.json"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -1911,7 +1929,7 @@ fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files()
 
     // A bad design file is still diagnosed, but it cannot disable execution.
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+        widgets_dir.join("widget.disc-library.capture-studio.json"),
         "{corrupt-widget-json",
     )
     .unwrap();
@@ -1920,7 +1938,7 @@ fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files()
         "{corrupt-picker-json",
     )
     .unwrap();
-    let text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.dzv3")).unwrap();
+    let text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.json")).unwrap();
     assert!(capture_studio_widgets::validate_declaration(
         &text, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS
     ).is_err());
@@ -2125,12 +2143,12 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     );
     check_entrypoints(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
     std::fs::write(
-        incomplete_pad_dir.join("widget.disc-library.capture-studio.dzv3"),
+        incomplete_pad_dir.join("widget.disc-library.capture-studio.json"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
@@ -2144,12 +2162,12 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     );
     check_entrypoints(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.json"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
