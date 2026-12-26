@@ -3768,7 +3768,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "vhs_restore",
-        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, hum, hiss, clicks, dc)",
+        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, tbc, hum, hiss, wow flutter, clicks, dc)",
         r#"{}"#,
     ),
     (

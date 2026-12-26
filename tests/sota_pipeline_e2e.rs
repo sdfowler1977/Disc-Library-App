@@ -3695,6 +3695,18 @@ mod engine_cli {
     }
 }
 
+#[cfg(windows)]
+mod streaming_backend {
+    pub(crate) fn publish_live_recorder_vcam_frame(
+        _sequence: u64,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _pts_ms: u64,
+        _bgra: &[u8],
+    ) {}
+}
+
 /// The capture leaf modules the multi-monitor geometry lives in.
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]
