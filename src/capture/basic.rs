@@ -247,7 +247,7 @@ pub fn resolve_basic_capture_rect(
     windows: &[WindowInfo],
     dpi_aware: bool,
 ) -> R<CaptureRect> {
-    use disc_library::dazzle_monitor_picker as picker;
+    use disc_library::monitor_picker as picker;
 
     if monitors.is_empty() {
         return Err("No monitors were enumerated".into());
@@ -406,7 +406,7 @@ pub struct BasicRecordingPlan {
 /// Refine a base capture rectangle with AI/measured content bounds on a probe
 /// BGRA frame, snapping the resulting rectangle onto the even pixel grid.
 pub fn refine_ai_capture_rect(base: CaptureRect, fw: u32, fh: u32, bgra: &[u8]) -> CaptureRect {
-    use disc_library::dazzle_monitor_picker as picker;
+    use disc_library::monitor_picker as picker;
     if fw < 2 || fh < 2 || bgra.len() != (fw as usize) * (fh as usize) * 4 {
         return base.even();
     }
@@ -473,8 +473,8 @@ where
 }
 
 fn union_picker_bounds(
-    bounds: &[disc_library::dazzle_monitor_picker::Bounds],
-) -> R<disc_library::dazzle_monitor_picker::Bounds> {
+    bounds: &[disc_library::monitor_picker::Bounds],
+) -> R<disc_library::monitor_picker::Bounds> {
     if bounds.is_empty() {
         return Err("The selection carries no picture".into());
     }
@@ -493,7 +493,7 @@ fn union_picker_bounds(
     if right <= left || bottom <= top {
         return Err("The selection carries no picture".into());
     }
-    Ok(disc_library::dazzle_monitor_picker::Bounds {
+    Ok(disc_library::monitor_picker::Bounds {
         x: left as i32,
         y: top as i32,
         width: (right - left) as u32,

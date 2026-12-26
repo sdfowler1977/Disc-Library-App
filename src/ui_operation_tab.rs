@@ -4339,7 +4339,7 @@ fn operation_result_lines(
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4521,7 +4521,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -4557,6 +4557,9 @@ fn operation_result_lines(
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_hub"
+                | "podcast_hub"
+                | "audiobook_hub"
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
@@ -4646,7 +4649,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::studio_viewport::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -5180,6 +5183,9 @@ impl OperationPanel {
                 | "recording_recovery_prompt"
                 | "radio_recorder"
                 | "podcast_manager"
+                | "radio_hub"
+                | "podcast_hub"
+                | "audiobook_hub"
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
@@ -5951,6 +5957,9 @@ impl App {
                 || value == "audio_track_splitter"
                 || value == "radio_recorder"
                 || value == "podcast_manager"
+                || value == "radio_hub"
+                || value == "podcast_hub"
+                || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
             {
@@ -6892,7 +6901,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::studio_viewport::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,

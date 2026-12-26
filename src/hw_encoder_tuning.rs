@@ -253,9 +253,12 @@ fn class_megapixels(height: u32) -> f64 {
 pub enum RateControlMode {
     /// Every picture group is given the same budget.
     ConstantBitrate,
-    /// The encoder may spend freely between the picture groups, up to the
-    /// ceiling.
+    /// Single-pass variable bitrate with target and max ceiling.
     VariableBitrate,
+    /// Two-pass variable bitrate with Pass-1 analysis and global target/max allocation.
+    VariableBitrateTwoPass,
+    /// True psychovisual Constant Rate Factor (complexity-adaptive rate factor).
+    ConstantRateFactor,
     /// The encoder is given a quality target and works out the rate.
     ConstantQuality,
     /// The encoder is given a quantizer and spends what the picture needs.
@@ -1024,6 +1027,8 @@ pub const fn mode_label(mode: RateControlMode) -> &'static str {
     match mode {
         RateControlMode::ConstantBitrate => "constant bitrate",
         RateControlMode::VariableBitrate => "variable bitrate",
+        RateControlMode::VariableBitrateTwoPass => "variable bitrate 2-pass",
+        RateControlMode::ConstantRateFactor => "constant rate factor",
         RateControlMode::ConstantQuality => "constant quality",
         RateControlMode::ConstantQuantizer => "constant quantizer",
     }
@@ -1175,7 +1180,10 @@ impl RateControlSettings {
         Self::for_rate_with_passes(
             rate,
             codec,
-            codec.rate_control == RateControlMode::ConstantQuality,
+            matches!(
+                codec.rate_control,
+                RateControlMode::ConstantQuality | RateControlMode::VariableBitrateTwoPass
+            ),
         )
     }
 
@@ -1193,7 +1201,11 @@ impl RateControlSettings {
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
-            two_pass,
+            two_pass: two_pass
+                || matches!(
+                    codec.rate_control,
+                    RateControlMode::ConstantQuality | RateControlMode::VariableBitrateTwoPass
+                ),
         }
     }
 
@@ -1972,7 +1984,16 @@ fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::restoration::Quality;
+    use crate::media_pipeline::h264::BitratePreset;
+
+    fn step_preset_kbps(step: RateStep, height: u32) -> u32 {
+        let preset = match step {
+            RateStep::Standard => BitratePreset::Normal,
+            RateStep::High => BitratePreset::High,
+            RateStep::Maximum => BitratePreset::Maximum,
+        };
+        preset.bitrate_kbps(height as usize, false)
+    }
 
     fn hd() -> PictureFormat {
         PictureFormat::new(1920, 1080, 24)
@@ -1997,11 +2018,7 @@ mod tests {
         ];
         for (height, format) in sizes {
             for step in [RateStep::Standard, RateStep::High, RateStep::Maximum] {
-                let preset = Quality {
-                    rate_id: step.index(),
-                    texture_id: 0,
-                }
-                .kbps(height, false);
+                let preset = step_preset_kbps(step, height);
                 let ladder_rate = ladder.target_bitrate_kbps(step, format);
                 let difference = (i64::from(ladder_rate) - i64::from(preset)).abs();
                 assert!(
@@ -2397,11 +2414,7 @@ mod tests {
     fn the_plan_gives_the_software_path_the_products_own_preset() {
         let platform = EncoderPlatform::WindowsMediaFoundation;
         let capabilities = HardwareCapabilities::for_platform(platform);
-        let preset = Quality {
-            rate_id: RateStep::Maximum.index(),
-            texture_id: 0,
-        }
-        .kbps(1080, false);
+        let preset = step_preset_kbps(RateStep::Maximum, 1080);
         let plan = plan(PlanRequest {
             platform,
             format: hd(),

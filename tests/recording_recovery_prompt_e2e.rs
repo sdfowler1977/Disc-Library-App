@@ -8,7 +8,7 @@
 //! user takes is carried out on the bytes, and the settings and declaration
 //! that drive the prompt hold their shape. The product decodes the result.
 
-use disc_library::dazzle_capture_studio_widgets::canonical_digest;
+use disc_library::capture_studio_widgets::canonical_digest;
 use disc_library::media_pipeline::{
     aac::AacEncoder,
     aac_lc,

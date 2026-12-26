@@ -232,8 +232,7 @@ pub fn apply_studio(
     }
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
         let mapped = match v.as_str() {
-            "crf" => "cqp",
-            "abr" => "vbr",
+            "abr" | "vbr_1pass" => "vbr",
             other => other,
         };
         if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {

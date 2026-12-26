@@ -4,7 +4,7 @@
 
 use disc_library::audio_track_splitter::audio_codecs::PcmTrack;
 use disc_library::audio_track_splitter::stream::write_wav;
-use disc_library::dazzle_capture_studio_widgets::canonical_digest;
+use disc_library::capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 
 use std::fs;
