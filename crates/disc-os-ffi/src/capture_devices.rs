@@ -1115,6 +1115,7 @@ mod platform {
 
     /// The XImage layout up to the pixel-metadata fields the engine reads.
     #[repr(C)]
+    #[derive(Default)]
     struct XImage {
         width: i32,
         height: i32,
@@ -1131,28 +1132,6 @@ mod platform {
         red_mask: u64,
         green_mask: u64,
         blue_mask: u64,
-    }
-
-    impl Default for XImage {
-        fn default() -> Self {
-            Self {
-                width: 0,
-                height: 0,
-                xoffset: 0,
-                format: 0,
-                data: std::ptr::null_mut(),
-                byte_order: 0,
-                bitmap_unit: 0,
-                bitmap_bit_order: 0,
-                bitmap_pad: 0,
-                depth: 0,
-                bytes_per_line: 0,
-                bits_per_pixel: 0,
-                red_mask: 0,
-                green_mask: 0,
-                blue_mask: 0,
-            }
-        }
     }
 
     /// The XRandr monitor record: one output's geometry in root window
@@ -1180,6 +1159,7 @@ mod platform {
     /// origin, not an identifier, and a single missing field shifts every
     /// value that follows.
     #[repr(C)]
+    #[derive(Default)]
     struct XWindowAttributes {
         x: i32,
         y: i32,
@@ -1204,36 +1184,6 @@ mod platform {
         do_not_propagate_mask: i64,
         override_redirect: i32,
         screen: *mut c_void,
-    }
-
-    impl Default for XWindowAttributes {
-        fn default() -> Self {
-            Self {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-                border_width: 0,
-                depth: 0,
-                visual: std::ptr::null_mut(),
-                root: 0,
-                class: 0,
-                bit_gravity: 0,
-                win_gravity: 0,
-                backing_store: 0,
-                backing_planes: 0,
-                backing_pixel: 0,
-                save_under: 0,
-                colormap: 0,
-                map_installed: 0,
-                map_state: 0,
-                all_event_masks: 0,
-                your_event_mask: 0,
-                do_not_propagate_mask: 0,
-                override_redirect: 0,
-                screen: std::ptr::null_mut(),
-            }
-        }
     }
 
     /// The XRandr library entry points the enumeration needs.

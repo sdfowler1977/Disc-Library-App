@@ -378,6 +378,9 @@ pub fn count_decoded_frames_with_progress(
                                 let Some(&(first, end)) = segments.get(segment) else {
                                     break;
                                 };
+                                // Multi-threaded GOP verification intentionally uses per-worker
+                                // pure-Rust decoders to avoid creating N concurrent Vulkan devices
+                                // on one verification pass; single-stream scans use VideoDecoder.
                                 let mut decoder =
                                     BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                                 for index in first..end {
@@ -422,7 +425,7 @@ pub fn count_decoded_frames_with_progress(
             }
         }
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let mut decoder = super::hardware_decode::VideoDecoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut count = 0u64;
     let mut sample = Vec::new();

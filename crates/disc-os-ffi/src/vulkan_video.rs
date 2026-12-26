@@ -20,8 +20,13 @@ pub mod h264;
 // Exact Khronos Vulkan 1.3 + VK_KHR_video_encode_queue ABI constants (tested on all OSes).
 pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 pub const VK_SUCCESS: i32 = 0;
+pub const VK_QUEUE_GRAPHICS_BIT: u32 = 0x0000_0001;
+pub const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
+pub const VK_QUEUE_TRANSFER_BIT: u32 = 0x0000_0004;
 pub const VK_QUEUE_VIDEO_ENCODE_BIT_KHR: u32 = 0x0000_0040;
 pub const VK_QUEUE_VIDEO_DECODE_BIT_KHR: u32 = 0x0000_0020;
+
+pub const VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2: u32 = 1_000_059_005;
 
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
@@ -48,15 +53,27 @@ pub const VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR: u32 = 1_000_023_008;
 pub const VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR: u32 = 1_000_023_009;
 pub const VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR: u32 = 1_000_023_010;
 pub const VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR: u32 = 1_000_023_011;
+pub const VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: u32 = 1_000_023_012;
 pub const VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR: u32 = 1_000_023_013;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR: u32 = 1_000_023_014;
+pub const VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR: u32 = 1_000_023_015;
 pub const VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR: u32 = 1_000_023_002;
 pub const VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR: u32 = 1_000_023_003;
 pub const VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR: u32 = 1_000_023_004;
+
+// VK_KHR_video_decode_queue (extension 25)
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR: u32 = 1_000_024_001;
+pub const VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR: u32 = 0x0000_0001;
+pub const VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR: u32 = 0x0000_0002;
+
+// VK_KHR_video_decode_h264 (extension 41)
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR: u32 = 1_000_040_000;
 
 // VK_KHR_video_encode_queue (extension 300)
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR: u32 = 1_000_299_000;
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR: u32 = 1_000_299_001;
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR: u32 = 1_000_299_002;
+pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR: u32 = 1_000_299_003;
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_USAGE_INFO_KHR: u32 = 1_000_299_004;
 pub const VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR: u32 = 1_000_299_005;
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_GET_INFO_KHR: u32 = 1_000_299_009;
@@ -131,6 +148,7 @@ pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: u32 = 1_000_156_003;
 pub const VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: u32 = 1_000_156_016;
 
 pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub const VK_IMAGE_LAYOUT_PREINITIALIZED: u32 = 8;
 pub const VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR: u32 = 1_000_299_001;
 pub const VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR: u32 = 1_000_299_002;
@@ -138,9 +156,17 @@ pub const VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR: u32 = 1_000_024_000;
 pub const VK_IMAGE_LAYOUT_VIDEO_DECODE_SRC_KHR: u32 = 1_000_024_001;
 pub const VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR: u32 = 1_000_024_002;
 
+pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
 pub const VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR: u32 = 0x0000_4000;
 pub const VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR: u32 = 0x0000_8000;
+pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
 pub const VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR: u32 = 0x0000_8000;
+pub const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x0000_0001;
+pub const VK_IMAGE_ASPECT_PLANE_0_BIT: u32 = 0x0000_0010;
+pub const VK_IMAGE_ASPECT_PLANE_1_BIT: u32 = 0x0000_0020;
+pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
+pub const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
+pub const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x0001_0000;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
 
@@ -165,6 +191,108 @@ pub struct VkExtent3D {
 pub struct VkOffset2D {
     pub x: i32,
     pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkOffset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkImageSubresourceLayers {
+    pub aspect_mask: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkBufferImageCopy {
+    pub buffer_offset: u64,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: VkImageSubresourceLayers,
+    pub image_offset: VkOffset3D,
+    pub image_extent: VkExtent3D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkVideoDecodeCapabilitiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkVideoDecodeH264CapabilitiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub max_level_idc: u32,
+    pub field_offset_granularity: VkOffset2D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkVideoEncodeCapabilitiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub flags: u32,
+    pub rate_control_modes: u32,
+    pub max_rate_control_layers: u32,
+    pub max_bitrate: u64,
+    pub max_quality_levels: u32,
+    pub encode_input_picture_granularity: VkExtent2D,
+    pub supported_encode_feedback_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkVideoEncodeH264CapabilitiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub flags: u32,
+    pub max_level_idc: u32,
+    pub max_slice_count: u32,
+    pub max_p_picture_l0_reference_count: u32,
+    pub max_b_picture_l0_reference_count: u32,
+    pub max_l1_reference_count: u32,
+    pub max_temporal_layer_count: u32,
+    pub expect_dyadic_temporal_layer_pattern: u32,
+    pub min_qp: i32,
+    pub max_qp: i32,
+    pub prefers_gop_remaining_frames: u32,
+    pub requires_gop_remaining_frames: u32,
+    pub std_syntax_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkVideoEncodeH265CapabilitiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub flags: u32,
+    pub max_level_idc: u32,
+    pub max_slice_segment_count: u32,
+    pub max_tiles: VkExtent2D,
+    pub ctb_sizes: u32,
+    pub transform_block_sizes: u32,
+    pub max_p_picture_l0_reference_count: u32,
+    pub max_b_picture_l0_reference_count: u32,
+    pub max_l1_reference_count: u32,
+    pub max_sub_layer_count: u32,
+    pub expect_dyadic_temporal_sub_layer_pattern: u32,
+    pub min_qp: i32,
+    pub max_qp: i32,
+    pub prefers_gop_remaining_frames: u32,
+    pub requires_gop_remaining_frames: u32,
+    pub std_syntax_flags: u32,
 }
 
 #[repr(C)]
@@ -671,6 +799,7 @@ mod linux_impl {
         unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties);
     type FnGetQueueFamilies2 =
         unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties2KHR);
+    type FnGetPhysDevProps = unsafe extern "C" fn(P, *mut c_void);
     type FnGetMemProps = unsafe extern "C" fn(P, *mut VkPhysicalDeviceMemoryProperties);
     type FnGetVideoCaps =
         unsafe extern "C" fn(P, *const VkVideoProfileInfoKHR, *mut VkVideoCapabilitiesKHR) -> i32;
@@ -725,6 +854,8 @@ mod linux_impl {
         u32,
         *const VkImageMemoryBarrier,
     );
+    type FnCmdCopyImageToBuffer =
+        unsafe extern "C" fn(P, u64, u32, u64, u32, *const VkBufferImageCopy);
     type FnCreateVideoSession =
         unsafe extern "C" fn(P, *const VkVideoSessionCreateInfoKHR, P, *mut u64) -> i32;
     type FnDestroyVideoSession = unsafe extern "C" fn(P, u64, P);
@@ -1045,8 +1176,22 @@ mod linux_impl {
                     continue;
                 };
 
+                let mut h264_enc_caps: VkVideoEncodeH264CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                h264_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
+                let mut h265_enc_caps: VkVideoEncodeH265CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                h265_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+                let mut av1_enc_caps: av1::VkVideoEncodeAV1CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                av1_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
+                let mut enc_caps: VkVideoEncodeCapabilitiesKHR = unsafe { std::mem::zeroed() };
+                enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+                enc_caps.p_next = match codec {
+                    VideoCodec::H264 => (&mut h264_enc_caps as *mut VkVideoEncodeH264CapabilitiesKHR).cast(),
+                    VideoCodec::Hevc => (&mut h265_enc_caps as *mut VkVideoEncodeH265CapabilitiesKHR).cast(),
+                    VideoCodec::Av1 => (&mut av1_enc_caps as *mut av1::VkVideoEncodeAV1CapabilitiesKHR).cast(),
+                };
                 let mut caps: VkVideoCapabilitiesKHR = unsafe { std::mem::zeroed() };
                 caps.s_type = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+                caps.p_next = (&mut enc_caps as *mut VkVideoEncodeCapabilitiesKHR).cast();
                 if unsafe { get_video_caps(pd, &profile, &mut caps) } != VK_SUCCESS {
                     continue;
                 }
@@ -1356,12 +1501,13 @@ mod linux_impl {
                 }
             }
 
+            let av1_std_seq = av1_header.as_ref().map(|h| h.std_sequence_header());
             let av1_params_ci = av1::VkVideoEncodeAV1SessionParametersCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
                 p_next: null(),
-                p_std_sequence_header: av1_header
+                p_std_sequence_header: av1_std_seq
                     .as_ref()
-                    .map(|h| &h.std as *const av1::StdVideoAV1SequenceHeader)
+                    .map(|s| s as *const av1::StdVideoAV1SequenceHeader)
                     .unwrap_or(std::ptr::null()),
                 p_std_decoder_model_info: std::ptr::null(),
                 std_operating_point_count: if av1_header.is_some() { 1 } else { 0 },
@@ -1802,15 +1948,15 @@ mod linux_impl {
                     image_view_binding: self.dpb_views[prev_slot],
                 };
                 let av1_setup_reference = av1::StdVideoEncodeAV1ReferenceInfo {
-                        flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
-                        ref_frame_id: self.av1_order_hint,
-                        frame_type: if is_idr {
-                            av1::STD_VIDEO_AV1_FRAME_TYPE_KEY
-                        } else {
-                            av1::STD_VIDEO_AV1_FRAME_TYPE_INTER
-                        },
+                    flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
+                    ref_frame_id: self.av1_order_hint,
+                    frame_type: if is_idr {
+                        av1::STD_VIDEO_AV1_FRAME_TYPE_KEY
+                    } else {
+                        av1::STD_VIDEO_AV1_FRAME_TYPE_INTER
+                    },
                     order_hint: (self.av1_order_hint & 0x7F) as u8,
-                    reserved1: 0,
+                    reserved1: [0; 3],
                     p_extension_header: std::ptr::null(),
                 };
                 let av1_setup_slot = av1::VkVideoEncodeAV1DpbSlotInfoKHR {
@@ -1819,11 +1965,11 @@ mod linux_impl {
                     p_std_reference_info: &av1_setup_reference,
                 };
                 let av1_prev_reference = av1::StdVideoEncodeAV1ReferenceInfo {
-                        flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
-                        ref_frame_id: self.av1_order_hint.wrapping_sub(1),
-                        frame_type: av1::STD_VIDEO_AV1_FRAME_TYPE_INTER,
+                    flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
+                    ref_frame_id: self.av1_order_hint.wrapping_sub(1),
+                    frame_type: av1::STD_VIDEO_AV1_FRAME_TYPE_INTER,
                     order_hint: (self.av1_order_hint.wrapping_sub(1) & 0x7F) as u8,
-                    reserved1: 0,
+                    reserved1: [0; 3],
                     p_extension_header: std::ptr::null(),
                 };
                 let av1_prev_slot = av1::VkVideoEncodeAV1DpbSlotInfoKHR {
@@ -1938,8 +2084,11 @@ mod linux_impl {
                 }
 
                 let av1_ref_order_hint = (self.av1_order_hint.wrapping_sub(1) & 0x7F) as u8;
+                let mut av1_pic_flags = av1::StdVideoEncodeAV1PictureInfoFlags::default();
+                av1_pic_flags.set(av1::StdVideoEncodeAV1PictureInfoFlags::SHOW_FRAME, true);
+                av1_pic_flags.set(av1::StdVideoEncodeAV1PictureInfoFlags::SHOWABLE_FRAME, true);
                 let mut av1_std_pic = av1::StdVideoEncodeAV1PictureInfo {
-                    flags: av1::StdVideoEncodeAV1PictureInfoFlags::default(),
+                    flags: av1_pic_flags,
                     frame_type: if is_idr {
                         av1::STD_VIDEO_AV1_FRAME_TYPE_KEY
                     } else {
@@ -1948,13 +2097,13 @@ mod linux_impl {
                     frame_presentation_time: 0,
                     current_frame_id: 0,
                     order_hint: (self.av1_order_hint & 0x7F) as u8,
-                    primary_ref_frame: if is_idr { 7 } else { 0 },
+                    primary_ref_frame: if is_idr { av1::STD_VIDEO_AV1_PRIMARY_REF_NONE } else { 0 },
                     refresh_frame_flags: if is_idr {
                         0xFF
                     } else {
                         0x01u8 << cur_slot
                     },
-                    coded_denom: 1,
+                    coded_denom: 0,
                     render_width_minus_1: (self.width - 1) as u16,
                     render_height_minus_1: (self.height - 1) as u16,
                     interpolation_filter: 0,
@@ -1963,7 +2112,7 @@ mod linux_impl {
                     delta_lf_res: 0,
                     ref_order_hint: [0; av1::STD_VIDEO_AV1_NUM_REF_FRAMES],
                     ref_frame_idx: [-1; av1::STD_VIDEO_AV1_REFS_PER_FRAME],
-                    reserved1: 0,
+                    reserved1: [0; 3],
                     delta_frame_id_minus_1: [0; av1::STD_VIDEO_AV1_REFS_PER_FRAME],
                     p_tile_info: std::ptr::null(),
                     p_quantization: std::ptr::null(),
@@ -2349,7 +2498,7 @@ mod linux_impl {
             }
             let video = vec![
                 VkQueueFamilyVideoPropertiesKHR {
-                    s_type: 1_000_023_012,
+                    s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR,
                     p_next: null_mut(),
                     video_codec_operations: 0,
                 };
@@ -2357,7 +2506,7 @@ mod linux_impl {
             ];
             let mut families = vec![
                 VkQueueFamilyProperties2KHR {
-                    s_type: 1_000_023_013,
+                    s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
                     p_next: null_mut(),
                     queue_family_properties: VkQueueFamilyProperties {
                         queue_flags: 0,
@@ -2437,17 +2586,31 @@ mod tests {
     #[test]
     fn vulkan_video_khronos_abi_constants_and_struct_layouts_match_spec() {
         assert_eq!(VK_QUEUE_VIDEO_ENCODE_BIT_KHR, 0x40);
+        assert_eq!(VK_QUEUE_VIDEO_DECODE_BIT_KHR, 0x20);
+        assert_eq!(VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, 1_000_059_005);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR,
+            1_000_023_012
+        );
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, 1_000_023_000);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, 1_000_023_001);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, 1_000_024_001);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
+            1_000_040_000
+        );
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, 1_000_299_000);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, 1_000_299_003);
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, 1_000_038_007);
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, 1_000_039_007);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, 1_000_513_005);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR, 1_000_513_002);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR, 1_000_513_003);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR, 1_000_513_000);
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
             1_000_513_001
         );
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR, 1_000_513_002);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR, 1_000_513_003);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, 1_000_513_005);
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, 1_000_023_005);
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR,
@@ -2467,8 +2630,19 @@ mod tests {
 
         assert_eq!(size_of::<VkExtensionProperties>(), 260);
         assert_eq!(size_of::<VkMemoryRequirements>(), 24);
+        assert_eq!(size_of::<VkBufferImageCopy>(), 56);
         assert_eq!(align_of::<VkVideoEncodeInfoKHR>(), 8);
         assert_eq!(align_of::<VkVideoEncodeRateControlInfoKHR>(), 8);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<VkQueueFamilyProperties2KHR>(), 40);
+            assert_eq!(size_of::<VkQueueFamilyVideoPropertiesKHR>(), 24);
+            assert_eq!(size_of::<VkVideoDecodeCapabilitiesKHR>(), 24);
+            assert_eq!(size_of::<VkVideoDecodeH264CapabilitiesKHR>(), 32);
+            assert_eq!(size_of::<VkVideoEncodeCapabilitiesKHR>(), 56);
+            assert_eq!(size_of::<VkVideoEncodeH264CapabilitiesKHR>(), 72);
+            assert_eq!(size_of::<VkVideoEncodeH265CapabilitiesKHR>(), 88);
+        }
 
         let (fmt8, bd8, bps8) = vulkan_pixel_format_spec(false);
         assert_eq!(fmt8, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);

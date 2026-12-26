@@ -5,6 +5,7 @@
 //! exactly what it would see from a C program.
 
 use crate::h264_annexb::unescape_rbsp;
+use std::ptr::null;
 
 /// The number of reference frames a picture parameter set may name.
 pub const STD_VIDEO_H264_MAX_NUM_REF_FRAMES: usize = 16;
@@ -17,12 +18,39 @@ pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_LISTS: usize = 6;
 /// The number of entries an 8x8 scaling list carries.
 pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_ELEMENTS: usize = 64;
 
+/// Convert a raw H.264 bitstream `level_idc` (e.g. 40 for Level 4.0) to the
+/// Khronos `StdVideoH264LevelIdc` enum value expected by Vulkan Video.
+pub fn h264_level_idc_to_std(raw_level_idc: u8) -> u32 {
+    match raw_level_idc {
+        10 => 0,  // STD_VIDEO_H264_LEVEL_IDC_1_0
+        9 | 11 => 1, // STD_VIDEO_H264_LEVEL_IDC_1_1 (incl. 1b)
+        12 => 2,  // STD_VIDEO_H264_LEVEL_IDC_1_2
+        13 => 3,  // STD_VIDEO_H264_LEVEL_IDC_1_3
+        20 => 4,  // STD_VIDEO_H264_LEVEL_IDC_2_0
+        21 => 5,  // STD_VIDEO_H264_LEVEL_IDC_2_1
+        22 => 6,  // STD_VIDEO_H264_LEVEL_IDC_2_2
+        30 => 7,  // STD_VIDEO_H264_LEVEL_IDC_3_0
+        31 => 8,  // STD_VIDEO_H264_LEVEL_IDC_3_1
+        32 => 9,  // STD_VIDEO_H264_LEVEL_IDC_3_2
+        40 => 10, // STD_VIDEO_H264_LEVEL_IDC_4_0
+        41 => 11, // STD_VIDEO_H264_LEVEL_IDC_4_1
+        42 => 12, // STD_VIDEO_H264_LEVEL_IDC_4_2
+        50 => 13, // STD_VIDEO_H264_LEVEL_IDC_5_0
+        51 => 14, // STD_VIDEO_H264_LEVEL_IDC_5_1
+        52 => 15, // STD_VIDEO_H264_LEVEL_IDC_5_2
+        60 => 16, // STD_VIDEO_H264_LEVEL_IDC_6_0
+        61 => 17, // STD_VIDEO_H264_LEVEL_IDC_6_1
+        62 => 18, // STD_VIDEO_H264_LEVEL_IDC_6_2
+        _ => 10,  // Default Level 4.0 when stream carries an uncommon value
+    }
+}
+
 /// The flags of an H.264 sequence parameter set.
 ///
 /// The specification packs the flags of the sequence parameter set into one
 /// word, so the record holds that word and names every bit of it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StdVideoH264SpsFlags {
     /// The packed flag bits.
     pub bits: u32,
@@ -114,7 +142,7 @@ pub struct StdVideoH264SequenceParameterSet {
     pub flags: StdVideoH264SpsFlags,
     /// The profile of the stream.
     pub profile_idc: u32,
-    /// The level of the stream.
+    /// The Khronos `StdVideoH264LevelIdc` enum value of the stream.
     pub level_idc: u32,
     /// The chroma format of the stream.
     pub chroma_format_idc: u32,
@@ -188,19 +216,16 @@ impl Default for StdVideoH264SequenceParameterSet {
             frame_crop_top_offset: 0,
             frame_crop_bottom_offset: 0,
             reserved2: 0,
-            p_offset_for_ref_frame: std::ptr::null(),
-            p_scaling_lists: std::ptr::null(),
-            p_sequence_parameter_set_vui: std::ptr::null(),
+            p_offset_for_ref_frame: null(),
+            p_scaling_lists: null(),
+            p_sequence_parameter_set_vui: null(),
         }
     }
 }
 
 /// The flags of an H.264 picture parameter set.
-///
-/// The specification packs the flags of the picture parameter set into one
-/// word, so the record holds that word and names every bit of it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StdVideoH264PpsFlags {
     /// The packed flag bits.
     pub bits: u32,
@@ -280,14 +305,14 @@ impl Default for StdVideoH264PictureParameterSet {
             pic_init_qs_minus26: 0,
             chroma_qp_index_offset: 0,
             second_chroma_qp_index_offset: 0,
-            p_scaling_lists: std::ptr::null(),
+            p_scaling_lists: null(),
         }
     }
 }
 
 /// The flags of a decoded H.264 picture.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StdVideoDecodeH264PictureInfoFlags {
     /// The packed flag bits.
     pub bits: u32,
@@ -346,7 +371,7 @@ pub struct StdVideoDecodeH264PictureInfo {
 
 /// The flags of a decoded H.264 reference picture.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StdVideoDecodeH264ReferenceInfoFlags {
     /// The packed flag bits.
     pub bits: u32,
@@ -451,9 +476,21 @@ impl<'a> BitReader<'a> {
         })
     }
 
-    /// Whether the stream still holds bits.
-    fn more(&self) -> bool {
-        self.position < self.data.len() * 8
+    /// ITU-T H.264 `more_rbsp_data()`: true when bits remain before the RBSP
+    /// trailing stop bit (`1` followed by zero padding bits).
+    fn more_rbsp_data(&self) -> bool {
+        let total_bits = self.data.len() * 8;
+        if self.position >= total_bits {
+            return false;
+        }
+        let mut stop_bit = total_bits;
+        while stop_bit > 0 {
+            stop_bit -= 1;
+            if (self.data[stop_bit / 8] >> (7 - (stop_bit % 8))) & 1 != 0 {
+                break;
+            }
+        }
+        self.position < stop_bit
     }
 }
 
@@ -462,6 +499,8 @@ impl<'a> BitReader<'a> {
 pub struct H264SliceHeader {
     /// The identifier of the picture parameter set the slice uses.
     pub pic_parameter_set_id: u8,
+    /// The identifier of the sequence parameter set referenced by the PPS.
+    pub seq_parameter_set_id: u8,
     /// The number of the picture.
     pub frame_num: u16,
     /// The identifier of an instantaneous decoding refresh picture.
@@ -480,16 +519,55 @@ pub struct H264SliceHeader {
     pub pic_order_cnt: [i32; 2],
 }
 
+/// Running ITU-T H.264 §8.2.1 Picture Order Count derivation state across
+/// pictures in a coded video sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H264PocState {
+    /// `prevPicOrderCntMsb` for `pic_order_cnt_type == 0`.
+    pub prev_poc_msb: i32,
+    /// `prevPicOrderCntLsb` for `pic_order_cnt_type == 0`.
+    pub prev_poc_lsb: i32,
+    /// `prevFrameNum` for `pic_order_cnt_type` 1 and 2.
+    pub prev_frame_num: u32,
+    /// `prevFrameNumOffset` for `pic_order_cnt_type` 1 and 2.
+    pub prev_frame_num_offset: i32,
+}
+
+impl H264PocState {
+    /// Reset POC derivation state (invoked at IDR boundaries).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The parameter sets of an H.264 stream.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct H264ParameterSets {
     /// The sequence parameter sets of the stream.
     pub sequence: Vec<StdVideoH264SequenceParameterSet>,
     /// The picture parameter sets of the stream.
     pub picture: Vec<StdVideoH264PictureParameterSet>,
-    /// The picture order count offsets of the sequence parameter sets, kept
-    /// alive for as long as the sets point at them.
-    offsets: Vec<Box<[i32; 2]>>,
+    /// Full `offset_for_ref_frame` cycles for each SPS, kept alive on the heap
+    /// for as long as `sequence[i].p_offset_for_ref_frame` points into them.
+    offsets: Vec<Box<[i32]>>,
+}
+
+impl Clone for H264ParameterSets {
+    fn clone(&self) -> Self {
+        let offsets: Vec<Box<[i32]>> = self.offsets.clone();
+        let mut sequence = self.sequence.clone();
+        for (index, set) in sequence.iter_mut().enumerate() {
+            set.p_offset_for_ref_frame = offsets
+                .get(index)
+                .filter(|slice| !slice.is_empty())
+                .map_or(null(), |slice| slice.as_ptr());
+        }
+        Self {
+            sequence,
+            picture: self.picture.clone(),
+            offsets,
+        }
+    }
 }
 
 impl H264ParameterSets {
@@ -498,18 +576,24 @@ impl H264ParameterSets {
         self.sequence.iter().find(|s| s.seq_parameter_set_id == id)
     }
 
+    /// The `offset_for_ref_frame` cycle slice for the sequence parameter set
+    /// with the given identifier.
+    pub fn cycle_offsets(&self, sps_id: u8) -> &[i32] {
+        self.sequence
+            .iter()
+            .position(|s| s.seq_parameter_set_id == sps_id)
+            .and_then(|idx| self.offsets.get(idx))
+            .map_or(&[], |boxed| boxed.as_ref())
+    }
+
     /// The picture parameter set with the given identifier.
     pub fn picture(&self, id: u8) -> Option<&StdVideoH264PictureParameterSet> {
         self.picture.iter().find(|p| p.pic_parameter_set_id == id)
     }
 
     /// The coded size of the picture, in pixels.
-    ///
-    /// The coded size is the size of the picture before it is cropped. A
-    /// decoder that returns the coded size gives the same picture as the
-    /// software decoder only when the stream carries no crop.
     pub fn coded_size(&self) -> Option<(u32, u32)> {
-        let set = self.sequence(0)?;
+        let set = self.sequence.first()?;
         let width = (set.pic_width_in_mbs_minus1 + 1) * 16;
         let map_units = (set.pic_height_in_map_units_minus1 + 1) * 16;
         let height = if set.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
@@ -523,15 +607,15 @@ impl H264ParameterSets {
 
 /// Read the sequence parameter set of an H.264 stream.
 ///
-/// The unit is the raw byte sequence payload of the parameter set, without
-/// its start code and without emulation prevention bytes.
+/// Returns the Khronos `StdVideoH264SequenceParameterSet` together with the
+/// complete `offset_for_ref_frame` cycle (`0..=255` entries without truncation).
 pub fn parse_sequence_parameter_set(
     nal: &[u8],
-) -> Result<(StdVideoH264SequenceParameterSet, [i32; 2]), String> {
+) -> Result<(StdVideoH264SequenceParameterSet, Vec<i32>), String> {
     let rbsp = unescape_rbsp(nal);
     let mut reader = BitReader::new(&rbsp);
     let mut set = StdVideoH264SequenceParameterSet::default();
-    let mut cycle_offsets = [0i32; 2];
+    let mut cycle_offsets = Vec::new();
     let profile_idc = reader.bits(8)? as u8;
     let constraints = reader.bits(8)?;
     set.profile_idc = u32::from(profile_idc);
@@ -541,7 +625,8 @@ pub fn parse_sequence_parameter_set(
     set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET3, constraints & 0x10 != 0);
     set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET4, constraints & 0x08 != 0);
     set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET5, constraints & 0x04 != 0);
-    set.level_idc = u32::from(reader.bits(8)? as u8);
+    let raw_level_idc = reader.bits(8)? as u8;
+    set.level_idc = h264_level_idc_to_std(raw_level_idc);
     set.seq_parameter_set_id = reader.unsigned()? as u8;
 
     let high_profile = matches!(
@@ -587,15 +672,21 @@ pub fn parse_sequence_parameter_set(
             set.offset_for_non_ref_pic = reader.signed()?;
             set.offset_for_top_to_bottom_field = reader.signed()?;
             let count = reader.unsigned()?;
+            if count > 255 {
+                return Err(format!(
+                    "Invalid H.264 num_ref_frames_in_pic_order_cnt_cycle: {count} (max 255)"
+                ));
+            }
             set.num_ref_frames_in_pic_order_cnt_cycle = count as u8;
-            for index in 0..count {
-                let offset = reader.signed()?;
-                if (index as usize) < cycle_offsets.len() {
-                    cycle_offsets[index as usize] = offset;
-                }
+            cycle_offsets.reserve(count as usize);
+            for _ in 0..count {
+                cycle_offsets.push(reader.signed()?);
             }
         }
-        _ => {}
+        2 => {}
+        other => {
+            return Err(format!("Invalid H.264 pic_order_cnt_type: {other}"));
+        }
     }
     set.max_num_ref_frames = reader.unsigned()? as u8;
     set.flags.set(
@@ -665,13 +756,15 @@ pub fn parse_picture_parameter_set(
         let map_type = reader.unsigned()?;
         match map_type {
             0 => {
-                for _ in 0..slice_groups {
+                for _ in 0..=slice_groups {
                     let _run_length = reader.unsigned()?;
                 }
             }
             2 => {
-                let _top_left = reader.unsigned()?;
-                let _bottom_right = reader.unsigned()?;
+                for _ in 0..slice_groups {
+                    let _top_left = reader.unsigned()?;
+                    let _bottom_right = reader.unsigned()?;
+                }
             }
             3 | 4 | 5 => {
                 let _direction = reader.flag()?;
@@ -679,8 +772,9 @@ pub fn parse_picture_parameter_set(
             }
             6 => {
                 let units = reader.unsigned()?;
-                for _ in 0..(units + 1) {
-                    let _group = reader.unsigned()?;
+                let group_bits = (32 - slice_groups.leading_zeros()).max(1);
+                for _ in 0..=units {
+                    let _group = reader.bits(group_bits)?;
                 }
             }
             _ => return Err("Invalid H.264 slice group map type".into()),
@@ -706,14 +800,19 @@ pub fn parse_picture_parameter_set(
         StdVideoH264PpsFlags::REDUNDANT_PIC_CNT_PRESENT,
         reader.flag()?,
     );
-    if reader.more() {
+    if reader.more_rbsp_data() {
         set.flags.set(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE, reader.flag()?);
         set.flags.set(
             StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT,
             reader.flag()?,
         );
         if set.flags.get(StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT) {
-            let count = if sequence.chroma_format_idc != 3 { 6 } else { 12 };
+            let extra = if set.flags.get(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE) {
+                if sequence.chroma_format_idc != 3 { 2 } else { 6 }
+            } else {
+                0
+            };
+            let count = 6 + extra;
             for index in 0..count {
                 if reader.flag()? {
                     let size = if index < 6 { 16 } else { 64 };
@@ -731,15 +830,19 @@ pub fn parse_picture_parameter_set(
                 }
             }
         }
+        if reader.more_rbsp_data() {
+            set.second_chroma_qp_index_offset = reader.signed()? as i8;
+        }
     }
     Ok(set)
 }
 
-/// Read the header of an H.264 slice.
-pub fn parse_slice_header(
+/// Read the header of an H.264 slice and derive Picture Order Count per
+/// ITU-T H.264 §8.2.1 (types 0, 1, and 2) using the running sequence state.
+pub fn parse_slice_header_with_state(
     nal: &[u8],
-    sequence: &StdVideoH264SequenceParameterSet,
-    picture: &StdVideoH264PictureParameterSet,
+    sets: &H264ParameterSets,
+    poc_state: &mut H264PocState,
 ) -> Result<H264SliceHeader, String> {
     if nal.is_empty() {
         return Err("Empty H.264 slice".into());
@@ -757,10 +860,36 @@ pub fn parse_slice_header(
     let slice_type = reader.unsigned()?;
     header.is_intra = slice_type % 5 == 2 || slice_type % 5 == 4;
     header.pic_parameter_set_id = reader.unsigned()? as u8;
-    if header.pic_parameter_set_id != picture.pic_parameter_set_id {
-        return Err("H.264 slice uses another picture parameter set".into());
+    let picture = sets
+        .picture(header.pic_parameter_set_id)
+        .ok_or_else(|| {
+            format!(
+                "H.264 slice references unknown picture parameter set {}",
+                header.pic_parameter_set_id
+            )
+        })?;
+    header.seq_parameter_set_id = picture.seq_parameter_set_id;
+    let sequence = sets.sequence(picture.seq_parameter_set_id).ok_or_else(|| {
+        format!(
+            "H.264 picture parameter set {} references unknown sequence parameter set {}",
+            picture.pic_parameter_set_id, picture.seq_parameter_set_id
+        )
+    })?;
+    let cycle_offsets = sets.cycle_offsets(sequence.seq_parameter_set_id);
+
+    if sequence
+        .flags
+        .get(StdVideoH264SpsFlags::SEPARATE_COLOUR_PLANE)
+    {
+        let _colour_plane_id = reader.bits(2)?;
     }
-    header.frame_num = reader.bits(u32::from(sequence.log2_max_frame_num_minus4) + 4)? as u16;
+
+    let frame_num_bits = u32::from(sequence.log2_max_frame_num_minus4) + 4;
+    if frame_num_bits > 16 {
+        return Err(format!("Invalid H.264 log2_max_frame_num_minus4: {}", sequence.log2_max_frame_num_minus4));
+    }
+    let max_frame_num = 1i32 << frame_num_bits;
+    header.frame_num = reader.bits(frame_num_bits)? as u16;
     if !sequence.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
         header.field_pic_flag = reader.flag()?;
         if header.field_pic_flag {
@@ -769,34 +898,191 @@ pub fn parse_slice_header(
     }
     if header.idr_pic_flag {
         header.idr_pic_id = reader.unsigned()? as u16;
+        poc_state.reset();
     }
+
+    let bottom_present = picture
+        .flags
+        .get(StdVideoH264PpsFlags::BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT);
+
     match sequence.pic_order_cnt_type {
         0 => {
-            let lsb = reader.bits(u32::from(sequence.log2_max_pic_order_cnt_lsb_minus4) + 4)? as i32;
-            let top = 2 * i32::from(header.frame_num) + lsb;
-            header.pic_order_cnt = [top, top + 1];
+            // ITU-T H.264 §8.2.1.1 — Decoding process for picture order count type 0.
+            let poc_lsb_bits = u32::from(sequence.log2_max_pic_order_cnt_lsb_minus4) + 4;
+            if poc_lsb_bits > 16 {
+                return Err(format!(
+                    "Invalid H.264 log2_max_pic_order_cnt_lsb_minus4: {}",
+                    sequence.log2_max_pic_order_cnt_lsb_minus4
+                ));
+            }
+            let max_poc_lsb = 1i32 << poc_lsb_bits;
+            let poc_lsb = reader.bits(poc_lsb_bits)? as i32;
+            let delta_poc_bottom = if bottom_present && !header.field_pic_flag {
+                reader.signed()?
+            } else {
+                0
+            };
+            let (prev_msb, prev_lsb) = if header.idr_pic_flag {
+                (0, 0)
+            } else {
+                (poc_state.prev_poc_msb, poc_state.prev_poc_lsb)
+            };
+            let poc_msb = if poc_lsb < prev_lsb && (prev_lsb - poc_lsb) >= (max_poc_lsb / 2) {
+                prev_msb.wrapping_add(max_poc_lsb)
+            } else if poc_lsb > prev_lsb && (poc_lsb - prev_lsb) > (max_poc_lsb / 2) {
+                prev_msb.wrapping_sub(max_poc_lsb)
+            } else {
+                prev_msb
+            };
+            let top = poc_msb.wrapping_add(poc_lsb);
+            let bottom = if !header.field_pic_flag {
+                top.wrapping_add(delta_poc_bottom)
+            } else {
+                top
+            };
+            header.pic_order_cnt = if header.field_pic_flag && header.bottom_field_flag {
+                [bottom, bottom]
+            } else {
+                [top, bottom]
+            };
+            if header.is_reference {
+                poc_state.prev_poc_msb = poc_msb;
+                poc_state.prev_poc_lsb = poc_lsb;
+            }
         }
         1 => {
-            let mut delta = [0i32; 2];
-            if !sequence.flags.get(StdVideoH264SpsFlags::DELTA_PIC_ORDER_ALWAYS_ZERO) {
-                delta[0] = reader.signed()?;
-                delta[1] = reader.signed()?;
+            // ITU-T H.264 §8.2.1.2 — Decoding process for picture order count type 1.
+            let cycle_len = usize::from(sequence.num_ref_frames_in_pic_order_cnt_cycle);
+            if cycle_offsets.len() < cycle_len {
+                return Err("H.264 SPS POC type 1 offset cycle is incomplete".into());
             }
-            let top = 2 * i32::from(header.frame_num) + delta[0];
-            header.pic_order_cnt = [top, top + delta[1]];
+            let mut delta = [0i32; 2];
+            if !sequence
+                .flags
+                .get(StdVideoH264SpsFlags::DELTA_PIC_ORDER_ALWAYS_ZERO)
+            {
+                delta[0] = reader.signed()?;
+                if bottom_present && !header.field_pic_flag {
+                    delta[1] = reader.signed()?;
+                }
+            }
+            let frame_num_u32 = u32::from(header.frame_num);
+            let frame_num_offset = if header.idr_pic_flag {
+                0
+            } else if poc_state.prev_frame_num > frame_num_u32 {
+                poc_state.prev_frame_num_offset.wrapping_add(max_frame_num)
+            } else {
+                poc_state.prev_frame_num_offset
+            };
+            let mut abs_frame_num = if cycle_len != 0 {
+                frame_num_offset.wrapping_add(i32::from(header.frame_num))
+            } else {
+                0
+            };
+            if !header.is_reference && abs_frame_num > 0 {
+                abs_frame_num -= 1;
+            }
+            let expected_delta_per_cycle: i32 = cycle_offsets[..cycle_len]
+                .iter()
+                .copied()
+                .fold(0i32, i32::wrapping_add);
+            let mut expected_poc = if abs_frame_num > 0 {
+                let cycle_len_i32 = cycle_len as i32;
+                let cycle_cnt = (abs_frame_num - 1) / cycle_len_i32;
+                let frame_num_in_cycle = ((abs_frame_num - 1) % cycle_len_i32) as usize;
+                let partial: i32 = cycle_offsets[..=frame_num_in_cycle]
+                    .iter()
+                    .copied()
+                    .fold(0i32, i32::wrapping_add);
+                cycle_cnt
+                    .wrapping_mul(expected_delta_per_cycle)
+                    .wrapping_add(partial)
+            } else {
+                0
+            };
+            if !header.is_reference {
+                expected_poc = expected_poc.wrapping_add(sequence.offset_for_non_ref_pic);
+            }
+            let (top, bottom) = if !header.field_pic_flag {
+                let top = expected_poc.wrapping_add(delta[0]);
+                let bottom = top
+                    .wrapping_add(sequence.offset_for_top_to_bottom_field)
+                    .wrapping_add(delta[1]);
+                (top, bottom)
+            } else if !header.bottom_field_flag {
+                let top = expected_poc.wrapping_add(delta[0]);
+                (top, top)
+            } else {
+                let bottom = expected_poc
+                    .wrapping_add(sequence.offset_for_top_to_bottom_field)
+                    .wrapping_add(delta[0]);
+                (bottom, bottom)
+            };
+            header.pic_order_cnt = [top, bottom];
+            poc_state.prev_frame_num = frame_num_u32;
+            poc_state.prev_frame_num_offset = frame_num_offset;
         }
-        _ => {
-            let top = 2 * i32::from(header.frame_num);
-            header.pic_order_cnt = [top, top + 1];
+        2 => {
+            // ITU-T H.264 §8.2.1.3 — Decoding process for picture order count type 2.
+            let frame_num_u32 = u32::from(header.frame_num);
+            let frame_num_offset = if header.idr_pic_flag {
+                0
+            } else if poc_state.prev_frame_num > frame_num_u32 {
+                poc_state.prev_frame_num_offset.wrapping_add(max_frame_num)
+            } else {
+                poc_state.prev_frame_num_offset
+            };
+            let temp_poc = if header.idr_pic_flag {
+                0
+            } else if !header.is_reference {
+                2i32.wrapping_mul(frame_num_offset.wrapping_add(i32::from(header.frame_num)))
+                    .wrapping_sub(1)
+            } else {
+                2i32.wrapping_mul(frame_num_offset.wrapping_add(i32::from(header.frame_num)))
+            };
+            header.pic_order_cnt = [temp_poc, temp_poc];
+            poc_state.prev_frame_num = frame_num_u32;
+            poc_state.prev_frame_num_offset = frame_num_offset;
+        }
+        other => {
+            return Err(format!("Unsupported H.264 pic_order_cnt_type: {other}"));
         }
     }
     Ok(header)
 }
 
+/// Stateless convenience wrapper for reading a single H.264 slice header.
+pub fn parse_slice_header(
+    nal: &[u8],
+    sequence: &StdVideoH264SequenceParameterSet,
+    picture: &StdVideoH264PictureParameterSet,
+) -> Result<H264SliceHeader, String> {
+    let mut offsets = Vec::new();
+    let count = usize::from(sequence.num_ref_frames_in_pic_order_cnt_cycle);
+    if count > 0 && !sequence.p_offset_for_ref_frame.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(sequence.p_offset_for_ref_frame, count) };
+        offsets.extend_from_slice(slice);
+    }
+    let boxed = offsets.into_boxed_slice();
+    let mut seq_copy = *sequence;
+    seq_copy.p_offset_for_ref_frame = if boxed.is_empty() {
+        null()
+    } else {
+        boxed.as_ptr()
+    };
+    let sets = H264ParameterSets {
+        sequence: vec![seq_copy],
+        picture: vec![*picture],
+        offsets: vec![boxed],
+    };
+    let mut state = H264PocState::default();
+    parse_slice_header_with_state(nal, &sets, &mut state)
+}
+
 /// Read the parameter sets of an H.264 access unit.
 ///
-/// The units are the raw byte sequence payloads of the parameter sets, the
-/// sequence sets first and the picture sets after them.
+/// The units are the raw NAL payloads (leading NAL header byte + RBSP) of the
+/// parameter sets, the sequence sets first and the picture sets after them.
 pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String> {
     let mut sets = H264ParameterSets::default();
     for unit in units {
@@ -806,26 +1092,23 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
         match unit[0] & 0x1F {
             7 => {
                 let (set, offsets) = parse_sequence_parameter_set(&unit[1..])?;
-                sets.offsets.push(Box::new(offsets));
+                sets.offsets.push(offsets.into_boxed_slice());
                 sets.sequence.push(set);
             }
             8 => {
-                let sequence = sets
-                    .sequence
-                    .first()
-                    .copied()
-                    .unwrap_or_default();
-                sets
-                    .picture
+                let sequence = sets.sequence.first().copied().unwrap_or_default();
+                sets.picture
                     .push(parse_picture_parameter_set(&unit[1..], &sequence)?);
             }
             _ => {}
         }
     }
     for (index, set) in sets.sequence.iter_mut().enumerate() {
-        if let Some(offsets) = sets.offsets.get(index) {
-            set.p_offset_for_ref_frame = offsets.as_ptr();
-        }
+        set.p_offset_for_ref_frame = sets
+            .offsets
+            .get(index)
+            .filter(|slice| !slice.is_empty())
+            .map_or(null(), |slice| slice.as_ptr());
     }
     Ok(sets)
 }
@@ -833,29 +1116,33 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h264_annexb::build_vaapi_h264_sps_annex_b;
+    use crate::h264_annexb::{build_vaapi_h264_pps_annex_b, build_vaapi_h264_sps_annex_b, RbspWriter};
     use std::mem::{align_of, size_of};
 
     #[test]
     fn the_h264_video_standard_layouts_match_the_specification() {
         assert_eq!(size_of::<StdVideoH264SpsFlags>(), 4);
         assert_eq!(size_of::<StdVideoH264PpsFlags>(), 4);
-        assert_eq!(size_of::<StdVideoH264SequenceParameterSet>(), 88);
-        assert_eq!(size_of::<StdVideoH264PictureParameterSet>(), 24);
         assert_eq!(size_of::<StdVideoH264ScalingLists>(), 484);
         assert_eq!(size_of::<StdVideoDecodeH264PictureInfo>(), 20);
         assert_eq!(size_of::<StdVideoDecodeH264ReferenceInfo>(), 16);
-        assert_eq!(align_of::<StdVideoH264SequenceParameterSet>(), 8);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<StdVideoH264SequenceParameterSet>(), 88);
+            assert_eq!(size_of::<StdVideoH264PictureParameterSet>(), 24);
+            assert_eq!(align_of::<StdVideoH264SequenceParameterSet>(), 8);
+        }
     }
 
     #[test]
-    fn a_sequence_parameter_set_reports_the_picture_size_and_rate() {
+    fn a_sequence_parameter_set_reports_the_picture_size_and_std_level() {
         let mut annex_b = build_vaapi_h264_sps_annex_b(1920, 1080, 25);
-        annex_b.extend_from_slice(&crate::h264_annexb::build_vaapi_h264_pps_annex_b(26));
+        annex_b.extend_from_slice(&build_vaapi_h264_pps_annex_b(26));
         let units = crate::h264_annexb::split_annex_b_nalus(&annex_b);
         let sets = parse_parameter_sets(&units).expect("The parameter sets parse");
         let sequence = sets.sequence(0).expect("The sequence parameter set is found");
         assert_eq!(sequence.profile_idc, 77);
+        assert_eq!(sequence.level_idc, 10); // Level 4.0 => STD_VIDEO_H264_LEVEL_IDC_4_0 (10)
         assert_eq!(sequence.chroma_format_idc, 1);
         assert_eq!(sequence.pic_width_in_mbs_minus1, 119);
         assert_eq!(sequence.pic_height_in_map_units_minus1, 67);
@@ -866,31 +1153,231 @@ mod tests {
         assert_eq!(picture.seq_parameter_set_id, 0);
         assert_eq!(picture.pic_parameter_set_id, 0);
         assert!(picture.flags.get(StdVideoH264PpsFlags::ENTROPY_CODING_MODE));
+        assert!(!picture.flags.get(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE));
         assert_eq!(picture.pic_init_qp_minus26, 0);
     }
 
     #[test]
-    fn the_picture_order_count_of_a_slice_follows_its_number() {
+    fn poc_type_2_derives_idr_and_wraparound_correctly() {
         let mut annex_b = build_vaapi_h264_sps_annex_b(640, 480, 25);
-        annex_b.extend_from_slice(&crate::h264_annexb::build_vaapi_h264_pps_annex_b(26));
+        annex_b.extend_from_slice(&build_vaapi_h264_pps_annex_b(26));
         let units = crate::h264_annexb::split_annex_b_nalus(&annex_b);
         let sets = parse_parameter_sets(&units).expect("The parameter sets parse");
-        let sequence = sets.sequence(0).expect("The sequence parameter set is found");
-        let picture = sets.picture(0).expect("The picture parameter set is found");
-        let mut writer = crate::h264_annexb::RbspWriter::new();
-        writer.write_ue(0); // first_mb_in_slice
-        writer.write_ue(7); // slice_type, every slice of the picture is intra
-        writer.write_ue(0); // pic_parameter_set_id
-        writer.write_bits(3, 4); // frame_num
-        writer.write_ue(0); // idr_pic_id
-        let mut slice = vec![0x65u8];
-        slice.extend_from_slice(&writer.finish_rbsp());
-        let header = parse_slice_header(&slice, sequence, picture).expect("The slice header parses");
-        assert!(header.is_intra);
-        assert!(header.idr_pic_flag);
-        assert!(header.is_reference);
-        assert_eq!(header.frame_num, 3);
-        assert_eq!(header.pic_order_cnt[0], 6);
-        assert_eq!(header.pic_order_cnt[1], 7);
+        let mut state = H264PocState::default();
+
+        // IDR slice (nal_type = 5, frame_num = 0) => POC = 0
+        let mut w = RbspWriter::new();
+        w.write_ue(0); // first_mb_in_slice
+        w.write_ue(7); // I slice
+        w.write_ue(0); // pps_id
+        w.write_bits(0, 4); // frame_num = 0
+        w.write_ue(0); // idr_pic_id
+        let mut idr = vec![0x65u8];
+        idr.extend_from_slice(&w.finish_rbsp());
+        let h0 = parse_slice_header_with_state(&idr, &sets, &mut state).unwrap();
+        assert!(h0.idr_pic_flag);
+        assert_eq!(h0.pic_order_cnt, [0, 0]);
+
+        // Reference P-frame with frame_num = 15 => POC = 30
+        let mut w = RbspWriter::new();
+        w.write_ue(0);
+        w.write_ue(0); // P slice
+        w.write_ue(0);
+        w.write_bits(15, 4);
+        let mut p15 = vec![0x41u8];
+        p15.extend_from_slice(&w.finish_rbsp());
+        let h1 = parse_slice_header_with_state(&p15, &sets, &mut state).unwrap();
+        assert_eq!(h1.pic_order_cnt, [30, 30]);
+
+        // Wrap-around: next reference P-frame has frame_num = 0 => frame_num_offset = 16, POC = 32
+        let mut w = RbspWriter::new();
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bits(0, 4);
+        let mut p16 = vec![0x41u8];
+        p16.extend_from_slice(&w.finish_rbsp());
+        let h2 = parse_slice_header_with_state(&p16, &sets, &mut state).unwrap();
+        assert_eq!(h2.pic_order_cnt, [32, 32]);
+    }
+
+    #[test]
+    fn poc_type_1_keeps_full_offset_cycle_and_derives_exact_poc() {
+        // Build an SPS with pic_order_cnt_type = 1 and a 4-entry cycle [2, 2, 4, 2]
+        // (longer than the old 2-entry truncation bug).
+        let mut sps_w = RbspWriter::new();
+        sps_w.write_bits(77, 8); // Main profile
+        sps_w.write_bits(0x40, 8);
+        sps_w.write_bits(40, 8); // Level 4.0
+        sps_w.write_ue(0); // sps_id
+        sps_w.write_ue(0); // log2_max_frame_num_minus4 = 0 (MaxFrameNum = 16)
+        sps_w.write_ue(1); // pic_order_cnt_type = 1
+        sps_w.write_bit(false); // delta_pic_order_always_zero_flag = 0
+        sps_w.write_se(-2); // offset_for_non_ref_pic
+        sps_w.write_se(0); // offset_for_top_to_bottom_field
+        sps_w.write_ue(4); // num_ref_frames_in_pic_order_cnt_cycle = 4
+        for offset in [2, 2, 4, 2] {
+            sps_w.write_se(offset);
+        }
+        sps_w.write_ue(2); // max_num_ref_frames
+        sps_w.write_bit(false); // gaps_in_frame_num_value_allowed
+        sps_w.write_ue(19); // 320px
+        sps_w.write_ue(11); // 192px
+        sps_w.write_bit(true); // frame_mbs_only
+        sps_w.write_bit(true); // direct_8x8_inference
+        sps_w.write_bit(false); // frame_cropping
+        sps_w.write_bit(false); // vui
+        let mut sps_nal = vec![0x67u8];
+        sps_nal.extend_from_slice(&sps_w.finish_rbsp());
+
+        let pps_annexb = build_vaapi_h264_pps_annex_b(26);
+        let pps_nal = &pps_annexb[4..];
+
+        let sets = parse_parameter_sets(&[&sps_nal, pps_nal]).expect("POC type 1 SPS parses");
+        let sps = sets.sequence(0).unwrap();
+        assert_eq!(sps.num_ref_frames_in_pic_order_cnt_cycle, 4);
+        assert_eq!(sets.cycle_offsets(0), &[2, 2, 4, 2]);
+        assert!(!sps.p_offset_for_ref_frame.is_null());
+        // Verify cloned parameter sets rebind p_offset_for_ref_frame safely.
+        let cloned = sets.clone();
+        assert_ne!(
+            cloned.sequence(0).unwrap().p_offset_for_ref_frame,
+            sps.p_offset_for_ref_frame
+        );
+        let cloned_ptr_slice = unsafe {
+            std::slice::from_raw_parts(cloned.sequence(0).unwrap().p_offset_for_ref_frame, 4)
+        };
+        assert_eq!(cloned_ptr_slice, &[2, 2, 4, 2]);
+
+        let mut state = H264PocState::default();
+        let make_slice = |nal_hdr: u8, slice_type: u32, frame_num: u32, idr: bool, delta0: i32| {
+            let mut w = RbspWriter::new();
+            w.write_ue(0);
+            w.write_ue(slice_type);
+            w.write_ue(0);
+            w.write_bits(frame_num, 4);
+            if idr {
+                w.write_ue(0);
+            }
+            w.write_se(delta0);
+            let mut out = vec![nal_hdr];
+            out.extend_from_slice(&w.finish_rbsp());
+            out
+        };
+
+        // Frame 0 (IDR): abs=0 => expected=0
+        let f0 = make_slice(0x65, 2, 0, true, 0);
+        assert_eq!(
+            parse_slice_header_with_state(&f0, &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [0, 0]
+        );
+        // Frame 1 (ref, frame_num=1): abs=1 => cycle 0, idx 0 => 2
+        let f1 = make_slice(0x41, 0, 1, false, 0);
+        assert_eq!(
+            parse_slice_header_with_state(&f1, &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [2, 2]
+        );
+        // Frame 3 (ref, frame_num=3): abs=3 => 2 + 2 + 4 = 8
+        let f3 = make_slice(0x41, 0, 3, false, 0);
+        assert_eq!(
+            parse_slice_header_with_state(&f3, &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [8, 8]
+        );
+        // Frame 5 (ref, frame_num=5): abs=5 => 1 full cycle (10) + idx 0 (2) = 12, plus delta0=+1 => 13
+        let f5 = make_slice(0x41, 0, 5, false, 1);
+        assert_eq!(
+            parse_slice_header_with_state(&f5, &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [13, 13]
+        );
+        // Wrap-around past MaxFrameNum=16: frame_num=1 after prev=5 => offset=16, abs=17 => 4 full cycles (40) + idx 0 (2) = 42
+        let f_wrap = make_slice(0x41, 0, 1, false, 0);
+        assert_eq!(
+            parse_slice_header_with_state(&f_wrap, &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [42, 42]
+        );
+    }
+
+    #[test]
+    fn poc_type_0_handles_lsb_wraparound() {
+        let mut sps_w = RbspWriter::new();
+        sps_w.write_bits(77, 8);
+        sps_w.write_bits(0x40, 8);
+        sps_w.write_bits(40, 8);
+        sps_w.write_ue(0);
+        sps_w.write_ue(0); // log2_max_frame_num_minus4 = 0
+        sps_w.write_ue(0); // pic_order_cnt_type = 0
+        sps_w.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4 = 0 (MaxPicOrderCntLsb = 16)
+        sps_w.write_ue(2);
+        sps_w.write_bit(false);
+        sps_w.write_ue(19);
+        sps_w.write_ue(11);
+        sps_w.write_bit(true);
+        sps_w.write_bit(true);
+        sps_w.write_bit(false);
+        sps_w.write_bit(false);
+        let mut sps_nal = vec![0x67u8];
+        sps_nal.extend_from_slice(&sps_w.finish_rbsp());
+        let pps_annexb = build_vaapi_h264_pps_annex_b(26);
+        let sets = parse_parameter_sets(&[&sps_nal, &pps_annexb[4..]]).unwrap();
+        let mut state = H264PocState::default();
+
+        let make_slice = |nal_hdr: u8, frame_num: u32, idr: bool, lsb: u32| {
+            let mut w = RbspWriter::new();
+            w.write_ue(0);
+            w.write_ue(if idr { 2 } else { 0 });
+            w.write_ue(0);
+            w.write_bits(frame_num, 4);
+            if idr {
+                w.write_ue(0);
+            }
+            w.write_bits(lsb, 4);
+            let mut out = vec![nal_hdr];
+            out.extend_from_slice(&w.finish_rbsp());
+            out
+        };
+
+        assert_eq!(
+            parse_slice_header_with_state(&make_slice(0x65, 0, true, 0), &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [0, 0]
+        );
+        // Step forward within MaxPicOrderCntLsb/2 (= 8): 0 -> 6 -> 14
+        assert_eq!(
+            parse_slice_header_with_state(&make_slice(0x41, 1, false, 6), &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [6, 6]
+        );
+        assert_eq!(
+            parse_slice_header_with_state(&make_slice(0x41, 2, false, 14), &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [14, 14]
+        );
+        // LSB wraps forward from 14 -> 2: prev_lsb - lsb = 12 >= 8 => msb += 16 => POC = 18
+        assert_eq!(
+            parse_slice_header_with_state(&make_slice(0x41, 3, false, 2), &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [18, 18]
+        );
+        // Backward wrap (e.g., B-frame reordering): 2 -> 14: lsb - prev_lsb = 12 > 8 => msb -= 16 => POC = 14
+        assert_eq!(
+            parse_slice_header_with_state(&make_slice(0x01, 4, false, 14), &sets, &mut state)
+                .unwrap()
+                .pic_order_cnt,
+            [14, 14]
+        );
     }
 }

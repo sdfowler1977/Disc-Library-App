@@ -488,36 +488,43 @@ pub fn run_hw_verify(quick: bool) -> R<Value> {
     }))
 }
 
-/// Report the video decoders the machine's driver carries.
+/// Report the hardware video decoders implemented by the product alongside
+/// raw driver-advertised video decode operations and a live decode execution
+/// receipt.
 ///
-/// The answer comes from the driver itself: the codecs it advertises on its
-/// queue families, and a decoder opened for a small test stream.
+/// Only codecs with a shipped hardware decode implementation (currently H.264
+/// via Vulkan Video on Linux) appear in `families`, and each entry carries the
+/// live execution receipt (or `{skipped: true}` under `--quick`). Unimplemented
+/// codecs reported by the driver's queue families are listed separately under
+/// `driver_advertised_decode_codecs` with `implemented_by_product: false` so
+/// advertised driver capabilities are never presented as shipped decoders.
 fn probe_platform_decoders(quick: bool) -> Value {
     #[cfg(target_os = "linux")]
     {
         let support = disc_os_ffi::vulkan_video::vulkan_video_support();
-        let families: Vec<Value> = support
-            .decode
-            .iter()
-            .map(|codec| {
-                json!({
-                    "codec": match codec {
-                        disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
-                        disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
-                        disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
-                    },
-                    "interface": "VulkanVideo",
-                })
-            })
-            .collect();
+        let codec_name = |codec: disc_os_ffi::media_linux::VideoCodec| match codec {
+            disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+            disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+            disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+        };
         let live_hw_open = if quick {
             json!({"skipped": true})
         } else {
-            match crate::media_pipeline::hardware_decode::open_probe() {
-                Ok(decoder) => json!({
-                    "ok": true,
-                    "decoder": decoder,
+            match crate::media_pipeline::hardware_decode::live_decode_probe() {
+                Ok(receipt) => json!({
+                    "ok": receipt.pixel_verified,
+                    "decoder": receipt.decoder,
+                    "device": receipt.device,
+                    "codec": receipt.codec,
                     "interface": "VulkanVideo",
+                    "width": receipt.width,
+                    "height": receipt.height,
+                    "frames_decoded": receipt.frames_decoded,
+                    "mad_y": receipt.mad_y,
+                    "mad_u": receipt.mad_u,
+                    "mad_v": receipt.mad_v,
+                    "pixel_verified": receipt.pixel_verified,
+                    "elapsed_ms": receipt.elapsed_ms,
                 }),
                 Err(e) => json!({
                     "ok": false,
@@ -526,9 +533,33 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 }),
             }
         };
+        // Only advertise codecs that this product actually implements in hardware.
+        let mut families: Vec<Value> = Vec::new();
+        if support
+            .decode
+            .contains(&disc_os_ffi::media_linux::VideoCodec::H264)
+        {
+            families.push(json!({
+                "codec": "H.264",
+                "interface": "VulkanVideo",
+                "execution_receipt": live_hw_open,
+            }));
+        }
+        let driver_advertised: Vec<Value> = support
+            .decode
+            .iter()
+            .map(|&codec| {
+                json!({
+                    "codec": codec_name(codec),
+                    "interface": "VulkanVideo",
+                    "implemented_by_product": codec == disc_os_ffi::media_linux::VideoCodec::H264,
+                })
+            })
+            .collect();
         json!({
             "platform": "linux_vulkan_video",
             "families": families,
+            "driver_advertised_decode_codecs": driver_advertised,
             "live_hw_decoder_probe": live_hw_open,
         })
     }
@@ -538,6 +569,7 @@ fn probe_platform_decoders(quick: bool) -> Value {
         json!({
             "platform": "no_hardware_video_decoder",
             "families": [],
+            "driver_advertised_decode_codecs": [],
             "live_hw_decoder_probe": {
                 "ok": false,
                 "fallback": "pure_rust_h264",
@@ -552,23 +584,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hw_verify_reports_the_decoders_the_machine_carries() {
+    fn hw_verify_reports_only_implemented_hardware_decoders_with_receipts() {
         let report = run_hw_verify(true).expect("The hardware matrix runs");
         let decoders = report
             .get("decoders")
             .and_then(|d| d.get("hardware"))
             .expect("The matrix reports the decoders");
         assert!(decoders.get("platform").is_some(), "the platform is named");
+        let families = decoders
+            .get("families")
+            .and_then(|f| f.as_array())
+            .expect("the implemented hardware decoders are listed");
+        for entry in families {
+            assert_eq!(
+                entry.get("codec").and_then(|c| c.as_str()),
+                Some("H.264"),
+                "only implemented hardware decoders may be advertised in families"
+            );
+            assert!(
+                entry.get("execution_receipt").is_some(),
+                "every advertised hardware decoder entry must carry an execution receipt"
+            );
+        }
         assert!(
-            decoders.get("families").and_then(|f| f.as_array()).is_some(),
-            "the codecs the driver carries are listed"
+            decoders
+                .get("driver_advertised_decode_codecs")
+                .and_then(|a| a.as_array())
+                .is_some(),
+            "driver-advertised codecs are reported separately from implemented decoders"
         );
         let probe = decoders
             .get("live_hw_decoder_probe")
             .expect("the probe answers");
         assert!(
             probe.get("ok").is_some() || probe.get("skipped").is_some(),
-            "the probe answers whether a decoder opens"
+            "the probe answers whether a decoder ran"
         );
     }
 
