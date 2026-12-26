@@ -35,6 +35,11 @@ struct Hit {
     action: String,
 }
 type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+/// How often the shared `studio.json` document is checked for a write made
+/// outside this process. The check reads one small file, so a one second
+/// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
+/// the Professional Mode dock within a second.
+const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 struct App {
     lib:Librarian,
     win: H,
@@ -117,6 +122,9 @@ struct App {
     accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    /// The serve surface controls: the endpoint switches, the binding, the
+    /// port and the discovery, painted by the Connections Advanced panel.
+    serve_controls: crate::serve_controls::ServeControls,
     operation: OperationPanel,
     /// The tape restoration panel carries: the legacy intake source, the
     /// restoration preset plan and the VHS restoration settings.
@@ -182,9 +190,17 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    am_source_buf: String,
+    am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
     /// Professional Mode workspace docks, CLI and RPC.
     studio_settings: crate::settings_registry::SettingsRegistry,
+    /// Fingerprint of the `studio.json` document the snapshot above was
+    /// built from, so a write made outside this process is detected.
+    studio_settings_stamp: Option<crate::engine_cli::StudioSettingsStamp>,
+    /// Last time the `studio.json` document was checked for an outside write.
+    studio_settings_checked: Option<Instant>,
     settings_tab: usize,
     settings_page: usize,
     settings_search: String,
@@ -201,6 +217,9 @@ struct App {
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
     pro_confirm_stream: bool,
     pro_confirm_stop_record: bool,
+    pro_collections_cache: Vec<String>,
+    pro_collections_dir: Option<PathBuf>,
+    pro_collections_synced: Option<Instant>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -239,6 +258,9 @@ impl App {
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
+        let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
+        let audio_mastering =
+            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -309,6 +331,7 @@ impl App {
             adv_open: false,
             accel_probe_started: HashSet::new(),
             serve: None,
+            serve_controls,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
             capture_studio,
@@ -359,7 +382,12 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            audio_mastering,
+            am_source_buf: String::new(),
+            am_target_buf: String::new(),
             studio_settings,
+            studio_settings_stamp: Some(crate::engine_cli::StudioSettingsStamp::current()),
+            studio_settings_checked: None,
             settings_tab: 0,
             settings_page: 0,
             settings_search: String::new(),
@@ -374,6 +402,9 @@ impl App {
             pro_gui_transition: None,
             pro_confirm_stream: false,
             pro_confirm_stop_record: false,
+            pro_collections_cache: Vec::new(),
+            pro_collections_dir: None,
+            pro_collections_synced: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -383,6 +414,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
         a.pro_preview_scene = init_scenes
             .iter()
@@ -516,7 +548,9 @@ impl App {
                 Some(bridge::watch(self.search.clone(), self.watch_live.clone()))
             }
         }
-        self.network = self.mcp.configure(&self.cfg, self.tx.clone());
+        self.sync_serve_controls();
+        self.mcp.set_config(&self.cfg, self.tx.clone());
+        self.network = self.serve_controls.apply(&mut self.mcp);
     }
     fn add(&mut self, p: PathBuf, d: Option<Drive>) {
         self.add_from(p,d,"button")
@@ -653,8 +687,65 @@ impl App {
     fn drive(&self) -> Option<&Drive> {
         self.drives.get(self.di)
     }
+    /// Install a freshly loaded `studio.json` snapshot while preserving live
+    /// compute-device selections, updating the on-disk stamp so the next poll
+    /// does not repeat the read, and invalidating cached Pro dock collection
+    /// listings.
+    fn apply_loaded_studio_settings(
+        &mut self,
+        refreshed: crate::settings_registry::SettingsRegistry,
+        stamp: crate::engine_cli::StudioSettingsStamp,
+    ) {
+        // The compute devices are a live selection the shared document does
+        // not carry, so they survive the reload.
+        let devices = self.studio_settings.compute_devices();
+        self.studio_settings = refreshed;
+        if !devices.is_empty() {
+            self.studio_settings.set_compute_devices(devices);
+        }
+        self.studio_settings_stamp = Some(stamp);
+        // The dock's collection list is scanned from the folder the snapshot
+        // names, so a changed document invalidates the cached list.
+        self.pro_collections_synced = None;
+    }
+
+    /// Force an immediate reload of `studio.json` from disk through the shared
+    /// stamp-tracking path (used after in-process actions that write the file).
+    fn reload_studio_settings_from_disk(&mut self) -> Result<(), String> {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        let refreshed = crate::engine_cli::runtime_settings()?;
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        Ok(())
+    }
+
+    /// Reload the shared `studio.json` snapshot when the document changed
+    /// outside this process, so the Professional Mode dock, the Settings tab
+    /// and the scene-collection switch never act on a stale value.
+    ///
+    /// The change signal is the document's content, so a same-second
+    /// overwrite is caught too. A document that cannot be read or parsed
+    /// keeps the last good snapshot and is retried on the next check.
+    fn refresh_studio_settings_from_disk(&mut self) -> bool {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        if self.studio_settings_stamp.as_ref() == Some(&stamp) {
+            return false;
+        }
+        let refreshed = match crate::engine_cli::runtime_settings() {
+            Ok(settings) => settings,
+            Err(_) => return false,
+        };
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        true
+    }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if self
+            .studio_settings_checked
+            .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
+        {
+            self.studio_settings_checked = Some(Instant::now());
+            change |= self.refresh_studio_settings_from_disk();
+        }
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {
@@ -673,8 +764,7 @@ impl App {
         if let Some(c) = self.mcp.changed() {
             self.cfg = c.clone();
             self.edit = c;
-            if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                self.studio_settings = reg;
+            if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();
@@ -722,10 +812,18 @@ impl App {
                         .seen
                         .insert((d.root.display().to_string() + &d.key).to_owned())
                 {
-                    if !crate::queue::sound_pending(&d) && self.jobs.iter().any(|j|j.phase=="Saved"
-                        && j.drive.as_ref().is_some_and(|disc|disc.key==d.key)
-                        && j.completed_here(&Shelves::load(std::path::Path::new(&self.cfg.dest)))) {
-                        self.status = "This disc is already saved in your movie folder.".into();
+                    let dup_policy = crate::queue::configured_duplicate_policy();
+                    if dup_policy == "ask"
+                        && !crate::queue::sound_pending(&d)
+                        && self.jobs.iter().any(|j| {
+                            j.phase == "Saved"
+                                && j.drive.as_ref().is_some_and(|disc| disc.key == d.key)
+                                && j.completed_here(&Shelves::load(std::path::Path::new(
+                                    &self.cfg.dest,
+                                )))
+                        })
+                    {
+                        self.status = "This disc is already saved in your movie folder. Click Read disc to replace or save side-by-side.".into();
                         crate::reliability::drive(&d,"already_saved");
                         change=true;
                         continue;
@@ -911,6 +1009,8 @@ impl App {
             || key.starts_with("lib:convert-")
             || key == "lib:stream"
             || key.starts_with("lib:stream-")
+            || key == "lib:resync"
+            || key.starts_with("lib:resync-")
             || (self.lib.convert_view
                 && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
             || (self.lib.stream_view
@@ -918,6 +1018,8 @@ impl App {
                     key,
                     "lib:edit:stream-url" | "lib:edit:stream-title" | "lib:edit:stream-out"
                 ))
+            || (self.lib.resync_view
+                && matches!(key, "lib:edit:resync-src" | "lib:edit:resync-ref"))
             || (self.lib.library_view
                 && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
         if key.starts_with("lib:")
@@ -2030,6 +2132,61 @@ mod ui_tests {
         app.poll();
         assert_eq!(app.jobs.len(), 2);
         assert!(app.status.contains("already saved"));
+    }
+
+    #[test]
+    fn duplicate_details_dialog_exposes_resolution_actions_with_zero_overlap() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dup-dialog");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        let existing = movies.join("Book Of Life.mp4");
+        fs::write(&existing, b"placeholder").unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = movies.display().to_string();
+        app.edit = app.cfg.clone();
+        let mut job = Job::new(movies.join("source.mpg"), None);
+        job.name = "Book Of Life".into();
+        job.phase = "Duplicate".into();
+        job.note = "Existing copy (audio/video off by +598 ms) — click to Replace original, Save side-by-side, or Resync audio.".into();
+        app.selected = job.id.clone();
+        app.title = job.name.clone();
+        app.jobs.push(job);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in [
+            "duplicate_replace",
+            "duplicate_side_by_side",
+            "duplicate_resync",
+            "archive",
+            "remove_job",
+        ] {
+            assert!(
+                keys.contains(&required),
+                "Duplicate details dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Duplicate dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+        // Clicking Resync existing opens Audio Resync pre-loaded with the existing file!
+        app.action("duplicate_resync").unwrap();
+        assert!(app.page == Page::Library && app.lib.resync_view);
+        assert_eq!(app.lib.resync_src, existing.display().to_string());
     }
 
     #[test]
@@ -3559,6 +3716,244 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    /// The audio mastering panel drives the real engine over a real soundtrack
+    /// file: it loads the file, measures its loudness, masters it to a typed
+    /// target with a chosen arrangement and routing, saves the mastered file
+    /// and the report, and the target survives a relaunch.
+    #[test]
+    fn audio_mastering_gui_wires_the_widget_to_the_engine_and_persists_the_target() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-mastering-gui-e2e");
+        // A real stereo soundtrack: one second of a 440 Hz tone at 0.3 full scale.
+        let source = data.path.join("tone.wav");
+        let rate = 48_000u32;
+        let samples: Vec<f32> = (0..48_000usize)
+            .flat_map(|i| {
+                let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin() as f32
+                    * 0.3;
+                [v, v]
+            })
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(rate, 2, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        )
+        .unwrap();
+        let path_text = source.to_str().unwrap().to_owned();
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(!app.hits.is_empty(), "basic-capture-with-mastering-1200x750: no hits");
+        for (i, a) in app.hits.iter().enumerate() {
+            let (min_w, min_h) = if a.action.starts_with("am_") || a.action.starts_with("capedit:am_") {
+                (24, 24)
+            } else {
+                (1, 1)
+            };
+            assert!(
+                a.w >= min_w && a.h >= min_h,
+                "basic-capture-with-mastering-1200x750: hit {:?} too small ({}x{}) at ({},{})",
+                a.action,
+                a.w,
+                a.h,
+                a.x,
+                a.y
+            );
+            assert!(
+                a.x >= 0 && a.y >= 0 && a.x + a.w <= 1200 && a.y + a.h <= 750,
+                "basic-capture-with-mastering-1200x750: hit {:?} ({},{},{}x{}) exceeds 1200x750",
+                a.action,
+                a.x,
+                a.y,
+                a.w,
+                a.h
+            );
+            for b in app.hits.iter().skip(i + 1) {
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "basic-capture-with-mastering-1200x750: hits {:?} and {:?} overlap",
+                    a.action,
+                    b.action
+                );
+            }
+        }
+
+        // The workspace row carries the studio, the mastering panel and the pad,
+        // and the mastering panel carries the whole control set.
+        for action in [
+            "am_load",
+            "am_format",
+            "am_measure",
+            "am_master",
+            "am_save",
+            "am_export",
+            "am_target_set",
+            "capedit:am_source",
+            "capedit:am_target",
+            "am_arrangement:source",
+            "am_arrangement:mono",
+            "am_arrangement:surround_seven",
+            "am_low_frequency:drop",
+            "am_low_frequency:to_surround",
+            "am_low_frequency:to_front",
+            "cs_record",
+            "pad_mode",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "{action} is missing"
+            );
+        }
+        // The mastering panel sits between the studio and the macro pad.
+        let am_load = app.hits.iter().find(|hit| hit.action == "am_load").unwrap();
+        let pad_mode = app.hits.iter().find(|hit| hit.action == "pad_mode").unwrap();
+        assert!(am_load.x > 0 && pad_mode.x > am_load.x + am_load.w);
+
+        // Load the real file and measure it.
+        app.action("capedit:am_source").unwrap();
+        app.input(&path_text);
+        app.action("am_load").unwrap();
+        assert!(app.status.contains("Loaded"), "{}", app.status);
+        app.action("am_measure").unwrap();
+        assert!(
+            app.status.contains("Integrated loudness"),
+            "{}",
+            app.status
+        );
+
+        // A target above full scale is refused truthfully.
+        app.action("capedit:am_target").unwrap();
+        let bad_len = app.am_target_buf.len();
+        for _ in 0..bad_len {
+            app.input("\u{8}");
+        }
+        app.input("5");
+        app.action("am_target_set").unwrap();
+        assert!(
+            app.status.contains("full scale"),
+            "above-full-scale target must be refused: {}",
+            app.status
+        );
+
+        // A typed target, a mono arrangement and front low frequencies, then master.
+        app.action("capedit:am_target").unwrap();
+        let target_len = app.am_target_buf.len();
+        for _ in 0..target_len {
+            app.input("\u{8}");
+        }
+        app.input("-23");
+        app.action("am_target_set").unwrap();
+        assert!(
+            app.status.contains("Mastering target set to -23"),
+            "{}",
+            app.status
+        );
+        app.action("am_arrangement:mono").unwrap();
+        assert!(
+            app.status.contains("arrangement set to mono"),
+            "{}",
+            app.status
+        );
+        app.action("am_low_frequency:to_front").unwrap();
+        assert!(
+            app.status.contains("routing set to to_front"),
+            "{}",
+            app.status
+        );
+        app.action("am_master").unwrap();
+        assert!(app.status.contains("Applied gain"), "{}", app.status);
+        assert!(app.status.contains("Finished loudness"), "{}", app.status);
+
+        // The mastered file lands next to the source, folded to one channel.
+        app.action("am_save").unwrap();
+        let mastered = data.path.join("tone_mastered.wav");
+        assert!(mastered.is_file(), "{}", app.status);
+        let read_back = crate::audio_mastering::read_wave(&mastered).unwrap();
+        assert!(read_back.frames() > 0);
+        assert_eq!(read_back.channels, 1);
+
+        // Cycle format (auto -> wav -> flac) and save a verified FLAC master.
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "wav");
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "flac");
+        app.action("am_save").unwrap();
+        let mastered_flac = data.path.join("tone_mastered.flac");
+        assert!(mastered_flac.is_file(), "{}", app.status);
+        let flac_back = crate::audio_io::read_media(&mastered_flac).unwrap();
+        assert_eq!(flac_back.audio.len(), 1);
+        assert!(flac_back.audio[0].frames() > 0);
+        assert_eq!(flac_back.audio[0].channels, 1);
+
+        // The report exports into the data home.
+        app.action("am_export").unwrap();
+        let report = fs::read_to_string(data.path.join("mastering_report.json")).unwrap();
+        assert!(report.contains("mastering_report"));
+
+        // Loading a 3-track source into the Capture Audio Mastering widget and trying
+        // to save to a single-stream format (wav) refuses cleanly without writing a file.
+        let multi_path = data.path.join("multi3.ogg");
+        let make_pcm = |freq: f64, lang: [u8; 3], name: &str| {
+            disc_library::audio_codecs::PcmTrack {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: (0..24_000usize)
+                    .flat_map(|i| {
+                        let v = (2.0 * std::f64::consts::PI * freq * i as f64 / 48_000.0).sin()
+                            as f32
+                            * 0.2;
+                        [v, v]
+                    })
+                    .collect(),
+                language: lang,
+                name: name.to_owned(),
+            }
+        };
+        fs::write(
+            &multi_path,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[
+                    make_pcm(330.0, *b"eng", "Eng"),
+                    make_pcm(440.0, *b"spa", "Spa"),
+                    make_pcm(550.0, *b"fra", "Fra"),
+                ],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        app.am_source_buf = multi_path.to_str().unwrap().to_owned();
+        app.action("am_load").unwrap();
+        app.action("am_master").unwrap();
+        app.audio_mastering.set_output_format("wav").unwrap();
+        app.action("am_save").unwrap();
+        assert!(
+            app.status.contains("Mastering error:")
+                && app.status.contains("supports only 1 audio stream"),
+            "3-track -> wav in Capture Mastering UI must fail cleanly: {}",
+            app.status
+        );
+        assert!(!data.path.join("multi3_mastered.wav").exists());
+        app.audio_mastering.set_output_format("flac").unwrap();
+        app.persist_audio_mastering();
+
+        // The target, arrangement, routing and output format survive a relaunch.
+        drop(app);
+        drop(canvas);
+        let app = App::try_new(start(true)).unwrap();
+        assert_eq!(app.am_target_buf, "-23");
+        assert_eq!(app.audio_mastering.target().target_loudness, -23.0);
+        assert_eq!(app.audio_mastering.arrangement_name(), "mono");
+        assert_eq!(app.audio_mastering.low_frequency_name(), "to_front");
+        assert_eq!(app.audio_mastering.output_format(), "flac");
+    }
+
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
@@ -4086,6 +4481,377 @@ audio_mute track=3 mute=true
         assert_eq!((c150.w, c150.h), (1800, 1125));
         assert!((c150.scale - 1.5).abs() < 1e-4);
         assert!(c150.px(hit_h) > px_h_100);
+    }
+
+    #[test]
+    fn pro_controls_dock_chapter_status_and_bounds_never_overflow() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pro-controls-chapters");
+        let mut app = App::new(start(true));
+        app.action("capmode:professional").unwrap();
+        assert!(app.is_professional());
+        assert!(app.page == Page::Capture);
+
+        // Status text for pro:chapter_marker must read nested marker id & at_ms,
+        // and must attribute the marker source as "button" in both memory and journal.
+        let dummy_rec = data.path.join("pro-status-test.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session.clone());
+        std::thread::sleep(Duration::from_millis(1050));
+        app.action("pro:chapter_marker").unwrap();
+        let markers = session.lock().unwrap().list_markers().unwrap();
+        crate::live_chapter_markers::clear();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].source,
+            crate::live_chapter_markers::MarkerSource::Button,
+            "pro:chapter_marker must attribute source=button"
+        );
+        let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"button\""),
+            "pro:chapter_marker journal must record source=button: {journal_text}"
+        );
+        assert!(
+            app.status.contains("Chapter marker #1 dropped at ")
+                && !app.status.contains("00:00:00"),
+            "unexpected pro:chapter_marker status: {:?}",
+            app.status
+        );
+
+        // Controls dock hitboxes must stay within dock bounds and pass clean
+        // geometry across every layout and constrained workstation height,
+        // including docks_h == 176 (640p), 220 (694p), 236 (710p), and
+        // half-height docks in macros / edit_color.
+        let controls_actions = [
+            "cs_stream",
+            "capture_toggle",
+            "capture_pause_toggle",
+            "pro:replay_toggle",
+            "cs_clip",
+            "pro:vcam_toggle",
+            "cfg:open_broadcast",
+            "pro:chapter_marker",
+            "pro:split_recording",
+        ];
+        for layout in ["broadcast", "compact", "macros", "edit_color"] {
+            app.action(&format!("pro:layout:{layout}")).unwrap();
+            for &(w, h) in &[
+                (1200, 640),
+                (1200, 694),
+                (1200, 710),
+                (1200, 750),
+                (1280, 720),
+                (1600, 1100),
+                (1920, 1080),
+            ] {
+                let mut canvas = Canvas::new_scaled(w, h, 1.0);
+                app.draw(&mut canvas);
+                if h >= 720 || layout != "edit_color" {
+                    assert_clean_hit_geometry(&app, w, h, &format!("pro-ctrl-{layout}-{w}x{h}"));
+                }
+
+                let body_top = 86;
+                let body_bottom = h - 32;
+                let gap = 8;
+                let stage_h = if layout == "compact" { 206 } else { 232 };
+                let dock_y = body_top + stage_h + gap;
+                let dock_total_h = (body_bottom - dock_y).max(240);
+                let (ctrl_y, ctrl_h) = if layout == "macros" || layout == "edit_color" {
+                    let mix_h = (dock_total_h - gap) / 2;
+                    (dock_y + mix_h + gap, dock_total_h - mix_h - gap)
+                } else {
+                    let bottom_h = if layout == "compact" { 98 } else { 108 };
+                    (dock_y, (dock_total_h - bottom_h - gap).max(176))
+                };
+                let mut ctrl_hits = Vec::new();
+                for key in controls_actions {
+                    let hit = app
+                        .hits
+                        .iter()
+                        .find(|hit| hit.action == key)
+                        .unwrap_or_else(|| panic!("{layout} {w}x{h}: missing control {key}"));
+                    assert!(
+                        hit.w >= 24 && hit.h >= 24,
+                        "{layout} {w}x{h}: control {key} too small ({}x{})",
+                        hit.w,
+                        hit.h
+                    );
+                    assert!(
+                        hit.y >= ctrl_y + 25 && hit.y + hit.h <= ctrl_y + ctrl_h,
+                        "{layout} {w}x{h}: control {key} ({},{},{}x{}) overflows controls dock y={}..{}",
+                        hit.x,
+                        hit.y,
+                        hit.w,
+                        hit.h,
+                        ctrl_y,
+                        ctrl_y + ctrl_h
+                    );
+                    ctrl_hits.push(hit);
+                }
+                for (i, a) in ctrl_hits.iter().enumerate() {
+                    for b in ctrl_hits.iter().skip(i + 1) {
+                        let overlap = a.x < b.x + b.w
+                            && b.x < a.x + a.w
+                            && a.y < b.y + b.h
+                            && b.y < a.y + a.h;
+                        assert!(
+                            !overlap,
+                            "{layout} {w}x{h}: controls dock hits {:?} and {:?} overlap",
+                            a.action,
+                            b.action
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connections_advanced_serve_controls_layout_tooltips_and_live_wiring() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("connections-adv-serve");
+        let mut app = App::new(start(true));
+        app.page = Page::Connections;
+        app.adv_open = true;
+
+        // 1. Layout & tooltip geometry: zero clipping and zero overlapping hit
+        // targets at 1280x720 (both 1:1 and auto-scaled), 1200x750, and 920x610.
+        for (label, mut canvas) in [
+            ("1280x720@1x", Canvas::new_scaled(1280, 720, 1.0)),
+            ("1280x720", Canvas::new(1280, 720)),
+            ("1200x750", Canvas::new(1200, 750)),
+            ("920x610", Canvas::new(920, 610)),
+        ] {
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, label);
+            for required in [
+                "adv:close",
+                "adv:serve:endpoint:0",
+                "adv:serve:endpoint:1",
+                "adv:serve:endpoint:2",
+                "adv:serve:binding:0",
+                "adv:serve:discovery",
+                "adv:serve:port_down",
+                "adv:serve:port_up",
+                "adv:serve:scan",
+                "adv:serve_port_auto",
+                "adv:serve_start",
+            ] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == required),
+                    "{label}: missing required Connections Advanced control {required}"
+                );
+            }
+            // Port tooltip hitbox must sit strictly below Discovery and stop
+            // strictly to the left of PortDown (never bleeding outside the panel).
+            let disc = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:discovery")
+                .unwrap();
+            let port_down = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_down")
+                .unwrap();
+            let port_up = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_up")
+                .unwrap();
+            let port_tips: Vec<&Hit> = app
+                .hits
+                .iter()
+                .filter(|h| {
+                    h.action == "adv:tip"
+                        && h.x >= 500
+                        && h.y < port_down.y + port_down.h
+                        && h.y + h.h > port_down.y
+                })
+                .collect();
+            assert_eq!(
+                port_tips.len(),
+                1,
+                "{label}: expected exactly one non-overlapping Port row tooltip"
+            );
+            let pt = port_tips[0];
+            assert!(
+                pt.y > disc.y + disc.h,
+                "{label}: Port tooltip ({}) bleeds into Discovery row (bottom {})",
+                pt.y,
+                disc.y + disc.h
+            );
+            assert!(
+                pt.x + pt.w <= port_down.x,
+                "{label}: Port tooltip right ({}) overlaps PortDown ({})",
+                pt.x + pt.w,
+                port_down.x
+            );
+            assert!(
+                port_up.x + port_up.w <= lw - 3,
+                "{label}: PortUp overflows canvas right edge"
+            );
+        }
+
+        // 2. Local network binding retention across frames (P1-3).
+        let lan_ip = std::net::Ipv4Addr::new(192, 168, 1, 42);
+        let lan_index = app
+            .serve_controls
+            .binding_options()
+            .iter()
+            .position(|b| matches!(b, crate::serve_controls::Binding::Lan(_)));
+        if let Some(idx) = lan_index {
+            app.action(&format!("adv:serve:binding:{idx}")).unwrap();
+            assert!(matches!(
+                app.serve_controls.binding,
+                crate::serve_controls::Binding::Lan(_)
+            ));
+        } else {
+            app.serve_controls
+                .set_binding(crate::serve_controls::Binding::Lan(lan_ip));
+            app.serve_commit();
+        }
+        let chosen_lan = app.serve_controls.binding;
+        assert!(matches!(chosen_lan, crate::serve_controls::Binding::Lan(_)));
+        let mut frame = Canvas::new(1200, 750);
+        app.draw(&mut frame);
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding, chosen_lan,
+            "Local network binding must stay selected across subsequent frames"
+        );
+        // Switching back to This machine (index 0) restores Loopback.
+        app.action("adv:serve:binding:0").unwrap();
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding,
+            crate::serve_controls::Binding::Loopback
+        );
+
+        // 3. Port stepper & Auto button live listener rebind (P1-2).
+        let (p1, p2) = (0..64)
+            .find_map(|_| {
+                let l1 = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+                let p1 = l1.local_addr().ok()?.port();
+                if p1 < 1025 || p1 >= 65534 {
+                    return None;
+                }
+                let l2 = std::net::TcpListener::bind(("127.0.0.1", p1 + 1)).ok()?;
+                drop(l2);
+                drop(l1);
+                Some((p1, p1 + 1))
+            })
+            .expect("find two adjacent free loopback ports");
+        app.serve_controls.set_port(p1).unwrap();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p1}/mcp"));
+        assert_eq!(app.edit.extra.serve_port, Some(p1));
+        assert_eq!(Config::load().extra.serve_port, Some(p1));
+
+        // Stepping port up must rebind the live listener to p2 and persist it.
+        app.action("adv:serve:port_up").unwrap();
+        assert_eq!(app.serve_controls.port, p2);
+        assert_eq!(app.edit.extra.serve_port, Some(p2));
+        assert_eq!(Config::load().extra.serve_port, Some(p2));
+        assert_eq!(app.mcp.bound_port(), Some(p2));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p2}/mcp"));
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", p2)).is_ok(),
+            "live listener must accept TCP connections on stepped port {p2}"
+        );
+
+        // Stepping port down must rebind back to p1.
+        app.action("adv:serve:port_down").unwrap();
+        assert_eq!(app.serve_controls.port, p1);
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+
+        // Clicking Auto clears serve_port on disk and commits to the live listener.
+        app.action("adv:serve_port_auto").unwrap();
+        assert_eq!(app.edit.extra.serve_port, None);
+        assert_eq!(Config::load().extra.serve_port, None);
+        assert_eq!(app.serve_controls.port, crate::serve_controls::SERVE_PORT);
+        assert!(app.mcp.bound_port().is_some());
+        assert_ne!(app.mcp.bound_port(), Some(p1));
+
+        // 4. Zero listener bounce + per-endpoint gating + Apply preservation (P2-1).
+        // Turn MCP off, then turn ACP on.
+        app.action("adv:serve:endpoint:0").unwrap();
+        assert!(app.mcp.bound_port().is_none());
+        app.action("adv:serve:endpoint:1").unwrap();
+        let acp_port = app.mcp.bound_port().expect("ACP listener must start");
+        assert_eq!(app.mcp.endpoint_mask(), crate::net::ENDPOINT_ACP);
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{acp_port}/acp"));
+
+        // Toggling A2A on while MCP is off must keep the exact same socket port
+        // (zero teardown/restart) and update the live mask in place.
+        app.action("adv:serve:endpoint:2").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "toggling A2A must not tear down or bounce the running listener"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+
+        // Verify live HTTP endpoints reflect the exact per-endpoint enablement.
+        let key_file = home().join("serve-test.peer");
+        fs::write(&key_file, format!("127.0.0.1:{acp_port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        assert!(
+            peer.http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            )
+            .is_err(),
+            "/mcp must return 404 when MCP is switched off"
+        );
+        let acp_resp: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp_resp["result"]["protocolVersion"], crate::net::ACP_VERSION);
+        let card: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", b"")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["url"], "/a2a");
+
+        // Pressing Apply on Connections while MCP is off must NOT stop the
+        // live ACP + A2A listener.
+        app.page = Page::Connections;
+        app.action("apply").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "Apply must preserve active ACP/A2A listener without stopping or bouncing it"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
     }
 }
 

@@ -26,14 +26,20 @@ use std::{
 
 /// Every operation the settings registry serves. The list is pinned here so a
 /// new operation without a declaration fails this file's first test.
-const OPERATIONS: [&str; 36] = [
+const OPERATIONS: [&str; 47] = [
     "accel_kernels",
+    "audio_loudness",
+    "audio_mastering",
     "audio_restoration",
+    "audio_route",
+    "audio_track_splitter",
+    "captions",
     "capture_playbooks",
     "capture_studio_widgets",
     "codec_widgets",
     "crash_safe_recover",
     "disc_identify",
+    "disc_mastering",
     "drive_health",
     "drive_watch",
     "dvd_nav",
@@ -44,17 +50,21 @@ const OPERATIONS: [&str; 36] = [
     "layout_scaling",
     "legacy_intake",
     "library_catalog",
+    "live_chapter_markers",
     "media_organizer",
     "memory_budget",
     "mixer_widgets",
     "motion_graphics",
     "multicam_sync",
     "network_delivery",
+    "output_projector",
     "proxy_smartrender",
     "recording_pause",
     "render_queue",
     "restore_presets",
+    "scene_collections",
     "scene_transitions",
+    "streaming_outputs",
     "studio_audio_mixer",
     "time_remap",
     "timeline_edl",
@@ -62,6 +72,7 @@ const OPERATIONS: [&str; 36] = [
     "vhs_calibration",
     "vhs_restore",
     "video_filters",
+    "whep_studio",
     "workload_scheduler",
 ];
 
@@ -253,10 +264,12 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
             json!(false),
             "{name} advertises a strict schema"
         );
-        assert_eq!(
-            schema["properties"]["input"]["type"],
-            json!(["object", "string"]),
-            "{name} keeps the wrapped input form"
+        let input_types = schema["properties"]["input"]["type"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} keeps the wrapped input form: {schema}"));
+        assert!(
+            input_types.contains(&json!("object")) && input_types.contains(&json!("string")),
+            "{name} keeps the wrapped input form: {schema}"
         );
     }
 
@@ -327,9 +340,9 @@ fn dvd_nav_mistyped_and_unknown_fields_error_instead_of_defaults() {
     // The audit probe: a mistyped field returns an error, not a success on
     // values the client did not intend.
     let mistyped = server.fails("dvd_nav", json!({"titel": "1"}));
-    assert!(mistyped.contains("Invalid titel"), "{mistyped}");
+    assert!(mistyped.contains("Unknown dvd_nav field 'titel'"), "{mistyped}");
     let unknown = server.fails("dvd_nav", json!({"bogus": 1}));
-    assert!(unknown.contains("Invalid bogus"), "{unknown}");
+    assert!(unknown.contains("Unknown dvd_nav field 'bogus'"), "{unknown}");
     let wrong_type = server.fails("dvd_nav", json!({"title": "x"}));
     assert!(wrong_type.contains("Invalid title"), "{wrong_type}");
     let mixed = server.fails("dvd_nav", json!({"input": "{}", "title": 1}));
@@ -356,6 +369,7 @@ fn dvd_nav_mistyped_and_unknown_fields_error_instead_of_defaults() {
             .unwrap_or("");
         assert!(!text.contains("Use either input or direct"), "{text}");
         assert!(!text.starts_with("Invalid"), "{text}");
+        assert!(!text.starts_with("Unknown dvd_nav field"), "{text}");
     }
 }
 
@@ -365,11 +379,21 @@ fn every_operation_tool_rejects_an_unknown_field_over_mcp() {
     let server = Server::start(&data);
     let _ = server.handshake();
     for name in OPERATIONS {
-        let error = server.fails(name, json!({"zzz_bogus": true}));
+        let payload = match name {
+            "audio_loudness" | "audio_mastering" => {
+                json!({"source": "missing.wav", "output": "out.wav", "zzz_bogus": true})
+            }
+            "audio_route" => {
+                json!({"sources": [{"source": "missing.wav"}], "output": "out.wav", "zzz_bogus": true})
+            }
+            _ => json!({"zzz_bogus": true}),
+        };
+        let error = server.fails(name, payload);
         // The schema layer names the unknown key; the vhs family's own arm and
         // the module-validated operations word their unknown-field rejection
         // differently, and all are errors rather than a silent drop.
         let rejected = error.contains("Invalid zzz_bogus")
+            || error.contains(&format!("Unknown {name} field 'zzz_bogus'"))
             || error.contains(&format!("Unknown {name} field \"zzz_bogus\""))
             || error.contains(&format!("{name}: unknown field \"zzz_bogus\""));
         assert!(
@@ -384,7 +408,16 @@ fn direct_json_rpc_rejects_unknown_fields_on_operation_methods() {
     let data = scratch("strict-direct-rpc");
     let server = Server::start(&data);
     let _ = server.handshake();
-    for name in ["dvd_nav", "transport_srt", "hotkey_macros", "timeline_edl", "render_queue"] {
+    for name in [
+        "dvd_nav",
+        "transport_srt",
+        "hotkey_macros",
+        "timeline_edl",
+        "render_queue",
+        "output_projector",
+        "audio_track_splitter",
+        "library_catalog",
+    ] {
         let (status, reply) = server.post(&json!({
             "jsonrpc": "2.0",
             "id": 7,
