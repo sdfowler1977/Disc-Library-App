@@ -4856,6 +4856,8 @@ pub fn help() -> String {
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --radio-catalog ACTION [JSON]    discover, import, list, search, resolve, favorite, subscribe, refresh, schedule, record, jobs, run_due, cancel, retry\n\
+         --radio-catalog discover '{\"source\":\"stations\"}'    Sources include stations, podcasts, URLs and local files\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\

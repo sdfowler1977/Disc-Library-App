@@ -720,7 +720,7 @@ pub enum HlsPlaylist {
     },
 }
 
-fn parse_attr_list(raw: &str) -> Vec<(String, String)> {
+pub fn parse_attr_list(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -766,7 +766,7 @@ fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
         .strip_prefix("0x")
         .or_else(|| raw.trim().strip_prefix("0X"))
         .unwrap_or(raw.trim());
-    if hex.len() != 32 {
+    if hex.len() != 32 || !hex.is_ascii() {
         return None;
     }
     let mut out = [0u8; 16];
@@ -778,6 +778,11 @@ fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
 
 /// Parse an HLS `.m3u8` master or media playlist into structured variants or segments.
 pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
+    parse_hls_with(text, |uri| resolve_url(base_url, uri))
+}
+
+/// Use the caller's document origin and URI policy for every referenced resource.
+pub fn parse_hls_with(text: &str, resolve: impl Fn(&str) -> R<String>) -> R<HlsPlaylist> {
     if text.contains("#EXT-X-STREAM-INF:") {
         let mut variants = Vec::new();
         let mut pending: Option<(u64, Option<u32>, Option<u32>, Option<String>)> = None;
@@ -809,7 +814,7 @@ pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
                         width,
                         height,
                         codecs,
-                        uri: resolve_url(base_url, line)?,
+                        uri: resolve(line)?,
                     });
                 }
             }
@@ -840,7 +845,7 @@ pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attr_list(rest);
             if let Some((_, u)) = attrs.iter().find(|(k, _)| k == "URI") {
-                current_map = Some(resolve_url(base_url, u)?);
+                current_map = Some(resolve(u)?);
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let attrs = parse_attr_list(rest);
@@ -868,7 +873,7 @@ pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
                     .find(|(k, _)| k == "IV")
                     .and_then(|(_, v)| parse_hex_iv(v));
                 current_key = HlsKeyMethod::Aes128 {
-                    uri: resolve_url(base_url, &uri)?,
+                    uri: resolve(&uri)?,
                     iv,
                 };
             } else {
@@ -884,7 +889,7 @@ pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
                 segments.push(HlsSegment {
                     sequence: seq,
                     duration_secs,
-                    uri: resolve_url(base_url, line)?,
+                    uri: resolve(line)?,
                     map_uri: current_map.clone(),
                     key: current_key.clone(),
                     discontinuity_before: pending_disc,

@@ -5336,6 +5336,7 @@ impl Desktop {
  tool("hotkey_profile_load","Load, validate, persist and activate a hotkey, macro and scene-rule profile.","path? profile? save_path? persist?:b"),
  tool("macro_run","Run a named macro through the live studio command router.","name profile? scene? track?:n mute?:b duration_seconds?:n endpoint?"),
  tool("scene_observe","Feed a scene observation or capture analysis sample into automatic scene rules.","now_ms?:n window_title? window_process? audio_level?:f audio_rms_dbfs_tenths?:n idle_ms?:n time_of_day_ms?:n mean_luma?:n motion_energy?:n visual?"),
+ tool("radio_catalog","Browse stations, podcast feeds, episodes and recordings. Source is stations, podcasts, a file or URL. Start is Unix time in seconds. Duration and repeat interval are seconds.","action:discover|import|list|search|resolve|favorite|subscribe|refresh|schedule|record|jobs|run_due|cancel|retry source? query? kind?:station|feed|episode|favorite|subscription|recent title? id?:n enabled?:b start?:n duration?:n repeat_seconds?:n folder? offset?:n limit?:n online?:b"),
  tool("organizer_scan","Scan a directory with configured media extensions and content signature probing, saving a media-catalog.","directory extensions? catalog_path? probe_content?:b"),
  tool("organizer_organize","Organize a media directory recursively using auto-tagging, canonical names, DVD-Video/BDMV protection, signature probing, undo journaling, catalog persistence and duplicate ranking.","directory extensions? catalog_path? probe_content?:b apply?:b undo?:b"),
  tool("organizer_undo","Reverse the most recently applied batch of media organizer renames for a directory.","directory catalog_path?"),
@@ -7119,6 +7120,7 @@ impl App for Desktop {
                 x,
             ),
             "scene_observe" => self.studio.observe_scene(x),
+            "radio_catalog" => crate::radio_catalog::operation(x),
             "organizer_scan" => {
                 let dir = Path::new(field(x, "directory")?);
                 let exts = x["extensions"]
@@ -7442,6 +7444,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let _radio = crate::radio_catalog::Worker::start();
     let mut queue = crate::queue::history();
     for url in s.addresses() {
         println!("{url}");
@@ -7464,7 +7467,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     Ok(())
 }
 
-fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
     let sec_of_day = unix_secs.rem_euclid(86_400) as u32;
     let z = days + 719_468;
@@ -8149,6 +8152,36 @@ mod tests {
         fn output(&self, id: &str) -> R<PathBuf> {
             net::input(&self.root, id)
         }
+    }
+
+    #[test]
+    fn radio_catalog_rpc_import_failure_isolation_and_recording() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-rpc");
+        let desktop = Arc::new(Desktop::default());
+        let mut config = Config::load();
+        config.mcp = true;
+        *desktop.cfg.lock().unwrap() = Some(config);
+        let key = net::random();
+        let server = net::listen(desktop, &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+        let tools = client.rpc("tools/list", json!({})).unwrap();
+        assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == "radio_catalog"));
+        let call = |input| client.call("radio_catalog", input);
+        let list = data.path.join("station.m3u");
+        fs::write(&list, "#EXTM3U\n#EXTINF:-1,Workshop\nclip.wav\n").unwrap();
+        let bytes = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        fs::write(data.path.join("clip.wav"), bytes).unwrap();
+        let entries = call(json!({"action":"import","source":list})).unwrap();
+        let id = &entries["entries"][0]["id"];
+        assert!(call(json!({"action":"resolve","id":9999})).is_err());
+        assert_eq!(call(json!({"action":"search","query":"workshop"})).unwrap()["total"], 1);
+        let result = call(json!({"action":"record","id":id,"duration":30})).unwrap();
+        assert_eq!(result["job"]["state"], "completed");
+        assert_eq!(fs::read(result["job"]["output"]["path"].as_str().unwrap()).unwrap(), bytes);
+        assert!(client.rpc("tools/list", json!({})).is_ok());
     }
 
     #[test]

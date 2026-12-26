@@ -119,6 +119,7 @@ mod picture_clock;
 #[allow(dead_code)] mod preview_viewport;
 mod dazzle_viewport;
 mod queue;
+mod radio_catalog;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};

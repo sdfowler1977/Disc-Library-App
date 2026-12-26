@@ -36,6 +36,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
             let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
+        } else if screen == "radio" {
+            a.open_stream_capture();
+            a.radio_action("open")?;
+            while a.lib.radio.pending.is_some() {
+                a.poll_radio();
+                thread::sleep(Duration::from_millis(10));
+            }
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
@@ -145,6 +152,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         return Ok(());
     }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _radio = crate::radio_catalog::Worker::start();
     crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {

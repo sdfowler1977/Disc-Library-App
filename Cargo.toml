@@ -16,6 +16,8 @@ base64="0.22"
 sha2="0.10"
 getrandom="0.3"
 httparse="1"
+roxmltree="0.21"
+url="2"
 mdns-sd={version="0.17", default-features=false}
 disc-os-ffi={path="crates/disc-os-ffi"}
 

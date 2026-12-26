@@ -127,13 +127,14 @@ pub fn cli(a: &[String]) -> R<String> {
         return Ok(result.to_string());
     }
     match arg(1)?{
+    "--radio-catalog" => crate::radio_catalog::cli(&a[2..]),
     "--studio" => {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
-            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
+            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore"

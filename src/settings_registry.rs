@@ -4397,6 +4397,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "radio.recording_folder",
+        "Radio and podcast recording folder (empty for app storage)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.duration_seconds",
+        "Radio recording duration in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(3600),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.scheduler_enabled",
+        "Run scheduled radio and podcast recordings while open",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "organizer.extensions",
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
@@ -5104,6 +5134,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("pro.")
         || key.starts_with("replay.")
         || key.starts_with("recording.")
+        || key.starts_with("radio.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
