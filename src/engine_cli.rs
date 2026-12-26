@@ -992,6 +992,13 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
             crate::memory_budget::CeilingSource::Configured => "configured",
         },
         "ceiling_bytes": status.ceiling.bytes(),
+        "mode_clamped": !status.mode.is_yolo()
+            && status.measured_system_total != 0
+            && match status.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > status.system_ceiling,
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "reserve_bytes": status.reserve,
         "effective_reserve_bytes": status.effective_reserve,
         "system_ceiling": status.system_ceiling,
@@ -2085,9 +2092,9 @@ pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::Budget
         }
     };
     if use_shared {
-        Ok(crate::memory_budget::shared_policy())
+        Ok(crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached()))
     } else {
-        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
+        Ok(parsed.to_config().to_policy(crate::memory_budget::measure_cached()))
     }
 }
 
@@ -2296,6 +2303,13 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
         "mode": policy.mode.label(),
         "ceiling": policy.ceiling.label(),
         "ceiling_bytes": policy.ceiling.bytes(),
+        "mode_clamped": !policy.mode.is_yolo()
+            && policy.capacity.system_total != 0
+            && match policy.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > policy.system_ceiling(),
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "ceiling_source": match policy.ceiling_source() {
             crate::memory_budget::CeilingSource::Auto => "auto",
             crate::memory_budget::CeilingSource::Configured => "configured",
@@ -4943,12 +4957,14 @@ pub fn help() -> String {
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
+         --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
+         --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -4994,6 +5010,15 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "photo_slideshow" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [folder, output] => Ok(json!({"folder":folder, "output":output}).to_string()),
+            [folder, output, flag, track] if flag == "--soundtrack" =>
+                Ok(json!({"folder":folder, "output":output, "soundtrack":track}).to_string()),
+            _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -5515,6 +5540,9 @@ fn operation_defaults_inner(
     if name == "output_projector" {
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "photo_slideshow" {
+        crate::photo_slideshow::validate_options(&values)?;
+    }
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
@@ -5690,11 +5718,15 @@ fn remote_recording_pause(
 }
 
 pub fn operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, false)
+    execute_operation(name, input, false, None)
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, true)
+    execute_operation(name, input, true, None)
+}
+
+pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
+    execute_operation("photo_slideshow", input, true, Some(progress))
 }
 
 pub fn gui_disc_mastering(
@@ -5718,7 +5750,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "photo_slideshow"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5799,7 +5831,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "photo_slideshow") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5899,6 +5931,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
+        "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
@@ -6348,13 +6381,14 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::photo_slideshow::Progress>) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {

@@ -49,6 +49,11 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/guidance.rs"]
+pub mod guidance;
+#[cfg(windows)]
+#[path = "studio/deck.rs"]
+pub(crate) mod deck;
 
 use super::ai;
 use super::analysis::AudioChunk;
@@ -169,6 +174,7 @@ impl StudioVideoProcessing {
 /// injectable - no FFI beyond the SDI capability probe - so the whole studio
 /// pipeline is testable against mock frames.
 pub struct StudioSession {
+    crop: Option<super::frame::Rect>,
     settings: EngineSettings,
     scenes: SceneSet,
     registry: SourceRegistry,
@@ -214,6 +220,7 @@ impl StudioSession {
         let packetizer = Packetizer::new(encoder, KEY_INTERVAL_SECONDS)?;
         let sdi = SdiSurface::probe(&settings.studio.sdi_device);
         Ok(Self {
+            crop: None,
             settings: settings.clone(),
             scenes,
             registry: SourceRegistry::new(),
@@ -475,6 +482,9 @@ impl StudioSession {
             }
         }
 
+        if let Some(rect) = self.crop {
+            canvas = canvas.crop(rect)?;
+        }
         // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
         apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
 
