@@ -23,9 +23,8 @@
 //!   RFC 9725 `WhipStreamSink` (HTTP/HTTPS SDP + chunked decoding + ICE/STUN +
 //!   DTLS 1.2 `use_srtp` + SRTP/SRTCP + `DELETE` teardown + negotiated codec
 //!   verification).
-//! - **Virtual camera**: persistent process-wide `VirtualCamera` ring shared
-//!   with `capture::studio::recorder`, plus Linux `v4l2loopback` and Windows
-//!   `WindowsVirtualCamera` OS output sinks when present.
+//! - **Virtual camera**: persistent diagnostic ring and live device status
+//!   from the Studio program camera.
 //! - **Hotkeys**: live `Studio` control dispatch when invoked from `--serve` /
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
@@ -60,14 +59,12 @@ use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
+// Diagnostic camera ring. Live output belongs to the Studio session.
 // ---------------------------------------------------------------------------
 
 struct LiveVcamState {
     camera: disc_library::streaming_outputs::VirtualCamera,
     config: CameraConfig,
-    #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
 }
 
 static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
@@ -83,51 +80,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Publish a live compositor BGRA frame from `capture::studio::recorder` into
-/// the shared persistent virtual camera ring so both recorder and
-/// `streaming_outputs` share one live ring.
-pub(crate) fn publish_live_recorder_vcam_frame(
-    sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) {
-    let Ok(config) = CameraConfig::new(
-        width,
-        height,
-        fps.max(1),
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    ) else {
-        return;
-    };
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
-    let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reinit = guard
-        .as_ref()
-        .is_none_or(|st| st.config.width != width || st.config.height != height);
-    if needs_reinit {
-        if let Ok(mut cam) = disc_library::streaming_outputs::VirtualCamera::new(config.clone()) {
-            let _ = cam.start();
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config,
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(width, height).ok(),
-            });
-        }
-    }
-    if let Some(st) = guard.as_mut() {
-        let _ = st.camera.publish(&frame, pts_ms);
-    }
-}
 
 /// Shared handles to the live studio audio mixer ring and replay buffer so
 /// streaming destinations transmit real studio program audio whenever active.
@@ -142,7 +94,7 @@ pub(crate) struct LiveStudioAudioFeed {
 pub(crate) trait LiveStudioBridge: Sync {
     fn latest_program_frame(&self) -> Option<StudioBgraFrame>;
     fn live_audio_feed(&self) -> Option<LiveStudioAudioFeed>;
-    fn record_vcam_publish(&self, status: String);
+    fn camera_status(&self) -> crate::program_camera::Status;
     fn dispatch_hotkey_live(
         &self,
         action: HotkeyAction,
@@ -227,12 +179,6 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             *guard = Some(LiveVcamState {
                 camera: cam,
                 config: config.clone(),
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                    config.width,
-                    config.height,
-                )
-                .ok(),
             });
         }
         let st = guard
@@ -280,75 +226,17 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         let frames_published = st.camera.published_frames();
         let ring_depth = st.camera.queued_frames();
 
-        #[cfg(windows)]
-        let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-            Some(wvc) => match wvc.publish_bgra(
-                config.width,
-                config.height,
-                config.fps,
-                at_ms,
-                &bgra_bytes,
-            ) {
-                Ok(()) => (
-                    "windows_virtual_camera".to_string(),
-                    Some("Windows Virtual Camera".to_string()),
-                    true,
-                    wvc.status_label(),
-                ),
-                Err(err) => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
-                ),
-            },
-            None => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                    .to_string(),
-            ),
+        // A diagnostic ring write is distinct from device delivery. Only the
+        // live camera owner may report an active OS device.
+        let camera = self.live_studio.map(|studio| studio.camera_status()).unwrap_or_default();
+        let os_sink_active = camera.active && source == "live_studio_program";
+        let (sink_kind, os_device, sink_status) = if os_sink_active {
+            ("program_camera".to_owned(), Some("Program camera".to_owned()), camera.detail)
+        } else {
+            ("studio_ring".to_owned(), None, if camera.detail.is_empty() {
+                "Internal frame ring only. No active camera device.".to_owned()
+            } else { camera.detail })
         };
-
-        #[cfg(not(windows))]
-        let (sink_kind, os_device, os_sink_active, sink_status) =
-            match crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback() {
-                Some(dev_path) => {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&dev_path)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, &bgra_bytes))
-                    {
-                        Ok(()) => (
-                            "v4l2loopback".to_string(),
-                            Some(dev_path.display().to_string()),
-                            true,
-                            format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-                        ),
-                        Err(err) => (
-                            "studio_ring".to_string(),
-                            Some(dev_path.display().to_string()),
-                            false,
-                            format!(
-                                "Internal virtual camera ring active (OS device {} write refused: {err})",
-                                dev_path.display()
-                            ),
-                        ),
-                    }
-                }
-                None => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                        .to_string(),
-                ),
-            };
-
-        if let Some(studio) = self.live_studio {
-            studio.record_vcam_publish(sink_status.clone());
-        }
 
         Ok(VcamPublishReport {
             accepted: outcome.accepted,

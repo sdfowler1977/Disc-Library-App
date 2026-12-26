@@ -1149,13 +1149,15 @@ impl App {
             ("pro:container:ts", "MPEG-TS", container == "ts"),
         ];
 
-        let vcam_os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+        let camera = self.mcp.camera_status();
         let vcam_label = if !vcam {
             "Virtual Camera"
-        } else if vcam_os_dev.is_some() {
-            "VCam: V4L2 Live"
+        } else if camera.active {
+            "Camera live"
+        } else if camera.detail.contains("unavailable") {
+            "Cam unavailable"
         } else {
-            "VCam: Internal"
+            "Camera armed"
         };
         let markers = self.mcp.studio_chapter_marker_count();
         let marker_label = if !recording {
@@ -1732,7 +1734,6 @@ impl App {
                     .studio_settings
                     .get_bool("output.virtual_camera_enabled")
                     .unwrap_or(false);
-                let os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
                 let res = self.apply_studio_json_setting(
                     "output.virtual_camera_enabled",
                     if next { "true" } else { "false" },
@@ -1740,10 +1741,8 @@ impl App {
                 if res.is_ok() {
                     self.status = if !next {
                         "Virtual camera disabled.".into()
-                    } else if let Some(dev) = os_dev {
-                        format!("Virtual camera enabled on OS loopback {}.", dev.display())
                     } else {
-                        "Virtual camera internal frame ring armed (no OS v4l2loopback kernel device detected).".into()
+                        self.mcp.camera_status().detail
                     };
                 }
                 Some(res)

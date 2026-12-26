@@ -198,6 +198,15 @@ impl App {
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
+        if key.starts_with("studio.remote_") {
+            self.mcp.sync_remote(&self.studio_settings)?;
+            if self.studio_settings.get_bool("studio.remote_enabled").unwrap_or(false) {
+                let port = self.studio_settings.get_int("studio.remote_port").unwrap_or_default();
+                self.status = format!("Studio control at ws://127.0.0.1:{port}/studio · Bearer key in server.key");
+            }
+        }
+        if key == "output.virtual_camera_enabled" { self.mcp.sync_camera()?; }
+        if key.starts_with("hotkeys.") { self.refresh_hotkeys_state(); }
         Ok(())
     }
 

@@ -1,16 +1,7 @@
-//! Pure-Rust Windows Media Foundation Virtual Camera In-Process COM Server
-//! (`IClassFactory` + `IMFMediaSource` + `IMFMediaStream`) & per-user `HKCU`
-//! COM Registry Manager.
-//!
-//! Zero external binaries, zero C++/ATL/WRL dependencies:
-//! - Exposes deterministic CLSID `{D15C1B0A-7F3E-4C21-9A4B-58E2F0A1C301}`.
-//! - Reads live double-buffered BGRA frames from `Local\DiscLibraryVirtualCamera_v1`
-//!   (`vcam_win::WindowsVirtualCameraReader`), converts BGRA → BT.709 NV12 directly
-//!   into an `IMFMediaBuffer` / `IMFSample`, and delivers `MEMediaSample` events
-//!   to Windows 11 Frame Server (`MFCreateVirtualCamera`) so Zoom, Teams, Discord,
-//!   browsers, and Windows Camera consume Disc Library natively.
-//! - Registers cleanly under `HKCU\Software\Classes\CLSID\{...}\InprocServer32`
-//!   with zero administrator elevation required.
+//! Media Foundation camera source, stream and class factory.
+//! The in-process source reads the published Studio image and converts
+//! it directly into an NV12 sample. Per-user registration remains available
+//! for local COM clients. Frame Server uses the machine registration.
 
 use std::path::Path;
 
@@ -123,7 +114,7 @@ pub fn bgra_to_nv12_bt709(bgra: &[u8], width: usize, height: usize, out: &mut [u
 #[cfg(windows)]
 mod win_com {
     use super::*;
-    use crate::vcam_win::{WindowsVirtualCameraReader, VCAM_DEFAULT_MAPPING};
+    use crate::vcam_win::{WindowsVirtualCameraReader, VCAM_DEFAULT_MAPPING, VCAM_SERVICE_MAPPING};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -140,18 +131,31 @@ mod win_com {
     const E_INVALIDARG: HResult = -2147024809i32; // 0x80070057
     const CLASS_E_CLASSNOTAVAILABLE: HResult = -2147221231i32; // 0x80040111
     const CLASS_E_NOAGGREGATION: HResult = -2147221232i32; // 0x80040110
-    const MF_E_SHUTDOWN: HResult = -1072875845i32; // 0xC00D3E85
-    const MF_E_INVALID_STATE_TRANSITION: HResult = -1072875842i32; // 0xC00D3E88
+    const MF_E_SHUTDOWN: HResult = 0xC00D3E85u32 as i32;
+    const MF_E_INVALID_STATE_TRANSITION: HResult = 0xC00D3E82u32 as i32;
 
     // Media Foundation Event Types (verified against Windows SDK 10.0.26100.0 mfobjects.h)
     const ME_SOURCE_STARTED: u32 = 201;
     const ME_STREAM_STARTED: u32 = 202;
     const ME_NEW_STREAM: u32 = 205;
+    const ME_UPDATED_STREAM: u32 = 206;
     const ME_SOURCE_STOPPED: u32 = 207;
     const ME_STREAM_STOPPED: u32 = 208;
     const ME_MEDIA_SAMPLE: u32 = 213;
 
-    const MFMEDIASOURCE_IS_LIVE: u32 = 0x0000_0002;
+    const MFMEDIASOURCE_IS_LIVE: u32 = 1;
+    const fn guid(value: u128) -> ComGuid {
+        ComGuid { d1: (value >> 96) as u32, d2: (value >> 80) as u16,
+            d3: (value >> 64) as u16, d4: (value as u64).to_be_bytes() }
+    }
+    pub(super) const SOURCE_EX: ComGuid = guid(0x3c9b2eb9_86d5_4514_a394_f56664f9f0d8);
+    pub(super) const STREAM_EXTENDED: ComGuid = guid(0xc5bc37d6_75c7_46a1_a132_81b5f723c20f);
+    const KS_CONTROL: ComGuid = guid(0x28f54685_06fd_11d2_b27a_00a0c9223196);
+    const STREAM_ID: ComGuid = guid(0x11bd5120_d124_446b_88e6_17060257fff9);
+    const STREAM_CATEGORY: ComGuid = guid(0x2939e7b8_a62e_4579_b674_d4073dfabbba);
+    const VIDEO_CAPTURE: ComGuid = guid(0xfb6c4281_0353_11d1_905f_0000c0cc16ba);
+    const FRAME_SOURCE_TYPES: ComGuid = guid(0x17145fd1_1b2b_423c_8001_2b6833ed3588);
+    const FRAME_SERVER_SHARED: ComGuid = guid(0x1cb378e9_b279_41d4_af97_34a243e68320);
     const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
 
     const GUID_NULL: ComGuid = ComGuid {
@@ -178,7 +182,7 @@ mod win_com {
         d1: 0xE272_4BB8,
         d2: 0xE676,
         d3: 0x4806,
-        d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xA4, 0x4C, 0xFA],
+        d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xA4, 0x4C, 0xCD],
     };
     const MF_MT_FRAME_SIZE: ComGuid = ComGuid {
         d1: 0x1652_C33D,
@@ -254,8 +258,10 @@ mod win_com {
     #[link(name = "mfplat")]
     extern "system" {
         fn MFCreateEventQueue(pp_queue: *mut P) -> HResult;
+        fn MFCreateAttributes(attributes: *mut P, capacity: u32) -> HResult;
         fn MFCreateMediaType(pp_type: *mut P) -> HResult;
         fn MFCreateSample(pp_sample: *mut P) -> HResult;
+        fn MFGetSystemTime() -> i64;
         fn MFCreateMemoryBuffer(max_len: u32, pp_buf: *mut P) -> HResult;
     }
 
@@ -331,6 +337,10 @@ mod win_com {
     /// Register a pure-Rust COM InprocServer32 DLL under `HKCU\Software\Classes\CLSID`
     /// (zero administrator privileges required).
     pub fn register_clsid_hkcu(clsid: &str, friendly_name: &str, dll_path: &Path) -> Result<(), String> {
+        register_clsid(HKEY_CURRENT_USER, clsid, friendly_name, dll_path)
+    }
+
+    fn register_clsid(root: P, clsid: &str, friendly_name: &str, dll_path: &Path) -> Result<(), String> {
         let full_path = dll_path
             .canonicalize()
             .unwrap_or_else(|_| dll_path.to_path_buf());
@@ -347,7 +357,7 @@ mod win_com {
         unsafe {
             let mut hroot: P = null_mut();
             let st = RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 root_sub.as_ptr(),
                 0,
                 null(),
@@ -372,7 +382,7 @@ mod win_com {
 
             let mut hinproc: P = null_mut();
             let st2 = RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 inproc_sub.as_ptr(),
                 0,
                 null(),
@@ -420,8 +430,16 @@ mod win_com {
     }
 
     pub fn query_clsid_inproc_dll(clsid: &str) -> Option<String> {
+        query_registration(clsid, &[HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE])
+    }
+
+    pub fn service_provider() -> Option<String> {
+        query_registration(VCAM_PROVIDER_CLSID_STR, &[HKEY_LOCAL_MACHINE])
+    }
+
+    fn query_registration(clsid: &str, roots: &[P]) -> Option<String> {
         let sub = wide(&format!("{}\\InprocServer32", clsid_subkey(clsid)));
-        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for &root in roots {
             let mut hkey: P = null_mut();
             if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
                 continue;
@@ -461,6 +479,7 @@ mod win_com {
     }
 
     pub fn register_vcam_com_server(dll_path: &Path) -> Result<(), String> {
+        if !dll_path.is_file() { return Err("Camera provider DLL not found".into()); }
         register_clsid_hkcu(
             VCAM_PROVIDER_CLSID_STR,
             "Disc Library Virtual Camera Media Source",
@@ -470,6 +489,22 @@ mod win_com {
 
     pub fn unregister_vcam_com_server() -> Result<(), String> {
         unregister_clsid_hkcu(VCAM_PROVIDER_CLSID_STR)
+    }
+
+    /// Frame Server runs as a service and cannot see a user's COM hive.
+    /// Machine installation is an explicit installer operation only.
+    pub fn register_camera_service(path: &Path) -> Result<(), String> {
+        if !path.is_file() { return Err("Camera provider DLL not found".into()); }
+        register_clsid(HKEY_LOCAL_MACHINE, VCAM_PROVIDER_CLSID_STR, "Studio Program", path)
+    }
+
+    pub fn unregister_camera_service() -> Result<(), String> {
+        let sub = wide(&clsid_subkey(VCAM_PROVIDER_CLSID_STR));
+        // SAFETY: the subkey is the product's fixed, NUL-terminated CLSID.
+        match unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub.as_ptr()) } {
+            0 | 2 => Ok(()),
+            code => Err(format!("Camera provider removal failed ({code})")),
+        }
     }
 
     pub fn registered_vcam_dll_path() -> Option<String> {
@@ -561,6 +596,8 @@ mod win_com {
         get_media_source: unsafe extern "system" fn(P, *mut P) -> HResult,
         get_stream_descriptor: unsafe extern "system" fn(P, *mut P) -> HResult,
         request_sample: unsafe extern "system" fn(P, P) -> HResult,
+        set_state: unsafe extern "system" fn(P, u32) -> HResult,
+        get_state: unsafe extern "system" fn(P, *mut u32) -> HResult,
     }
 
     static MEDIA_STREAM_VTBL: MediaStreamVtbl = MediaStreamVtbl {
@@ -574,6 +611,8 @@ mod win_com {
         get_media_source: stream_get_media_source,
         get_stream_descriptor: stream_get_stream_descriptor,
         request_sample: stream_request_sample,
+        set_state: stream_set_state,
+        get_state: stream_get_state,
     };
 
     struct StreamInner {
@@ -582,9 +621,9 @@ mod win_com {
         width: u32,
         height: u32,
         fps: u32,
-        frame_index: u64,
+        state: u32,
+        last_time: Option<i64>,
         shutdown: bool,
-        scratch_bgra: Vec<u8>,
     }
 
     #[repr(C)]
@@ -625,9 +664,9 @@ mod win_com {
                     width,
                     height,
                     fps: fps.max(1),
-                    frame_index: 0,
+                    state: 0,
+                    last_time: None,
                     shutdown: false,
-                    scratch_bgra: Vec::new(),
                 }),
             })))
         }
@@ -671,7 +710,7 @@ mod win_com {
         }
         *ppv = null_mut();
         let id = *riid;
-        if id == IID_IUNKNOWN || id == IID_IMF_MEDIA_EVENT_GENERATOR || id == IID_IMF_MEDIA_STREAM {
+        if id == IID_IUNKNOWN || id == IID_IMF_MEDIA_EVENT_GENERATOR || id == IID_IMF_MEDIA_STREAM || id == STREAM_EXTENDED {
             stream_add_ref(this);
             *ppv = this;
             S_OK
@@ -738,11 +777,18 @@ mod win_com {
             return E_POINTER;
         }
         let s = &*(this as *const DiscVcamMediaStream);
-        if s.inner.lock().map(|g| g.shutdown).unwrap_or(true) || s.parent_source.is_null() {
-            *pp_src = null_mut();
+        *pp_src = null_mut();
+        let Ok(inner) = s.inner.lock() else { return E_FAIL };
+        if inner.shutdown || s.parent_source.is_null() {
             return MF_E_SHUTDOWN;
         }
-        com_addref(s.parent_source);
+        // The source marks this stream shut down under the same mutex before
+        // freeing the parent. Never resurrect a zero-count source.
+        let parent = &*s.parent_source.cast::<DiscVcamMediaSource>();
+        if parent.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n != 0).then(|| n.checked_add(1)).flatten()).is_err() {
+            return MF_E_SHUTDOWN;
+        }
         *pp_src = s.parent_source;
         S_OK
     }
@@ -761,6 +807,24 @@ mod win_com {
         S_OK
     }
 
+    unsafe extern "system" fn stream_set_state(this: P, value: u32) -> HResult {
+        if value > 2 { return E_INVALIDARG; }
+        let s = &*(this as *const DiscVcamMediaStream);
+        let Ok(mut inner) = s.inner.lock() else { return E_FAIL };
+        if inner.shutdown { return MF_E_SHUTDOWN; }
+        inner.state = value;
+        S_OK
+    }
+
+    unsafe extern "system" fn stream_get_state(this: P, value: *mut u32) -> HResult {
+        if value.is_null() { return E_POINTER; }
+        let s = &*(this as *const DiscVcamMediaStream);
+        let Ok(inner) = s.inner.lock() else { return E_FAIL };
+        if inner.shutdown { return MF_E_SHUTDOWN; }
+        *value = inner.state;
+        S_OK
+    }
+
     unsafe extern "system" fn stream_request_sample(this: P, token: P) -> HResult {
         let s = &*(this as *const DiscVcamMediaStream);
         let Ok(mut g) = s.inner.lock() else {
@@ -769,40 +833,26 @@ mod win_com {
         if g.shutdown {
             return MF_E_SHUTDOWN;
         }
+        if g.state != 2 { return MF_E_INVALID_STATE_TRANSITION; }
         if g.reader.is_none() {
             g.reader = WindowsVirtualCameraReader::open_named(&g.mapping_name).ok();
         }
         let w = g.width as usize;
         let h = g.height as usize;
-        let need_bgra = w * h * 4;
-        if g.scratch_bgra.len() != need_bgra {
-            g.scratch_bgra.resize(need_bgra, 0);
+        let Some((hdr, pixels)) = g.reader.as_ref().and_then(|reader| reader.read_latest_frame()) else {
+            return E_FAIL;
+        };
+        if hdr.width != g.width || hdr.height != g.height {
+            return E_FAIL;
         }
-
-        let mut pts_hns = (g.frame_index as i64) * (10_000_000 / i64::from(g.fps.max(1)));
-        let mut filled_live = false;
-        if let Some(ref reader) = g.reader {
-            if let Some((hdr, pixels)) = reader.read_latest_frame() {
-                if hdr.width == g.width && hdr.height == g.height && pixels.len() >= need_bgra {
-                    g.scratch_bgra.copy_from_slice(&pixels[..need_bgra]);
-                    if hdr.pts_ms > 0 {
-                        pts_hns = (hdr.pts_ms as i64).saturating_mul(10_000);
-                    }
-                    filled_live = true;
-                }
-            }
-        }
-        if !filled_live {
-            // Crisp dark-teal live standby frame when Studio virtual camera is idle.
-            for px in g.scratch_bgra.chunks_exact_mut(4) {
-                px[0] = 48; // B
-                px[1] = 36; // G
-                px[2] = 24; // R
-                px[3] = 255;
-            }
-        }
+        // Frame Server compares samples from different sources on its
+        // performance-counter clock. The Studio timeline starts at zero.
+        let mut pts_hns = MFGetSystemTime();
         let dur_hns = 10_000_000i64 / i64::from(g.fps.max(1));
-        g.frame_index = g.frame_index.wrapping_add(1);
+        if let Some(last) = g.last_time {
+            pts_hns = pts_hns.max(last.saturating_add(1));
+        }
+        g.last_time = Some(pts_hns);
 
         let nv12_len = (w * h * 3 / 2) as u32;
         let mut buf: P = null_mut();
@@ -824,9 +874,13 @@ mod win_com {
             return hr_lock;
         }
         let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, nv12_len as usize);
-        bgra_to_nv12_bt709(&g.scratch_bgra, w, h, dst_slice);
-        let _ = unlock_fn(buf);
-        let _ = set_len_fn(buf, nv12_len);
+        bgra_to_nv12_bt709(&pixels, w, h, dst_slice);
+        let unlocked = unlock_fn(buf);
+        let length = if unlocked < 0 { unlocked } else { set_len_fn(buf, nv12_len) };
+        if length < 0 {
+            com_release(buf);
+            return length;
+        }
 
         let mut sample: P = null_mut();
         let hr_s = MFCreateSample(&mut sample);
@@ -842,16 +896,16 @@ mod win_com {
             std::mem::transmute(*stbl.add(38));
         let add_buf: unsafe extern "system" fn(P, P) -> HResult =
             std::mem::transmute(*stbl.add(42));
-        let _ = add_buf(sample, buf);
-        let _ = set_time(sample, pts_hns);
-        let _ = set_dur(sample, dur_hns);
-        if !token.is_null() {
-            let _ = attr_set_unknown(sample, &MF_SAMPLE_EXTENSION_TOKEN, token);
+        let mut result = add_buf(sample, buf);
+        if result >= 0 { result = set_time(sample, pts_hns); }
+        if result >= 0 { result = set_dur(sample, dur_hns); }
+        if result >= 0 && !token.is_null() {
+            result = attr_set_unknown(sample, &MF_SAMPLE_EXTENSION_TOKEN, token);
         }
         com_release(buf);
         drop(g);
 
-        let hr_q = s.queue_event_unk(ME_MEDIA_SAMPLE, sample);
+        let hr_q = if result < 0 { result } else { s.queue_event_unk(ME_MEDIA_SAMPLE, sample) };
         com_release(sample);
         hr_q
     }
@@ -873,6 +927,9 @@ mod win_com {
         stop: unsafe extern "system" fn(P) -> HResult,
         pause: unsafe extern "system" fn(P) -> HResult,
         shutdown: unsafe extern "system" fn(P) -> HResult,
+        source_attributes: unsafe extern "system" fn(P, *mut P) -> HResult,
+        stream_attributes: unsafe extern "system" fn(P, u32, *mut P) -> HResult,
+        set_manager: unsafe extern "system" fn(P, P) -> HResult,
     }
 
     static MEDIA_SOURCE_VTBL: MediaSourceVtbl = MediaSourceVtbl {
@@ -889,6 +946,9 @@ mod win_com {
         stop: source_stop,
         pause: source_pause,
         shutdown: source_shutdown,
+        source_attributes,
+        stream_attributes,
+        set_manager: source_set_manager,
     };
 
     struct SourceState {
@@ -900,6 +960,8 @@ mod win_com {
     #[repr(C)]
     struct DiscVcamMediaSource {
         vtbl: *const MediaSourceVtbl,
+        control: *const ControlVtbl,
+        attributes: P,
         refs: AtomicU32,
         event_queue: P,
         presentation_desc: P,
@@ -926,7 +988,8 @@ mod win_com {
             let (mut width, mut height, mut fps) = (default_w, default_h, default_fps.max(1));
             if let Ok(reader) = WindowsVirtualCameraReader::open_named(mapping_name) {
                 if let Some((hdr, _)) = reader.read_latest_frame() {
-                    if hdr.width >= 64 && hdr.height >= 64 {
+                    if hdr.width >= 2 && hdr.height >= 2 && hdr.width % 2 == 0 && hdr.height % 2 == 0
+                        && hdr.width as u64 * hdr.height as u64 <= u64::from(hdr.frame_bytes) / 4 {
                         width = hdr.width;
                         height = hdr.height;
                         fps = hdr.fps.max(1);
@@ -946,6 +1009,17 @@ mod win_com {
                 com_release(mt);
                 com_release(eq);
                 return Err(hr_sd);
+            }
+            for result in [
+                attr_set_guid(sd, &STREAM_CATEGORY, &VIDEO_CAPTURE),
+                attr_set_u32(sd, &STREAM_ID, 0),
+                attr_set_u32(sd, &FRAME_SOURCE_TYPES, 1),
+                attr_set_u32(sd, &FRAME_SERVER_SHARED, 1),
+            ] {
+                if result < 0 {
+                    com_release(mt); com_release(sd); com_release(eq);
+                    return Err(result);
+                }
             }
             // Set current media type on the stream's IMFMediaTypeHandler (slot 34 -> slot 6).
             let sd_tbl = *sd.cast::<*const P>();
@@ -972,11 +1046,19 @@ mod win_com {
             let pd_tbl = *pd.cast::<*const P>();
             let sel: unsafe extern "system" fn(P, u32) -> HResult =
                 std::mem::transmute(*pd_tbl.add(35));
-            let _ = sel(pd, 0);
+            let mut attributes = null_mut();
+            let selected = sel(pd, 0);
+            let hr = if selected < 0 { selected } else { MFCreateAttributes(&mut attributes, 4) };
+            if hr < 0 {
+                com_release(pd); com_release(sd); com_release(eq);
+                return Err(hr);
+            }
 
             ACTIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
             Ok(Box::into_raw(Box::new(Self {
                 vtbl: &MEDIA_SOURCE_VTBL,
+                control: &CONTROL_VTBL,
+                attributes,
                 refs: AtomicU32::new(1),
                 event_queue: eq,
                 presentation_desc: pd,
@@ -994,13 +1076,70 @@ mod win_com {
         }
     }
 
+    // IKsControl is a secondary COM interface. A software source exposes
+    // no hardware property sets and must return ERROR_SET_NOT_FOUND.
+    type KsRequest = unsafe extern "system" fn(P, P, u32, P, u32, *mut u32) -> HResult;
+    #[repr(C)]
+    struct ControlVtbl {
+        query: unsafe extern "system" fn(P, *const ComGuid, *mut P) -> HResult,
+        add: unsafe extern "system" fn(P) -> u32,
+        release: unsafe extern "system" fn(P) -> u32,
+        property: KsRequest,
+        method: KsRequest,
+        event: KsRequest,
+    }
+    static CONTROL_VTBL: ControlVtbl = ControlVtbl {
+        query: control_qi, add: control_add, release: control_release,
+        property: unsupported, method: unsupported, event: unsupported,
+    };
+    unsafe fn owner(this: P) -> P {
+        // SAFETY: QueryInterface returns only the address of the control
+        // vtable field in a live, reference-counted repr(C) media source.
+        this.byte_sub(std::mem::offset_of!(DiscVcamMediaSource, control))
+    }
+    unsafe extern "system" fn control_qi(this: P, iid: *const ComGuid, out: *mut P) -> HResult {
+        source_qi(owner(this), iid, out)
+    }
+    unsafe extern "system" fn control_add(this: P) -> u32 { source_add_ref(owner(this)) }
+    unsafe extern "system" fn control_release(this: P) -> u32 { source_release(owner(this)) }
+    unsafe extern "system" fn unsupported(_: P, _: P, _: u32, _: P, _: u32, used: *mut u32) -> HResult {
+        if !used.is_null() { *used = 0; }
+        0x80070492u32 as i32
+    }
+
+    unsafe extern "system" fn source_attributes(this: P, out: *mut P) -> HResult {
+        if out.is_null() { return E_POINTER; }
+        let source = &*this.cast::<DiscVcamMediaSource>();
+        *out = source.attributes;
+        com_addref(*out);
+        S_OK
+    }
+    unsafe extern "system" fn stream_attributes(this: P, index: u32, out: *mut P) -> HResult {
+        if out.is_null() { return E_POINTER; }
+        if index != 0 { *out = null_mut(); return E_INVALIDARG; }
+        let source = &*this.cast::<DiscVcamMediaSource>();
+        // IMFStreamDescriptor inherits IMFAttributes.
+        *out = source.stream_desc;
+        com_addref(*out);
+        S_OK
+    }
+    unsafe extern "system" fn source_set_manager(_: P, _: P) -> HResult {
+        // This source supplies system-memory NV12 buffers only.
+        0x80004001u32 as i32
+    }
+
     unsafe extern "system" fn source_qi(this: P, riid: *const ComGuid, ppv: *mut P) -> HResult {
         if ppv.is_null() || riid.is_null() {
             return E_POINTER;
         }
         *ppv = null_mut();
         let id = *riid;
-        if id == IID_IUNKNOWN || id == IID_IMF_MEDIA_EVENT_GENERATOR || id == IID_IMF_MEDIA_SOURCE {
+        if id == KS_CONTROL {
+            let s = this.cast::<DiscVcamMediaSource>();
+            source_add_ref(this);
+            *ppv = std::ptr::addr_of_mut!((*s).control).cast();
+            S_OK
+        } else if id == IID_IUNKNOWN || id == IID_IMF_MEDIA_EVENT_GENERATOR || id == IID_IMF_MEDIA_SOURCE || id == SOURCE_EX {
             source_add_ref(this);
             *ppv = this;
             S_OK
@@ -1018,14 +1157,15 @@ mod win_com {
         let s = &*(this as *const DiscVcamMediaSource);
         let prev = s.refs.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
-            let boxed = Box::from_raw(this as *mut DiscVcamMediaSource);
-            if let Ok(mut st) = boxed.state.lock() {
+            if let Ok(mut st) = s.state.lock() {
                 if !st.stream.is_null() {
                     (*st.stream).mark_shutdown();
                     stream_release(st.stream.cast());
                     st.stream = null_mut();
                 }
             }
+            let boxed = Box::from_raw(this as *mut DiscVcamMediaSource);
+            com_release(boxed.attributes);
             com_release(boxed.presentation_desc);
             com_release(boxed.stream_desc);
             com_release(boxed.event_queue);
@@ -1133,6 +1273,7 @@ mod win_com {
         };
         st.started = true;
         let stream_ptr = st.stream;
+        stream_set_state(stream_ptr.cast(), 2);
         drop(st);
 
         let pv = if start_pos.is_null() {
@@ -1140,15 +1281,17 @@ mod win_com {
         } else {
             start_pos
         };
-        if created_new {
+        {
             let tbl = *s.event_queue.cast::<*const P>();
             let q_unk: unsafe extern "system" fn(P, u32, *const ComGuid, HResult, P) -> HResult =
                 std::mem::transmute(*tbl.add(8));
-            let _ = q_unk(s.event_queue, ME_NEW_STREAM, &GUID_NULL, S_OK, stream_ptr.cast());
+            let event = if created_new { ME_NEW_STREAM } else { ME_UPDATED_STREAM };
+            let hr = q_unk(s.event_queue, event, &GUID_NULL, S_OK, stream_ptr.cast());
+            if hr < 0 { return hr; }
         }
-        let _ = source_queue_event(this, ME_SOURCE_STARTED, &GUID_NULL, S_OK, pv);
-        let _ = (*stream_ptr).queue_event_var(ME_STREAM_STARTED, &GUID_NULL, S_OK, pv);
-        S_OK
+        let hr = (*stream_ptr).queue_event_var(ME_STREAM_STARTED, &GUID_NULL, S_OK, pv);
+        if hr < 0 { return hr; }
+        source_queue_event(this, ME_SOURCE_STARTED, &GUID_NULL, S_OK, pv)
     }
 
     unsafe extern "system" fn source_stop(this: P) -> HResult {
@@ -1161,6 +1304,7 @@ mod win_com {
         }
         st.started = false;
         let stream_ptr = st.stream;
+        if !stream_ptr.is_null() { stream_set_state(stream_ptr.cast(), 0); }
         drop(st);
         let _ = source_queue_event(this, ME_SOURCE_STOPPED, &GUID_NULL, S_OK, &PropVariant::EMPTY);
         if !stream_ptr.is_null() {
@@ -1308,7 +1452,11 @@ mod win_com {
         let factory = Box::into_raw(Box::new(DiscVcamClassFactory {
             vtbl: &CLASS_FACTORY_VTBL,
             refs: AtomicU32::new(1),
-            mapping_name: VCAM_DEFAULT_MAPPING.to_owned(),
+            mapping_name: if WindowsVirtualCameraReader::open_named(VCAM_SERVICE_MAPPING).is_ok() {
+                VCAM_SERVICE_MAPPING
+            } else {
+                VCAM_DEFAULT_MAPPING
+            }.to_owned(),
         }));
         let hr = factory_qi(factory.cast(), riid, ppv);
         factory_release(factory.cast());
@@ -1339,6 +1487,7 @@ mod win_com {
 
 #[cfg(windows)]
 pub use win_com::{
+    register_camera_service, unregister_camera_service, service_provider,
     dll_can_unload_now, dll_get_class_object, register_vcam_com_server, registered_vcam_dll_path,
     unregister_vcam_com_server,
 };
@@ -1385,6 +1534,7 @@ mod tests {
         extern "system" {
             fn MFStartup(version: u32, flags: u32) -> i32;
             fn MFShutdown() -> i32;
+            fn MFGetSystemTime() -> i64;
         }
 
         let map_name = format!("Local\\DiscLibVcamComTest_{}", std::process::id());
@@ -1425,9 +1575,21 @@ mod tests {
             let release: unsafe extern "system" fn(*mut c_void) -> u32 =
                 std::mem::transmute(*stbl.add(2));
 
+            let check_interface = |object: *mut c_void, id: &ComGuid| {
+                let table = *object.cast::<*const *mut c_void>();
+                let query: unsafe extern "system" fn(*mut c_void, *const ComGuid, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*table);
+                let mut result = null_mut();
+                assert_eq!(query(object, id, &mut result), 0);
+                assert!(!result.is_null());
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*(*result.cast::<*const *mut c_void>()).add(2));
+                release(result);
+            };
+            check_interface(src, &win_com::SOURCE_EX);
             let mut chars = 0u32;
             assert_eq!(get_chars(src, &mut chars), 0);
-            assert_eq!(chars & 0x2, 0x2, "must report MFMEDIASOURCE_IS_LIVE");
+            assert_eq!(chars & 1, 1, "must report MFMEDIASOURCE_IS_LIVE");
 
             let mut pd: *mut c_void = null_mut();
             assert_eq!(create_pd(src, &mut pd), 0);
@@ -1454,6 +1616,7 @@ mod tests {
             assert_eq!(ev_val_fn(ev, &mut pv), 0);
             let stream = pv[1] as *mut c_void;
             assert!(!stream.is_null());
+            check_interface(stream, &win_com::STREAM_EXTENDED);
             let stream_tbl = *stream.cast::<*const *mut c_void>();
             let stream_get_ev: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
                 std::mem::transmute(*stream_tbl.add(3));
@@ -1469,6 +1632,7 @@ mod tests {
             let s1_rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*s1tbl.add(2));
             s1_rel(sev1);
 
+            let before_request = MFGetSystemTime();
             assert_eq!(stream_req(stream, null_mut()), 0);
             let mut sev2: *mut c_void = null_mut();
             assert_eq!(stream_get_ev(stream, 0, &mut sev2), 0);
@@ -1489,6 +1653,11 @@ mod tests {
 
             // Verify sample buffer length matches 64x64 NV12 (6,144 bytes).
             let smpl_tbl = *sample.cast::<*const *mut c_void>();
+            let get_time: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32 =
+                std::mem::transmute(*smpl_tbl.add(35));
+            let mut sample_time = 0;
+            assert_eq!(get_time(sample, &mut sample_time), 0);
+            assert!((before_request..=MFGetSystemTime()).contains(&sample_time));
             // IMFSample::GetTotalLength = slot 45
             let get_tot: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
                 std::mem::transmute(*smpl_tbl.add(45));
@@ -1497,6 +1666,27 @@ mod tests {
             let mut tot_len = 0u32;
             assert_eq!(get_tot(sample, &mut tot_len), 0);
             assert_eq!(tot_len, w * h * 3 / 2);
+            let contiguous: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*smpl_tbl.add(41));
+            let mut buffer = null_mut();
+            assert_eq!(contiguous(sample, &mut buffer), 0);
+            let table = *buffer.cast::<*const *mut c_void>();
+            let lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(3));
+            let unlock: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*table.add(4));
+            let release_buffer: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*table.add(2));
+            let mut bytes = null_mut();
+            let mut length = 0;
+            assert_eq!(lock(buffer, &mut bytes, null_mut(), &mut length), 0);
+            assert_eq!(length, tot_len);
+            let pixels = std::slice::from_raw_parts(bytes, length as usize);
+            let (luma, chroma) = pixels.split_at((w * h) as usize);
+            assert!(luma.iter().all(|&y| y == 235));
+            assert!(chroma.iter().all(|&c| c.abs_diff(128) <= 1));
+            assert_eq!(unlock(buffer), 0);
+            release_buffer(buffer);
 
             smpl_rel(sample);
             s2_rel(sev2);

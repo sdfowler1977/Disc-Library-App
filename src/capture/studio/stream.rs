@@ -1921,6 +1921,7 @@ pub fn connect_srt(endpoint: &Endpoint, timeout: Duration) -> R<UdpSocket> {
 /// The link handshake and passphrase proof finish before packets are sent.
 pub struct SrtStreamSink {
     link: Option<crate::stream::LiveLink>,
+    studio_pcm: bool,
     connection: SrtConnection,
     passphrase: String,
     tracks: StreamTracks,
@@ -2018,6 +2019,13 @@ impl SrtConnection {
 }
 
 impl SrtStreamSink {
+    /// Studio ingest expects 48 kHz stereo PCM. Other callers supply
+    /// encoded access units which must stay intact regardless of size.
+    pub(crate) fn with_studio_pcm(mut self) -> Self {
+        self.studio_pcm = true;
+        self
+    }
+
     pub fn connect(endpoint: &Endpoint, tracks: StreamTracks, timeout: Duration) -> R<Self> {
         let passphrase = crate::engine_cli::stream_passphrase()?
             .filter(|s| !s.is_empty()).ok_or("SRT passphrase is not configured")?;
@@ -2066,6 +2074,7 @@ impl SrtStreamSink {
             needs_keyframe: false,
             dropped_packets: 0,
             wire_bytes_sent: 0,
+            studio_pcm: false,
             reconnect_result: None,
         })
     }
@@ -2105,6 +2114,20 @@ impl SrtStreamSink {
     }
 
     fn send_encoded(&mut self, packet: &Packet) -> R<()> {
+        // The mixer reports PCM accumulated since the previous compositor
+        // tick. A slow encoder can hand us seconds of sound in one batch,
+        // larger than a transport window. Let the link process feedback
+        // between 100 ms blocks without dropping or resampling any audio.
+        const BYTES_PER_MS: usize = 48 * 2 * 2;
+        const BLOCK: usize = 100 * BYTES_PER_MS;
+        if self.studio_pcm && packet.kind == PacketKind::Audio && packet.bytes.len() > BLOCK {
+            for (index, bytes) in packet.bytes.chunks(BLOCK).enumerate() {
+                let remaining = packet.bytes.len() - index * BLOCK - bytes.len();
+                let pts = packet.pts_ms.saturating_sub((remaining / BYTES_PER_MS) as u64);
+                self.send_live_kind(3, pts, bytes.to_vec())?;
+            }
+            return Ok(());
+        }
         self.send_live_kind(
             match packet.kind {
                 PacketKind::Config => 0,

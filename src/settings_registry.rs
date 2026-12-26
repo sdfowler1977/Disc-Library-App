@@ -3643,7 +3643,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "scene_collections",
-        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
+        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply, profiles_switch)",
         r#"{}"#,
     ),
     (
@@ -4357,6 +4357,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "studio.remote_enabled",
+        "Local Studio WebSocket control (server.key required)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "studio.remote_port",
+        "Local Studio WebSocket port",
+        ValueType::Int,
+        Unit::Port,
+        SettingValue::Int(4455),
+        Rule::Port,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "hotkeys.enabled",
         "Enable platform hotkey and macro dispatch",
         ValueType::Bool,
@@ -4945,6 +4965,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.stop_stream", "Hotkey: Stop streaming", "Ctrl+Shift+K"),
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
+        ("hotkeys.studio_status", "Hotkey: Studio status", "Ctrl+Shift+I"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
         (
             "recording.chapter_marker_hotkey",

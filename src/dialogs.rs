@@ -1937,7 +1937,7 @@ impl App {
          self.edit.device = self.peer_devices[next].0.clone();
      }
  },
- "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set_endpoints([false; 3]);crate::bridge::rotate_server_key(&home())?;self.connect()}},
+ "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired clients will need the new token."){self.mcp.set_endpoints([false; 3]);self.mcp.rotate_pairing_key(&self.studio_settings)?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),
             "unai" => {
@@ -3575,16 +3575,17 @@ impl App {
         )?;
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
-        let (replay, control) = self.mcp.capture_bindings()?;
-        let handle = crate::screen_capture::engine::start_capture_with_replay(
-            engine_mode,
-            &settings,
-            &out_dir,
-            &base_name,
-            Some(replay),
-            Some(control),
-        )?;
-        self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
+        if engine_mode == crate::screen_capture::engine::EngineMode::Studio {
+            self.mcp.studio_recording_start(&base_name, &out_dir, &settings)?;
+            self.capture = Some(crate::capture::ActiveCapture::Studio(
+                self.mcp.studio_monitor().ok_or("Studio recording ended during startup")?));
+        } else {
+            let (replay, control) = self.mcp.capture_bindings()?;
+            let handle = crate::screen_capture::engine::start_capture_with_replay(
+                engine_mode, &settings, &out_dir, &base_name, Some(replay), Some(control),
+            )?;
+            self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
+        }
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
         }
@@ -3619,6 +3620,7 @@ impl App {
     fn stop_real_capture(&mut self) {
         if let Some(handle) = self.capture.take() {
             let finished = match handle {
+                crate::capture::ActiveCapture::Studio(_) => self.mcp.studio_recording_stop(),
                 crate::capture::ActiveCapture::Window(handle) => {
                     handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
                 }

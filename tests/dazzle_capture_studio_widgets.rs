@@ -1361,6 +1361,25 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
+    #[cfg(windows)]
+    {
+        // Exercise the installed system decoder even on hosts without
+        // additional command line inspection tools. Decode to end of stream.
+        use disc_os_ffi::media_mf::{C, V, ALL, VID, kind};
+        let reader = C::reader(path).unwrap();
+        let info = reader.info().unwrap();
+        assert!(info.size.0 > 0 && info.size.1 > 0);
+        reader.select(ALL, false).unwrap();
+        reader.select(V, true).unwrap();
+        reader.set(V, &C::ty(VID, kind(u32::from_le_bytes(*b"NV12"))).unwrap()).unwrap();
+        let mut frames = 0;
+        loop {
+            let (sample, _, flags) = reader.read(V).unwrap();
+            if !sample.is_null() { frames += 1; }
+            if flags & 2 != 0 { break; }
+        }
+        assert!(frames > 0, "No pictures in {}", path.display());
+    }
     let probe = std::process::Command::new("ffprobe")
         .args([
             "-v",
@@ -1371,8 +1390,12 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
             "json",
         ])
         .arg(path)
-        .output()
-        .expect("ffprobe must be installed to verify media output");
+        .output();
+    #[cfg(windows)]
+    if matches!(&probe, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let probe = probe.expect("ffprobe must be installed to verify media output");
     assert!(
         probe.status.success(),
         "ffprobe failed on {}: {}",
@@ -1471,15 +1494,18 @@ fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
     reply["result"].clone()
 }
 
-fn wait_udp_bound(address: std::net::SocketAddr) {
-    for _ in 0..150 {
-        if std::net::UdpSocket::bind(address).is_err() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    panic!("receiver did not bind {address}");
+// A broken widget must fail its own RPC without stopping the listener.
+// Waiting for --serve to exit here hangs as long as other tools are healthy.
+fn check_widget_isolation(bin: &std::path::Path, data: &std::path::Path, cwd: &std::path::Path) {
+    let (_server, port, key) = start_serve_process(bin, data, Some(cwd), &[]);
+    let call = |name: &str| rpc_call(port, &key, "tools/call", json!({"name":name, "arguments":{}}));
+    let failed = call("capture_studio_widgets");
+    assert_eq!(failed["isError"], true, "{failed}");
+    let status = call("studio_status");
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["capture"]["running"], false);
 }
+
 
 #[test]
 fn operations_and_pad_declarations_are_clean_and_uncapped() {
@@ -1723,8 +1749,16 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait briefly so real Studio capture encodes real H.264 frames into ReplayBuffer.
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = call1("studio_status", json!({}))["structuredContent"].clone();
+        if status["replay"]["packet_count"].as_u64().unwrap_or(0) > 3 {
+            break;
+        }
+        assert!(status["capture"]["running"] == true && std::time::Instant::now() < deadline,
+            "No replay packets from live recording. {status}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
     let saved_clip = call1(
@@ -1764,27 +1798,35 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         .clone();
     assert_eq!(muted, true, "playbook must have mutated live studio track 1");
 
-    // 4. Test real start_stream / stop_stream via capture_studio_widgets over local SRT.
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Bind the product receiver before starting the sender. Keep the socket
+    // alive until stop_stream: closing at a packet count can disconnect a
+    // stream during audio preroll, before the encoder delivers a picture.
+    use disc_library::stream::LiveLink;
+    use disc_library::transport_srt::{FecMatrix, PeerRole, TransportConfig};
+    use std::time::{Duration, Instant};
     let phrase = "capture studio stream test";
-    let mut receiver = std::process::Command::new(bin)
-        .env("DISC_LIBRARY_DATA", &dir)
-        .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
-        .args([
-            "--transport-srt",
-            "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 1, "timeout_ms": 20000})
-                .to_string(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let receiver_stderr = drain_stderr(receiver.stderr.take());
-    wait_udp_bound(udp);
+    let config = TransportConfig::new(200, 30_000, 1400, 0, FecMatrix::new(2, 2).unwrap(), 256).unwrap();
+    let socket = LiveLink::bind_socket(PeerRole::Listener, "127.0.0.1:0".parse().unwrap(),
+        None, phrase, config).unwrap();
+    let udp = socket.local_addr().unwrap();
+    let receiver = std::thread::spawn(move || {
+        let timeout = Duration::from_secs(30);
+        let mut link = LiveLink::from_bound_socket(socket, phrase, timeout, timeout).unwrap();
+        let deadline = Instant::now() + timeout;
+        let mut configured = false;
+        loop {
+            assert!(Instant::now() < deadline, "Missing SRT key frame");
+            for packet in link.receive(Duration::from_millis(20)).unwrap() {
+                if packet.kind == 0 && !packet.payload.is_empty() {
+                    configured = true;
+                }
+                if packet.kind == 1 && !packet.payload.is_empty() {
+                    assert!(configured, "Missing SRT decoder configuration");
+                    return link;
+                }
+            }
+        }
+    });
     drop(server1);
 
     // 5. Restart --serve (Process 2) on same data dir and verify state restoration + streaming.
@@ -1822,15 +1864,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     );
     assert_eq!(stream_start["isError"], false, "start_stream failed: {stream_start}");
     assert_eq!(stream_start["structuredContent"]["live"]["streaming"], true);
-    let recv_out = receiver.wait_with_output().unwrap();
-    let recv_err = receiver_stderr
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    assert!(
-        recv_out.status.success(),
-        "SRT receiver failed: {}",
-        String::from_utf8_lossy(&recv_err)
-    );
+    let _receiver = receiver.join().expect("the SRT peer received a coded picture");
     let stream_stop = call2(
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
@@ -1901,7 +1935,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST fail non-zero on CLI, --serve, and GUI startup.
+    // 2. Reject the corrupt widget in each consumer, including its live RPC.
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         "{corrupt-widget-json",
@@ -1917,16 +1951,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         !bad_cli.status.success(),
         "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
-        .current_dir(&outside_cwd)
-        .env("DISC_LIBRARY_DATA", &data)
-        .args(["--serve", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
+    check_widget_isolation(&reloc_bin, &data, &outside_cwd);
     let bad_gui = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
@@ -1937,10 +1962,9 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         ])
         .output()
         .unwrap();
-    assert!(
-        !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
+    // The built-in capture page remains available after a widget RPC error.
+    assert!(bad_gui.status.success(), "{}", String::from_utf8_lossy(&bad_gui.stderr));
+    assert!(std::fs::read(root.join("capture-bad.png")).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2078,7 +2102,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
+    // Check the widget itself on CLI, --serve and GUI from each working directory.
     let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
         let cli = std::process::Command::new(binary)
             .current_dir(cwd)
@@ -2090,16 +2114,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             !cli.status.success(),
             "CLI unexpectedly fell through and exited 0 for {label}"
         );
-        let serve = std::process::Command::new(binary)
-            .current_dir(cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args(["--serve", "0"])
-            .output()
-            .unwrap();
-        assert!(
-            !serve.status.success(),
-            "--serve unexpectedly fell through and exited 0 for {label}"
-        );
+        check_widget_isolation(binary, &data, cwd);
         let gui = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
@@ -2110,10 +2125,9 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             ])
             .output()
             .unwrap();
-        assert!(
-            !gui.status.success(),
-            "GUI unexpectedly fell through and exited 0 for {label}"
-        );
+        assert!(gui.status.success(), "Capture page unavailable for {label}: {}",
+            String::from_utf8_lossy(&gui.stderr));
+        assert!(std::fs::read(root.join(format!("snap-{label}.png"))).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
     };
 
     // 1. Empty CWD design/widgets directory must claim resolution and fail (never fall through).

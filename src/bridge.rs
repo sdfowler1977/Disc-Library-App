@@ -148,7 +148,7 @@ use crate::{capture_playbooks, replay_buffer};
 
 use crate::screen_capture::{
     config::{EngineSettings, EncoderPreference},
-    engine::{self as capture_engine, EngineMode},
+    engine as capture_engine,
     studio::{
         scene::{Layer, Scene, SceneSet, SourceSpec},
         sources::SourceKind,
@@ -208,6 +208,7 @@ struct StudioState {
     settings: EngineSettings,
     capture: Option<RunningCapture>,
     stream: Option<RunningCapture>,
+    pending_stream: Option<Arc<AtomicBool>>,
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
     track_count: u64,
     profile: EncodeProfile,
@@ -479,6 +480,7 @@ impl StudioState {
             selected_playbook = pad_widget.selected_playbook().map(str::to_owned);
             pad_grid = pad_widget.grid_size();
         }
+        crate::screen_capture::settings::apply_studio(&mut settings, &limits)?;
         let control = Arc::new(Mutex::new(
             crate::screen_capture::studio::recorder::LiveCaptureControl::default(),
         ));
@@ -498,6 +500,7 @@ impl StudioState {
             settings,
             capture: None,
             stream: None,
+            pending_stream: None,
             audio: Default::default(),
             track_count,
             limits,
@@ -1458,6 +1461,13 @@ fn safe_source_token(text: &str, fallback: &str) -> String {
 }
 
 impl Studio {
+    fn configure_camera(&self) -> R<()> {
+        let st = self.lock();
+        let enabled = st.limits.get_bool("output.virtual_camera_enabled").map_err(|e| e.to_string())?;
+        let standalone = st.capture.is_none() && st.stream.is_none();
+        st.control.lock().map_err(|_| "Camera control unavailable")?.camera.configure(enabled, &st.settings, standalone);
+        Ok(())
+    }
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
         crate::engine_cli::sync_memory_budget_settings()?;
@@ -1540,6 +1550,11 @@ impl Studio {
                 ));
             }
         }
+        let enabled = limits.get_bool("output.virtual_camera_enabled").unwrap_or(false);
+        if enabled != st.limits.get_bool("output.virtual_camera_enabled").unwrap_or(false)
+            && (!enabled || st.capture.is_some() || st.stream.is_some()) {
+            st.control.lock().unwrap_or_else(|e| e.into_inner()).camera.configure(enabled, &st.settings, false);
+        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -1598,7 +1613,12 @@ impl Studio {
     fn reload_scenes_from_disk(&self) -> R<()> {
         let set = crate::screen_capture::studio::scene::SceneSet::load()?;
         let mut st = self.lock();
+        if set != st.scenes {
+            let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.select_scene(set.active_scene().unwrap().name.clone(), None);
+        }
         st.scenes = set;
+        crate::output_projector::notify_live_refresh();
         Ok(())
     }
 
@@ -1912,7 +1932,7 @@ impl Studio {
                 let pause = crate::recording_pause::status_json(&pause_status, None);
                 (
                     json!({
-                        "running": true,
+                        "running": !running.handle.finished(),
                         "name": running.name,
                         "mode": "Studio",
                         "elapsed_ms": running.handle.elapsed().as_millis() as u64,
@@ -1958,14 +1978,13 @@ impl Studio {
             "macros": 0,
             "rules": 0,
         }));
-        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status) = {
+        let (latest_metrics, fg_title, fg_process, camera) = {
             let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
             (
                 ctrl.latest_metrics.clone(),
                 ctrl.window_title.clone(),
                 ctrl.window_process.clone(),
-                ctrl.virtual_camera_frames,
-                ctrl.virtual_camera_status.clone(),
+                ctrl.camera.status(),
             )
         };
         let vcam_enabled = st
@@ -1996,7 +2015,8 @@ impl Studio {
         }));
         Ok(json!({
             "capture": capture,
-            "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
+            "stream": st.stream.as_ref().map(|running| json!({"running":!running.handle.finished(),"name":running.name,"frames":running.handle.frames()}))
+                .unwrap_or_else(|| json!({"running":false, "starting":st.pending_stream.is_some()})),
             "scene": {
                 "active": st.scenes.active,
                 "name": st.scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -2025,6 +2045,8 @@ impl Studio {
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
+                "collection": st.limits.get_text("scene_collections.active_collection").unwrap_or_default(),
+                "profile": st.limits.get_text("scene_collections.active_profile").unwrap_or_default(),
                 "layout": st.limits.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into()),
                 "studio_mode": st.limits.get_bool("studio.studio_mode").unwrap_or(false),
                 "container": st.limits.get_text("output.container").unwrap_or_else(|_| "mp4".into()),
@@ -2035,16 +2057,16 @@ impl Studio {
                 "virtual_camera": {
                     "enabled": vcam_enabled,
                     "source": vcam_source,
-                    "frames_published": vcam_frames,
+                    "frames_published": camera.frames,
+                    "ipc_frames": camera.ipc_frames,
+                    "os_sink_active": vcam_enabled && camera.active,
                     "os_loopback_device": vcam_dev,
                     "status": if !vcam_enabled {
                         "disabled".to_owned()
-                    } else if !vcam_status.is_empty() {
-                        vcam_status
-                    } else if vcam_dev.is_some() {
-                        "ready (OS V4L2 loopback detected)".to_owned()
+                    } else if !camera.detail.is_empty() {
+                        camera.detail
                     } else {
-                        "internal feed armed (no OS v4l2loopback kernel device present)".to_owned()
+                        "Armed for Studio capture".to_owned()
                     },
                 },
             },
@@ -2058,8 +2080,17 @@ impl Studio {
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
+        self.start_recording(name, scene, None)
+    }
+
+    fn start_recording(&self, name: Option<&str>, scene: Option<&str>, desktop: Option<(&EngineSettings, &Path)>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            if st.capture.as_ref().is_some_and(|c| c.handle.finished()) {
+                if let Err(error) = st.capture.take().unwrap().handle.stop() {
+                    self.log(&mut st, "capture_failed", &error);
+                }
+            }
             if st.capture.is_some() {
                 return Err("A capture is already running".into());
             }
@@ -2070,6 +2101,7 @@ impl Studio {
                 st.scenes.save()?;
             }
             let name = match name {
+                Some(name) if desktop.is_some() => name.to_owned(),
                 Some(name) => sanitize_name(name)?,
                 None => {
                     let tpl = st
@@ -2092,6 +2124,7 @@ impl Studio {
                 .filter(|text| !text.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home().join("captures"));
+            let out_dir = desktop.map_or(out_dir, |(_, path)| path.to_owned());
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
             settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
@@ -2106,13 +2139,20 @@ impl Studio {
             settings.studio.video_codec = st.profile.codec.clone();
             crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
             crate::screen_capture::settings::apply_overrides(&mut settings);
+            if let Some((configured, _)) = desktop {
+                settings = configured.clone();
+            }
             st.settings.studio.fps = settings.studio.fps;
             st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = None;
-                ctrl.pending_transition = None;
+                if scene.is_some() {
+                    ctrl.select_scene(scene_name.clone(), None);
+                } else if st.stream.is_none() {
+                    ctrl.scene = None;
+                    ctrl.pending_transition = None;
+                }
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -2124,13 +2164,17 @@ impl Studio {
                 .get_bool("output.replay_buffer_enabled")
                 .unwrap_or(true);
             let replay_handle = replay_enabled.then(|| st.replay.clone());
-            let handle = capture_engine::start_capture_with_replay(
-                EngineMode::Studio,
-                &settings,
-                &out_dir,
-                &name,
-                replay_handle,
-                Some(st.control.clone()),
+            // Preserve the explicit combined capture/stream CLI contract.
+            // A saved destination alone does not start a broadcast.
+            let role = if st.stream.is_none() && st.pending_stream.is_none() && std::env::var("DISC_CAPTURE_STREAM")
+                .is_ok_and(|s| !s.trim().is_empty()) {
+                crate::screen_capture::studio::recorder::Output::Combined
+            } else {
+                crate::screen_capture::studio::recorder::Output::Recording
+            };
+            let handle = capture_engine::CaptureHandle::studio_output(
+                &settings, &out_dir, &name, replay_handle, st.control.clone(),
+                role, None,
             )?;
             st.capture = Some(RunningCapture {
                 handle,
@@ -2318,7 +2362,12 @@ impl Studio {
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
         let (mut result, event, auto_record) = {
             let mut st = self.lock();
-            if st.stream.is_some() {
+            if st.stream.as_ref().is_some_and(|s| s.handle.finished()) {
+                if let Err(error) = st.stream.take().unwrap().handle.stop() {
+                    self.log(&mut st, "stream_failed", &error);
+                }
+            }
+            if st.stream.is_some() || st.pending_stream.is_some() {
                 return Err("A stream is already running".into());
             }
             let mut settings = st.settings.clone();
@@ -2343,16 +2392,25 @@ impl Studio {
             crate::screen_capture::studio::stream::Endpoint::parse(&settings.studio.stream_endpoint)
                 .map_err(|_| "Invalid stream endpoint")?;
             let name = format!("stream-{}", now_ms());
-            let dir = home().join("captures");
-            fs::create_dir_all(&dir).s()?;
-            let handle = capture_engine::start_capture_with_replay(
-                EngineMode::Studio,
-                &settings,
-                &dir,
-                &name,
-                None,
-                Some(st.control.clone()),
-            )?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            st.pending_stream = Some(cancel.clone());
+            let control = st.control.clone();
+            // Network setup and a source waiting for its first picture must
+            // leave the status, scene and recording controls responsive.
+            drop(st);
+            let opened = capture_engine::CaptureHandle::studio_output(
+                &settings, Path::new(""), &name, None, control,
+                crate::screen_capture::studio::recorder::Output::Stream,
+                Some(cancel.clone()),
+            );
+            let mut st = self.lock();
+            st.pending_stream = None;
+            let handle = opened?;
+            if cancel.load(Ordering::Acquire) {
+                drop(st);
+                let _ = handle.stop();
+                return Err("Stream start cancelled".into());
+            }
             st.stream = Some(RunningCapture {
                 handle,
                 name: name.clone(),
@@ -2377,6 +2435,10 @@ impl Studio {
     fn stream_stop(&self) -> R<V> {
         let (mut result, event, stop_rec) = {
             let mut st = self.lock();
+            if let Some(cancel) = &st.pending_stream {
+                cancel.store(true, Ordering::Release);
+                return Ok(json!({"running":false,"cancelling":true}));
+            }
             let running = st.stream.take().ok_or("No stream is running")?;
             let summary = running.handle.stop()?;
             let keep_rec = st
@@ -2395,7 +2457,8 @@ impl Studio {
                     "stopped": true,
                     "name": running.name,
                     "frames": summary.frames,
-                    "output": summary.output.display().to_string(),
+                    "output": V::Null,
+                    "backend": summary.backend,
                 }),
                 event,
                 stop_rec,
@@ -2474,12 +2537,9 @@ impl Studio {
             });
             st.scenes.active = index;
             let name = st.scenes.scenes[index].name.clone();
-            {
-                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = Some(name.clone());
-                ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
-            }
             st.scenes.save()?;
+            st.control.lock().unwrap_or_else(|e| e.into_inner())
+                .select_scene(name.clone(), Some((tr_kind.clone(), tr_dur)));
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
@@ -2552,6 +2612,7 @@ impl Studio {
             st.scenes.scenes.push(scene);
             st.scenes.active = st.scenes.scenes.len() - 1;
             st.scenes.save()?;
+            st.control.lock().unwrap_or_else(|e| e.into_inner()).select_scene(name.clone(), None);
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
@@ -2617,7 +2678,7 @@ impl Studio {
             st.scenes.save()?;
             crate::output_projector::notify_live_refresh();
             if index == st.scenes.active {
-                st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+                st.control.lock().unwrap_or_else(|p| p.into_inner()).select_scene(scene_name.clone(), None);
             }
             let event = self.log(
                 &mut st,
@@ -2695,7 +2756,7 @@ impl Studio {
         let scene_name = st.scenes.scenes[index].name.clone();
         st.scenes.save()?;
         if index == st.scenes.active {
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).select_scene(scene_name.clone(), None);
         }
         Ok(json!({
             "scene": scene_name,
@@ -3530,19 +3591,9 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let mut builtin: Vec<(&str, String)> = [
-                ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
-                ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
-                ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
-                ("resume_record", st.limits.get_text("hotkeys.resume_record").unwrap_or_default()),
-                ("toggle_record_pause", st.limits.get_text("hotkeys.toggle_record_pause").unwrap_or_default()),
-                ("start_stream", st.limits.get_text("hotkeys.start_stream").unwrap_or_default()),
-                ("stop_stream", st.limits.get_text("hotkeys.stop_stream").unwrap_or_default()),
-                ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
-                ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
-                ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ]
-            .to_vec();
+            let mut builtin: Vec<(&str, String)> = crate::hotkey_macros::STUDIO_BINDINGS.iter()
+                .map(|&action| (action, st.limits.get_text(&format!("hotkeys.{action}")).unwrap_or_default()))
+                .collect();
             // The two live recording operations bind the settings the marker
             // module names, so the stroke a user edits and the operation the
             // stroke runs cannot drift apart.
@@ -3587,12 +3638,13 @@ impl Studio {
                 }));
             }
         }
-        if event.pressed && profile.is_none() {
+        if event.pressed && !profile.as_ref().is_some_and(|p| p.bindings.iter().any(|b| b.stroke == event.stroke)) {
             for (action_id, stroke_text) in &builtin_hotkeys {
                 if !stroke_text.trim().is_empty() {
                     if let Ok(parsed_stroke) = crate::hotkey_macros::KeyStroke::parse(stroke_text) {
                         if parsed_stroke == event.stroke {
                             let res = match *action_id {
+                                "studio_status" => self.status(0)?,
                                 "start_record" => self.capture_start(None, None)?,
                                 "stop_record" => self.capture_stop()?,
                                 "pause_record" => self.capture_pause()?,
@@ -3842,8 +3894,8 @@ impl Studio {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
         crate::dazzle_capture_studio_widgets::LiveRuntimeState {
-            recording: st.capture.is_some(),
-            streaming: st.stream.is_some(),
+            recording: st.capture.as_ref().is_some_and(|r| !r.handle.finished()),
+            streaming: st.stream.as_ref().is_some_and(|r| !r.handle.finished()),
             retained_packets: window.packet_count as u64,
             retained_bytes: window.resident_bytes,
         }
@@ -4433,7 +4485,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         let frame = ctrl
             .lock()
             .ok()
-            .and_then(|guard| guard.latest_program_frame.clone());
+            .and_then(|guard| guard.latest_program_frame.as_deref().cloned());
         frame
     }
 
@@ -4445,15 +4497,13 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         })
     }
 
-    fn record_vcam_publish(&self, status: String) {
-        let ctrl = {
-            let st = self.lock();
-            st.control.clone()
+    fn camera_status(&self) -> crate::program_camera::Status {
+        let ctrl = match self.state.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(st) => st.control.clone(),
+            None => return crate::program_camera::Status::default(),
         };
-        if let Ok(mut guard) = ctrl.lock() {
-            guard.virtual_camera_frames = guard.virtual_camera_frames.saturating_add(1);
-            guard.virtual_camera_status = status;
-        };
+        let status = ctrl.lock().unwrap_or_else(|e| e.into_inner()).camera.status();
+        status
     }
 
     fn dispatch_hotkey_live(
@@ -4569,6 +4619,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
 #[derive(Default)]
 pub struct State {
     pub key: String,
+    remote: Option<net::Server>,
     server: Option<net::Server>,
     shared: Arc<Desktop>,
     bind: String,
@@ -4586,6 +4637,7 @@ pub struct State {
 }
 #[derive(Default)]
 struct Desktop {
+    remote_port: std::sync::atomic::AtomicU16,
     jobs: Mutex<Vec<Job>>,
     cfg: Mutex<Option<Config>>,
     tx: Mutex<Option<mpsc::Sender<Job>>>,
@@ -4593,6 +4645,85 @@ struct Desktop {
     studio: Studio,
 }
 impl State {
+    fn bind_remote(&mut self, port: u16) -> R<u16> {
+        let key = load_or_create_server_key(&home())?;
+        let server = net::listen_with_endpoints(
+            self.shared.clone(), &key, port, None, false,
+            Arc::new(AtomicU8::new(net::ENDPOINT_STUDIO)),
+        )?;
+        let bound = server.port();
+        self.remote = Some(server);
+        self.shared.remote_port.store(bound, Ordering::Release);
+        Ok(bound)
+    }
+
+    pub(crate) fn sync_remote(&mut self, settings: &crate::settings_registry::SettingsRegistry) -> R<()> {
+        let enabled = settings.get_bool("studio.remote_enabled").map_err(|e| e.to_string())?;
+        let port = settings.get_int("studio.remote_port").map_err(|e| e.to_string())? as u16;
+        if self.remote.as_ref().is_some_and(|s| !enabled || s.port() != port) {
+            self.remote = None;
+            self.shared.remote_port.store(0, Ordering::Release);
+        }
+        if enabled && self.remote.is_none() {
+            self.bind_remote(port).map_err(|e| format!("Studio control unavailable on port {port}. {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rotate_pairing_key(&mut self, settings: &crate::settings_registry::SettingsRegistry) -> R<()> {
+        self.remote = None;
+        self.shared.remote_port.store(0, Ordering::Release);
+        rotate_server_key(&home())?;
+        self.sync_remote(settings)
+    }
+
+    pub(crate) fn sync_camera(&self) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.configure_camera()
+    }
+
+    pub(crate) fn camera_status(&self) -> crate::program_camera::Status {
+        use crate::streaming_backend::LiveStudioBridge;
+        self.shared.studio.camera_status()
+    }
+
+    pub(crate) fn shutdown_studio(&mut self) -> R<()> {
+        self.remote = None;
+        self.shared.remote_port.store(0, Ordering::Release);
+        self.server = None;
+        self.finish_studio()
+    }
+
+    fn finish_studio(&self) -> R<()> {
+        let studio = &self.shared.studio;
+        let (stream, capture) = {
+            let state = studio.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = state.as_ref() else { return Ok(()) };
+            (st.stream.is_some() || st.pending_stream.is_some(), st.capture.is_some())
+        };
+        let recording = capture.then(|| studio.capture_stop()).transpose();
+        let streaming = stream.then(|| studio.stream_stop()).transpose();
+        recording.and(streaming).map(|_| ())
+    }
+    pub(crate) fn studio_recording_start(&self, name: &str, dir: &Path, settings: &EngineSettings) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.start_recording(Some(name), None, Some((settings, dir)))?;
+        Ok(())
+    }
+
+    pub(crate) fn studio_monitor(&self) -> Option<crate::screen_capture::studio::recorder::Monitor> {
+        let guard = self.shared.studio.state.lock().ok()?;
+        let running = guard.as_ref()?.capture.as_ref()?;
+        if running.handle.finished() { return None; }
+        running.handle.studio_monitor()
+    }
+
+    pub(crate) fn studio_recording_stop(&self) -> R<(PathBuf,u64,u64,String)> {
+        let value = self.shared.studio.capture_stop()?;
+        Ok((PathBuf::from(field(&value, "output")?), number(&value, "frames")?,
+            number(&value, "duration_ms")?, field(&value, "backend")?.to_owned()))
+    }
+
     pub(crate) fn capture_bindings(&self) -> R<(Arc<Mutex<ReplayBuffer>>, Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>)> {
         self.shared.studio.refresh_settings()?;
         let state = self.shared.studio.lock();
@@ -4622,7 +4753,7 @@ impl State {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|st| st.stream.is_some())
+            .is_some_and(|st| st.stream.as_ref().is_some_and(|r| !r.handle.finished()))
     }
     pub(crate) fn studio_playbook_run(&self, name: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -4761,8 +4892,8 @@ impl State {
             sl,
             sc,
             sa,
-            ctrl.latest_program_frame.clone(),
-            ctrl.virtual_camera_status.clone(),
+            ctrl.latest_program_frame.as_deref().cloned(),
+            ctrl.camera.status().detail,
         )
     }
     pub(crate) fn studio_audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
@@ -5316,6 +5447,10 @@ impl Desktop {
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
+ tool("stream_start","Start Studio streaming to the supplied or configured destination.","endpoint?"),
+ tool("stream_stop","Stop Studio streaming.",""),
+ tool("studio_hotkey","Dispatch a configured Studio key through the live shortcut engine.","stroke pressed?:b focused?:b"),
+ tool("studio_camera","Arm or disarm the program camera, or read device status.","enabled?:b"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
@@ -5833,7 +5968,8 @@ impl Desktop {
                             "profiles_delete",
                             "profiles_export",
                             "profiles_import",
-                            "profiles_apply"
+                            "profiles_apply",
+                            "profiles_switch"
                         ]
                     },
                     "directory": {"type": "string", "minLength": 1},
@@ -6218,6 +6354,9 @@ impl Desktop {
     }
 }
 impl App for Desktop {
+    fn studio_socket(&self, socket: std::net::TcpStream, nonce: &str, pending: &[u8], live: &AtomicBool) -> R<()> {
+        crate::studio_remote::serve(self, socket, nonce, pending, live)
+    }
     fn name(&self) -> &str {
         "disc-library"
     }
@@ -6480,12 +6619,15 @@ impl App for Desktop {
                         | "rename"
                         | "relink"
                         | "profiles_apply"
+                        | "profiles_switch"
                         | "profiles_rename"
                         | "profiles_delete"
                 ) {
                     self.studio.refresh_settings()?;
                     self.studio.sync_studio_settings()?;
-                    let _ = self.studio.reload_scenes_from_disk();
+                    if result["action"] == "switch" {
+                        self.studio.reload_scenes_from_disk()?;
+                    }
                 }
                 return Ok(result);
             }
@@ -6511,6 +6653,8 @@ impl App for Desktop {
             || matches!(
                 k,
                 "capture_start"
+                    | "stream_start"
+                    | "stream_stop"
                     | "capture_stop"
                     | "capture_pause"
                     | "capture_resume"
@@ -6977,7 +7121,25 @@ impl App for Desktop {
                 }
                 self.start(j, c, approved)
             }
-            "studio_status" => self.studio.status(x["track_offset"].as_u64().unwrap_or(0)),
+            "studio_status" => {
+                let mut status = self.studio.status(x["track_offset"].as_u64().unwrap_or(0))?;
+                let port = self.remote_port.load(Ordering::Acquire);
+                status["remote"] = json!({"listening": port != 0, "port": port, "path": "/studio"});
+                Ok(status)
+            }
+            "studio_camera" => {
+                if let Some(enabled) = x.get("enabled") {
+                    self.dispatch("settings_set", &json!({"key":"output.virtual_camera_enabled", "value":enabled}))?;
+                    self.studio.configure_camera()?;
+                }
+                Ok(self.studio.status(0)?["workspace"]["virtual_camera"].take())
+            }
+            "studio_hotkey" => self.studio.dispatch_key_event(&crate::hotkey_macros::KeyEvent {
+                pressed: x["pressed"].as_bool().unwrap_or(true),
+                stroke: crate::hotkey_macros::KeyStroke::parse(field(x, "stroke")?)?,
+            }, x),
+            "stream_start" => self.studio.stream_start(x["endpoint"].as_str()),
+            "stream_stop" => self.studio.stream_stop(),
             "capture_start" => self.studio.capture_start(
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["scene"].as_str().filter(|v| !v.is_empty()),
@@ -7437,20 +7599,46 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
     studio.run_macro(name, profile, context)
 }
 
+pub fn studio_remote(args: &[String]) -> R<()> {
+    if args.len() > 1 { return Err("Use --studio-remote [port]".into()); }
+    let settings = crate::engine_cli::runtime_settings()?;
+    let port = match args.first() {
+        Some(text) => text.parse::<u16>().map_err(|_| "Invalid Studio control port")?,
+        None => settings.get_int("studio.remote_port").map_err(|e| e.to_string())? as u16,
+    };
+    disc_os_ffi::fs::install_shutdown_handler();
+    let mut state = State::default();
+    let bound = state.bind_remote(port)?;
+    println!("ws://127.0.0.1:{bound}/studio");
+    while !disc_os_ffi::fs::shutdown_requested() {
+        thread::sleep(Duration::from_millis(100));
+    }
+    state.remote = None;
+    state.finish_studio()
+}
+
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
-    let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let (mut s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let mut stamp = None;
     let mut queue = crate::queue::history();
     for url in s.addresses() {
         println!("{url}");
     }
     let mut sync=Instant::now();
     while !disc_os_ffi::fs::shutdown_requested() {
-        if sync.elapsed()>=Duration::from_secs(2){
+        if stamp.is_none() || sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
+            let current = crate::engine_cli::StudioSettingsStamp::current();
+            if stamp.as_ref() != Some(&current) {
+                stamp = Some(current);
+                if let Err(e) = crate::engine_cli::runtime_settings().and_then(|reg| s.sync_remote(&reg)) {
+                    eprintln!("{e}");
+                }
+            }
         }
         if let Ok(j) = rx.recv_timeout(Duration::from_millis(100)) {
             if let Some(previous) = queue.iter_mut().find(|x| x.id == j.id) {
@@ -7461,7 +7649,9 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
-    Ok(())
+    s.remote = None;
+    s.server = None;
+    s.finish_studio()
 }
 
 fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {

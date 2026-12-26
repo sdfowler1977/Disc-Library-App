@@ -34,6 +34,43 @@ All `unsafe` OS calls remain strictly inside `crates/disc-os-ffi`:
 - **Encrypted Network Transport**: `tls_http.rs` (`TlsStream` over Windows Schannel / Linux OpenSSL with SNI + System Root CA verification, plus HTTP response header parsing for RFC 9725 WHIP `Location` / `ETag` and HTTPS direct stream ingest).
 - **Shared Bitstream Packing**: `h264_annexb.rs` (`LiveVideoCodec`, `H264AnnexBPacker` → `avcC`, `HevcAnnexBPacker` → `hvcC`, `Av1ObuPacker` → `av1C`, `LiveBitstreamPacker`, plus packed Annex-B H.264/HEVC VPS/SPS/PPS header builders for VA-API).
 
+## Use the program camera
+
+Choose the scene first, then enable **Virtual Camera** in Pro Studio. The camera can run on its own. During capture it uses the same composited program as the monitor, including filters, overlays and transitions. It retains only the latest picture. The shared memory budget applies in every resource mode.
+
+For a machine installation, build the native provider with `cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml`. Install the matching `disc_vcam_source.dll` beside the executable in a trusted location readable by the camera service. Run `disc-library --vcam-register-machine` with installation privileges. Use `--vcam-status` to inspect registration and platform support. The service also needs access to the shared program feed, and the producer needs permission to create its global mapping. An installer can undo the machine registration with `--vcam-unregister-machine`.
+
+When Studio reports **Camera live**, choose **Studio Program** in the calling application. If activation fails, read `studio_camera` for the reason. The `ipc_frames` counter measures internal transfers. Only an active OS output advances `frames_published`. Neither counter confirms that a particular caller is reading the device. Recording and streaming can continue while the camera is unavailable.
+
+## Manage collections and profiles
+
+Open **Scene Collections** in Operations or pass an operation object to `--scene-collections`. The `scene_collections` RPC accepts the same actions. Use `create`, `duplicate`, `rename`, `import`, `export` and `switch` for layouts. Prefix these actions with `profiles_` for profiles.
+
+Switching a collection loads its saved active scene and associated profile, if present. To change just the output settings, use `{"action":"profiles_switch","profile":"Travel"}`. The collection document stays intact. Use `profiles_apply` with a collection to save an association.
+
+## Connect a local controller
+
+Enable `studio.remote_enabled` in the running Studio to control that session. The default is off. A headless session can also host the endpoint via `--serve`. For a separate standalone session, run `disc-library --studio-remote [port]`. The default port is `studio.remote_port` (4455). Pass port 0 on the command line to select a free port and read the URL from stdout.
+
+Use a native WebSocket client at `ws://127.0.0.1:4455/studio`. Send the upgrade header `Authorization: Bearer <token>` with the trimmed contents of the data directory's `server.key`. Keep that key private. Connections from outside loopback and requests with an Origin header are rejected. Send one UTF-8 JSON-RPC request per text message. Each request needs an id.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"studio_status","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"scene_switch","params":{"scene":"Front","transition":"cut"}}
+{"jsonrpc":"2.0","id":3,"method":"studio_camera","params":{"enabled":true}}
+```
+
+The paired command line uses `disc-library --studio CONNECTION_FILE METHOD [JSON]`. Both interfaces share the same recording, stream, scene and camera state when connected to the same process. Configure the stream destination before using its shortcut. An explicit `endpoint` parameter can select the destination for `stream_start`.
+
+| Action | Method | Default shortcut |
+| --- | --- | --- |
+| Start and stop recording | `capture_start`, `capture_stop` | Ctrl+Shift+R, Ctrl+Shift+S |
+| Start and stop streaming | `stream_start`, `stream_stop` | Ctrl+Shift+L, Ctrl+Shift+K |
+| Next scene | `studio_hotkey` with `{"stroke":"Ctrl+Space"}` | Ctrl+Space |
+| Read status | `studio_status` | Ctrl+Shift+I |
+
+An explicit binding in the active hotkey profile takes precedence for that stroke. Focus policies still apply. Check the returned `result` or `error` for each request. Another connection can read status or cancel startup with `stream_stop` while a destination is connecting.
+
 ## Key `studio.json` Settings & UI Surfaces
 
 - **Broadcast & Streaming**: `stream.extra_endpoints` (semicolon-separated RTMP/RTMPS/SRT/WHIP simulcast URLs), `stream.whip_bearer_token` (redacted everywhere), `stream.dynamic_bitrate`, `stream.audio_track`, `stream.vod_track_enabled`, `stream.vod_track_index`, `capture.auto_skip_ads`, `capture.auto_chapter_markers`.

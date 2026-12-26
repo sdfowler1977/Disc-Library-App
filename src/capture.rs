@@ -333,6 +333,7 @@ pub enum ActiveCapture {
     Window(CaptureHandle),
     /// One of the capture engine's modes.
     Engine(crate::screen_capture::engine::CaptureHandle),
+    Studio(crate::screen_capture::studio::recorder::Monitor),
 }
 
 impl ActiveCapture {
@@ -341,6 +342,7 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.frames(),
             ActiveCapture::Engine(handle) => handle.frames(),
+            ActiveCapture::Studio(monitor) => monitor.frames.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -349,6 +351,7 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.elapsed(),
             ActiveCapture::Engine(handle) => handle.elapsed(),
+            ActiveCapture::Studio(monitor) => monitor.started.elapsed(),
         }
     }
 
@@ -357,6 +360,7 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_controller(),
             ActiveCapture::Engine(handle) => handle.pause_controller(),
+            ActiveCapture::Studio(monitor) => monitor.pause.clone(),
         }
     }
 
@@ -365,6 +369,7 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_status(),
             ActiveCapture::Engine(handle) => handle.pause_status(),
+            ActiveCapture::Studio(monitor) => monitor.pause.lock().map(|p| p.status()).map_err(|_| "Pause control unavailable".into()),
         }
     }
 }

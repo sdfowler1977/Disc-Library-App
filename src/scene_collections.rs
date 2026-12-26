@@ -1096,16 +1096,13 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
             .and_then(|stem| stem.to_str())
             .unwrap_or("document"),
         std::process::id(),
-        COUNTER.with(|counter| {
-            let mut value = counter.borrow_mut();
-            *value += 1;
-            *value
-        })
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let tmp = path.with_file_name(unique);
-    fs::write(&tmp, text)
+    let mut file = fs::File::create_new(&tmp)
+        .map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes())
         .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
-    let file = fs::File::open(&tmp).map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
     file.sync_all()
         .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
     drop(file);
@@ -1113,9 +1110,7 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
         .map_err(|e| format!("'{}' cannot replace '{}': {e}", tmp.display(), path.display()))
 }
 
-thread_local! {
-    static COUNTER: std::cell::RefCell<u64> = const { std::cell::RefCell::new(0) };
-}
+static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The SHA-256 of the bytes a document was written with.
 pub fn digest(bytes: &[u8]) -> String {
@@ -4115,9 +4110,10 @@ pub fn normalize_action(value: &str) -> R<&'static str> {
         "profiles_export" | "profile_export" | "export_profile" => "profiles_export",
         "profiles_import" | "profile_import" | "import_profile" => "profiles_import",
         "profiles_apply" | "profile_apply" | "apply_profile" => "profiles_apply",
+        "profiles_switch" | "profile_switch" | "switch_profile" => "profiles_switch",
         other => {
             return Err(format!(
-                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import or profiles_apply"
+                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply or profiles_switch"
             ))
         }
     })
@@ -4207,6 +4203,7 @@ pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
             "overwrite",
         ],
         "profiles_import" => &["action", "directory", "path", "name", "profile", "overwrite"],
+        "profiles_switch" => &["action", "directory", "profile", "active_profile"],
         "profiles_apply" => &[
             "action",
             "directory",
@@ -4797,7 +4794,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 "profile": profile_summary(&profile),
             }))
         }
-        "profiles_apply" => {
+        // A switch is independent of the layout. In particular it must not
+        // copy the profile into the previously active collection.
+        "profiles_apply" | "profiles_switch" => {
             let profile_name = profile_selector(map)?;
             let collection_name = text_field(map, "collection")?
                 .filter(|text| !text.trim().is_empty())
@@ -4831,7 +4830,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 let profile = find_profile(&directory, &profile_name)?;
                 let path = profile_path(&directory, &profile.name)?;
                 Ok(json!({
-                    "action": "profiles_apply",
+                    "action": action,
                     "collection": Value::Null,
                     "name": profile_name,
                     "profile": profile.name,

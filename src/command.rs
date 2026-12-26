@@ -132,6 +132,8 @@ pub fn cli(a: &[String]) -> R<String> {
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
+            | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
+            | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"

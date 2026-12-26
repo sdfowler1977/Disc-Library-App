@@ -22,6 +22,8 @@ pub mod audio_linux;
 pub mod h264_annexb;
 pub mod vcam_com;
 pub mod vcam_win;
+#[cfg(target_os = "linux")]
+pub mod camera_output;
 pub mod wayland_pipewire;
 #[cfg(windows)]
 pub mod media_mf;

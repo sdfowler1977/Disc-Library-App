@@ -3696,6 +3696,11 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => {}
+                // A peer can close immediately after its final datagram.
+                // On Windows the resulting UDP reset may arrive during this
+                // same read slice. Deliver complete messages already received.
+                #[cfg(windows)]
+                Err(error) if error.kind() == ErrorKind::ConnectionReset && !messages.is_empty() => break,
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }

@@ -412,6 +412,7 @@ impl App {
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
+        if let Err(e) = a.mcp.sync_remote(&a.studio_settings) { a.status = e; }
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.reload_audio_mastering_target();
@@ -469,7 +470,14 @@ impl App {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
-                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                self.status = if result["builtin_action"] == "studio_status" {
+                    let state = &result["results"][0];
+                    format!("{} · Recording {} · Stream {} · {}",
+                        state["scene"]["name"].as_str().unwrap_or("Studio"),
+                        if state["capture"]["running"] == true { "on" } else { "off" },
+                        if state["stream"]["running"] == true { "on" } else { "off" },
+                        state["workspace"]["virtual_camera"]["status"].as_str().unwrap_or(""))
+                } else { format!("Hotkey {stroke} ran {ran} action(s).") };
                 true
             }
             Ok(_) => false,
@@ -483,12 +491,19 @@ impl App {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
-        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+        let mut strokes: Vec<crate::hotkey_macros::KeyStroke> = self
             .hk_profile
             .bindings
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
+        for action in crate::hotkey_macros::STUDIO_BINDINGS {
+            if let Ok(text) = self.studio_settings.get_text(&format!("hotkeys.{action}")) {
+                if let Ok(stroke) = crate::hotkey_macros::KeyStroke::parse(&text) {
+                    if !strokes.contains(&stroke) { strokes.push(stroke); }
+                }
+            }
+        }
         let _ = sync_global_hotkeys(self.win, &strokes, should_grab_global);
     }
     fn refresh_playbooks_state(&mut self) {
@@ -699,11 +714,18 @@ impl App {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
         let devices = self.studio_settings.compute_devices();
+        let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
+            .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
         if !devices.is_empty() {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
+        if workspace_changed {
+            if let Err(e) = self.mcp.studio_reload_scenes() { self.status = e; }
+        }
+        if let Err(e) = self.mcp.sync_remote(&self.studio_settings) { self.status = e; }
+        self.sync_platform_hotkeys();
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
@@ -739,6 +761,18 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if matches!(self.capture, None | Some(crate::capture::ActiveCapture::Studio(_))) {
+            let monitor = self.mcp.studio_monitor();
+            let recording = monitor.is_some();
+            let streaming = self.mcp.studio_streaming();
+            self.capture = monitor.map(crate::capture::ActiveCapture::Studio);
+            if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
+                let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
+                self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
+                crate::dazzle_capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+                change = true;
+            }
+        }
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)

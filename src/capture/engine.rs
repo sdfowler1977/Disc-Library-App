@@ -69,6 +69,30 @@ enum Inner {
 }
 
 impl CaptureHandle {
+    /// A stream-only output never opens a recording file. Explicit combined
+    /// capture retains its original file and streaming destinations.
+    pub fn studio_output(
+        settings: &EngineSettings, dir: &Path, name: &str,
+        replay: Option<Arc<Mutex<ReplayBuffer>>>, control: Arc<Mutex<LiveCaptureControl>>,
+        output: recorder::Output,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> R<Self> {
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+        let handle = recorder::start_outputs(settings, dir.to_owned(), name, replay,
+            Some(control), Some(pause.clone()), output, cancel)?;
+        if output != recorder::Output::Stream { recording_pause::register_active(&pause); }
+        Ok(Self { mode: EngineMode::Studio, inner: Inner::Studio(handle), pause })
+    }
+
+    pub fn studio_monitor(&self) -> Option<recorder::Monitor> {
+        match &self.inner {
+            Inner::Studio(handle) => Some(handle.monitor()),
+            Inner::Basic(_) => None,
+        }
+    }
+    pub fn finished(&self) -> bool {
+        matches!(&self.inner, Inner::Studio(handle) if handle.finished())
+    }
     /// The mode this capture runs.
     pub fn mode(&self) -> EngineMode {
         self.mode

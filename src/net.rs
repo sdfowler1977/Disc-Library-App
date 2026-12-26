@@ -43,6 +43,8 @@ pub const ENDPOINT_MCP: u8 = 1 << 0;
 pub const ENDPOINT_ACP: u8 = 1 << 1;
 /// Bit for the A2A route in the live endpoint mask.
 pub const ENDPOINT_A2A: u8 = 1 << 2;
+/// A dedicated listener. Never combined with file or interoperability routes.
+pub const ENDPOINT_STUDIO: u8 = 1 << 3;
 /// The live endpoint mask for the three endpoints, in MCP, ACP and A2A order.
 pub fn endpoint_mask(on: [bool; 3]) -> u8 {
     let mut mask = 0u8;
@@ -146,6 +148,9 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
     json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":req,"additionalProperties":false}})
 }
 pub trait App: Send + Sync + 'static {
+    fn studio_socket(&self, _socket: TcpStream, _nonce: &str, _pending: &[u8], _live: &AtomicBool) -> R<()> {
+        Err("Studio control is unavailable".into())
+    }
     fn name(&self) -> &str;
     fn root(&self) -> PathBuf;
     fn queue(&self) -> V;
@@ -723,7 +728,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     command_checked(a, k, x).map_err(|(_, message)| message)
 }
 
-fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
+pub(crate) fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     let schema_name = match k {
         "settings.get" => "settings_get",
         "settings.set" => "settings_set",
@@ -2193,6 +2198,27 @@ fn serve(
     {
         return reply(&mut s, "403 Forbidden", "", b"Access denied");
     }
+    if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+        if !addr.ip().is_loopback() || !s.peer_addr().s()?.ip().is_loopback()
+            || req.path != Some("/studio")
+        {
+            return reply(&mut s, "403 Forbidden", "", b"Local Studio control only");
+        }
+        let nonce = get("Sec-WebSocket-Key");
+        if req.method != Some("GET") || req.version != Some(1)
+            || !get("Upgrade").eq_ignore_ascii_case("websocket")
+            || !get("Connection").split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            || get("Sec-WebSocket-Version") != "13"
+            || !B64.decode(nonce).is_ok_and(|bytes| bytes.len() == 16)
+            || !matches!(get("Content-Length"), "" | "0") || !get("Transfer-Encoding").is_empty()
+            || ["Host", "Authorization", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Upgrade"]
+                .iter().any(|k| req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(k)).count() != 1)
+            || req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Origin"))
+        {
+            return reply(&mut s, "400 Bad Request", "Sec-WebSocket-Version: 13\r\n", b"Invalid WebSocket upgrade");
+        }
+        return a.studio_socket(s, nonce, &data[start..], live);
+    }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
     if len > 6 * 1024 * 1024 || !get("Transfer-Encoding").is_empty() {
         return reply(
@@ -2715,7 +2741,13 @@ pub fn listen_with_endpoints(
     endpoints: Arc<AtomicU8>,
 ) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
-    let _ = ENGINE.set(a.clone());
+    if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+        if ip.is_some() || announce || key.is_empty() {
+            return Err("Studio control requires a private key and a loopback listener".into());
+        }
+    } else {
+        let _ = ENGINE.set(a.clone());
+    }
     let mut server = Server {
         live: live.clone(),
         threads: vec![],

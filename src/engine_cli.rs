@@ -4856,7 +4856,13 @@ pub fn help() -> String {
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --studio-remote [PORT]    Loopback WebSocket JSON-RPC at /studio with the server.key bearer token\n\
+         --vcam-status    Inspect the program camera API and provider registration\n\
+         --vcam-register-machine | --vcam-unregister-machine    Install or remove the adjacent camera provider for the system service\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
+         --studio CONNECTION_FILE studio_camera [JSON]    Read camera status or set enabled\n\
+         --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
+         --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
@@ -6785,9 +6791,9 @@ fn map_profile_container(container: &str) -> Option<&'static str> {
 /// Propagate a profile's video, audio, encoder, and output settings into
 /// persisted `studio.json` settings atomically. Returns the map of applied
 /// setting keys and their persisted JSON values.
-fn apply_profile_to_studio_settings(
+fn profile_settings(
     profile: &crate::scene_collections::Profile,
-) -> R<serde_json::Map<String, Value>> {
+) -> Vec<(&'static str, crate::settings_registry::SettingValue)> {
     use crate::settings_registry::SettingValue;
     let mut updates: Vec<(&'static str, SettingValue)> = vec![(
         "scene_collections.active_profile",
@@ -6880,12 +6886,7 @@ fn apply_profile_to_studio_settings(
             SettingValue::Text(profile.output.directory.trim().to_owned()),
         ));
     }
-    persist_scene_collection_settings(&updates)?;
-    let mut applied = serde_json::Map::new();
-    for (k, v) in updates {
-        applied.insert(k.to_owned(), v.to_json());
-    }
-    Ok(applied)
+    updates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7169,9 +7170,9 @@ fn push_collection_item_layers(
 }
 
 /// Make the chosen collection the live capture studio scene set.
-fn load_collection_into_studio(collection: &crate::scene_collections::Collection) -> R<()> {
+fn studio_scene_set(collection: &crate::scene_collections::Collection) -> R<crate::screen_capture::studio::scene::SceneSet> {
     if collection.scenes.is_empty() {
-        return Ok(());
+        return Ok(crate::screen_capture::studio::scene::SceneSet::default_set());
     }
     let mut scenes = Vec::with_capacity(collection.scenes.len());
     for scene in &collection.scenes {
@@ -7221,7 +7222,7 @@ fn load_collection_into_studio(collection: &crate::scene_collections::Collection
     });
     let set = crate::screen_capture::studio::scene::SceneSet::from_json(&document)?;
     set.validate()?;
-    set.save()
+    Ok(set)
 }
 
 /// Execute a scene collection request with strict directory validation and
@@ -7272,67 +7273,56 @@ fn scene_collections_operation(x: &Value) -> R<Value> {
                 .or_else(|| result["name"].as_str())
                 .map(str::to_owned)
             {
-                persist_scene_collection_settings(&[(
-                    "scene_collections.active_collection",
-                    crate::settings_registry::SettingValue::Text(name.clone()),
-                )])?;
                 let collection = crate::scene_collections::load(Path::new(&directory), &name)?;
-                load_collection_into_studio(&collection)?;
-                if let Some(active_profile_name) = collection.active_profile.as_deref() {
-                    let profile = collection
-                        .profile(active_profile_name)
-                        .cloned()
-                        .or_else(|| {
-                            crate::scene_collections::find_profile(
-                                Path::new(&directory),
-                                active_profile_name,
-                            )
-                            .ok()
-                        });
-                    if let Some(profile) = profile {
-                        let applied = apply_profile_to_studio_settings(&profile)?;
-                        if let Some(obj) = result.as_object_mut() {
-                            obj.insert("applied_settings".to_owned(), Value::Object(applied));
-                        }
+                let scenes = studio_scene_set(&collection)?;
+                let mut updates = Vec::new();
+                if let Some(active) = collection.active_profile.as_deref() {
+                    let profile = match collection.profile(active) {
+                        Some(profile) => profile.clone(),
+                        None => crate::scene_collections::find_profile(Path::new(&directory), active)?,
+                    };
+                    updates = profile_settings(&profile);
+                    result["applied_settings"] = Value::Object(updates.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_json())).collect());
+                }
+                updates.push(("scene_collections.active_collection",
+                    crate::settings_registry::SettingValue::Text(name)));
+                // Validate both documents before publishing either one. Keep
+                // the prior layout recoverable if the settings write fails.
+                let _lock = lock_studio_settings()?;
+                let mut settings = runtime_settings()?;
+                for (key, value) in updates {
+                    settings.set_user(key, value).map_err(|e| e.to_string())?;
+                }
+                let path = crate::screen_capture::studio::scene::SceneSet::path();
+                let prior = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.to_string()),
+                };
+                scenes.save()?;
+                if let Err(e) = save_settings_store(&settings, &crate::queue::home()) {
+                    if let Some(text) = prior {
+                        crate::scene_collections::write_atomic(&path, &text)?;
+                    } else {
+                        crate::screen_capture::studio::scene::SceneSet::default_set().save()?;
                     }
+                    return Err(e);
                 }
             }
         }
-        "profiles_apply" => {
-            if let Some(profile_name) = result["profile"]
-                .as_str()
-                .or_else(|| result["name"].as_str())
-                .map(str::to_owned)
-            {
-                let profile = result["collection"]
-                    .as_str()
-                    .and_then(|col_name| {
-                        crate::scene_collections::load(Path::new(&directory), col_name)
-                            .ok()
-                            .and_then(|col| col.profile(&profile_name).cloned())
-                    })
-                    .or_else(|| {
-                        crate::scene_collections::find_profile(Path::new(&directory), &profile_name)
-                            .ok()
-                    });
-                let applied = if let Some(profile) = profile {
-                    apply_profile_to_studio_settings(&profile)?
-                } else {
-                    persist_scene_collection_settings(&[(
-                        "scene_collections.active_profile",
-                        crate::settings_registry::SettingValue::Text(profile_name.clone()),
-                    )])?;
-                    let mut m = serde_json::Map::new();
-                    m.insert(
-                        "scene_collections.active_profile".to_owned(),
-                        Value::String(profile_name),
-                    );
-                    m
-                };
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("applied_settings".to_owned(), Value::Object(applied));
-                }
-            }
+        "profiles_apply" | "profiles_switch" => {
+            let name = result["profile"].as_str().ok_or("Missing profile name")?;
+            let profile = if let Some(collection) = result["collection"].as_str() {
+                crate::scene_collections::load(Path::new(&directory), collection)?
+                    .profile(name).cloned().ok_or("The selected collection profile is unavailable")?
+            } else {
+                crate::scene_collections::find_profile(Path::new(&directory), name)?
+            };
+            let updates = profile_settings(&profile);
+            persist_scene_collection_settings(&updates)?;
+            result["applied_settings"] = Value::Object(updates.into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_json())).collect());
         }
         "rename" => {
             let from = result["from"].as_str().unwrap_or_default();

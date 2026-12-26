@@ -49,6 +49,8 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/program_camera.rs"]
+pub mod program_camera;
 
 use super::ai;
 use super::analysis::AudioChunk;

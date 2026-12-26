@@ -1,14 +1,6 @@
-//! Windows Virtual Camera output bridge:
-//! - **Double-buffered Win32 Shared-Memory IPC (`Local\DiscLibraryVirtualCamera_v1`)**
-//!   with named frame-ready event (`Local\DiscLibraryVirtualCamera_v1_Event`) and
-//!   lock-free atomic sequence numbering so DirectShow / Media Foundation virtual
-//!   camera source filters and local preview readers consume live 60 fps BGRA
-//!   frames with sub-millisecond latency.
-//! - **Windows 11 Native `MFCreateVirtualCamera` (`mfsensorgroup.dll`) probe &
-//!   session lifecycle**: dynamically checks `MFIsVirtualCameraTypeSupported` and
-//!   starts a Windows 11 session-scoped software virtual camera via
-//!   `MFCreateVirtualCamera` + `IMFVirtualCamera::Start` whenever a registered
-//!   Media Source CLSID (`DISC_LIBRARY_VCAM_CLSID`) is installed on the host.
+//! Session-scoped Media Foundation camera and double-buffered BGRA feed.
+//! An IPC publication can succeed even when the OS camera is unavailable.
+//! Only the registered product provider participates in device activation.
 
 pub const VCAM_MAGIC: u32 = u32::from_le_bytes(*b"DLVC");
 pub const VCAM_VERSION: u32 = 1;
@@ -16,6 +8,8 @@ pub const VCAM_MAX_WIDTH: u32 = 3_840;
 pub const VCAM_MAX_HEIGHT: u32 = 2_160;
 pub const VCAM_MAX_FRAME_BYTES: usize = (VCAM_MAX_WIDTH as usize) * (VCAM_MAX_HEIGHT as usize) * 4;
 pub const VCAM_DEFAULT_MAPPING: &str = "Local\\DiscLibraryVirtualCamera_v1";
+/// The camera service runs outside the interactive logon session.
+pub const VCAM_SERVICE_MAPPING: &str = "Global\\DiscLibraryProgramCamera";
 
 /// Fixed 64-byte shared-memory header preceding the two double-buffered BGRA
 /// frame slots (`slot[0]`, `slot[1]`) inside the Win32 file mapping.
@@ -63,8 +57,23 @@ mod win_impl {
     const FILE_MAP_READ: u32 = 0x0004;
     const INVALID_HANDLE: P = (-1isize) as P;
 
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: P,
+        inherit: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16, revision: u32, descriptor: *mut P, size: *mut u32,
+        ) -> i32;
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn LocalFree(p: P) -> P;
         fn CreateFileMappingW(
             file: P,
             attrs: P,
@@ -130,7 +139,9 @@ mod win_impl {
         } else {
             (false, false)
         };
-        let registered_provider_dll = crate::vcam_com::registered_vcam_dll_path();
+        let service = crate::vcam_com::service_provider();
+        let mapping = if service.is_some() { VCAM_SERVICE_MAPPING } else { VCAM_DEFAULT_MAPPING };
+        let registered_provider_dll = service.or_else(crate::vcam_com::registered_vcam_dll_path);
         let registered_source_clsid = std::env::var("DISC_LIBRARY_VCAM_CLSID")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -145,7 +156,7 @@ mod win_impl {
             software_camera_supported: sw_supported,
             registered_source_clsid,
             registered_provider_dll,
-            shared_mapping_name: VCAM_DEFAULT_MAPPING.to_owned(),
+            shared_mapping_name: mapping.to_owned(),
         }
     }
 
@@ -155,17 +166,17 @@ mod win_impl {
     }
 
     impl MfVirtualCameraHandle {
-        fn try_start(friendly_name: &str, clsid: &str) -> Option<Self> {
+        fn try_start(friendly_name: &str, clsid: &str) -> Result<Self, String> {
             let dll = wide("mfsensorgroup.dll");
             let module = unsafe { LoadLibraryW(dll.as_ptr()) };
             if module.is_null() {
-                return None;
+                return Err("camera service API could not load".into());
             }
             let create_sym =
                 unsafe { GetProcAddress(module, b"MFCreateVirtualCamera\0".as_ptr()) };
             if create_sym.is_null() {
                 unsafe { FreeLibrary(module) };
-                return None;
+                return Err("device creation API is unavailable".into());
             }
             let fname_w = wide(friendly_name);
             let clsid_w = wide(clsid);
@@ -185,7 +196,7 @@ mod win_impl {
             };
             if hr < 0 || vcam.is_null() {
                 unsafe { FreeLibrary(module) };
-                return None;
+                return Err(format!("creation failed (0x{hr:08X})"));
             }
             // IMFVirtualCamera::Start is vtable slot 36.
             let start_hr = unsafe {
@@ -202,9 +213,25 @@ mod win_impl {
                     rel(vcam);
                     FreeLibrary(module);
                 }
-                return None;
+                return Err(format!("start failed (0x{start_hr:08X})"));
             }
-            Some(Self { module, vcam })
+            let handle = Self { module, vcam };
+            // A registered device with an inaccessible provider cannot supply samples.
+            // SAFETY: GetMediaSource (39) returns an owned IMFMediaSource reference.
+            unsafe {
+                let tbl = *vcam.cast::<*const P>();
+                let get: unsafe extern "system" fn(P, *mut P) -> i32 =
+                    std::mem::transmute(*tbl.add(39));
+                let mut source: P = null_mut();
+                let hr = get(vcam, &mut source);
+                if hr < 0 || source.is_null() {
+                    return Err(format!("media source activation failed (0x{hr:08X})"));
+                }
+                let release: unsafe extern "system" fn(P) -> u32 =
+                    std::mem::transmute(*(*source.cast::<*const P>()).add(2));
+                release(source);
+            }
+            Ok(handle)
         }
     }
 
@@ -245,6 +272,7 @@ mod win_impl {
         mapping_name: String,
         caps: WindowsVirtualCameraCapabilities,
         mf_vcam: Option<MfVirtualCameraHandle>,
+        activation_error: Option<String>,
     }
 
     // SAFETY: Win32 mapping handle, event handle, and mapped view are exclusively owned by `Self`.
@@ -253,7 +281,8 @@ mod win_impl {
     impl WindowsVirtualCamera {
         /// Open the default Windows Virtual Camera IPC sink (`Local\DiscLibraryVirtualCamera_v1`).
         pub fn open(max_width: u32, max_height: u32) -> Result<Self, String> {
-            Self::open_named(VCAM_DEFAULT_MAPPING, max_width, max_height)
+            let name = probe_windows_virtual_camera().shared_mapping_name;
+            Self::open_named(&name, max_width, max_height)
         }
 
         /// Open a named Windows Virtual Camera shared-memory IPC sink (useful for isolated tests).
@@ -262,26 +291,53 @@ mod win_impl {
             max_width: u32,
             max_height: u32,
         ) -> Result<Self, String> {
-            let slot_capacity = (max_width.clamp(64, VCAM_MAX_WIDTH) as usize)
-                * (max_height.clamp(64, VCAM_MAX_HEIGHT) as usize)
-                * 4;
-            let total_bytes = std::mem::size_of::<VcamSharedHeader>() + slot_capacity * 2;
+            let slot_capacity = max_width.max(64).checked_mul(max_height.max(64))
+                .and_then(|n| n.checked_mul(4)).ok_or("Camera frame exceeds the IPC format")? as usize;
+            let total_bytes = slot_capacity.checked_mul(2)
+                .and_then(|n| n.checked_add(std::mem::size_of::<VcamSharedHeader>()))
+                .ok_or("Camera mapping exceeds address space")?;
             let map_w = wide(mapping_name);
             let evt_w = wide(&format!("{mapping_name}_Event"));
 
+            let mut attrs = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor: null_mut(),
+                inherit: 0,
+            };
+            let security = if mapping_name == VCAM_SERVICE_MAPPING {
+                // Owner writes. Only Local Service and System also get read access.
+                let acl = wide("D:P(A;;GA;;;OW)(A;;GR;;;LS)(A;;GR;;;SY)");
+                // SAFETY: the returned descriptor is released after CreateFileMappingW.
+                if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    acl.as_ptr(), 1, &mut attrs.descriptor, null_mut(),
+                ) } == 0 {
+                    return Err(format!("Camera access control failed. {}", std::io::Error::last_os_error()));
+                }
+                std::ptr::addr_of_mut!(attrs).cast()
+            } else {
+                null_mut()
+            };
             // SAFETY: INVALID_HANDLE allocates pagefile-backed named shared memory.
             let mapping = unsafe {
                 CreateFileMappingW(
                     INVALID_HANDLE,
-                    null_mut(),
+                    security,
                     PAGE_READWRITE,
                     (total_bytes >> 32) as u32,
                     (total_bytes & 0xFFFF_FFFF) as u32,
                     map_w.as_ptr(),
                 )
             };
+            let error = std::io::Error::last_os_error();
+            if !attrs.descriptor.is_null() {
+                unsafe { LocalFree(attrs.descriptor) };
+            }
             if mapping.is_null() {
-                return Err(format!("CreateFileMappingW({mapping_name}) failed"));
+                return Err(format!("Camera mapping {mapping_name} failed. {error}"));
+            }
+            if error.raw_os_error() == Some(183) {
+                unsafe { CloseHandle(mapping) };
+                return Err("Camera feed is already in use".into());
             }
             let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
             if view.is_null() {
@@ -311,14 +367,10 @@ mod win_impl {
                 std::ptr::write(view as *mut VcamSharedHeader, hdr);
             }
 
+            // The media source negotiates dimensions from the first published
+            // header. Starting before then would pin the fallback dimensions.
             let caps = probe_windows_virtual_camera();
-            let mf_vcam = if caps.mf_virtual_camera_api_present && caps.software_camera_supported {
-                caps.registered_source_clsid
-                    .as_deref()
-                    .and_then(|clsid| MfVirtualCameraHandle::try_start("Disc Library Virtual Camera", clsid))
-            } else {
-                None
-            };
+            let mf_vcam = None;
 
             Ok(Self {
                 mapping,
@@ -329,6 +381,7 @@ mod win_impl {
                 mapping_name: mapping_name.to_owned(),
                 caps,
                 mf_vcam,
+                activation_error: None,
             })
         }
 
@@ -362,7 +415,9 @@ mod win_impl {
                 let seq_atomic = &*(std::ptr::addr_of!(hdr.seq) as *const AtomicU64);
                 let slot_atomic = &*(std::ptr::addr_of!(hdr.active_slot) as *const AtomicU32);
                 self.seq = self.seq.wrapping_add(1);
-                seq_atomic.store(self.seq, Ordering::Release); // odd = updating metadata
+                // Also order subsequent metadata writes after the odd marker
+                // on weakly ordered processors.
+                seq_atomic.swap(self.seq, Ordering::AcqRel);
                 hdr.width = width;
                 hdr.height = height;
                 hdr.fps = fps.max(1);
@@ -373,12 +428,27 @@ mod win_impl {
                 self.seq = self.seq.wrapping_add(1);
                 seq_atomic.store(self.seq, Ordering::Release); // even = stable frame ready
             }
+            if self.seq == 2 && self.mapping_name == self.caps.shared_mapping_name
+                && width % 2 == 0 && height % 2 == 0
+                && self.caps.mf_virtual_camera_api_present && self.caps.software_camera_supported
+                && self.caps.registered_provider_dll.as_deref().is_some_and(|p| std::path::Path::new(p).is_file())
+            {
+                match MfVirtualCameraHandle::try_start(
+                    "Studio Program", crate::vcam_com::VCAM_PROVIDER_CLSID_STR) {
+                    Ok(device) => self.mf_vcam = Some(device),
+                    Err(error) => self.activation_error = Some(error),
+                }
+            } else if width % 2 != 0 || height % 2 != 0 {
+                self.activation_error = Some("NV12 output requires even dimensions".into());
+            }
             if !self.event.is_null() {
                 // SAFETY: `self.event` is a valid Win32 event handle.
                 unsafe { SetEvent(self.event) };
             }
             Ok(())
         }
+
+        pub fn device_active(&self) -> bool { self.mf_vcam.is_some() }
 
         pub fn status_label(&self) -> String {
             if self.mf_vcam.is_some() {
@@ -388,11 +458,11 @@ mod win_impl {
                 )
             } else if self.caps.mf_virtual_camera_api_present && self.caps.software_camera_supported {
                 format!(
-                    "Windows Virtual Camera IPC active ({}; Win11 MFCreateVirtualCamera ready)",
-                    self.mapping_name
+                    "Camera unavailable. Windows Virtual Camera {}. Internal feed only.",
+                    self.activation_error.as_deref().unwrap_or("provider is not installed for this feed")
                 )
             } else {
-                format!("Windows Virtual Camera IPC active ({})", self.mapping_name)
+                "Camera unavailable. Windows Virtual Camera API unsupported. Internal feed only.".into()
             }
         }
     }
@@ -467,13 +537,21 @@ mod win_impl {
                 }
                 let hdr = *hdr_ref;
                 let slot = (hdr.active_slot as usize) & 1;
-                let bytes = (hdr.frame_bytes as usize).min(self.slot_capacity);
+                let bytes = hdr.frame_bytes as usize;
+                if bytes == 0 || bytes > self.slot_capacity
+                    || hdr.width.checked_mul(4)? != hdr.stride
+                    || hdr.stride.checked_mul(hdr.height)? != hdr.frame_bytes {
+                    return None;
+                }
                 let off = std::mem::size_of::<VcamSharedHeader>() + slot * self.slot_capacity;
-                let mut out = vec![0u8; bytes];
+                let mut out = Vec::new();
+                out.try_reserve_exact(bytes).ok()?;
                 unsafe {
                     let src = (self.view as *const u8).add(off);
                     std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), bytes);
+                    out.set_len(bytes);
                 }
+                std::sync::atomic::fence(Ordering::Acquire);
                 let s2 = seq_atomic.load(Ordering::Acquire);
                 if s1 == s2 {
                     return Some((hdr, out));

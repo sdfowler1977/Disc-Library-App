@@ -1,0 +1,548 @@
+//! Public Studio controls with isolated settings, real composition and local sockets.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn data(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "studio-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let scene = |name: &str, color: &str| {
+        json!({"name":name,"width":128,"height":96,
+        "layers":[{"name":"Backdrop","source":{"kind":"color","id":color}},
+            {"name":"Inset","source":{"kind":"color","id":"00FF00"},"x":48,"y":32,"width":32,"height":32}]})
+    };
+    fs::write(
+        dir.join("capture-scenes"),
+        json!({"version":1,"active":0,"scenes":[scene("Front","FF0000"),scene("Side","0000FF")]})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("studio.json"),json!({"overrides":{"output.replay_buffer_enabled":false,"video.fps_num":15,"video.fps_den":1}}).to_string()).unwrap();
+    dir
+}
+
+fn process(dir: &Path) -> Command {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    child.env("DISC_LIBRARY_DATA", dir);
+    child
+}
+
+struct Server {
+    child: Child,
+    addr: String,
+    key: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Server {
+    fn new(dir: &Path) -> Self {
+        let mut child = process(dir)
+            .args(["--studio-remote", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line
+            .trim()
+            .strip_prefix("ws://")
+            .unwrap()
+            .strip_suffix("/studio")
+            .unwrap()
+            .to_owned();
+        assert!(addr.starts_with("127.0.0.1:"));
+        Self {
+            child,
+            addr,
+            key: fs::read_to_string(dir.join("server.key"))
+                .unwrap()
+                .trim()
+                .into(),
+        }
+    }
+    fn connect(&self, key: &str, expected: &str) -> Socket {
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
+        s.set_nodelay(true).unwrap();
+        write!(s,"GET /studio HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {key}\r\n\r\n",self.addr).unwrap();
+        let mut reader = BufReader::new(s);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+        }
+        assert!(headers.starts_with(expected), "{headers}");
+        if expected.ends_with("101") {
+            assert!(headers.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        }
+        Socket(reader)
+    }
+    fn client(&self) -> Socket {
+        self.connect(&self.key, "HTTP/1.1 101")
+    }
+}
+struct Socket(BufReader<TcpStream>);
+impl Socket {
+    fn send(&mut self, op: u8, bytes: &[u8]) {
+        let mask = [7, 81, 13, 99];
+        let mut frame = vec![op];
+        if bytes.len() < 126 {
+            frame.push(128 | bytes.len() as u8)
+        } else {
+            frame.push(254);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(bytes.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.0.get_mut().write_all(&frame).unwrap();
+    }
+    fn read(&mut self, op: u8) -> Vec<u8> {
+        let mut hdr = [0; 2];
+        self.0.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], op);
+        let len = match hdr[1] {
+            126 => {
+                self.0.read_exact(&mut hdr).unwrap();
+                u16::from_be_bytes(hdr) as usize
+            }
+            127 => {
+                let mut n = [0; 8];
+                self.0.read_exact(&mut n).unwrap();
+                u64::from_be_bytes(n) as usize
+            }
+            n => n as usize,
+        };
+        let mut bytes = vec![0; len];
+        self.0.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let bytes =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":37,"method":method,"params":params}))
+                .unwrap();
+        self.send(129, &bytes);
+        let value: Value = serde_json::from_slice(&self.read(129)).unwrap();
+        assert_eq!(value["id"], 37, "{value}");
+        value
+    }
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let mut reply = self.request(method, params);
+        assert!(reply.get("result").is_some(), "{method}: {reply}");
+        reply["result"].take()
+    }
+}
+
+#[test]
+fn saved_websocket_settings_and_the_paired_cli_share_one_studio() {
+    let dir = data("paired");
+    let mut settings = [""; 11];
+    settings[9] = "true";
+    fs::write(dir.join("settings"), settings.join("\n")).unwrap();
+    let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (rpc, remote) = (reserve(), reserve());
+    let port = rpc.local_addr().unwrap().port();
+    let addr = remote.local_addr().unwrap();
+    fs::write(
+        dir.join("studio.json"),
+        json!({"overrides":{
+            "studio.remote_enabled":true,"studio.remote_port":addr.port()
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    drop((rpc, remote));
+    let mut child = process(&dir)
+        .args(["--serve", &port.to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut banner = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    let server = Server {
+        child,
+        addr: addr.to_string(),
+        key: fs::read_to_string(dir.join("server.key"))
+            .unwrap()
+            .trim()
+            .to_owned(),
+    };
+    assert_eq!(banner.trim(), format!("http://127.0.0.1:{port}/mcp"));
+    let connection = dir.join("connection");
+    fs::write(&connection, format!("127.0.0.1:{port}\n{}\n", server.key)).unwrap();
+    let cli = |name: &str, args: Value| {
+        let reply = process(&dir)
+            .arg("--studio")
+            .arg(&connection)
+            .args([name, &args.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            reply.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        serde_json::from_slice::<Value>(&reply.stdout).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cli("studio_status", json!({}))["remote"]["listening"] != true {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(60));
+    }
+    let mut socket = server.client();
+    cli("scene_switch", json!({"scene":"Side"}));
+    assert_eq!(
+        socket.call("studio_status", json!({}))["scene"]["name"],
+        "Side"
+    );
+    socket.call("scene_switch", json!({"scene":"Front"}));
+    assert_eq!(cli("studio_status", json!({}))["scene"]["name"], "Front");
+    assert_eq!(cli("studio_camera", json!({}))["status"], "disabled");
+    cli(
+        "settings_set",
+        json!({"key":"studio.remote_enabled","value":false}),
+    );
+    while cli("studio_status", json!({}))["remote"]["listening"] == true {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(TcpStream::connect(addr).is_err());
+}
+
+#[test]
+fn authenticated_commands_and_shortcuts_share_recording_and_scene_state() {
+    let dir = data("remote");
+    let server = Server::new(&dir);
+    server.connect("wrong", "HTTP/1.1 403");
+    let mut client = server.client();
+    client.send(1, br#"{"jsonrpc":"2.0","id":2,"#);
+    client.send(137, b"ping");
+    assert_eq!(client.read(138), b"ping");
+    client.send(128, br#""method":"studio_status"}"#);
+    let status: Value = serde_json::from_slice(&client.read(129)).unwrap();
+    assert_eq!(status["result"]["scene"]["name"], "Front", "{status}");
+    assert!(client.request("scene_switch", json!({"scene":"absent"}))["error"].is_object());
+    assert!(client.request("settings_set", json!({}))["error"].is_object());
+    assert_eq!(
+        client.call("studio_hotkey", json!({"stroke":"Ctrl+Space"}))["results"][0]["name"],
+        "Side"
+    );
+    let status = client.call("studio_hotkey", json!({"stroke":"Ctrl+Shift+I"}));
+    assert_eq!(status["results"][0]["scene"]["name"], "Side");
+    let started = client.call("capture_start", json!({"name":"session","scene":"Front"}));
+    assert_eq!(started["running"], true);
+    let mut second = server.client();
+    assert!(second.request("capture_start", json!({}))["error"].is_object());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = second.call("studio_status", json!({}));
+        if status["capture"]["frames"].as_u64().unwrap_or_default() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && status["capture"]["running"] == true,
+            "{status}"
+        );
+        thread::sleep(Duration::from_millis(80));
+    }
+    client.call("scene_switch", json!({"scene":"Side","transition":"cut"}));
+    let stopped = second.call("studio_hotkey", json!({"stroke":"Ctrl+Shift+S"}));
+    let file = stopped["results"][0]["output"].as_str().unwrap();
+    assert!(fs::metadata(file).unwrap().len() > 128);
+    assert_eq!(
+        client.call("studio_status", json!({}))["capture"]["running"],
+        false
+    );
+    assert!(client.request("capture_stop", json!({}))["error"].is_object());
+    let refused = client.request("stream_start", json!({"endpoint":"invalid"}));
+    assert!(refused["error"].is_object());
+    assert_eq!(
+        client.call("studio_status", json!({}))["scene"]["name"],
+        "Side"
+    );
+    client.0.get_mut().write_all(&[129, 0]).unwrap();
+    assert_eq!(client.read(136), 1002u16.to_be_bytes());
+}
+
+#[test]
+fn a_slow_stream_handshake_does_not_block_other_studio_commands() {
+    let dir = data("cancel");
+    let server = Server::new(&dir);
+    let mut control = server.client();
+    let mut stream = server.client();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("rtmp://{}/live/slow", listener.local_addr().unwrap());
+    let started =
+        thread::spawn(move || stream.request("stream_start", json!({"endpoint":endpoint})));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let peer = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => panic!("Stream did not connect. {e}"),
+        }
+    };
+    assert_eq!(
+        control.call("studio_status", json!({}))["stream"]["starting"],
+        true
+    );
+    assert_eq!(
+        control.call("scene_switch", json!({"scene":"Side"}))["name"],
+        "Side"
+    );
+    let cancelled = control.call("studio_hotkey", json!({"stroke":"Ctrl+Shift+K"}));
+    assert_eq!(cancelled["results"][0]["cancelling"], true);
+    drop(peer);
+    assert!(started.join().unwrap()["error"].is_object());
+    assert_eq!(
+        control.call("studio_status", json!({}))["stream"]["running"],
+        false
+    );
+}
+
+#[test]
+fn collections_and_profiles_round_trip_and_switch_independently() {
+    let dir = data("manager");
+    let cli = |request: Value| {
+        let out = process(&dir)
+            .args(["--scene-collections", &request.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{request}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    cli(json!({"action":"create","name":"Empty"}));
+    let path = dir.join("input.json");
+    let scene = |name: &str| json!({"name":name,"preserved_settings":{"width":128,"height":96},"items":[{"name":"Matte","kind":"color","source_id":"red"}]});
+    fs::write(
+        &path,
+        json!({"name":"Set","version":1,"format":disc_library::scene_collections::STUDIO_FORMAT,
+        "scenes":[scene("Preview"),scene("Live")],"active_scene":"Live"})
+        .to_string(),
+    )
+    .unwrap();
+    cli(json!({"action":"import","path":path}));
+    cli(json!({"action":"duplicate","collection":"Set","new_name":"Copy"}));
+    cli(json!({"action":"rename","collection":"Copy","new_name":"Alternate"}));
+    let exported = dir.join("set.json");
+    cli(json!({"action":"export","collection":"Alternate","path":exported}));
+    cli(json!({"action":"import","name":"Restored","path":exported}));
+    let scenes = cli(json!({"action":"show","collection":"Restored"}));
+    assert_eq!(
+        scenes["collection"]["scenes"],
+        cli(json!({"action":"show","collection":"Set"}))["collection"]["scenes"]
+    );
+    cli(json!({"action":"profiles_create","profile":"Main"}));
+    cli(json!({"action":"profiles_duplicate","profile":"Main","new_name":"Backup"}));
+    cli(json!({"action":"profiles_rename","profile":"Backup","new_name":"Mobile"}));
+    let profile = dir.join("profile.json");
+    cli(json!({"action":"profiles_export","profile":"Mobile","path":profile}));
+    cli(json!({"action":"profiles_import","name":"Travel","path":profile}));
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    client.call(
+        "scene_collections",
+        json!({"action":"switch","collection":"Restored"}),
+    );
+    let before = fs::read(dir.join("scene-collections").join("Restored.json")).unwrap();
+    let applied = client.call(
+        "scene_collections",
+        json!({"action":"profiles_switch","profile":"Travel"}),
+    );
+    assert_eq!(
+        applied["applied_settings"]["output.video_bitrate_kbps"],
+        8000
+    );
+    assert_eq!(
+        before,
+        fs::read(dir.join("scene-collections").join("Restored.json")).unwrap()
+    );
+    assert!(client.request(
+        "scene_collections",
+        json!({"action":"switch","collection":"Missing"})
+    )["error"]
+        .is_object());
+    let status = client.call("studio_status", json!({}));
+    assert_eq!(status["workspace"]["collection"], "Restored");
+    assert_eq!(status["workspace"]["profile"], "Travel");
+    assert_eq!(status["scene"]["name"], "Live");
+    assert_eq!(status["capture_settings"]["bitrate_kbps"], 8000);
+    client.call(
+        "scene_collections",
+        json!({"action":"switch","collection":"Empty"}),
+    );
+    assert_eq!(
+        client.call("studio_status", json!({}))["scene"]["name"],
+        "Scene"
+    );
+}
+
+#[test]
+fn stream_commands_reach_a_loopback_video_receiver_without_an_implicit_recording() {
+    let dir = data("stream");
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    assert!(client.request("stream_start", json!({"endpoint":"invalid"}))["error"].is_object());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("rtmp://{}/live/program", listener.local_addr().unwrap());
+    let (sent, received) = std::sync::mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut hello = [0; 1537];
+        s.read_exact(&mut hello).unwrap();
+        assert_eq!(hello[0], 3);
+        let mut response = vec![3];
+        response.extend_from_slice(&[0; 1536]);
+        response.extend_from_slice(&hello[1..]);
+        s.write_all(&response).unwrap();
+        s.read_exact(&mut hello[1..]).unwrap();
+        let mut chunk = 128;
+        let mut video = false;
+        loop {
+            let mut head = [0; 12];
+            if s.read_exact(&mut head).is_err() {
+                break;
+            }
+            assert_eq!(head[0] >> 6, 0);
+            let len = u32::from_be_bytes([0, head[4], head[5], head[6]]) as usize;
+            let mut payload = vec![0; len];
+            for (i, part) in payload.chunks_mut(chunk).enumerate() {
+                if i != 0 {
+                    let mut marker = [0];
+                    s.read_exact(&mut marker).unwrap();
+                    assert_eq!(marker[0] >> 6, 3);
+                }
+                s.read_exact(part).unwrap();
+            }
+            match head[7] {
+                1 => chunk = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize,
+                20 => {
+                    let mut reply = b"\x02\x00\x07_result\x00".to_vec();
+                    reply.extend_from_slice(&1f64.to_be_bytes());
+                    reply.extend_from_slice(&[5, 0]);
+                    reply.extend_from_slice(&1f64.to_be_bytes());
+                    s.write_all(&[3, 0, 0, 0, 0, 0, reply.len() as u8, 20, 0, 0, 0, 0])
+                        .unwrap();
+                    s.write_all(&reply).unwrap();
+                }
+                9 if !video && len > 5 && payload[1] == 1 => {
+                    video = true;
+                    sent.send(len).unwrap();
+                }
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(
+        client.call("stream_start", json!({"endpoint":endpoint}))["running"],
+        true
+    );
+    assert!(received.recv_timeout(Duration::from_secs(15)).unwrap() > 5);
+    let status = client.call("studio_status", json!({}));
+    assert_eq!(status["stream"]["running"], true);
+    assert_eq!(status["capture"]["running"], false);
+    assert_eq!(client.call("stream_stop", json!({}))["stopped"], true);
+    peer.join().unwrap();
+    assert!(!dir.join("captures").exists());
+    assert!(client.request("stream_stop", json!({}))["error"].is_object());
+}
+
+#[cfg(windows)]
+#[test]
+fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
+    use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
+    let mapping = probe_windows_virtual_camera().shared_mapping_name;
+    let dir = data("camera");
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    client.call("capture_start", json!({"name":"camera"}));
+    client.call("studio_camera", json!({"enabled":true}));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let frame = |client: &mut Socket, color: [u8; 3]| loop {
+        if let Ok(reader) = WindowsVirtualCameraReader::open_named(&mapping) {
+            if let Some((w, h, _, pixels)) = reader.read_latest() {
+                assert_eq!((w, h), (128, 96));
+                let mid = (48 * 128 + 64) * 4;
+                if pixels[..3] == color {
+                    assert_eq!(&pixels[mid..mid + 3], &[0, 255, 0]);
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Missing composed camera frame {color:?}: {}",
+            client.call("studio_status", json!({}))
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    frame(&mut client, [0, 0, 255]);
+    client.call("scene_switch", json!({"scene":"Side","transition":"cut"}));
+    frame(&mut client, [255, 0, 0]);
+    let status = client.call("studio_camera", json!({}));
+    eprintln!("Program camera status {status}");
+    assert!(status["ipc_frames"].as_u64().unwrap() > 0, "{status}");
+    if status["os_sink_active"] == false {
+        assert_eq!(status["frames_published"], 0);
+        assert!(
+            status["status"].as_str().unwrap().contains("unavailable"),
+            "{status}"
+        );
+    } else {
+        assert!(status["frames_published"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(
+        client.call("studio_camera", json!({"enabled":false}))["status"],
+        "disabled"
+    );
+    assert!(WindowsVirtualCameraReader::open_named(&mapping).is_err());
+    let stopped = client.call("capture_stop", json!({}));
+    assert!(stopped["frames"].as_u64().unwrap() > 0);
+    client.call("studio_camera", json!({"enabled":true}));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = client.call("studio_status", json!({}));
+        assert_eq!(status["capture"]["running"], false);
+        let camera = &status["workspace"]["virtual_camera"];
+        if camera["os_sink_active"] == true
+            || camera["status"].as_str().unwrap().contains("unavailable")
+        {
+            assert_eq!(
+                camera["os_sink_active"] == true,
+                camera["frames_published"].as_u64().unwrap() > 0
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{camera}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    client.call("studio_camera", json!({"enabled":false}));
+}
