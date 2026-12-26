@@ -111,7 +111,7 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
     if rows <= 1 || pixels < PARALLEL_PIXEL_THRESHOLD {
         return 1;
     }
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let cores = policy.runtime_limits().cpu_cores.max(1);
     if cores <= 1 {
         return 1;
@@ -127,14 +127,14 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
 /// Execute deterministic row-band work across `workers` scoped threads (or
 /// inline when `workers <= 1`), handing each worker its starting row index and
 /// a disjoint mutable byte slice covering its rows.
-pub(crate) fn run_row_bands<F>(
-    out: &mut [u8],
+pub(crate) fn run_row_bands<T: Send, F>(
+    out: &mut [T],
     row_bytes: usize,
     rows: usize,
     workers: usize,
     work: F,
 ) where
-    F: Fn(usize, &mut [u8]) + Sync,
+    F: Fn(usize, &mut [T]) + Sync,
 {
     if rows == 0 || row_bytes == 0 {
         return;
