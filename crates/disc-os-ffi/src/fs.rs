@@ -394,6 +394,105 @@ pub fn kill_process_group(pgid: u32) {
     }
 }
 
+/// Win32 `PROCESSENTRY32W` (`<tlhelp32.h>`) used by `Process32FirstW` / `Process32NextW`.
+#[cfg(windows)]
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32,
+    pub cntUsage: u32,
+    pub th32ProcessID: u32,
+    pub th32DefaultHeapID: usize,
+    pub th32ModuleID: u32,
+    pub cntThreads: u32,
+    pub th32ParentProcessID: u32,
+    pub pcPriClassBase: i32,
+    pub dwFlags: u32,
+    pub szExeFile: [u16; 260],
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+const _: () = {
+    assert!(core::mem::size_of::<PROCESSENTRY32W>() == 568);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwSize) == 0);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntUsage) == 4);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID) == 8);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID) == 16);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID) == 24);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads) == 28);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID) == 32);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase) == 36);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags) == 40);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile) == 44);
+};
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+const _: () = {
+    assert!(core::mem::size_of::<PROCESSENTRY32W>() == 556);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwSize) == 0);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID) == 8);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID) == 12);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID) == 16);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads) == 20);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID) == 24);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase) == 28);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags) == 32);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile) == 36);
+};
+
+/// Snapshot all active Windows `(pid, parent_pid)` pairs via Toolhelp32.
+#[cfg(windows)]
+fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
+    use core::ffi::c_void;
+    use crate::win_kernel::CloseHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut PROCESSENTRY32W) -> i32;
+    }
+
+    // SAFETY: TH32CS_SNAPPROCESS (2) snapshots every process; the snapshot handle is closed on every exit path.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(2, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: core::mem::size_of::<PROCESSENTRY32W>() as u32,
+        cntUsage: 0,
+        th32ProcessID: 0,
+        th32DefaultHeapID: 0,
+        th32ModuleID: 0,
+        cntThreads: 0,
+        th32ParentProcessID: 0,
+        pcPriClassBase: 0,
+        dwFlags: 0,
+        szExeFile: [0; 260],
+    };
+
+    let mut processes = Vec::new();
+    // SAFETY: entry is a writable PROCESSENTRY32W with dwSize set and snapshot is a valid Toolhelp32 handle.
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error().to_string();
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        return Err(err);
+    }
+    while ok != 0 {
+        processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: the snapshot advances the same cursor; entry stays valid.
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    Ok(processes)
+}
+
 /// Terminate a spawned child and its whole process subtree (Windows).
 ///
 /// Replaces the former `taskkill.exe /PID n /T /F` subprocess call with a
@@ -402,75 +501,82 @@ pub fn kill_process_group(pgid: u32) {
 #[cfg(windows)]
 pub fn kill_process_group(root_pid: u32) {
     use core::ffi::c_void;
+    use crate::win_kernel::CloseHandle;
+    use std::time::{Duration, Instant};
 
-    #[repr(C)]
-    struct ProcessEntry32W {
-        size: u32,
-        usage: u32,
-        pid: u32,
-        default_heap: usize,
-        module: u32,
-        parent_pid: u32,
-        thread_count: u32,
-        executable: [u16; 260],
-        threads: u32,
+    if root_pid == 0 {
+        return;
     }
+    let self_pid = std::process::id();
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
-        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
     }
 
-    let mut processes: Vec<(u32, u32)> = Vec::new();
-    // SAFETY: TH32CS_SNAPPROCESS (2) snapshots every process; the snapshot handle is owned by this scope.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(2, 0) };
-    if snapshot.is_null() || snapshot as isize == -1 {
-        return;
-    }
-    let mut entry = ProcessEntry32W {
-        size: std::mem::size_of::<ProcessEntry32W>() as u32,
-        usage: 0,
-        pid: 0,
-        default_heap: 0,
-        module: 0,
-        parent_pid: 0,
-        thread_count: 0,
-        executable: [0; 260],
-        threads: 0,
+    let terminate_wave = |mut queue: Vec<u32>,
+                          processes: &[(u32, u32)],
+                          seen: &mut std::collections::HashSet<u32>,
+                          sync_handles: &mut Vec<*mut c_void>| {
+        while let Some(pid) = queue.pop() {
+            if pid == 0 || pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            // SAFETY: PROCESS_TERMINATE | SYNCHRONIZE (0x0010_0001) opens the process for
+            // termination and exit wait; fall back to PROCESS_TERMINATE (0x0001) if needed.
+            let handle = unsafe { OpenProcess(0x0010_0001, 0, pid) };
+            if !handle.is_null() {
+                unsafe {
+                    let _ = TerminateProcess(handle, 1);
+                }
+                sync_handles.push(handle);
+            } else {
+                let term_only = unsafe { OpenProcess(0x0001, 0, pid) };
+                if !term_only.is_null() {
+                    unsafe {
+                        let _ = TerminateProcess(term_only, 1);
+                        CloseHandle(term_only);
+                    }
+                }
+            }
+            for &(child, parent) in processes {
+                if parent == pid && child != 0 {
+                    queue.push(child);
+                }
+            }
+        }
     };
-    // SAFETY: entry is a writable PROCESSENTRY32W with dwSize set and a valid snapshot cursor.
-    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
-    while ok != 0 {
-        processes.push((entry.pid, entry.parent_pid));
-        // SAFETY: the snapshot advances the same cursor; entry stays valid.
-        ok = unsafe { Process32NextW(snapshot, &mut entry) };
-    }
-    unsafe {
-        CloseHandle(snapshot);
-    }
-    let mut queue = vec![root_pid];
+
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    while let Some(pid) = queue.pop() {
-        if !seen.insert(pid) {
-            continue;
+    let mut sync_handles: Vec<*mut c_void> = Vec::new();
+    let processes = snapshot_process_parents().unwrap_or_default();
+    terminate_wave(vec![root_pid], &processes, &mut seen, &mut sync_handles);
+
+    // Follow-up sweep for any descendant spawned between the initial snapshot and TerminateProcess.
+    if let Ok(after) = snapshot_process_parents() {
+        let late_roots: Vec<u32> = after
+            .iter()
+            .filter_map(|&(child, parent)| {
+                (child != 0 && !seen.contains(&child) && seen.contains(&parent)).then_some(child)
+            })
+            .collect();
+        if !late_roots.is_empty() {
+            terminate_wave(late_roots, &after, &mut seen, &mut sync_handles);
         }
-        // SAFETY: PROCESS_TERMINATE (0x0001) opens the process for termination; a null handle means it already exited.
-        let handle = unsafe { OpenProcess(0x0001, 0, pid) };
-        if !handle.is_null() {
-            unsafe {
-                let _ = TerminateProcess(handle, 1);
-                CloseHandle(handle);
-            }
-        }
-        for &(child, parent) in &processes {
-            if parent == pid {
-                queue.push(child);
-            }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for handle in sync_handles {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        // SAFETY: each handle in sync_handles was opened with SYNCHRONIZE and is closed exactly once here.
+        unsafe {
+            let _ = WaitForSingleObject(handle, remaining_ms);
+            CloseHandle(handle);
         }
     }
 }
@@ -736,3 +842,200 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const TREE_ROLE_ENV: &str = "DISC_OS_FFI_TREE_TEST_ROLE";
+
+    #[test]
+    fn process_entry_32w_matches_win32_layout_and_snapshots_current_process() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 568);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwSize), 0);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID), 8);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID), 16);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID), 24);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads), 28);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID), 32);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase), 36);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags), 40);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile), 44);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 556);
+        }
+
+        let processes =
+            snapshot_process_parents().expect("Process32FirstW must succeed with Win32 layout");
+        let self_pid = std::process::id();
+        assert!(
+            processes.iter().any(|&(pid, _)| pid == self_pid),
+            "current process {self_pid} missing from Toolhelp32 snapshot"
+        );
+    }
+
+    #[test]
+    fn process_tree_test_helper() {
+        let Ok(role) = std::env::var(TREE_ROLE_ENV) else {
+            return;
+        };
+        match role.as_str() {
+            "grandchild" => {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            "parent" => {
+                let exe = std::env::current_exe().expect("current_exe");
+                let mut grandchild = Command::new(exe)
+                    .args(["--exact", "fs::tests::process_tree_test_helper"])
+                    .env(TREE_ROLE_ENV, "grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn grandchild helper");
+                println!("GRANDCHILD_PID={}", grandchild.id());
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(Duration::from_secs(60));
+                let _ = grandchild.kill();
+                let _ = grandchild.wait();
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn kill_process_group_terminates_child_and_descendant_processes() {
+        use crate::win_kernel::CloseHandle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        }
+
+        struct CleanupGuard {
+            parent: Option<Child>,
+            grandchild_handle: *mut c_void,
+        }
+
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if !self.grandchild_handle.is_null() {
+                    unsafe {
+                        let _ = TerminateProcess(self.grandchild_handle, 1);
+                        let _ = WaitForSingleObject(self.grandchild_handle, 2_000);
+                        CloseHandle(self.grandchild_handle);
+                    }
+                    self.grandchild_handle = core::ptr::null_mut();
+                }
+                if let Some(mut parent) = self.parent.take() {
+                    let _ = parent.kill();
+                    let _ = parent.wait();
+                }
+            }
+        }
+
+        // Guard against PID 0 traversal regressions.
+        kill_process_group(0);
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let parent = Command::new(exe)
+            .args([
+                "--exact",
+                "fs::tests::process_tree_test_helper",
+                "--nocapture",
+            ])
+            .env(TREE_ROLE_ENV, "parent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn parent helper");
+
+        let mut guard = CleanupGuard {
+            parent: Some(parent),
+            grandchild_handle: core::ptr::null_mut(),
+        };
+        let parent_pid = guard.parent.as_ref().unwrap().id();
+        let stdout = guard.parent.as_mut().unwrap().stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut grandchild_pid = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("read helper stdout") > 0 {
+            if let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID=") {
+                grandchild_pid = Some(rest.parse::<u32>().expect("valid grandchild pid"));
+                break;
+            }
+            line.clear();
+        }
+        let grandchild_pid = grandchild_pid.expect("parent helper must report GRANDCHILD_PID");
+
+        // Open a kernel handle before termination so PID reuse cannot alias the grandchild.
+        // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
+        let grandchild_handle = unsafe { OpenProcess(0x0010_1001, 0, grandchild_pid) };
+        assert!(
+            !grandchild_handle.is_null(),
+            "grandchild process {grandchild_pid} must be alive before kill_process_group"
+        );
+        guard.grandchild_handle = grandchild_handle;
+
+        // Verify Toolhelp32 reports exact parent->child->grandchild links (confirming th32ParentProcessID offset).
+        let processes = snapshot_process_parents().expect("Toolhelp32 snapshot");
+        assert!(
+            processes.contains(&(parent_pid, std::process::id())),
+            "parent {parent_pid} missing expected parent {} in snapshot",
+            std::process::id()
+        );
+        assert!(
+            processes.contains(&(grandchild_pid, parent_pid)),
+            "grandchild {grandchild_pid} missing expected parent {parent_pid} in snapshot"
+        );
+
+        // Both processes are alive prior to teardown.
+        assert!(
+            guard
+                .parent
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .expect("try_wait parent")
+                .is_none(),
+            "parent process exited unexpectedly before kill_process_group"
+        );
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        assert_eq!(
+            unsafe { WaitForSingleObject(guard.grandchild_handle, 0) },
+            WAIT_TIMEOUT,
+            "grandchild process exited unexpectedly before kill_process_group"
+        );
+
+        kill_process_group(parent_pid);
+
+        // Descendant must be terminated by kill_process_group, not left alive.
+        assert_eq!(
+            unsafe { WaitForSingleObject(guard.grandchild_handle, 5_000) },
+            WAIT_OBJECT_0,
+            "grandchild process {grandchild_pid} remained alive after kill_process_group({parent_pid})"
+        );
+        let parent_status = guard
+            .parent
+            .as_mut()
+            .unwrap()
+            .wait()
+            .expect("wait parent");
+        assert!(
+            !parent_status.success(),
+            "parent process should have been terminated, got {parent_status}"
+        );
+    }
+}
