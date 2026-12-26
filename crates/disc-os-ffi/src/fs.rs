@@ -132,6 +132,169 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a folder on Linux natively via the Freedesktop D-Bus
+/// `org.freedesktop.FileManager1.ShowFolders` protocol over the session Unix
+/// socket, without spawning any external desktop utility (`xdg-open`).
+#[cfg(target_os = "linux")]
+pub fn shell_open_folder(path: &Path) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    fn percent_encode_file_uri(path: &Path) -> String {
+        let mut out = String::from("file://");
+        for &b in path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn pad_to(buf: &mut Vec<u8>, align: usize) {
+        while buf.len() % align != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn push_dbus_string(buf: &mut Vec<u8>, s: &str) {
+        pad_to(buf, 4);
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+
+    fn push_header_field(fields: &mut Vec<u8>, code: u8, sig: &str, value: &str) {
+        pad_to(fields, 8);
+        fields.push(code);
+        fields.push(sig.len() as u8);
+        fields.extend_from_slice(sig.as_bytes());
+        fields.push(0);
+        if sig == "g" {
+            fields.push(value.len() as u8);
+            fields.extend_from_slice(value.as_bytes());
+            fields.push(0);
+        } else {
+            push_dbus_string(fields, value);
+        }
+    }
+
+    fn build_method_call(
+        serial: u32,
+        dest: &str,
+        obj_path: &str,
+        iface: &str,
+        member: &str,
+        sig: Option<&str>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut fields = Vec::new();
+        push_header_field(&mut fields, 1, "o", obj_path);
+        push_header_field(&mut fields, 2, "s", iface);
+        push_header_field(&mut fields, 3, "s", member);
+        push_header_field(&mut fields, 6, "s", dest);
+        if let Some(s) = sig {
+            push_header_field(&mut fields, 8, "g", s);
+        }
+        let mut msg = Vec::with_capacity(64 + fields.len() + body.len());
+        msg.push(b'l'); // little-endian
+        msg.push(1); // METHOD_CALL
+        msg.push(0); // flags
+        msg.push(1); // protocol version 1
+        msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&serial.to_le_bytes());
+        msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&fields);
+        pad_to(&mut msg, 8);
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .or_else(|| {
+            std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .map(|dir| format!("unix:path={dir}/bus"))
+        })
+        .ok_or_else(|| "Cannot open folder: no Linux desktop session bus is available".to_owned())?;
+    let sock_path = addr
+        .split(';')
+        .find_map(|entry| {
+            let rest = entry.strip_prefix("unix:")?;
+            rest.split(',').find_map(|kv| kv.strip_prefix("path="))
+        })
+        .ok_or_else(|| "Cannot open folder: unsupported session bus address".to_owned())?;
+
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("Cannot reach desktop file manager session bus: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    // D-Bus SASL EXTERNAL authentication with current effective UID.
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid(2) takes no arguments and always succeeds.
+    let uid_str = unsafe { geteuid() }.to_string();
+    let uid_hex: String = uid_str.bytes().map(|b| format!("{b:02x}")).collect();
+    let auth = format!("\0AUTH EXTERNAL {uid_hex}\r\n");
+    stream
+        .write_all(auth.as_bytes())
+        .map_err(|e| format!("D-Bus auth write failed: {e}"))?;
+    let mut reply = [0u8; 256];
+    let n = stream
+        .read(&mut reply)
+        .map_err(|e| format!("D-Bus auth read failed: {e}"))?;
+    if !reply[..n].starts_with(b"OK ") {
+        return Err("Desktop session bus rejected authentication".into());
+    }
+    stream
+        .write_all(b"BEGIN\r\n")
+        .map_err(|e| format!("D-Bus BEGIN failed: {e}"))?;
+
+    // 1. org.freedesktop.DBus.Hello
+    let hello = build_method_call(
+        1,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        None,
+        &[],
+    );
+    stream
+        .write_all(&hello)
+        .map_err(|e| format!("D-Bus Hello failed: {e}"))?;
+    let _ = stream.read(&mut reply);
+
+    // 2. org.freedesktop.FileManager1.ShowFolders(as uris, s startup_id)
+    let uri = percent_encode_file_uri(path);
+    let mut arr = Vec::new();
+    push_dbus_string(&mut arr, &uri);
+    let mut body = Vec::new();
+    body.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+    body.extend_from_slice(&arr);
+    push_dbus_string(&mut body, "");
+    let show = build_method_call(
+        2,
+        "org.freedesktop.FileManager1",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1",
+        "ShowFolders",
+        Some("ass"),
+        &body,
+    );
+    stream
+        .write_all(&show)
+        .map_err(|e| format!("D-Bus ShowFolders failed: {e}"))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
 /// Send SIGKILL to a Unix process group (-pgid).
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {

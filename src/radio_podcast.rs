@@ -1,22 +1,27 @@
 //! Streaming Internet Radio (Icecast/Shoutcast ICY), Podcast (RSS/Atom),
-//! Requested-Track Wishlist, and Station Recording Scheduler in pure Rust.
+//! Requested-Track Wishlist, and Unattended Station Recording Scheduler in pure Rust.
 //!
 //! Zero external binaries, zero `unsafe` blocks, zero outside runtime engines:
-//! - **Icecast / Shoutcast ICY capture**: connects over HTTP with `Icy-MetaData: 1`,
-//!   parses `icy-name`, `icy-genre`, `icy-br`, `icy-metaint`, and `Content-Type`,
-//!   de-interleaves metadata blocks cleanly from the audio payload, splits tracks
-//!   automatically on `StreamTitle` transitions, writes real ID3v2.3 tags on MP3
-//!   streams, and records multiple stations concurrently across bounded threads.
+//! - **Icecast / Shoutcast ICY capture (HTTP + native TLS HTTPS)**: connects
+//!   over plain TCP or OS-native verified TLS 1.2/1.3 (`disc_os_ffi::tls_http::TlsStream`)
+//!   with `Icy-MetaData: 1`, parses `icy-name`, `icy-genre`, `icy-br`,
+//!   `icy-metaint`, and `Content-Type`, de-interleaves metadata blocks cleanly
+//!   from the audio payload, splits tracks automatically on `StreamTitle`
+//!   transitions, writes real ID3v2.3 tags on MP3 streams, and records multiple
+//!   stations concurrently across bounded threads.
 //! - **Requested-track wishlist**: persists artist/title/station match rules and
 //!   automatically captures matching tracks during live station recording while
 //!   tracking fulfilled requests without overwriting existing files.
-//! - **Podcast RSS 2.0 / Atom capture**: parses podcast feeds and episode
-//!   enclosures (`title`, `url`, `type`, `length`, `pubDate`, `itunes:duration`),
-//!   downloads episodes over HTTP (including chunked encoding and redirects),
-//!   verifies integrity, and organizes episodes into `<output_dir>/Podcasts/<Show>/`.
-//! - **Recording scheduler**: persists one-shot and recurring station/podcast
-//!   recording jobs, evaluates due runs against current time, and executes due
-//!   jobs deterministically with truthful per-job receipts.
+//! - **Podcast RSS 2.0 / Atom capture (HTTP + HTTPS)**: parses podcast feeds
+//!   and episode enclosures (`title`, `url`, `type`, `length`, `pubDate`,
+//!   `itunes:duration`), downloads episodes over HTTP or HTTPS (including
+//!   chunked encoding and cross-scheme redirects), verifies integrity, and
+//!   organizes episodes into `<output_dir>/Podcasts/<Show>/`.
+//! - **Unattended recording scheduler**: persists one-shot and recurring
+//!   station/podcast jobs with expiring ownership leases, automatically starts
+//!   with the desktop UI and headless `--serve` daemon to execute due jobs
+//!   unattended at their scheduled time, and reports live scheduler cadence
+//!   and execution history truthfully.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +30,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type R<T> = Result<T, String>;
@@ -32,13 +39,19 @@ type R<T> = Result<T, String>;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const READ_CHUNK_BYTES: usize = 16_384;
+/// Default unattended scheduler polling cadence (1 second for crisp timer starts).
+pub const DEFAULT_SCHEDULER_POLL_MS: u64 = 1_000;
+const MIN_SCHEDULER_POLL_MS: u64 = 100;
+const MAX_SCHEDULER_POLL_MS: u64 = 60_000;
+const MAX_HISTORY_RECORDS: usize = 100;
 
 // ---------------------------------------------------------------------------
-// URL & HTTP/ICY Client (Pure Rust over std::net::TcpStream)
+// URL & HTTP/HTTPS/ICY Client (TCP + Native OS Verified TLS 1.2/1.3)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct HttpUrl {
+    https: bool,
     host: String,
     port: u16,
     path: String,
@@ -47,16 +60,20 @@ struct HttpUrl {
 impl HttpUrl {
     fn parse(raw: &str) -> R<Self> {
         let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("HTTP://"))
-            .ok_or_else(|| {
-                if trimmed.to_ascii_lowercase().starts_with("https://") {
-                    format!("TLS HTTPS radio/podcast URL requires an active local TLS bridge or http:// endpoint: {trimmed}")
-                } else {
-                    format!("Unsupported radio/podcast URL scheme (expected http://): {trimmed}")
-                }
-            })?;
+        if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err("URL contains illegal control characters".into());
+        }
+        let lower_prefix: String = trimmed.chars().take(8).collect::<String>().to_ascii_lowercase();
+        let (https, rest) = if lower_prefix.starts_with("https://") {
+            (true, &trimmed[8..])
+        } else if lower_prefix.starts_with("http://") {
+            (false, &trimmed[7..])
+        } else {
+            return Err(format!(
+                "Unsupported radio/podcast URL scheme (expected http:// or https://): {trimmed}"
+            ));
+        };
+        let default_port = if https { 443 } else { 80 };
         let (authority, path) = match rest.find('/') {
             Some(pos) => (&rest[..pos], &rest[pos..]),
             None => (rest, "/"),
@@ -74,7 +91,7 @@ impl HttpUrl {
                 p.parse::<u16>()
                     .map_err(|_| format!("Invalid port in URL: {trimmed}"))?
             } else {
-                80
+                default_port
             };
             (host.to_owned(), port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
@@ -83,12 +100,13 @@ impl HttpUrl {
                 .map_err(|_| format!("Invalid port in URL: {trimmed}"))?;
             (h.to_owned(), port)
         } else {
-            (authority.to_owned(), 80)
+            (authority.to_owned(), default_port)
         };
-        if host.is_empty() {
-            return Err(format!("URL host is empty: {trimmed}"));
+        if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(format!("URL host is invalid: {trimmed}"));
         }
         Ok(Self {
+            https,
             host,
             port,
             path: if path.is_empty() {
@@ -99,19 +117,28 @@ impl HttpUrl {
         })
     }
 
+    fn default_port(&self) -> u16 {
+        if self.https { 443 } else { 80 }
+    }
+
     fn resolve_relative(&self, location: &str) -> R<Self> {
         let loc = location.trim();
-        if loc.to_ascii_lowercase().starts_with("http://")
-            || loc.to_ascii_lowercase().starts_with("https://")
-        {
+        let lower = loc.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
             return Self::parse(loc);
+        }
+        if let Some(rest) = loc.strip_prefix("//") {
+            let scheme = if self.https { "https://" } else { "http://" };
+            return Self::parse(&format!("{scheme}{rest}"));
         }
         let path = if loc.starts_with('/') {
             loc.to_owned()
         } else {
-            format!("/{loc}")
+            let base = self.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            format!("{base}/{loc}")
         };
         Ok(Self {
+            https: self.https,
             host: self.host.clone(),
             port: self.port,
             path,
@@ -119,31 +146,105 @@ impl HttpUrl {
     }
 }
 
+enum TransportStream {
+    Plain(TcpStream),
+    Tls(disc_os_ffi::tls_http::TlsStream),
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+impl Drop for TransportStream {
+    fn drop(&mut self) {
+        if let Self::Tls(s) = self {
+            s.shutdown();
+        }
+    }
+}
+
 struct HttpResponse {
     headers: BTreeMap<String, String>,
-    reader: BufReader<TcpStream>,
+    reader: BufReader<TransportStream>,
 }
 
 fn open_http_stream(url_str: &str, request_icy_meta: bool, timeout: Duration) -> R<HttpResponse> {
     let mut current = HttpUrl::parse(url_str)?;
     for _ in 0..=MAX_REDIRECTS {
         let addr_text = format!("{}:{}", current.host, current.port);
-        let addr = addr_text
-            .to_socket_addrs()
-            .map_err(|e| format!("Cannot resolve {addr_text}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("No socket address resolved for {addr_text}"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| format!("Cannot connect to {addr_text}: {e}"))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let host_header = if current.port == 80 {
+        let mut stream = if current.https {
+            TransportStream::Tls(disc_os_ffi::tls_http::TlsStream::connect(
+                &current.host,
+                current.port,
+                timeout,
+                false,
+            )?)
+        } else {
+            let addrs: Vec<_> = addr_text
+                .to_socket_addrs()
+                .map_err(|e| format!("Cannot resolve {addr_text}: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("No socket address resolved for {addr_text}"));
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            let mut last_err = None;
+            let mut connected = None;
+            for (idx, addr) in addrs.iter().enumerate() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let left = (addrs.len() - idx) as u32;
+                let attempt_timeout = (remaining / left)
+                    .max(Duration::from_millis(250))
+                    .min(remaining);
+                match TcpStream::connect_timeout(addr, attempt_timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let tcp = connected.ok_or_else(|| {
+                let msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "timed out".to_owned());
+                format!("Cannot connect to {addr_text}: {msg}")
+            })?;
+            let _ = tcp.set_read_timeout(Some(timeout));
+            let _ = tcp.set_write_timeout(Some(timeout));
+            TransportStream::Plain(tcp)
+        };
+        let host_header = if current.port == current.default_port() {
             current.host.clone()
         } else {
             format!("{}:{}", current.host, current.port)
         };
         let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DiscLibrary-StreamCapture/1.0\r\nAccept: */*\r\nConnection: close\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DiscLibrary-StreamCapture\r\nAccept: */*\r\nConnection: close\r\n",
             current.path, host_header
         );
         if request_icy_meta {
@@ -191,10 +292,7 @@ fn open_http_stream(url_str: &str, request_icy_meta: bool, timeout: Duration) ->
         if !(200..300).contains(&status) {
             return Err(format!("HTTP error {status} from {url_str}"));
         }
-        return Ok(HttpResponse {
-            headers,
-            reader,
-        });
+        return Ok(HttpResponse { headers, reader });
     }
     Err(format!("Too many HTTP redirects for {url_str}"))
 }
@@ -538,6 +636,60 @@ pub struct ScheduleEntry {
     pub wishlist_only: bool,
     pub enabled: bool,
     pub last_run_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
+    pub in_progress_until_epoch_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleRunRecord {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub trigger: String, // "unattended" | "manual"
+    pub started_epoch_secs: u64,
+    pub finished_epoch_secs: u64,
+    pub status: String, // "completed" | "failed"
+    pub items_captured: usize,
+    pub output_dir: String,
+    pub error: Option<String>,
+}
+
+fn store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn atomic_write_json(path: &Path, text: &str) -> R<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    file.flush()
+        .map_err(|e| format!("flush {}: {e}", tmp.display()))?;
+    drop(file);
+    if fs::rename(&tmp, path).is_err() {
+        // On Windows, rename over an existing target may fail; remove destination then rename.
+        let _ = fs::remove_file(path);
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Cannot replace {}: {err}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn data_dir_for(input: &Value) -> PathBuf {
@@ -557,6 +709,10 @@ fn schedule_file(data_dir: &Path) -> PathBuf {
     data_dir.join("radio_schedules.json")
 }
 
+fn schedule_history_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("radio_schedule_history.json")
+}
+
 fn load_wishlist(data_dir: &Path) -> R<Vec<WishlistEntry>> {
     let path = wishlist_file(data_dir);
     match fs::read_to_string(&path) {
@@ -568,12 +724,10 @@ fn load_wishlist(data_dir: &Path) -> R<Vec<WishlistEntry>> {
 }
 
 fn save_wishlist(data_dir: &Path, items: &[WishlistEntry]) -> R<()> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     let path = wishlist_file(data_dir);
     let text = serde_json::to_string_pretty(items)
         .map_err(|e| format!("Cannot serialize wishlist: {e}"))?;
-    fs::write(&path, format!("{text}\n"))
-        .map_err(|e| format!("Cannot write wishlist {}: {e}", path.display()))
+    atomic_write_json(&path, &format!("{text}\n"))
 }
 
 fn load_schedules(data_dir: &Path) -> R<Vec<ScheduleEntry>> {
@@ -587,12 +741,32 @@ fn load_schedules(data_dir: &Path) -> R<Vec<ScheduleEntry>> {
 }
 
 fn save_schedules(data_dir: &Path, items: &[ScheduleEntry]) -> R<()> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
     let path = schedule_file(data_dir);
     let text = serde_json::to_string_pretty(items)
         .map_err(|e| format!("Cannot serialize schedules: {e}"))?;
-    fs::write(&path, format!("{text}\n"))
-        .map_err(|e| format!("Cannot write schedules {}: {e}", path.display()))
+    atomic_write_json(&path, &format!("{text}\n"))
+}
+
+fn load_schedule_history(data_dir: &Path) -> R<Vec<ScheduleRunRecord>> {
+    let path = schedule_history_file(data_dir);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid schedule history {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("Cannot read schedule history {}: {e}", path.display())),
+    }
+}
+
+fn save_schedule_history(data_dir: &Path, items: &[ScheduleRunRecord]) -> R<()> {
+    let path = schedule_history_file(data_dir);
+    let trimmed = if items.len() > MAX_HISTORY_RECORDS {
+        &items[items.len() - MAX_HISTORY_RECORDS..]
+    } else {
+        items
+    };
+    let text = serde_json::to_string_pretty(trimmed)
+        .map_err(|e| format!("Cannot serialize schedule history: {e}"))?;
+    atomic_write_json(&path, &format!("{text}\n"))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -600,6 +774,484 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Unattended Background Recording Scheduler (Lease-Safe, Durable, Auto-Start)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SchedulerStats {
+    ticks: AtomicU64,
+    last_tick_epoch_secs: AtomicU64,
+    unattended_runs_completed: AtomicU64,
+    unattended_runs_failed: AtomicU64,
+    active_jobs: AtomicU64,
+}
+
+struct RunningScheduler {
+    data_dir: PathBuf,
+    poll_interval_ms: u64,
+    started_epoch_secs: u64,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    stats: Arc<SchedulerStats>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    holders: usize,
+}
+
+fn scheduler_slot() -> &'static Mutex<Option<RunningScheduler>> {
+    static SLOT: OnceLock<Mutex<Option<RunningScheduler>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Execute all currently due schedules in `data_dir` using atomic expiring
+/// ownership leases so concurrent scheduler ticks or manual runs never
+/// double-record the same job.
+pub fn execute_due_schedules(
+    data_dir: &Path,
+    now: u64,
+    timeout_ms: u64,
+    trigger: &str,
+) -> R<Vec<Value>> {
+    let lease_secs = (timeout_ms / 1000).max(5).saturating_add(60);
+    let (claimed, wishlist_snapshot) = {
+        let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut schedules = load_schedules(data_dir)?;
+        let wishlist = load_wishlist(data_dir)?;
+        let mut claimed = Vec::new();
+        for sched in schedules.iter_mut() {
+            if !sched.enabled || sched.next_run_epoch_secs > now {
+                continue;
+            }
+            if sched
+                .in_progress_until_epoch_secs
+                .is_some_and(|exp| exp > now)
+            {
+                continue;
+            }
+            sched.in_progress_until_epoch_secs = Some(now.saturating_add(lease_secs));
+            sched.last_status = Some("running".to_owned());
+            claimed.push(sched.clone());
+        }
+        if !claimed.is_empty() {
+            save_schedules(data_dir, &schedules)?;
+        }
+        (claimed, wishlist)
+    };
+
+    if claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Execute claimed due jobs concurrently when multiple stations/podcasts are due at once.
+    let outcomes: Vec<(ScheduleEntry, u64, u64, R<Value>, Vec<WishlistEntry>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = claimed
+                .into_iter()
+                .map(|sched| {
+                    let mut local_wl = wishlist_snapshot.clone();
+                    scope.spawn(move || {
+                        let started = now_epoch_secs().max(now);
+                        let outcome = if sched.kind == "podcast" {
+                            download_podcast_episodes(
+                                &sched.url,
+                                Path::new(&sched.output_dir),
+                                sched.max_episodes.unwrap_or(1),
+                                timeout_ms,
+                            )
+                        } else {
+                            let cfg = RadioCaptureConfig {
+                                url: sched.url.clone(),
+                                output_dir: PathBuf::from(&sched.output_dir),
+                                station_name: Some(sched.label.clone()),
+                                split_on_metadata: true,
+                                write_tags: true,
+                                wishlist_only: sched.wishlist_only,
+                                max_bytes: sched.max_bytes,
+                                max_tracks: None,
+                                timeout_ms,
+                            };
+                            capture_radio_station(&cfg, &mut local_wl).map(|r| json!(r))
+                        };
+                        let finished = now_epoch_secs().max(started);
+                        (sched, started, finished, outcome, local_wl)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            ScheduleEntry {
+                                id: "unknown".into(),
+                                label: "unknown".into(),
+                                kind: "radio".into(),
+                                url: String::new(),
+                                output_dir: String::new(),
+                                next_run_epoch_secs: now,
+                                interval_minutes: 0,
+                                max_bytes: None,
+                                max_episodes: None,
+                                wishlist_only: false,
+                                enabled: false,
+                                last_run_epoch_secs: None,
+                                last_status: None,
+                                last_error: None,
+                                run_count: 0,
+                                in_progress_until_epoch_secs: None,
+                            },
+                            now,
+                            now,
+                            Err("Scheduled capture worker panicked".into()),
+                            Vec::new(),
+                        )
+                    })
+                })
+                .collect()
+        });
+
+    let mut runs = Vec::with_capacity(outcomes.len());
+    {
+        let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut schedules = load_schedules(data_dir)?;
+        let mut wishlist = load_wishlist(data_dir)?;
+        let mut history = load_schedule_history(data_dir).unwrap_or_default();
+
+        for (claimed_sched, started, finished, outcome, local_wl) in outcomes {
+            // Merge wishlist fulfillments cleanly without overwriting concurrent edits.
+            for src in &local_wl {
+                if let Some(dst) = wishlist.iter_mut().find(|w| w.id == src.id) {
+                    let prev_snap = wishlist_snapshot
+                        .iter()
+                        .find(|w| w.id == src.id)
+                        .map_or(0, |w| w.fulfilled_count);
+                    let delta = src.fulfilled_count.saturating_sub(prev_snap);
+                    if delta > 0 {
+                        dst.fulfilled_count = dst.fulfilled_count.saturating_add(delta);
+                        if src.last_output.is_some() {
+                            dst.last_output = src.last_output.clone();
+                        }
+                    }
+                }
+            }
+
+            let effective_ts = if trigger == "manual" { now } else { finished };
+            match outcome {
+                Ok(result) => {
+                    let items_captured = if claimed_sched.kind == "podcast" {
+                        result["episodes_downloaded"].as_u64().unwrap_or(0) as usize
+                    } else {
+                        result["tracks"].as_array().map_or(0, Vec::len)
+                    };
+                    if let Some(sched) = schedules.iter_mut().find(|s| s.id == claimed_sched.id) {
+                        sched.in_progress_until_epoch_secs = None;
+                        sched.last_run_epoch_secs = Some(effective_ts);
+                        sched.last_status = Some("completed".to_owned());
+                        sched.last_error = None;
+                        sched.run_count = sched.run_count.saturating_add(1);
+                        if sched.interval_minutes > 0 {
+                            sched.next_run_epoch_secs = effective_ts
+                                .saturating_add(sched.interval_minutes.saturating_mul(60));
+                        } else {
+                            sched.enabled = false;
+                        }
+                    }
+                    history.push(ScheduleRunRecord {
+                        id: claimed_sched.id.clone(),
+                        label: claimed_sched.label.clone(),
+                        kind: claimed_sched.kind.clone(),
+                        trigger: trigger.to_owned(),
+                        started_epoch_secs: started,
+                        finished_epoch_secs: finished,
+                        status: "completed".to_owned(),
+                        items_captured,
+                        output_dir: claimed_sched.output_dir.clone(),
+                        error: None,
+                    });
+                    runs.push(json!({
+                        "id": claimed_sched.id,
+                        "status": "completed",
+                        "trigger": trigger,
+                        "items_captured": items_captured,
+                        "result": result,
+                    }));
+                }
+                Err(err) => {
+                    if let Some(sched) = schedules.iter_mut().find(|s| s.id == claimed_sched.id) {
+                        sched.in_progress_until_epoch_secs = None;
+                        sched.last_run_epoch_secs = Some(effective_ts);
+                        sched.last_status = Some("failed".to_owned());
+                        sched.last_error = Some(err.clone());
+                        if trigger == "unattended" {
+                            let backoff = if sched.interval_minutes > 0 {
+                                sched.interval_minutes.saturating_mul(60)
+                            } else {
+                                60
+                            };
+                            sched.next_run_epoch_secs = effective_ts.saturating_add(backoff);
+                        }
+                    }
+                    history.push(ScheduleRunRecord {
+                        id: claimed_sched.id.clone(),
+                        label: claimed_sched.label.clone(),
+                        kind: claimed_sched.kind.clone(),
+                        trigger: trigger.to_owned(),
+                        started_epoch_secs: started,
+                        finished_epoch_secs: finished,
+                        status: "failed".to_owned(),
+                        items_captured: 0,
+                        output_dir: claimed_sched.output_dir.clone(),
+                        error: Some(err.clone()),
+                    });
+                    runs.push(json!({
+                        "id": claimed_sched.id,
+                        "status": "failed",
+                        "trigger": trigger,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        save_schedules(data_dir, &schedules)?;
+        save_wishlist(data_dir, &wishlist)?;
+        save_schedule_history(data_dir, &history)?;
+    }
+
+    Ok(runs)
+}
+
+fn spawn_scheduler_thread(
+    data_dir: PathBuf,
+    poll_interval_ms: u64,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    stats: Arc<SchedulerStats>,
+) -> std::thread::JoinHandle<()> {
+    let builder = std::thread::Builder::new().name("radio-podcast-scheduler".into());
+    let work = move || {
+        loop {
+            {
+                let (lock, _) = &*stop;
+                if *lock.lock().unwrap_or_else(|p| p.into_inner()) {
+                    break;
+                }
+            }
+            let now = now_epoch_secs();
+            stats.ticks.fetch_add(1, Ordering::Relaxed);
+            stats.last_tick_epoch_secs.store(now, Ordering::Relaxed);
+
+            stats.active_jobs.fetch_add(1, Ordering::Relaxed);
+            let run_res = execute_due_schedules(&data_dir, now, DEFAULT_TIMEOUT_MS, "unattended");
+            stats.active_jobs.fetch_sub(1, Ordering::Relaxed);
+            if let Ok(runs) = run_res {
+                for r in &runs {
+                    if r["status"].as_str() == Some("completed") {
+                        stats.unattended_runs_completed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.unattended_runs_failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            // Compute exact sleep interval: wake at poll_interval_ms or sooner if a schedule is imminent.
+            let mut wait_ms = poll_interval_ms;
+            if let Ok(schedules) = load_schedules(&data_dir) {
+                let cur = now_epoch_secs();
+                if let Some(soonest) = schedules
+                    .iter()
+                    .filter(|s| s.enabled && s.in_progress_until_epoch_secs.is_none_or(|e| e <= cur))
+                    .map(|s| s.next_run_epoch_secs)
+                    .min()
+                {
+                    let delta_ms = soonest.saturating_sub(cur).saturating_mul(1_000);
+                    wait_ms = wait_ms.min(delta_ms.max(MIN_SCHEDULER_POLL_MS));
+                }
+            }
+            let (lock, cvar) = &*stop;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard {
+                break;
+            }
+            let _ = cvar.wait_timeout(guard, Duration::from_millis(wait_ms));
+        }
+    };
+    builder
+        .spawn(work)
+        .unwrap_or_else(|_| std::thread::spawn(|| {}))
+}
+
+/// Start (or attach to) the unattended background recording scheduler for `data_dir`.
+pub fn ensure_background_scheduler_started(data_dir: PathBuf, poll_interval_ms: u64) -> Value {
+    let clamped_poll = poll_interval_ms.clamp(MIN_SCHEDULER_POLL_MS, MAX_SCHEDULER_POLL_MS);
+    let mut old_to_join: Option<std::thread::JoinHandle<()>> = None;
+    {
+        let mut slot = scheduler_slot().lock().unwrap_or_else(|p| p.into_inner());
+        let needs_restart = match slot.as_ref() {
+            Some(running) => {
+                running.data_dir != data_dir || running.poll_interval_ms != clamped_poll
+            }
+            None => true,
+        };
+        if !needs_restart {
+            if let Some(running) = slot.as_mut() {
+                running.holders = running.holders.saturating_add(1);
+                let (_, cvar) = &*running.stop;
+                cvar.notify_all();
+            }
+        } else {
+            if let Some(mut prev) = slot.take() {
+                let (lock, cvar) = &*prev.stop;
+                *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cvar.notify_all();
+                old_to_join = prev.handle.take();
+            }
+            let stop = Arc::new((Mutex::new(false), Condvar::new()));
+            let stats = Arc::new(SchedulerStats::default());
+            let handle = spawn_scheduler_thread(
+                data_dir.clone(),
+                clamped_poll,
+                Arc::clone(&stop),
+                Arc::clone(&stats),
+            );
+            *slot = Some(RunningScheduler {
+                data_dir: data_dir.clone(),
+                poll_interval_ms: clamped_poll,
+                started_epoch_secs: now_epoch_secs(),
+                stop,
+                stats,
+                handle: Some(handle),
+                holders: 1,
+            });
+        }
+    }
+    if let Some(h) = old_to_join {
+        let _ = h.join();
+    }
+    background_scheduler_status(&data_dir)
+}
+
+/// Wake the running background scheduler immediately (called when a schedule is added/updated).
+pub fn notify_scheduler() {
+    let slot = scheduler_slot().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(running) = slot.as_ref() {
+        let (_, cvar) = &*running.stop;
+        cvar.notify_all();
+    }
+}
+
+/// Stop the background recording scheduler cleanly and join its worker thread.
+pub fn stop_background_scheduler() -> Value {
+    let (data_dir, handle) = {
+        let mut slot = scheduler_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut running) = slot.take() {
+            let (lock, cvar) = &*running.stop;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cvar.notify_all();
+            (running.data_dir, running.handle.take())
+        } else {
+            (
+                crate::overrides::resolve_data_dir(&crate::overrides::load_extra_settings()).value,
+                None,
+            )
+        }
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    background_scheduler_status(&data_dir)
+}
+
+/// Return truthful live status for the unattended recording scheduler.
+pub fn background_scheduler_status(data_dir: &Path) -> Value {
+    let schedules = load_schedules(data_dir).unwrap_or_default();
+    let history = load_schedule_history(data_dir).unwrap_or_default();
+    let now = now_epoch_secs();
+    let due_count = schedules
+        .iter()
+        .filter(|s| s.enabled && s.next_run_epoch_secs <= now)
+        .count();
+    let next_due = schedules
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.next_run_epoch_secs)
+        .min();
+    let recent_runs: Vec<ScheduleRunRecord> = history.into_iter().rev().take(10).collect();
+
+    let slot = scheduler_slot().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(running) = slot.as_ref() {
+        let last_tick = running.stats.last_tick_epoch_secs.load(Ordering::Relaxed);
+        json!({
+            "running": true,
+            "data_dir": running.data_dir.to_string_lossy(),
+            "poll_interval_ms": running.poll_interval_ms,
+            "started_epoch_secs": running.started_epoch_secs,
+            "ticks": running.stats.ticks.load(Ordering::Relaxed),
+            "last_tick_epoch_secs": (last_tick > 0).then_some(last_tick),
+            "unattended_runs_completed": running.stats.unattended_runs_completed.load(Ordering::Relaxed),
+            "unattended_runs_failed": running.stats.unattended_runs_failed.load(Ordering::Relaxed),
+            "active_jobs": running.stats.active_jobs.load(Ordering::Relaxed),
+            "schedules_due": due_count,
+            "next_due_epoch_secs": next_due,
+            "recent_runs": recent_runs,
+        })
+    } else {
+        json!({
+            "running": false,
+            "data_dir": data_dir.to_string_lossy(),
+            "poll_interval_ms": DEFAULT_SCHEDULER_POLL_MS,
+            "started_epoch_secs": Value::Null,
+            "ticks": 0,
+            "last_tick_epoch_secs": Value::Null,
+            "unattended_runs_completed": 0,
+            "unattended_runs_failed": 0,
+            "active_jobs": 0,
+            "schedules_due": due_count,
+            "next_due_epoch_secs": next_due,
+            "recent_runs": recent_runs,
+        })
+    }
+}
+
+/// RAII lifecycle guard that keeps the unattended recording scheduler running
+/// for the lifetime of the desktop app or headless `--serve` server and stops
+/// it cleanly when dropped.
+pub struct SchedulerGuard {
+    active: bool,
+}
+
+impl SchedulerGuard {
+    pub fn start(data_dir: PathBuf, poll_interval_ms: u64) -> Self {
+        let _ = ensure_background_scheduler_started(data_dir, poll_interval_ms);
+        Self { active: true }
+    }
+}
+
+impl Drop for SchedulerGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let handle = {
+            let mut slot = scheduler_slot().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = slot.as_mut() {
+                running.holders = running.holders.saturating_sub(1);
+                if running.holders == 0 {
+                    let mut taken = slot.take().unwrap();
+                    let (lock, cvar) = &*taken.stop;
+                    *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                    cvar.notify_all();
+                    taken.handle.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,11 +1908,38 @@ pub fn operation(input: &Value) -> R<Value> {
                 .count();
             Ok(json!({
                 "action": "status",
+                "https_supported": disc_os_ffi::tls_http::available(),
                 "wishlist_count": wishlist.len(),
                 "schedule_count": schedules.len(),
                 "schedules_due": due,
+                "scheduler": background_scheduler_status(&data_dir),
                 "wishlist": wishlist,
                 "schedules": schedules,
+            }))
+        }
+        "scheduler_start" => {
+            let poll_ms = obj
+                .get("poll_interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SCHEDULER_POLL_MS);
+            let status = ensure_background_scheduler_started(data_dir, poll_ms);
+            Ok(json!({
+                "action": "scheduler_start",
+                "scheduler": status,
+            }))
+        }
+        "scheduler_stop" => {
+            let status = stop_background_scheduler();
+            Ok(json!({
+                "action": "scheduler_stop",
+                "scheduler": status,
+            }))
+        }
+        "scheduler_status" => {
+            let status = background_scheduler_status(&data_dir);
+            Ok(json!({
+                "action": "scheduler_status",
+                "scheduler": status,
             }))
         }
         "capture_station" => {
@@ -1513,52 +2192,63 @@ pub fn operation(input: &Value) -> R<Value> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("schedule_add requires output_dir")?;
             crate::tape_media::validate_no_parent_or_control(Path::new(output_dir), "output_dir")?;
-            let mut schedules = load_schedules(&data_dir)?;
-            let id = obj
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("sched-{}-{}", now_epoch_secs(), schedules.len() + 1));
-            if schedules.iter().any(|s| s.id == id) {
-                return Err(format!("Schedule id {id:?} already exists"));
-            }
-            let entry = ScheduleEntry {
-                id,
-                label: obj
-                    .get("label")
+            let entry = {
+                let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+                let mut schedules = load_schedules(&data_dir)?;
+                let id = obj
+                    .get("id")
                     .and_then(Value::as_str)
-                    .unwrap_or("Scheduled capture")
-                    .to_owned(),
-                kind,
-                url: url.to_owned(),
-                output_dir: output_dir.to_owned(),
-                next_run_epoch_secs: obj
-                    .get("start_epoch_secs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(now_epoch_secs),
-                interval_minutes: obj
-                    .get("interval_minutes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                max_bytes: obj.get("max_bytes").and_then(Value::as_u64),
-                max_episodes: obj
-                    .get("max_episodes")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize),
-                wishlist_only: obj
-                    .get("wishlist_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                last_run_epoch_secs: None,
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("sched-{}-{}", now_epoch_secs(), schedules.len() + 1));
+                if schedules.iter().any(|s| s.id == id) {
+                    return Err(format!("Schedule id {id:?} already exists"));
+                }
+                let entry = ScheduleEntry {
+                    id,
+                    label: obj
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Scheduled capture")
+                        .to_owned(),
+                    kind,
+                    url: url.to_owned(),
+                    output_dir: output_dir.to_owned(),
+                    next_run_epoch_secs: obj
+                        .get("start_epoch_secs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(now_epoch_secs),
+                    interval_minutes: obj
+                        .get("interval_minutes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    max_bytes: obj.get("max_bytes").and_then(Value::as_u64),
+                    max_episodes: obj
+                        .get("max_episodes")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    wishlist_only: obj
+                        .get("wishlist_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    last_run_epoch_secs: None,
+                    last_status: None,
+                    last_error: None,
+                    run_count: 0,
+                    in_progress_until_epoch_secs: None,
+                };
+                schedules.push(entry.clone());
+                save_schedules(&data_dir, &schedules)?;
+                (entry, schedules.len())
             };
-            schedules.push(entry.clone());
-            save_schedules(&data_dir, &schedules)?;
+            notify_scheduler();
+            let sched_status = background_scheduler_status(&data_dir);
             Ok(json!({
                 "action": "schedule_add",
-                "schedule": entry,
-                "schedule_count": schedules.len(),
+                "schedule": entry.0,
+                "schedule_count": entry.1,
+                "scheduler_running": sched_status["running"],
             }))
         }
         "schedule_list" => {
@@ -1567,6 +2257,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 "action": "schedule_list",
                 "schedule_count": schedules.len(),
                 "schedules": schedules,
+                "scheduler": background_scheduler_status(&data_dir),
             }))
         }
         "schedule_remove" => {
@@ -1575,17 +2266,21 @@ pub fn operation(input: &Value) -> R<Value> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("schedule_remove requires id")?;
-            let mut schedules = load_schedules(&data_dir)?;
-            let before = schedules.len();
-            schedules.retain(|s| s.id != id);
-            if schedules.len() == before {
-                return Err(format!("Schedule id {id:?} not found"));
-            }
-            save_schedules(&data_dir, &schedules)?;
+            let remaining = {
+                let _guard = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+                let mut schedules = load_schedules(&data_dir)?;
+                let before = schedules.len();
+                schedules.retain(|s| s.id != id);
+                if schedules.len() == before {
+                    return Err(format!("Schedule id {id:?} not found"));
+                }
+                save_schedules(&data_dir, &schedules)?;
+                schedules.len()
+            };
             Ok(json!({
                 "action": "schedule_remove",
                 "removed": id,
-                "schedule_count": schedules.len(),
+                "schedule_count": remaining,
             }))
         }
         "schedule_run" => {
@@ -1593,60 +2288,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 .get("now_epoch_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(now_epoch_secs);
-            let mut schedules = load_schedules(&data_dir)?;
-            let mut wishlist = load_wishlist(&data_dir)?;
-            let mut runs = Vec::new();
-            for sched in schedules.iter_mut() {
-                if !sched.enabled || sched.next_run_epoch_secs > now {
-                    continue;
-                }
-                let outcome = if sched.kind == "podcast" {
-                    download_podcast_episodes(
-                        &sched.url,
-                        Path::new(&sched.output_dir),
-                        sched.max_episodes.unwrap_or(1),
-                        timeout_ms,
-                    )
-                } else {
-                    let cfg = RadioCaptureConfig {
-                        url: sched.url.clone(),
-                        output_dir: PathBuf::from(&sched.output_dir),
-                        station_name: Some(sched.label.clone()),
-                        split_on_metadata: true,
-                        write_tags: true,
-                        wishlist_only: sched.wishlist_only,
-                        max_bytes: sched.max_bytes,
-                        max_tracks: None,
-                        timeout_ms,
-                    };
-                    capture_radio_station(&cfg, &mut wishlist).map(|r| json!(r))
-                };
-                match outcome {
-                    Ok(result) => {
-                        sched.last_run_epoch_secs = Some(now);
-                        if sched.interval_minutes > 0 {
-                            sched.next_run_epoch_secs =
-                                now.saturating_add(sched.interval_minutes.saturating_mul(60));
-                        } else {
-                            sched.enabled = false;
-                        }
-                        runs.push(json!({
-                            "id": sched.id,
-                            "status": "completed",
-                            "result": result,
-                        }));
-                    }
-                    Err(err) => {
-                        runs.push(json!({
-                            "id": sched.id,
-                            "status": "failed",
-                            "error": err,
-                        }));
-                    }
-                }
-            }
-            save_schedules(&data_dir, &schedules)?;
-            save_wishlist(&data_dir, &wishlist)?;
+            let runs = execute_due_schedules(&data_dir, now, timeout_ms, "manual")?;
             Ok(json!({
                 "action": "schedule_run",
                 "executed": runs.len(),
@@ -1654,7 +2296,7 @@ pub fn operation(input: &Value) -> R<Value> {
             }))
         }
         other => Err(format!(
-            "Unknown radio_podcast action {other:?}; expected status, capture_station, capture_parallel, wishlist_add, wishlist_list, wishlist_remove, podcast_probe, podcast_download, schedule_add, schedule_list, schedule_remove, or schedule_run"
+            "Unknown radio_podcast action {other:?}; expected status, capture_station, capture_parallel, wishlist_add, wishlist_list, wishlist_remove, podcast_probe, podcast_download, schedule_add, schedule_list, schedule_remove, schedule_run, scheduler_start, scheduler_stop, or scheduler_status"
         )),
     }
 }
@@ -1806,6 +2448,107 @@ mod tests {
         assert_eq!(result["episodes_downloaded"], json!(1));
         let path = result["episodes"][0]["path"].as_str().unwrap();
         assert_eq!(fs::read(path).unwrap(), episode_payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_url_parsing_and_relative_resolution() {
+        let u = HttpUrl::parse("https://stream.example.org/radio/live").unwrap();
+        assert!(u.https);
+        assert_eq!(u.host, "stream.example.org");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/radio/live");
+
+        let u2 = HttpUrl::parse("HTTPS://[::1]:8443/feed.xml").unwrap();
+        assert!(u2.https);
+        assert_eq!(u2.host, "::1");
+        assert_eq!(u2.port, 8443);
+
+        let r1 = u.resolve_relative("//cdn.example.org/ep1.mp3").unwrap();
+        assert!(r1.https);
+        assert_eq!(r1.host, "cdn.example.org");
+        assert_eq!(r1.port, 443);
+        assert_eq!(r1.path, "/ep1.mp3");
+
+        let r2 = u.resolve_relative("next.mp3").unwrap();
+        assert!(r2.https);
+        assert_eq!(r2.path, "/radio/next.mp3");
+
+        assert!(HttpUrl::parse("ftp://example.org/file").is_err());
+        assert!(HttpUrl::parse("https://example.org/a\r\nX-Bad: 1").is_err());
+    }
+
+    #[test]
+    fn unattended_scheduler_executes_due_job_and_honors_lease() {
+        let dir = std::env::temp_dir().join(format!("radio-unattended-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let out_dir = dir.join("out");
+        let audio = vec![0xFF, 0xFB, 0x90, 0x64].repeat(64);
+        let url = spawn_icy_station("Timer FM", 64, vec![("Clock - Pulse", audio)]);
+        let now = now_epoch_secs();
+
+        // Seed one leased job (must NOT run while lease is active) and one due job.
+        let schedules = vec![
+            ScheduleEntry {
+                id: "leased-job".into(),
+                label: "Leased FM".into(),
+                kind: "radio".into(),
+                url: url.clone(),
+                output_dir: out_dir.join("leased").display().to_string(),
+                next_run_epoch_secs: now.saturating_sub(10),
+                interval_minutes: 0,
+                max_bytes: None,
+                max_episodes: None,
+                wishlist_only: false,
+                enabled: true,
+                last_run_epoch_secs: None,
+                last_status: Some("running".into()),
+                last_error: None,
+                run_count: 0,
+                in_progress_until_epoch_secs: Some(now + 600),
+            },
+            ScheduleEntry {
+                id: "due-job".into(),
+                label: "Timer FM".into(),
+                kind: "radio".into(),
+                url,
+                output_dir: out_dir.join("due").display().to_string(),
+                next_run_epoch_secs: now,
+                interval_minutes: 0,
+                max_bytes: None,
+                max_episodes: None,
+                wishlist_only: false,
+                enabled: true,
+                last_run_epoch_secs: None,
+                last_status: None,
+                last_error: None,
+                run_count: 0,
+                in_progress_until_epoch_secs: None,
+            },
+        ];
+        save_schedules(&data_dir, &schedules).unwrap();
+
+        let _guard = SchedulerGuard::start(data_dir.clone(), 150);
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut completed = false;
+        while std::time::Instant::now() < deadline {
+            let loaded = load_schedules(&data_dir).unwrap();
+            if loaded
+                .iter()
+                .any(|s| s.id == "due-job" && s.run_count == 1 && s.last_status.as_deref() == Some("completed"))
+            {
+                // Leased job must still have run_count == 0.
+                let leased = loaded.iter().find(|s| s.id == "leased-job").unwrap();
+                assert_eq!(leased.run_count, 0);
+                completed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(_guard);
+        assert!(completed, "unattended scheduler must execute due job cleanly");
         let _ = fs::remove_dir_all(&dir);
     }
 }

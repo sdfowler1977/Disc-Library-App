@@ -6305,7 +6305,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "codec_widgets" => {
-            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+            crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),

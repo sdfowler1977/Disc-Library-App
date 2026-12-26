@@ -203,12 +203,357 @@ mod win_schannel {
     const SECPKG_CRED_OUTBOUND: u32 = 2;
     const SECURITY_NATIVE_DREP: u32 = 0x0000_0010;
     const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
+    const SECPKG_ATTR_REMOTE_CERT_CONTEXT: u32 = 0x53;
 
     const SCHANNEL_CRED_VERSION: u32 = 4;
+    const SCH_CRED_MANUAL_CRED_VALIDATION: u32 = 0x0000_0008;
     const SCH_CRED_NO_DEFAULT_CREDS: u32 = 0x0000_0010;
     const SCH_CRED_AUTO_CRED_VALIDATION: u32 = 0x0000_0020;
     const SCH_USE_STRONG_CRYPTO: u32 = 0x0040_0000;
     const SCHANNEL_SHUTDOWN: u32 = 1;
+
+    const X509_AND_PKCS7_ASN_ENCODING: u32 = 0x0001_0001;
+    const CERT_STORE_PROV_MEMORY: usize = 2;
+    const CERT_STORE_ADD_ALWAYS: u32 = 4;
+    const CERT_CHAIN_POLICY_SSL: usize = 4;
+    const AUTHTYPE_SERVER: u32 = 2;
+
+    #[repr(C)]
+    struct CertChainEngineConfig {
+        cb_size: u32,
+        h_restricted_root: *mut c_void,
+        h_restricted_trust: *mut c_void,
+        h_restricted_other: *mut c_void,
+        c_additional_store: u32,
+        rgh_additional_store: *mut *mut c_void,
+        dw_flags: u32,
+        dw_url_retrieval_timeout: u32,
+        maximum_cached_certificates: u32,
+        cycle_detection_modulus: u32,
+        h_exclusive_root: *mut c_void,
+        h_exclusive_trusted_people: *mut c_void,
+        dw_exclusive_flags: u32,
+    }
+
+    #[repr(C)]
+    struct CertEnhkeyUsage {
+        c_usage_identifier: u32,
+        rgpsz_usage_identifier: *mut *const i8,
+    }
+
+    #[repr(C)]
+    struct CertUsageMatch {
+        dw_type: u32,
+        usage: CertEnhkeyUsage,
+    }
+
+    #[repr(C)]
+    struct CertChainPara {
+        cb_size: u32,
+        requested_usage: CertUsageMatch,
+    }
+
+    #[repr(C)]
+    struct SslExtraCertChainPolicyPara {
+        cb_struct: u32,
+        dw_auth_type: u32,
+        fdw_checks: u32,
+        pwsz_server_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct CertChainPolicyPara {
+        cb_size: u32,
+        dw_flags: u32,
+        pv_extra_policy_para: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CertChainPolicyStatus {
+        cb_size: u32,
+        dw_error: u32,
+        l_chain_index: i32,
+        l_element_index: i32,
+        pv_extra_policy_status: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            store_provider: *const c_void,
+            encoding_type: u32,
+            crypt_prov: usize,
+            flags: u32,
+            para: *const c_void,
+        ) -> *mut c_void;
+        fn CertCloseStore(cert_store: *mut c_void, flags: u32) -> i32;
+        fn CertAddEncodedCertificateToStore(
+            cert_store: *mut c_void,
+            cert_encoding_type: u32,
+            cert_encoded: *const u8,
+            cert_encoded_len: u32,
+            add_disposition: u32,
+            cert_context: *mut *const c_void,
+        ) -> i32;
+        fn CertCreateCertificateChainEngine(
+            config: *const CertChainEngineConfig,
+            chain_engine: *mut *mut c_void,
+        ) -> i32;
+        fn CertFreeCertificateChainEngine(chain_engine: *mut c_void);
+        fn CertGetCertificateChain(
+            chain_engine: *mut c_void,
+            cert_context: *const c_void,
+            time: *const c_void,
+            additional_store: *mut c_void,
+            chain_para: *const CertChainPara,
+            flags: u32,
+            reserved: *mut c_void,
+            chain_context: *mut *const c_void,
+        ) -> i32;
+        fn CertFreeCertificateChain(chain_context: *const c_void);
+        fn CertVerifyCertificateChainPolicy(
+            policy_oid: *const c_void,
+            chain_context: *const c_void,
+            policy_para: *const CertChainPolicyPara,
+            policy_status: *mut CertChainPolicyStatus,
+        ) -> i32;
+        fn CertFreeCertificateContext(cert_context: *const c_void) -> i32;
+    }
+
+    fn decode_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+        let mut out = Vec::new();
+        let mut in_block = false;
+        let mut b64 = String::new();
+        for raw_line in pem.lines() {
+            let line = raw_line.trim();
+            if line == "-----BEGIN CERTIFICATE-----" {
+                in_block = true;
+                b64.clear();
+            } else if line == "-----END CERTIFICATE-----" {
+                if in_block {
+                    out.push(decode_b64_simple(&b64)?);
+                    b64.clear();
+                    in_block = false;
+                }
+            } else if in_block {
+                b64.push_str(line);
+            }
+        }
+        if out.is_empty() {
+            return Err("No PEM CERTIFICATE blocks found in SSL_CERT_FILE".into());
+        }
+        Ok(out)
+    }
+
+    fn decode_b64_simple(input: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut vals = [0u8; 4];
+        let mut n = 0usize;
+        let mut pad = 0usize;
+        for b in input.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ => return Err("Invalid base64 character in PEM certificate".into()),
+            };
+            vals[n] = v;
+            n += 1;
+            if n == 4 {
+                out.push((vals[0] << 2) | (vals[1] >> 4));
+                if pad < 2 {
+                    out.push((vals[1] << 4) | (vals[2] >> 2));
+                }
+                if pad < 1 {
+                    out.push((vals[2] << 6) | vals[3]);
+                }
+                n = 0;
+                pad = 0;
+            }
+        }
+        if n != 0 {
+            return Err("Truncated base64 block in PEM certificate".into());
+        }
+        Ok(out)
+    }
+
+    fn load_custom_ca_from_env() -> Result<Option<Vec<Vec<u8>>>, String> {
+        let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read SSL_CERT_FILE {}: {e}", std::path::Path::new(&path).display()))?;
+        decode_pem_certificates(&text).map(Some)
+    }
+
+    fn verify_peer_cert_against_ca_ders(
+        ctx: &mut SecHandle,
+        target_wide: &[u16],
+        ca_ders: &[Vec<u8>],
+    ) -> Result<(), String> {
+        let mut peer_cert: *const c_void = ptr::null();
+        // SAFETY: ctx is an active Schannel context and peer_cert receives a PCCERT_CONTEXT.
+        let qst = unsafe {
+            QueryContextAttributesW(
+                ctx,
+                SECPKG_ATTR_REMOTE_CERT_CONTEXT,
+                (&mut peer_cert as *mut *const c_void).cast(),
+            )
+        };
+        if qst != SEC_E_OK || peer_cert.is_null() {
+            return Err(format!(
+                "Could not obtain peer certificate for verification (0x{:08X})",
+                qst as u32
+            ));
+        }
+
+        // SAFETY: CERT_STORE_PROV_MEMORY opens an empty in-memory certificate store.
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_MEMORY as *const c_void,
+                0,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if store.is_null() {
+            unsafe {
+                CertFreeCertificateContext(peer_cert);
+            }
+            return Err("Could not allocate Windows in-memory certificate store".into());
+        }
+
+        for der in ca_ders {
+            // SAFETY: store is valid and der points to der.len() DER-encoded X.509 bytes.
+            let added = unsafe {
+                CertAddEncodedCertificateToStore(
+                    store,
+                    X509_AND_PKCS7_ASN_ENCODING,
+                    der.as_ptr(),
+                    der.len() as u32,
+                    CERT_STORE_ADD_ALWAYS,
+                    ptr::null_mut(),
+                )
+            };
+            if added == 0 {
+                unsafe {
+                    CertCloseStore(store, 0);
+                    CertFreeCertificateContext(peer_cert);
+                }
+                return Err("Could not load CA certificate from SSL_CERT_FILE".into());
+            }
+        }
+
+        let engine_cfg = CertChainEngineConfig {
+            cb_size: std::mem::size_of::<CertChainEngineConfig>() as u32,
+            h_restricted_root: ptr::null_mut(),
+            h_restricted_trust: ptr::null_mut(),
+            h_restricted_other: ptr::null_mut(),
+            c_additional_store: 0,
+            rgh_additional_store: ptr::null_mut(),
+            dw_flags: 0,
+            dw_url_retrieval_timeout: 0,
+            maximum_cached_certificates: 0,
+            cycle_detection_modulus: 0,
+            h_exclusive_root: store,
+            h_exclusive_trusted_people: ptr::null_mut(),
+            dw_exclusive_flags: 0,
+        };
+        let mut engine: *mut c_void = ptr::null_mut();
+        // SAFETY: engine_cfg matches Windows CERT_CHAIN_ENGINE_CONFIG with exact cb_size.
+        let eng_ok = unsafe { CertCreateCertificateChainEngine(&engine_cfg, &mut engine) };
+        if eng_ok == 0 || engine.is_null() {
+            unsafe {
+                CertCloseStore(store, 0);
+                CertFreeCertificateContext(peer_cert);
+            }
+            return Err("Could not create custom certificate chain engine".into());
+        }
+
+        let chain_para = CertChainPara {
+            cb_size: std::mem::size_of::<CertChainPara>() as u32,
+            requested_usage: CertUsageMatch {
+                dw_type: 0,
+                usage: CertEnhkeyUsage {
+                    c_usage_identifier: 0,
+                    rgpsz_usage_identifier: ptr::null_mut(),
+                },
+            },
+        };
+        let mut chain_ctx: *const c_void = ptr::null();
+        // SAFETY: engine, peer_cert, and chain_para are valid for the call.
+        let chain_ok = unsafe {
+            CertGetCertificateChain(
+                engine,
+                peer_cert,
+                ptr::null(),
+                ptr::null_mut(),
+                &chain_para,
+                0,
+                ptr::null_mut(),
+                &mut chain_ctx,
+            )
+        };
+        if chain_ok == 0 || chain_ctx.is_null() {
+            unsafe {
+                CertFreeCertificateChainEngine(engine);
+                CertCloseStore(store, 0);
+                CertFreeCertificateContext(peer_cert);
+            }
+            return Err("The peer certificate chain could not be built".into());
+        }
+
+        let mut ssl_extra = SslExtraCertChainPolicyPara {
+            cb_struct: std::mem::size_of::<SslExtraCertChainPolicyPara>() as u32,
+            dw_auth_type: AUTHTYPE_SERVER,
+            fdw_checks: 0,
+            pwsz_server_name: target_wide.as_ptr(),
+        };
+        let policy_para = CertChainPolicyPara {
+            cb_size: std::mem::size_of::<CertChainPolicyPara>() as u32,
+            dw_flags: 0,
+            pv_extra_policy_para: (&mut ssl_extra as *mut SslExtraCertChainPolicyPara).cast(),
+        };
+        let mut policy_status = CertChainPolicyStatus {
+            cb_size: std::mem::size_of::<CertChainPolicyStatus>() as u32,
+            dw_error: 0,
+            l_chain_index: 0,
+            l_element_index: 0,
+            pv_extra_policy_status: ptr::null_mut(),
+        };
+        // SAFETY: chain_ctx, policy_para, ssl_extra, and policy_status remain live during verification.
+        let verified = unsafe {
+            CertVerifyCertificateChainPolicy(
+                CERT_CHAIN_POLICY_SSL as *const c_void,
+                chain_ctx,
+                &policy_para,
+                &mut policy_status,
+            )
+        };
+        unsafe {
+            CertFreeCertificateChain(chain_ctx);
+            CertFreeCertificateChainEngine(engine);
+            CertCloseStore(store, 0);
+            CertFreeCertificateContext(peer_cert);
+        }
+        if verified == 0 || policy_status.dw_error != 0 {
+            return Err(format!(
+                "The peer certificate is not trusted (0x{:08X})",
+                policy_status.dw_error
+            ));
+        }
+        Ok(())
+    }
 
     const ISC_REQ_REPLAY_DETECT: u32 = 0x0000_0004;
     const ISC_REQ_SEQUENCE_DETECT: u32 = 0x0000_0008;
@@ -374,13 +719,41 @@ mod win_schannel {
             low_latency: bool,
         ) -> Result<Self, String> {
             let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-            let addr = (clean_host, port)
+            let addrs: Vec<_> = (clean_host, port)
                 .to_socket_addrs()
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
-            let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!(
+                    "The TLS endpoint {host}:{port} resolved to nothing"
+                ));
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            let mut last_err = None;
+            let mut connected = None;
+            for (idx, addr) in addrs.iter().enumerate() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let left = (addrs.len() - idx) as u32;
+                let attempt_timeout = (remaining / left)
+                    .max(std::time::Duration::from_millis(250))
+                    .min(remaining);
+                match TcpStream::connect_timeout(addr, attempt_timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let socket = connected.ok_or_else(|| {
+                let msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "timed out".to_owned());
+                format!("Could not reach {host}:{port}: {msg}")
+            })?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -389,6 +762,12 @@ mod win_schannel {
                 .set_write_timeout(Some(timeout))
                 .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
 
+            let custom_ca = load_custom_ca_from_env()?;
+            let validation_flag = if custom_ca.is_some() {
+                SCH_CRED_MANUAL_CRED_VALIDATION
+            } else {
+                SCH_CRED_AUTO_CRED_VALIDATION
+            };
             let pkg = wide("Microsoft Unified Security Protocol Provider");
             let mut cred_data = SchannelCred {
                 dw_version: SCHANNEL_CRED_VERSION,
@@ -403,9 +782,7 @@ mod win_schannel {
                 dw_minimum_cipher_strength: 0,
                 dw_maximum_cipher_strength: 0,
                 dw_session_lifespan: 0,
-                dw_flags: SCH_CRED_NO_DEFAULT_CREDS
-                    | SCH_CRED_AUTO_CRED_VALIDATION
-                    | SCH_USE_STRONG_CRYPTO,
+                dw_flags: SCH_CRED_NO_DEFAULT_CREDS | validation_flag | SCH_USE_STRONG_CRYPTO,
                 dw_cred_format: 0,
             };
             let mut cred = SecHandle::default();
@@ -444,6 +821,9 @@ mod win_schannel {
                 target_wide: wide(clean_host),
             };
             stream.handshake(true)?;
+            if let Some(ca_ders) = custom_ca.as_deref() {
+                verify_peer_cert_against_ca_ders(&mut stream.ctx, &stream.target_wide, ca_ders)?;
+            }
             stream.query_sizes()?;
             Ok(stream)
         }
@@ -1788,13 +2168,41 @@ mod system_tls {
             low_latency: bool,
         ) -> Result<Self, String> {
             let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-            let addr = (clean_host, port)
+            let addrs: Vec<_> = (clean_host, port)
                 .to_socket_addrs()
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
-            let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!(
+                    "The TLS endpoint {host}:{port} resolved to nothing"
+                ));
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            let mut last_err = None;
+            let mut connected = None;
+            for (idx, addr) in addrs.iter().enumerate() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let left = (addrs.len() - idx) as u32;
+                let attempt_timeout = (remaining / left)
+                    .max(std::time::Duration::from_millis(250))
+                    .min(remaining);
+                match TcpStream::connect_timeout(addr, attempt_timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let socket = connected.ok_or_else(|| {
+                let msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "timed out".to_owned());
+                format!("Could not reach {host}:{port}: {msg}")
+            })?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -1846,15 +2254,39 @@ mod system_tls {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        let addresses = (request.host, request.port)
+        let addrs: Vec<_> = (request.host, request.port)
             .to_socket_addrs()
-            .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
-        let address = addresses
-            .into_iter()
-            .next()
-            .ok_or("The endpoint has no address")?;
-        let socket = TcpStream::connect_timeout(&address, request.connect_timeout)
-            .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
+            .map_err(|e| format!("Cannot reach the endpoint: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("The endpoint has no address".into());
+        }
+        let connect_deadline = Instant::now() + request.connect_timeout;
+        let mut last_err = None;
+        let mut connected = None;
+        for (idx, addr) in addrs.iter().enumerate() {
+            let remaining = connect_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let left = (addrs.len() - idx) as u32;
+            let attempt_timeout = (remaining / left)
+                .max(std::time::Duration::from_millis(250))
+                .min(remaining);
+            match TcpStream::connect_timeout(addr, attempt_timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let socket = connected.ok_or_else(|| {
+            let msg = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "timed out".to_owned());
+            format!("Cannot reach the endpoint: {msg}")
+        })?;
         socket.set_nonblocking(true).map_err(|e| e.to_string())?;
         let fd = socket.as_raw_fd();
         let deadline = Instant::now() + request.timeout;

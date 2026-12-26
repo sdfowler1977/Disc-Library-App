@@ -1,4 +1,4 @@
-//! Thin safe wrappers for Windows optical drive enumeration and MCI eject.
+//! Thin safe wrappers for optical drive enumeration and native OS tray eject.
 
 #[cfg(windows)]
 pub struct OpticalDriveInfo {
@@ -74,4 +74,48 @@ pub fn mci_send_string(command: &str) -> u32 {
     let w: Vec<u16> = command.encode_utf16().chain([0]).collect();
     // SAFETY: w is a NUL-terminated UTF-16 command string and return buffer length is 0 (NULL buffer).
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
+}
+
+/// Eject a Linux optical block device natively via kernel `CDROM_LOCKDOOR` and
+/// `CDROMEJECT` ioctl calls without spawning an external `eject` binary.
+#[cfg(target_os = "linux")]
+pub fn eject_optical_device(dev: &std::path::Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn open(path: *const std::ffi::c_char, flags: i32) -> i32;
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    const O_RDONLY: i32 = 0;
+    const O_NONBLOCK: i32 = 0o4000;
+    const CDROMEJECT: usize = 0x5309;
+    const CDROM_LOCKDOOR: usize = 0x5329;
+
+    let path_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| "Invalid optical device path".to_owned())?;
+    // SAFETY: path_c is a valid NUL-terminated C string; O_RDONLY|O_NONBLOCK opens the optical block device.
+    let fd = unsafe { open(path_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
+    if fd < 0 {
+        return Err(format!(
+            "Cannot open optical device {}: {}",
+            dev.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fd is an open block device descriptor; CDROM_LOCKDOOR(0) unlocks the tray and CDROMEJECT opens it.
+    let rc = unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0i32);
+        let res = ioctl(fd, CDROMEJECT, 0i32);
+        close(fd);
+        res
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Please eject manually ({})",
+            std::io::Error::last_os_error()
+        ))
+    }
 }

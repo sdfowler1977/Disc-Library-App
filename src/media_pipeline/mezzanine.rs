@@ -1235,6 +1235,215 @@ pub fn decode_dnxhr_frame_yuv420p(frame: &[u8]) -> R<DecodedMezzanineFrame> {
     Ok(yuv422_10bit_to_420p_8bit(&y10, &cb10, &cr10, width, height))
 }
 
+/// Independent structural inspection result for a SMPTE RDD 36 ProRes frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProResFrameInspection {
+    pub frame_size: usize,
+    pub header_size: usize,
+    pub bitstream_version: u16,
+    pub width: usize,
+    pub height: usize,
+    pub chroma_format_code: u8,
+    pub interlace_mode: u8,
+    pub color_primaries: u8,
+    pub transfer_characteristic: u8,
+    pub matrix_coefficients: u8,
+    pub has_luma_qmat: bool,
+    pub has_chroma_qmat: bool,
+    pub slice_count: usize,
+    pub slice_width_mbs: usize,
+}
+
+/// Independently verify SMPTE RDD 36 ProRes frame syntax, header bounds,
+/// quantization matrix presence, picture header sizing, slice-size table sum,
+/// and per-slice header/component byte bounds without invoking our decoder.
+pub fn verify_prores_rdd36_frame(frame: &[u8]) -> R<ProResFrameInspection> {
+    if frame.len() < 28 {
+        return Err("ProRes frame shorter than 28-byte minimum".into());
+    }
+    let frame_size = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if frame_size != frame.len() {
+        return Err(format!(
+            "ProRes frame_size ({frame_size}) != actual byte length ({})",
+            frame.len()
+        ));
+    }
+    if &frame[4..8] != b"icpf" {
+        return Err("ProRes frame missing 'icpf' atom signature".into());
+    }
+    let header_size = usize::from(u16::from_be_bytes([frame[8], frame[9]]));
+    if header_size < 20 || 8 + header_size + 8 > frame.len() {
+        return Err(format!("Invalid ProRes frame_header_size {header_size}"));
+    }
+    let bitstream_version = u16::from_be_bytes([frame[10], frame[11]]);
+    let width = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    let height = usize::from(u16::from_be_bytes([frame[18], frame[19]]));
+    if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("Invalid ProRes dimensions {width}x{height}"));
+    }
+    let chroma_format_code = (frame[20] >> 6) & 0x03;
+    let interlace_mode = (frame[20] >> 2) & 0x03;
+    if chroma_format_code != 2 && chroma_format_code != 3 {
+        return Err(format!(
+            "Invalid ProRes chroma_format_code {chroma_format_code}"
+        ));
+    }
+    let color_primaries = frame[22];
+    let transfer_characteristic = frame[23];
+    let matrix_coefficients = frame[24];
+    let qmat_flags = frame[27];
+    let has_luma_qmat = (qmat_flags & 0x02) != 0;
+    let has_chroma_qmat = (qmat_flags & 0x01) != 0;
+    let expected_hdr = 20
+        + if has_luma_qmat { 64 } else { 0 }
+        + if has_chroma_qmat { 64 } else { 0 };
+    if header_size < expected_hdr {
+        return Err(format!(
+            "ProRes header_size ({header_size}) smaller than required qmat payload ({expected_hdr})"
+        ));
+    }
+    let pic_off = 8 + header_size;
+    let pic_hdr_size = usize::from(frame[pic_off] >> 3);
+    if pic_hdr_size < 8 || pic_off + pic_hdr_size > frame.len() {
+        return Err("Invalid ProRes picture header size".into());
+    }
+    let pic_size = u32::from_be_bytes([
+        frame[pic_off + 1],
+        frame[pic_off + 2],
+        frame[pic_off + 3],
+        frame[pic_off + 4],
+    ]) as usize;
+    if pic_off + pic_size != frame.len() {
+        return Err(format!(
+            "ProRes picture_size ({pic_size}) + header ({pic_off}) != frame_size ({})",
+            frame.len()
+        ));
+    }
+    let slice_count = usize::from(u16::from_be_bytes([frame[pic_off + 5], frame[pic_off + 6]]));
+    let slice_width_log2 = usize::from(frame[pic_off + 7] >> 4);
+    let slice_width_mbs = 1usize << slice_width_log2.min(4);
+    let table_off = pic_off + pic_hdr_size;
+    let mut cursor = table_off + slice_count * 2;
+    if cursor > frame.len() {
+        return Err("ProRes slice size table overruns picture".into());
+    }
+    for s in 0..slice_count {
+        let slen = usize::from(u16::from_be_bytes([
+            frame[table_off + s * 2],
+            frame[table_off + s * 2 + 1],
+        ]));
+        if slen < 6 || cursor + slen > frame.len() {
+            return Err(format!("ProRes slice {s} out of bounds (len={slen})"));
+        }
+        let slice = &frame[cursor..cursor + slen];
+        let shdr = usize::from(slice[0] >> 3);
+        let qscale = slice[1];
+        if shdr < 6 || shdr > slen || qscale == 0 || qscale > 224 {
+            return Err(format!("ProRes slice {s} has invalid header (shdr={shdr}, qscale={qscale})"));
+        }
+        let y_len = usize::from(u16::from_be_bytes([slice[2], slice[3]]));
+        let cb_len = usize::from(u16::from_be_bytes([slice[4], slice[5]]));
+        if shdr + y_len + cb_len > slen {
+            return Err(format!("ProRes slice {s} component lengths exceed slice size"));
+        }
+        cursor += slen;
+    }
+    if cursor != frame.len() {
+        return Err(format!(
+            "ProRes slices ended at {cursor}, expected exact frame end {}",
+            frame.len()
+        ));
+    }
+    Ok(ProResFrameInspection {
+        frame_size,
+        header_size,
+        bitstream_version,
+        width,
+        height,
+        chroma_format_code,
+        interlace_mode,
+        color_primaries,
+        transfer_characteristic,
+        matrix_coefficients,
+        has_luma_qmat,
+        has_chroma_qmat,
+        slice_count,
+        slice_width_mbs,
+    })
+}
+
+/// Independent structural inspection result for a SMPTE ST 2019 VC-3 DNxHR frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnxHrFrameInspection {
+    pub width: usize,
+    pub height: usize,
+    pub compression_id: u32,
+    pub qscale: u8,
+    pub slice_rows: usize,
+    pub total_bytes: usize,
+}
+
+/// Independently verify SMPTE ST 2019 VC-3 DNxHR coding-unit prefix, header
+/// layout, compression ID, and slice-table byte accounting.
+pub fn verify_dnxhr_st2019_frame(frame: &[u8]) -> R<DnxHrFrameInspection> {
+    if frame.len() < 640 {
+        return Err("DNxHR frame shorter than 640-byte VC-3 header".into());
+    }
+    if frame[0..5] != DNXHR_PREFIX {
+        return Err("DNxHR frame missing SMPTE ST 2019 00-00-02-80-01 prefix".into());
+    }
+    let height = usize::from(u16::from_be_bytes([frame[24], frame[25]]));
+    let width = usize::from(u16::from_be_bytes([frame[26], frame[27]]));
+    if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("Invalid DNxHR dimensions {width}x{height}"));
+    }
+    let compression_id = u32::from_be_bytes([frame[40], frame[41], frame[42], frame[43]]);
+    if !matches!(compression_id, 1272 | 1273 | 1274) {
+        return Err(format!("Invalid DNxHR CID {compression_id}"));
+    }
+    let qscale = frame[44];
+    if qscale == 0 {
+        return Err("DNxHR qscale must be non-zero".into());
+    }
+    let slice_rows = usize::from(u16::from_be_bytes([frame[46], frame[47]]));
+    if slice_rows != height.div_ceil(16) {
+        return Err(format!(
+            "DNxHR slice_rows ({slice_rows}) != ceil(height/16) ({})",
+            height.div_ceil(16)
+        ));
+    }
+    let mut cursor = 640 + slice_rows * 4;
+    if cursor > frame.len() {
+        return Err("DNxHR slice offset table overruns frame".into());
+    }
+    for row in 0..slice_rows {
+        let slen = u32::from_be_bytes([
+            frame[640 + row * 4],
+            frame[640 + row * 4 + 1],
+            frame[640 + row * 4 + 2],
+            frame[640 + row * 4 + 3],
+        ]) as usize;
+        if slen == 0 || cursor + slen > frame.len() {
+            return Err(format!("DNxHR slice row {row} out of bounds (len={slen})"));
+        }
+        cursor += slen;
+    }
+    if cursor != frame.len() {
+        return Err(format!(
+            "DNxHR slices ended at {cursor}, expected exact frame length {}",
+            frame.len()
+        ));
+    }
+    Ok(DnxHrFrameInspection {
+        width,
+        height,
+        compression_id,
+        qscale,
+        slice_rows,
+        total_bytes: frame.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

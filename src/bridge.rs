@@ -4583,6 +4583,8 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Unattended background radio/podcast recording scheduler running with the server.
+    radio_scheduler: Option<crate::radio_podcast::SchedulerGuard>,
 }
 #[derive(Default)]
 struct Desktop {
@@ -4864,6 +4866,10 @@ impl State {
         if !address.starts_with("http") {
             return Err(address);
         }
+        s.radio_scheduler = Some(crate::radio_podcast::SchedulerGuard::start(
+            crate::queue::home(),
+            crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+        ));
         Ok((s, rx))
     }
 }
@@ -5521,6 +5527,8 @@ impl Desktop {
                     "qp": {"type": "integer", "minimum": 0, "maximum": 51},
                     "crf": {"type": "integer", "minimum": 0, "maximum": 51},
                     "cfr": {"type": "boolean"},
+                    "target_fps": {"type": "string"},
+                    "fps": {"type": "string"},
                     "audio_resync_ms": {"type": "integer", "minimum": -600000, "maximum": 600000}
                 });
             } else if name == "radio_podcast" {
@@ -5539,7 +5547,10 @@ impl Desktop {
                         "schedule_add",
                         "schedule_list",
                         "schedule_remove",
-                        "schedule_run"
+                        "schedule_run",
+                        "scheduler_start",
+                        "scheduler_stop",
+                        "scheduler_status"
                     ]},
                     "url": {"type": "string"},
                     "output_dir": {"type": "string"},
@@ -5552,6 +5563,7 @@ impl Desktop {
                     "max_tracks": {"type": "integer", "minimum": 1},
                     "max_episodes": {"type": "integer", "minimum": 1},
                     "timeout_ms": {"type": "integer", "minimum": 100},
+                    "poll_interval_ms": {"type": "integer", "minimum": 100, "maximum": 60000},
                     "artist": {"type": "string"},
                     "title": {"type": "string"},
                     "id": {"type": "string"},

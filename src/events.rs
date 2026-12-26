@@ -3,8 +3,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
     crate::dazzle_studio_shell::validate_shipped_studio_shell()
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+    crate::codec_widgets::validate_shipped_codec_declarations()
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+    crate::audio_sub_widgets::validate_shipped_declarations()
+        .map_err(|e| format!("the shipped audio/subtitle widget declarations drifted: {e}"))?;
     crate::capture_monitor_picker::validate_shipped_declaration()
         .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
     crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
@@ -156,6 +158,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let _radio_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {

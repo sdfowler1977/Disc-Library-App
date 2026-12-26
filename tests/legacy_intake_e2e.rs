@@ -11,7 +11,10 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "support/tls12_loopback.rs"]
+mod tls12_loopback;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 const DIF_BLOCK_SIZE: usize = 80;
@@ -64,6 +67,36 @@ fn command(data: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     command.current_dir(data).args(args).env("DISC_LIBRARY_DATA", data);
     command
+}
+
+fn cli_ok_env(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let mut cmd = command(data, args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("the product binary runs");
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
+}
+
+fn cli_fails_env(data: &Path, args: &[&str], remove_envs: &[&str]) -> String {
+    let mut cmd = command(data, args);
+    for k in remove_envs {
+        cmd.env_remove(k);
+    }
+    let output = cmd.output().expect("the product binary runs");
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
 }
 
 fn run_cli(data: &Path, args: &[&str]) -> Output {
@@ -128,9 +161,17 @@ struct Server {
 
 impl Server {
     fn start(data: &Path) -> Self {
+        Self::start_with_env(data, &[])
+    }
+
+    fn start_with_env(data: &Path, envs: &[(&str, &str)]) -> Self {
         seed_settings(data);
         let port = free_port();
-        let child = command(data, &["--serve", &port.to_string()])
+        let mut cmd = command(data, &["--serve", &port.to_string()]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = cmd
             .stdout(Stdio::piped())
             .spawn()
             .expect("the server starts");
@@ -1934,6 +1975,10 @@ fn blocker5_radio_podcast_wishlist_and_scheduler_work_via_cli_and_mcp() {
     let ep_path = pod_dl["episodes"][0]["path"].as_str().unwrap();
     assert_eq!(fs::read(ep_path).unwrap(), episode_audio);
 
+    // Stop the live MCP server (whose unattended background scheduler would otherwise
+    // claim due jobs automatically) before testing offline CLI schedule_add + schedule_run.
+    drop(server);
+
     // 5. Scheduled radio recording via CLI.
     let sched_dir = scratch.path().join("sched-out");
     let _ = cli_ok(
@@ -1969,4 +2014,813 @@ fn blocker5_radio_podcast_wishlist_and_scheduler_work_via_cli_and_mcp() {
     let _ = h1.join();
     let _ = h2.join();
     let _ = h_pod.join();
+}
+
+#[test]
+fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bitrates() {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mezzanine::{verify_dnxhr_st2019_frame, verify_prores_rdd36_frame},
+        types::MemoryPolicy,
+    };
+
+    let scratch = Scratch::new("cfr-premiere");
+    let data = scratch.data();
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+
+    // Build a real VFR H.264-in-FLV clip with 5 visually distinct solid-luma frames
+    // (Y = 40, 80, 120, 160, 200) at timestamps 0, 40, 160, 170, 200 ms (nominal 25 fps / 40 ms):
+    // - 120 ms gap after frame 1 (40 -> 160 ms): CFR must duplicate frame 1 twice (at 80, 120 ms)
+    // - 10 ms burst at frame 3 (160 -> 170 -> 200 ms): CFR must drop frame 3
+    let (w, h) = (128usize, 96usize);
+    let mut enc_cfg = H264EncoderConfig::new(w, h, 25, 2_000);
+    enc_cfg.rate_control = RateControlMode::Cqp { qp: 14 };
+    enc_cfg.keyframe_interval = 1;
+    let mut enc = RealH264Encoder::with_config(enc_cfg);
+    let avcc = enc.avcc_record();
+    let lumas = [40u8, 80, 120, 160, 200];
+    let pts_list = [0u32, 40, 160, 170, 200];
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+
+    let vfr_flv = scratch.path().join("vfr_source.flv");
+    let mut flv = flv_header();
+    flv.extend_from_slice(&flv_tag(
+        18,
+        0,
+        &build_metadata(0.24, w as u32, h as u32, 25.0),
+    ));
+    let mut seq_tag = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq_tag.extend_from_slice(&avcc);
+    flv.extend_from_slice(&flv_tag(9, 0, &seq_tag));
+    flv.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x12, 0x10]));
+    for (&luma, &pts_ms) in lumas.iter().zip(pts_list.iter()) {
+        let y = vec![luma; w * h];
+        let (cf, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, u64::from(pts_ms) * 1_000, true);
+        let mut tag_body = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+        tag_body.extend_from_slice(&cf.avcc_sample);
+        flv.extend_from_slice(&flv_tag(9, pts_ms, &tag_body));
+    }
+    flv.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
+    fs::write(&vfr_flv, &flv).unwrap();
+
+    // 1. action=remux with cfr=true on VFR input must refuse honestly.
+    let remux_out = scratch.path().join("remux_refused.mp4");
+    let remux_err = intake_cli_fails(
+        &data,
+        json!({
+            "action": "remux",
+            "source": vfr_flv.display().to_string(),
+            "output": remux_out.display().to_string(),
+            "cfr": true,
+        }),
+    );
+    assert!(
+        remux_err.contains("convert"),
+        "remux with cfr=true on VFR must direct caller to convert: {remux_err}"
+    );
+    assert!(!remux_out.exists());
+
+    // 2. action=convert with ONLY cfr=true (no video_codec!) MUST trigger real CFR resampling.
+    let cfr_mp4 = scratch.path().join("conformed_cfr.mp4");
+    let cfr_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_flv.display().to_string(),
+            "output": cfr_mp4.display().to_string(),
+            "cfr": true,
+        }),
+    );
+    assert_eq!(cfr_res["transcoded"], json!(true));
+    assert_eq!(cfr_res["cfr"], json!(true));
+    assert_eq!(cfr_res["cfr_applied"], json!(true));
+    assert_eq!(cfr_res["source_vfr"], json!(true));
+    assert_eq!(cfr_res["frames_in"], json!(5));
+    assert_eq!(cfr_res["frames_out"], json!(6));
+    assert_eq!(cfr_res["frames_duplicated"], json!(2));
+    assert_eq!(cfr_res["frames_dropped"], json!(1));
+    assert!(cfr_res["achieved_bitrate_kbps"].as_u64().unwrap() > 0);
+
+    // Inspect raw MP4 boxes: strictly 1 stts entry (constant 1000-tick delta @ 25000 Hz = exact 25 fps).
+    let cfr_bytes = fs::read(&cfr_mp4).unwrap();
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&cfr_mp4).unwrap();
+    let vtrack = tracks.iter().find(|t| t.is_video()).expect("CFR video track");
+    assert_eq!(vtrack.timescale, 25_000);
+    assert_eq!(vtrack.sizes.len(), 6);
+    assert_eq!(vtrack.sample_durations, vec![1000u32; 6]);
+    let stts_boxes = find_iso_boxes(&cfr_bytes, b"stts");
+    let vid_stts = stts_boxes[0];
+    let entry_count = u32::from_be_bytes([vid_stts[4], vid_stts[5], vid_stts[6], vid_stts[7]]);
+    assert_eq!(entry_count, 1, "CFR video track must have a single constant stts entry");
+
+    // Decode all 6 output frames and verify exact visual duplication & drop cadence!
+    let mut dec = BaselineH264Decoder::from_avcc(&vtrack.avcc_record).expect("valid avcC");
+    let mut mean_lumas = Vec::new();
+    for (&off, &sz) in vtrack.offsets.iter().zip(vtrack.sizes.iter()) {
+        let sample = &cfr_bytes[off as usize..off as usize + sz as usize];
+        let pic = dec.decode_avcc_sample(sample).expect("CFR frame decodes");
+        let mean = pic.y.iter().map(|&p| u64::from(p)).sum::<u64>() / (pic.y.len() as u64);
+        mean_lumas.push(mean as i64);
+    }
+    let expected_lumas = [40i64, 80, 80, 80, 120, 200];
+    for (idx, (&got, &exp)) in mean_lumas.iter().zip(expected_lumas.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() <= 14,
+            "CFR frame {idx} luma mismatch: got {got}, expected ~{exp} (full={mean_lumas:?})"
+        );
+    }
+
+    // 3. action=convert with cfr=false preserves real VFR stts deltas and reports cfr=false truthfully.
+    let vfr_mp4 = scratch.path().join("preserved_vfr.mp4");
+    let vfr_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_flv.display().to_string(),
+            "output": vfr_mp4.display().to_string(),
+            "video_codec": "h264",
+            "cfr": false,
+        }),
+    );
+    assert_eq!(vfr_res["cfr"], json!(false));
+    assert_eq!(vfr_res["cfr_applied"], json!(false));
+    assert_eq!(vfr_res["source_vfr"], json!(true));
+    assert_eq!(vfr_res["frames_in"], json!(5));
+    assert_eq!(vfr_res["frames_out"], json!(5));
+    let vfr_tracks = disc_library::media_pipeline::mp4::read_tracks(&vfr_mp4).unwrap();
+    let vfr_vt = vfr_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(vfr_vt.timescale, 90_000);
+    assert_eq!(vfr_vt.sample_durations[0], 3_600); // 40 ms
+    assert_eq!(vfr_vt.sample_durations[1], 10_800); // 120 ms
+    assert_eq!(vfr_vt.sample_durations[2], 900); // 10 ms
+    assert_eq!(vfr_vt.sample_durations[3], 2_700); // 30 ms
+
+    // 4. target_fps="30000/1001" produces exact NTSC 29.97 CFR rational clock.
+    let ntsc_mp4 = scratch.path().join("conformed_ntsc.mp4");
+    let ntsc_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_flv.display().to_string(),
+            "output": ntsc_mp4.display().to_string(),
+            "cfr": true,
+            "target_fps": "30000/1001",
+        }),
+    );
+    assert_eq!(ntsc_res["cfr"], json!(true));
+    assert_eq!(ntsc_res["fps"], json!("30000/1001"));
+    let ntsc_tracks = disc_library::media_pipeline::mp4::read_tracks(&ntsc_mp4).unwrap();
+    let ntsc_vt = ntsc_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(ntsc_vt.timescale, 30_000);
+    assert!(ntsc_vt.sample_durations.iter().all(|&d| d == 1001));
+
+    // 5. Premiere rate control modes (VBR 1-pass, VBR 2-pass, CBR, CRF, CQP) + measured bitrates
+    //    and independent SMPTE RDD 36 / ST 2019 mezzanine verification.
+    let raw_yuv = scratch.path().join("moving_160x96_25f.yuv");
+    let (mw, mh) = (160usize, 96usize);
+    let mut yuv_data = Vec::new();
+    for f in 0..25usize {
+        for r in 0..mh {
+            for c in 0..mw {
+                yuv_data.push(((c * 3 + r * 5 + f * 17) % 200 + 24) as u8);
+            }
+        }
+        yuv_data.extend(std::iter::repeat_n(128u8, (mw / 2) * (mh / 2) * 2));
+    }
+    fs::write(&raw_yuv, &yuv_data).unwrap();
+    // Wrap raw YUV frames into a real H.264 MP4 fixture (25 frames @ 25 fps = 1.0 s).
+    let mut src_enc = RealH264Encoder::new(mw, mh, 25, 3_000);
+    let src_avcc = src_enc.avcc_record();
+    let src_flv = scratch.path().join("moving_1s.flv");
+    let mut mflv = flv_header();
+    mflv.extend_from_slice(&flv_tag(18, 0, &build_metadata(1.0, mw as u32, mh as u32, 25.0)));
+    let mut mseq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    mseq.extend_from_slice(&src_avcc);
+    mflv.extend_from_slice(&flv_tag(9, 0, &mseq));
+    let y_sz = mw * mh;
+    let uv_sz = (mw / 2) * (mh / 2);
+    let f_sz = y_sz + uv_sz * 2;
+    for f in 0..25usize {
+        let base = f * f_sz;
+        let (cf, _) = src_enc.encode_yuv420p(
+            &topo,
+            &yuv_data[base..base + y_sz],
+            &yuv_data[base + y_sz..base + y_sz + uv_sz],
+            &yuv_data[base + y_sz + uv_sz..base + f_sz],
+            (f as u64) * 40_000,
+            f == 0,
+        );
+        let mut body = vec![if cf.keyframe { 0x17 } else { 0x27 }, 0x01, 0x00, 0x00, 0x00];
+        body.extend_from_slice(&cf.avcc_sample);
+        mflv.extend_from_slice(&flv_tag(9, (f * 40) as u32, &body));
+    }
+    fs::write(&src_flv, &mflv).unwrap();
+
+    let vbr2_out = scratch.path().join("rc_vbr2.mp4");
+    let vbr2 = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": vbr2_out.display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "vbr_2pass",
+            "bitrate_kbps": 1200,
+            "max_bitrate_kbps": 2400,
+            "vbr_passes": 2,
+            "cfr": true,
+        }),
+    );
+    let vbr2_tracks = disc_library::media_pipeline::mp4::read_tracks(&vbr2_out).unwrap();
+    let vbr2_vt = vbr2_tracks.iter().find(|t| t.is_video()).unwrap();
+    let actual_bytes: u64 = vbr2_vt.sizes.iter().map(|&s| u64::from(s)).sum();
+    let expected_kbps = (actual_bytes * 8 + 500) / 1000;
+    assert_eq!(vbr2["achieved_bitrate_kbps"], json!(expected_kbps));
+    assert!(vbr2["peak_1s_bitrate_kbps"].as_u64().unwrap() >= expected_kbps);
+
+    let crf_hi = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": scratch.path().join("rc_crf18.mp4").display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "crf",
+            "crf": 18,
+            "cfr": true,
+        }),
+    );
+    let crf_lo = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": scratch.path().join("rc_crf36.mp4").display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "crf",
+            "crf": 36,
+            "cfr": true,
+        }),
+    );
+    assert!(
+        crf_hi["achieved_bitrate_kbps"].as_u64().unwrap()
+            > crf_lo["achieved_bitrate_kbps"].as_u64().unwrap(),
+        "CRF 18 must achieve higher bitrate than CRF 36 ({} vs {})",
+        crf_hi["achieved_bitrate_kbps"],
+        crf_lo["achieved_bitrate_kbps"]
+    );
+
+    let cqp_hi = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": scratch.path().join("rc_cqp18.mp4").display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "cqp",
+            "qp": 18,
+            "cfr": true,
+        }),
+    );
+    let cqp_lo = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": scratch.path().join("rc_cqp36.mp4").display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "cqp",
+            "qp": 36,
+            "cfr": true,
+        }),
+    );
+    assert!(
+        cqp_hi["achieved_bitrate_kbps"].as_u64().unwrap()
+            > cqp_lo["achieved_bitrate_kbps"].as_u64().unwrap(),
+        "CQP 18 must achieve higher bitrate than CQP 36"
+    );
+
+    let cbr = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_flv.display().to_string(),
+            "output": scratch.path().join("rc_cbr.mp4").display().to_string(),
+            "video_codec": "h264",
+            "rate_control": "cbr",
+            "bitrate_kbps": 1000,
+            "cfr": true,
+        }),
+    );
+    assert_eq!(cbr["rate_control"], json!("cbr"));
+    assert!(cbr["achieved_bitrate_kbps"].as_u64().unwrap() > 0);
+
+    // Independent structural spec verification on ProRes 422 and DNxHR HQ QuickTime MOV outputs.
+    let pr_mov = scratch.path().join("spec_prores.mov");
+    let _ = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_flv.display().to_string(),
+            "output": pr_mov.display().to_string(),
+            "video_codec": "prores_422",
+            "cfr": true,
+        }),
+    );
+    let pr_raw = fs::read(&pr_mov).unwrap();
+    assert!(pr_raw.windows(16).any(|w| w == b"Apple ProRes 422"), "QuickTime compressorname");
+    assert!(pr_raw.windows(4).any(|w| w == b"fiel"), "QuickTime fiel atom");
+    let pr_tracks = disc_library::media_pipeline::mp4::read_tracks(&pr_mov).unwrap();
+    let pr_vt = pr_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(pr_vt.sizes.len(), 6, "CFR ProRes output must also carry 6 conformed frames");
+    let pr_sample0 = &pr_raw[pr_vt.offsets[0] as usize..pr_vt.offsets[0] as usize + pr_vt.sizes[0] as usize];
+    let pr_spec = verify_prores_rdd36_frame(pr_sample0).expect("SMPTE RDD 36 spec check passes");
+    assert_eq!((pr_spec.width, pr_spec.height), (128, 96));
+    assert!(pr_spec.has_luma_qmat && pr_spec.has_chroma_qmat);
+
+    let dnx_mov = scratch.path().join("spec_dnxhr.mov");
+    let _ = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_flv.display().to_string(),
+            "output": dnx_mov.display().to_string(),
+            "video_codec": "dnxhr_hq",
+            "cfr": true,
+        }),
+    );
+    let dnx_raw = fs::read(&dnx_mov).unwrap();
+    assert!(dnx_raw.windows(4).any(|w| w == b"fiel"));
+    assert!(dnx_raw.windows(4).any(|w| w == b"ACLR"));
+    assert!(dnx_raw.windows(4).any(|w| w == b"APRG"));
+    assert!(dnx_raw.windows(4).any(|w| w == b"ARES"));
+    let dnx_tracks = disc_library::media_pipeline::mp4::read_tracks(&dnx_mov).unwrap();
+    let dnx_vt = dnx_tracks.iter().find(|t| t.is_video()).unwrap();
+    let dnx_sample0 = &dnx_raw[dnx_vt.offsets[0] as usize..dnx_vt.offsets[0] as usize + dnx_vt.sizes[0] as usize];
+    let dnx_spec = verify_dnxhr_st2019_frame(dnx_sample0).expect("SMPTE ST 2019 spec check passes");
+    assert_eq!(dnx_spec.compression_id, 1272);
+    assert_eq!((dnx_spec.width, dnx_spec.height), (128, 96));
+}
+
+#[test]
+fn p1_02_https_radio_icy_redirect_podcast_and_untrusted_cert_rejection() {
+    let scratch = Scratch::new("https-radio");
+    let data = scratch.data();
+    let identity = tls12_loopback::TlsCertIdentity::generate_localhost();
+    let ca_path = scratch.path().join("loopback-ca.pem");
+    fs::write(&ca_path, &identity.cert_pem).unwrap();
+    let ca_str = ca_path.display().to_string();
+
+    fn make_https_icy(station: &str, s1: &str, s2: &str) -> Vec<u8> {
+        let metaint = 512usize;
+        let meta = |t: &str| {
+            let s = format!("StreamTitle='{t}';");
+            let blocks = s.len().div_ceil(16);
+            let mut out = vec![blocks as u8];
+            out.extend_from_slice(s.as_bytes());
+            out.resize(1 + blocks * 16, 0);
+            out
+        };
+        let mut resp = format!(
+            "ICY 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: {station}\r\nicy-genre: Synth\r\nicy-br: 192\r\nicy-metaint: {metaint}\r\n\r\n"
+        )
+        .into_bytes();
+        let mut c1 = vec![0xAAu8; metaint];
+        c1[0] = 0xFF; c1[1] = 0xFB;
+        let mut c2 = vec![0xBBu8; metaint];
+        c2[0] = 0xFF; c2[1] = 0xFB;
+        let mut c3 = vec![0xCCu8; metaint];
+        c3[0] = 0xFF; c3[1] = 0xFB;
+        resp.extend_from_slice(&c1);
+        resp.extend_from_slice(&meta(s1));
+        resp.extend_from_slice(&c2);
+        resp.extend_from_slice(&meta(s2));
+        resp.extend_from_slice(&c3);
+        resp
+    }
+
+    let episode_audio = b"\xFF\xFB\x90\x00HTTPS-PODCAST-EPISODE-BYTES-9876543210".to_vec();
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let id_clone = identity.clone();
+    let ep_clone = episode_audio.clone();
+    // Expect 6 connections: (1) untrusted rejection handshake, (2) verified HTTPS radio,
+    // (3) HTTP->HTTPS redirect radio, (4) HTTPS podcast probe, (5) HTTPS podcast download feed,
+    // (6) HTTPS podcast download enclosure.
+    let tls_thread = std::thread::spawn(move || {
+        let icy_body = make_https_icy("Secure FM", "Aurora - Solar Wind", "Vektor - Crystal Pulse");
+        let rss = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>Secure Audio Show</title><item><title>TLS Episode 01</title><enclosure url=\"https://localhost:{tls_port}/ep1.mp3\" length=\"{}\" type=\"audio/mpeg\"/></item></channel></rss>",
+            ep_clone.len()
+        );
+        for _ in 0..6 {
+            if let Ok((stream, _)) = tls_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let icy_ref = &icy_body;
+                let rss_ref = &rss;
+                let ep_ref = &ep_clone;
+                let _ = tls12_loopback::serve_https_once(stream, &id_clone, |req| {
+                    if req.starts_with("GET /live ") {
+                        icy_ref.clone()
+                    } else if req.starts_with("GET /ep1.mp3 ") {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ep_ref.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(ep_ref);
+                        out
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss_ref}",
+                            rss_ref.len()
+                        )
+                        .into_bytes()
+                    }
+                });
+            }
+        }
+    });
+
+    // Plain HTTP redirector -> HTTPS radio station.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redir_listener.local_addr().unwrap().port();
+    let redir_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = redir_listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://localhost:{tls_port}/live\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // 1. Untrusted self-signed cert MUST fail when SSL_CERT_FILE is absent.
+    let untrusted_dir = scratch.path().join("untrusted-out");
+    let err = cli_fails_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "capture_station",
+                "url": format!("https://localhost:{tls_port}/live"),
+                "output_dir": untrusted_dir.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &["SSL_CERT_FILE"],
+    );
+    assert!(
+        !err.is_empty(),
+        "untrusted HTTPS certificate must be rejected"
+    );
+
+    // 2. Trusted HTTPS ICY capture with wishlist matching & ID3v2.3 tagging.
+    let _ = cli_ok_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "wishlist_add",
+                "id": "wl-https",
+                "artist": "Vektor",
+                "title": "Crystal Pulse"
+            })
+            .to_string(),
+        ],
+        &[("SSL_CERT_FILE", &ca_str)],
+    );
+    let https_dir = scratch.path().join("https-radio-out");
+    let cap = cli_ok_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "capture_station",
+                "url": format!("https://localhost:{tls_port}/live"),
+                "output_dir": https_dir.display().to_string(),
+                "split_on_metadata": true,
+                "write_tags": true,
+            })
+            .to_string(),
+        ],
+        &[("SSL_CERT_FILE", &ca_str)],
+    );
+    let tracks = cap["report"]["tracks"].as_array().unwrap();
+    assert!(tracks.len() >= 2, "HTTPS ICY capture must split songs: {cap}");
+    let matched = tracks
+        .iter()
+        .find(|t| t["title"] == "Crystal Pulse")
+        .expect("HTTPS wishlist song captured");
+    let mp3 = fs::read(matched["path"].as_str().unwrap()).unwrap();
+    assert_eq!(&mp3[..3], b"ID3");
+
+    // 3. HTTP -> HTTPS redirect transparently upgrades to verified TLS.
+    let redir_dir = scratch.path().join("redir-https-out");
+    let redir_cap = cli_ok_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "capture_station",
+                "url": format!("http://127.0.0.1:{redir_port}/redirect"),
+                "output_dir": redir_dir.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[("SSL_CERT_FILE", &ca_str)],
+    );
+    assert_eq!(redir_cap["report"]["station"], json!("Secure FM"));
+    assert!(redir_cap["report"]["tracks"].as_array().unwrap().len() >= 2);
+
+    // 4. HTTPS Podcast RSS probe + HTTPS enclosure download.
+    let probe = cli_ok_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "podcast_probe",
+                "url": format!("https://localhost:{tls_port}/feed.xml"),
+            })
+            .to_string(),
+        ],
+        &[("SSL_CERT_FILE", &ca_str)],
+    );
+    assert_eq!(probe["show"], json!("Secure Audio Show"));
+    assert_eq!(probe["episode_count"], json!(1));
+
+    let pod_dir = scratch.path().join("https-podcast-out");
+    let dl = cli_ok_env(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "podcast_download",
+                "url": format!("https://localhost:{tls_port}/feed.xml"),
+                "output_dir": pod_dir.display().to_string(),
+                "max_episodes": 1,
+            })
+            .to_string(),
+        ],
+        &[("SSL_CERT_FILE", &ca_str)],
+    );
+    assert_eq!(dl["episodes_downloaded"], json!(1));
+    let ep_path = dl["episodes"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read(ep_path).unwrap(), episode_audio);
+
+    let _ = redir_thread.join();
+    let _ = tls_thread.join();
+}
+
+#[test]
+fn p1_03_unattended_background_scheduler_executes_due_radio_and_podcast_without_manual_run() {
+    let scratch = Scratch::new("unattended-sched");
+    let data = scratch.data();
+    let identity = tls12_loopback::TlsCertIdentity::generate_localhost();
+    let ca_path = scratch.path().join("sched-ca.pem");
+    fs::write(&ca_path, &identity.cert_pem).unwrap();
+    let ca_str = ca_path.display().to_string();
+
+    // HTTPS radio station served to the unattended scheduler.
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let id_clone = identity.clone();
+    let radio_thread = std::thread::spawn(move || {
+        if let Ok((stream, _)) = tls_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            let _ = tls12_loopback::serve_https_once(stream, &id_clone, |_req| {
+                let mut body = b"ICY 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Auto FM\r\nicy-metaint: 256\r\n\r\n".to_vec();
+                let mut c1 = vec![0xAAu8; 256];
+                c1[0] = 0xFF; c1[1] = 0xFB;
+                let title = b"StreamTitle='Auto Artist - Night Signal';";
+                let blocks = title.len().div_ceil(16);
+                let mut meta = vec![blocks as u8];
+                meta.extend_from_slice(title);
+                meta.resize(1 + blocks * 16, 0);
+                let mut c2 = vec![0xBBu8; 256];
+                c2[0] = 0xFF; c2[1] = 0xFB;
+                body.extend_from_slice(&c1);
+                body.extend_from_slice(&meta);
+                body.extend_from_slice(&c2);
+                body
+            });
+        }
+    });
+
+    // HTTP podcast server for recurring unattended download.
+    let ep_bytes = b"\xFF\xFB\x90\x00UNATTENDED-PODCAST-AUDIO-OK".to_vec();
+    let pod_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pod_port = pod_listener.local_addr().unwrap().port();
+    let ep_clone = ep_bytes.clone();
+    let pod_thread = std::thread::spawn(move || {
+        let rss = format!(
+            "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Auto Pod</title><item><title>Auto Ep</title><enclosure url=\"http://127.0.0.1:{pod_port}/ep.mp3\" length=\"{}\" type=\"audio/mpeg\"/></item></channel></rss>",
+            ep_clone.len()
+        );
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = pod_listener.accept() {
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                if head.contains("GET /ep.mp3") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ep_clone.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&ep_clone);
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss}",
+                        rss.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    // Start real headless `--serve` server: background scheduler MUST auto-start!
+    let server = Server::start_with_env(&data, &[("SSL_CERT_FILE", &ca_str)]);
+    server.handshake();
+
+    let status = server.call("radio_podcast", json!({"action": "status"}));
+    assert_eq!(status["https_supported"], json!(true));
+    assert_eq!(
+        status["scheduler"]["running"],
+        json!(true),
+        "headless server must auto-start unattended recording scheduler: {status}"
+    );
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let radio_out = scratch.path().join("auto-radio");
+    let pod_out = scratch.path().join("auto-pod");
+
+    // Schedule both jobs 1 second in the future; NEVER call schedule_run!
+    let added_radio = server.call(
+        "radio_podcast",
+        json!({
+            "action": "schedule_add",
+            "id": "auto-radio-https",
+            "label": "Auto FM",
+            "kind": "radio",
+            "url": format!("https://localhost:{tls_port}/stream"),
+            "output_dir": radio_out.display().to_string(),
+            "start_epoch_secs": now + 1,
+            "interval_minutes": 0,
+        }),
+    );
+    assert_eq!(added_radio["scheduler_running"], json!(true));
+
+    let _ = server.call(
+        "radio_podcast",
+        json!({
+            "action": "schedule_add",
+            "id": "auto-podcast-rec",
+            "label": "Auto Pod",
+            "kind": "podcast",
+            "url": format!("http://127.0.0.1:{pod_port}/feed.xml"),
+            "output_dir": pod_out.display().to_string(),
+            "start_epoch_secs": now + 1,
+            "interval_minutes": 60,
+        }),
+    );
+
+    // Wait for unattended background execution (NO manual schedule_run!).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut both_done = false;
+    let mut final_list = Value::Null;
+    while Instant::now() < deadline {
+        let list = server.call("radio_podcast", json!({"action": "schedule_list"}));
+        let arr = list["schedules"].as_array().cloned().unwrap_or_default();
+        let r_done = arr.iter().any(|s| s["id"] == "auto-radio-https" && s["run_count"] == 1);
+        let p_done = arr.iter().any(|s| s["id"] == "auto-podcast-rec" && s["run_count"] == 1);
+        if r_done && p_done {
+            both_done = true;
+            final_list = list;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        both_done,
+        "scheduled jobs did not run unattended within timeout; last status: {}",
+        server.call("radio_podcast", json!({"action": "schedule_list"}))
+    );
+
+    let scheds = final_list["schedules"].as_array().unwrap();
+    let r_sched = scheds.iter().find(|s| s["id"] == "auto-radio-https").unwrap();
+    assert_eq!(r_sched["last_status"], json!("completed"));
+    assert_eq!(r_sched["enabled"], json!(false), "one-shot schedule disables after unattended completion");
+
+    let p_sched = scheds.iter().find(|s| s["id"] == "auto-podcast-rec").unwrap();
+    assert_eq!(p_sched["last_status"], json!("completed"));
+    assert_eq!(p_sched["enabled"], json!(true), "recurring schedule stays enabled");
+    assert!(p_sched["next_run_epoch_secs"].as_u64().unwrap() >= now + 3500);
+
+    let sstat = server.call("radio_podcast", json!({"action": "scheduler_status"}));
+    assert_eq!(sstat["scheduler"]["running"], json!(true));
+    assert!(sstat["scheduler"]["unattended_runs_completed"].as_u64().unwrap() >= 2);
+    assert!(
+        sstat["scheduler"]["recent_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["trigger"] == "unattended" && r["status"] == "completed")
+    );
+
+    // Verify captured audio files actually exist on disk.
+    let radio_files: Vec<_> = fs::read_dir(&radio_out)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(!radio_files.is_empty(), "unattended radio capture wrote MP3 track(s)");
+    let pod_ep = pod_out.join("Podcasts").join("Auto Pod").join("Auto Ep.mp3");
+    assert_eq!(fs::read(&pod_ep).unwrap(), ep_bytes);
+
+    // Exercise explicit stop & restart controls.
+    let stopped = server.call("radio_podcast", json!({"action": "scheduler_stop"}));
+    assert_eq!(stopped["scheduler"]["running"], json!(false));
+    let restarted = server.call(
+        "radio_podcast",
+        json!({"action": "scheduler_start", "poll_interval_ms": 500}),
+    );
+    assert_eq!(restarted["scheduler"]["running"], json!(true));
+    assert_eq!(restarted["scheduler"]["poll_interval_ms"], json!(500));
+
+    let _ = radio_thread.join();
+    let _ = pod_thread.join();
+}
+
+#[test]
+fn p2_02_widget_modules_are_wired_into_production_cli_and_mcp() {
+    let scratch = Scratch::new("widget-wiring");
+    let data = scratch.data();
+
+    // 1. codec_widgets wired live via CLI & MCP.
+    let cli_cw = cli_ok(&data, &["--codec-widgets", "{}"]);
+    assert_eq!(
+        cli_cw["operation"],
+        json!("codec_widgets"),
+        "CLI --codec-widgets must return codec_widgets payload: {cli_cw}"
+    );
+    assert_eq!(
+        cli_cw["state"]["widget.disc-library.encoder-telemetry"]["state"],
+        json!("measured"),
+        "CLI --codec-widgets must expose measured encoder telemetry: {cli_cw}"
+    );
+    assert!(
+        cli_cw["encoder"]["measured_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
+        "CLI --codec-widgets must report measured bitrate: {cli_cw}"
+    );
+    let server = Server::start(&data);
+    server.handshake();
+    let mcp_cw = server.call("codec_widgets", json!({}));
+    assert_eq!(
+        mcp_cw["operation"],
+        json!("codec_widgets"),
+        "MCP codec_widgets response: {mcp_cw}"
+    );
+    assert_eq!(
+        mcp_cw["state"]["widget.disc-library.encoder-telemetry"]["state"],
+        json!("measured"),
+        "MCP codec_widgets encoder telemetry state: {mcp_cw}"
+    );
+
+    // 2. audio_sub_widgets (SubtitlesChaptersSurface) wired live via --scene-chapters.
+    let m2v = disc_library::media_pipeline::mpeg2::generate_mpeg2_clip(
+        &disc_library::media_pipeline::mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 10,
+            aspect: disc_library::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        },
+    );
+    let clip_m2v = scratch.path().join("chap_src.m2v");
+    fs::write(&clip_m2v, &m2v).unwrap();
+    let chaps = cli_ok(
+        &data,
+        &["--scene-chapters", &clip_m2v.display().to_string(), "--frames", "10"],
+    );
+    assert_eq!(
+        chaps["widget"]["widget"],
+        json!("widget.disc-library.subtitles-chapters"),
+        "--scene-chapters must populate audio_sub_widgets SubtitlesChaptersSurface view: {chaps}"
+    );
+    assert_eq!(
+        chaps["widget"]["contract"],
+        json!("disc-library.chapters")
+    );
 }

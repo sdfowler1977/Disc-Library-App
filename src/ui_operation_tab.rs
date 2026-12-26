@@ -2701,12 +2701,44 @@ fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
             let count = response["episodes_downloaded"].as_u64().unwrap_or(0);
             lines.push(format!("Podcast download ({show}): {count} episode(s) saved"));
         }
+        "scheduler_start" | "scheduler_stop" | "scheduler_status" => {
+            let sched = &response["scheduler"];
+            let running = if sched["running"].as_bool().unwrap_or(false) {
+                "active"
+            } else {
+                "stopped"
+            };
+            let poll = sched["poll_interval_ms"].as_u64().unwrap_or(1000);
+            let done = sched["unattended_runs_completed"].as_u64().unwrap_or(0);
+            let failed = sched["unattended_runs_failed"].as_u64().unwrap_or(0);
+            let due = sched["schedules_due"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Unattended scheduler ({running}, poll {poll} ms): {done} completed · {failed} failed · {due} due"
+            ));
+        }
         _ => {
             let wl = response["wishlist_count"].as_u64().unwrap_or(0);
             let sc = response["schedule_count"].as_u64().unwrap_or(0);
+            let https = if response["https_supported"].as_bool().unwrap_or(true) {
+                "HTTP+HTTPS"
+            } else {
+                "HTTP"
+            };
             lines.push(format!(
-                "Radio & Podcast ({action}): {wl} wishlist item(s) · {sc} schedule(s)"
+                "Radio & Podcast ({action}, {https}): {wl} wishlist item(s) · {sc} schedule(s)"
             ));
+            if let Some(sched) = response.get("scheduler").filter(|v| v.is_object()) {
+                let running = if sched["running"].as_bool().unwrap_or(false) {
+                    "active"
+                } else {
+                    "stopped"
+                };
+                let poll = sched["poll_interval_ms"].as_u64().unwrap_or(1000);
+                let done = sched["unattended_runs_completed"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "Unattended scheduler: {running} ({poll} ms) · {done} unattended run(s)"
+                ));
+            }
         }
     }
     lines
@@ -6559,7 +6591,6 @@ impl App {
                 ("legacy_intake", "demux") => "Demux",
                 ("legacy_intake", "convert") => "Convert",
                 ("legacy_intake", "remux") => "Remux",
-                ("radio_podcast", "status") => "Status",
                 ("radio_podcast", "capture_station") => "Capture radio",
                 ("radio_podcast", "capture_parallel") => "Multi-station",
                 ("radio_podcast", "wishlist_add") => "Add wish",
@@ -6570,7 +6601,10 @@ impl App {
                 ("radio_podcast", "schedule_add") => "Add sched",
                 ("radio_podcast", "schedule_list") => "Schedules",
                 ("radio_podcast", "schedule_remove") => "Remove sched",
-                ("radio_podcast", "schedule_run") => "Run due",
+                ("radio_podcast", "schedule_run") => "Run now",
+                ("radio_podcast", "scheduler_start") => "Start auto",
+                ("radio_podcast", "scheduler_stop") => "Stop auto",
+                ("radio_podcast", "scheduler_status") => "Auto status",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
                 ("captions", "shift") => "Shift",

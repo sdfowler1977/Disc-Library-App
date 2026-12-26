@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5aeed956b793915a239c3214b597450294b45f55828069f8fefbe74b3fcd31de",
+  "content_digest": "sha256:ed98b7d9cc1daeade19cd594593cab02f6fbf97fdf3a16fb16b43b3b352d5a54",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -88,12 +88,12 @@
     "legacy_intake": {
       "label": "Legacy intake",
       "actions": ["probe", "inspect", "demux", "convert", "remux"],
-      "fields": ["source:path", "sources:text", "output:path", "container:choice:mp4|hybrid_mp4|mkv|mov|webm|wav|flac", "tv_system:choice:auto|ntsc|pal", "preserve_timecode:bool", "strict_header_validation:bool", "demux_extract_audio:bool", "video_codec:choice:copy|h264|h264_intra|vp8|prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq", "audio_codec:choice:copy|pcm|aac|vorbis", "rate_control:choice:cbr|vbr|vbr_1pass|vbr_2pass|crf|cqp|lossless", "bitrate_kbps:uint", "max_bitrate_kbps:uint", "vbr_passes:uint", "qp:uint", "crf:uint", "cfr:bool", "audio_resync_ms:int"]
+      "fields": ["source:path", "sources:text", "output:path", "container:choice:mp4|hybrid_mp4|mkv|mov|webm|wav|flac", "tv_system:choice:auto|ntsc|pal", "preserve_timecode:bool", "strict_header_validation:bool", "demux_extract_audio:bool", "video_codec:choice:copy|h264|h264_intra|vp8|prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq", "audio_codec:choice:copy|pcm|aac|vorbis", "rate_control:choice:cbr|vbr|vbr_1pass|vbr_2pass|crf|cqp|lossless", "bitrate_kbps:uint", "max_bitrate_kbps:uint", "vbr_passes:uint", "qp:uint", "crf:uint", "cfr:bool", "target_fps:text", "audio_resync_ms:int"]
     },
     "radio_podcast": {
       "label": "Radio and podcasts",
-      "actions": ["status", "capture_station", "capture_parallel", "wishlist_add", "wishlist_list", "wishlist_remove", "podcast_probe", "podcast_download", "schedule_add", "schedule_list", "schedule_remove", "schedule_run"],
-      "fields": ["url:text", "output_dir:path", "station:text", "split_on_metadata:bool", "write_tags:bool", "wishlist_only:bool", "max_bytes:uint", "max_tracks:uint", "max_episodes:uint", "artist:text", "title:text", "id:text", "label:text", "kind:choice:radio|podcast", "start_epoch_secs:uint", "interval_minutes:uint", "enabled:bool"]
+      "actions": ["status", "capture_station", "capture_parallel", "wishlist_add", "wishlist_list", "wishlist_remove", "podcast_probe", "podcast_download", "schedule_add", "schedule_list", "schedule_remove", "schedule_run", "scheduler_start", "scheduler_stop", "scheduler_status"],
+      "fields": ["url:text", "output_dir:path", "station:text", "split_on_metadata:bool", "write_tags:bool", "wishlist_only:bool", "max_bytes:uint", "max_tracks:uint", "max_episodes:uint", "poll_interval_ms:uint", "artist:text", "title:text", "id:text", "label:text", "kind:choice:radio|podcast", "start_epoch_secs:uint", "interval_minutes:uint", "enabled:bool"]
     },
     "restore_presets": {
       "label": "Restoration presets",

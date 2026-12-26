@@ -2749,18 +2749,28 @@ fn demux_mp4_file(path: &Path) -> R<Vec<FramePacket>> {
         if !is_video && !is_audio {
             continue;
         }
+        let mut acc_ticks = 0u128;
+        let start_ms = t.start_delay_ms;
         for (i, (&sz, &off)) in t.sizes.iter().zip(t.offsets.iter()).enumerate() {
             let keyframe = !is_video
                 || t.sync_samples.is_empty()
                 || t.sync_samples.contains(&((i + 1) as u32));
-            let ts = if t.timescale > 0 && t.sample_delta > 0 {
+            let delta = t
+                .sample_durations
+                .get(i)
+                .copied()
+                .unwrap_or(t.sample_delta);
+            let ts = if t.timescale > 0 && (delta > 0 || !t.sample_durations.is_empty()) {
                 Some(
-                    ((i as u128) * u128::from(t.sample_delta) * 1000 / u128::from(t.timescale))
-                        as u64,
+                    start_ms.saturating_add(
+                        ((acc_ticks * 1000 + u128::from(t.timescale) / 2)
+                            / u128::from(t.timescale)) as u64,
+                    ),
                 )
             } else {
                 None
             };
+            acc_ticks = acc_ticks.saturating_add(u128::from(delta));
             packets.push(FramePacket {
                 frame: i as u64,
                 kind: if is_video { PacketKind::Video } else { PacketKind::Audio },
@@ -3206,6 +3216,8 @@ fn validate_intake_input(input: &Value) -> R<()> {
         "video_codec",
         "audio_codec",
         "rate_control",
+        "target_fps",
+        "fps",
     ];
     const BOOL_FIELDS: &[&str] = &[
         "preserve_timecode",
@@ -3278,6 +3290,9 @@ fn validate_intake_input(input: &Value) -> R<()> {
                             "Unknown legacy_intake rate_control {text:?}; expected cbr, vbr, vbr_1pass, vbr_2pass, crf, cqp, or lossless"
                         ));
                     }
+                }
+                "target_fps" | "fps" => {
+                    let _ = parse_rational_fps(text)?;
                 }
                 _ => crate::tape_media::validate_no_parent_or_control(Path::new(text), field)?,
             }
@@ -4205,8 +4220,60 @@ struct TranscodeOptions {
     vbr_passes: Option<u8>,
     qp: Option<u8>,
     crf: Option<u8>,
+    cfr_explicit: Option<bool>,
     cfr: bool,
+    target_fps: Option<(u32, u32)>,
     audio_resync_ms: i64,
+}
+
+fn parse_rational_fps(raw: &str) -> R<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target_fps must not be empty".into());
+    }
+    if let Some((n_str, d_str)) = trimmed.split_once('/') {
+        let num = n_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid rational target_fps {raw:?}"))?;
+        let den = d_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid rational target_fps {raw:?}"))?;
+        if num == 0 || den == 0 {
+            return Err(format!("target_fps numerator and denominator must be > 0 (got {raw:?})"));
+        }
+        let fps_f = f64::from(num) / f64::from(den);
+        if !(0.5..=1000.0).contains(&fps_f) {
+            return Err(format!("target_fps out of supported range 0.5..=1000 fps (got {raw:?})"));
+        }
+        let g = gcd_u32(num, den);
+        return Ok((num / g, den / g));
+    }
+    match trimmed {
+        "23.976" | "23.98" => return Ok((24_000, 1001)),
+        "29.97" | "29.970" => return Ok((30_000, 1001)),
+        "59.94" | "59.940" => return Ok((60_000, 1001)),
+        _ => {}
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid target_fps {raw:?}"))?;
+    if !val.is_finite() || !(0.5..=1000.0).contains(&val) {
+        return Err(format!("target_fps out of supported range 0.5..=1000 fps (got {raw:?})"));
+    }
+    let rounded = val.round();
+    if (val - rounded).abs() < 1e-6 {
+        return Ok((rounded as u32, 1));
+    }
+    let num = (val * 1000.0).round() as u32;
+    let den = 1000u32;
+    let g = gcd_u32(num.max(1), den);
+    Ok((num.max(1) / g, den / g))
+}
+
+fn fps_equal(a: (u32, u32), b: (u32, u32)) -> bool {
+    u64::from(a.0.max(1)) * u64::from(b.1.max(1)) == u64::from(b.0.max(1)) * u64::from(a.1.max(1))
 }
 
 impl TranscodeOptions {
@@ -4239,7 +4306,11 @@ impl TranscodeOptions {
             .map(|v| v as u8);
         let qp = input.get("qp").and_then(Value::as_u64).map(|v| v as u8);
         let crf = input.get("crf").and_then(Value::as_u64).map(|v| v as u8);
-        let cfr = input.get("cfr").and_then(Value::as_bool).unwrap_or(true);
+        let cfr_explicit = input.get("cfr").and_then(Value::as_bool);
+        let cfr = cfr_explicit.unwrap_or(true);
+        let target_fps = first_input_string(input, &["target_fps", "fps"])
+            .map(parse_rational_fps)
+            .transpose()?;
         let audio_resync_ms = input
             .get("audio_resync_ms")
             .and_then(Value::as_i64)
@@ -4260,7 +4331,9 @@ impl TranscodeOptions {
             vbr_passes,
             qp,
             crf,
+            cfr_explicit,
             cfr,
+            target_fps,
             audio_resync_ms,
         })
     }
@@ -4274,7 +4347,39 @@ impl TranscodeOptions {
             || self.vbr_passes.is_some()
             || self.qp.is_some()
             || self.crf.is_some()
+            || self.target_fps.is_some()
     }
+
+    fn needs_cfr_reencode(&self, source_vfr: bool, source_fps: (u32, u32)) -> bool {
+        (self.cfr_explicit == Some(true) && source_vfr)
+            || self
+                .target_fps
+                .is_some_and(|tf| !fps_equal(tf, source_fps))
+    }
+}
+
+/// Detect whether a sequence of video samples has variable frame timing (VFR)
+/// relative to its nominal rational frame rate.
+fn detect_vfr_samples(samples: &[SampleIndex], nominal_fps: (u32, u32)) -> bool {
+    let ts: Vec<u64> = samples.iter().filter_map(|s| s.timestamp_ms).collect();
+    if ts.len() < 2 {
+        return false;
+    }
+    let nom_ms = 1000.0 * f64::from(nominal_fps.1.max(1)) / f64::from(nominal_fps.0.max(1));
+    let mut min_delta = u64::MAX;
+    let mut max_delta = 0u64;
+    for pair in ts.windows(2) {
+        if pair[1] <= pair[0] {
+            return true;
+        }
+        let d = pair[1] - pair[0];
+        min_delta = min_delta.min(d);
+        max_delta = max_delta.max(d);
+    }
+    if max_delta.saturating_sub(min_delta) > 2 {
+        return true;
+    }
+    (max_delta as f64 - nom_ms).abs() > 2.5 || (min_delta as f64 - nom_ms).abs() > 2.5
 }
 
 /// Compact per-sample index used by the streaming container writers so full
@@ -4734,10 +4839,12 @@ fn build_streaming_plan(
     let video_plan = if video_samples.is_empty() {
         None
     } else {
-        let has_explicit_ts = matches!(
+        let is_vfr = detect_vfr_samples(&video_samples, fps);
+        let has_explicit_ts = (matches!(
             located.family,
             LegacyFamily::Flv | LegacyFamily::ProgramStream | LegacyFamily::DvdIfo
-        ) && video_samples.iter().any(|s| s.timestamp_ms.is_some());
+        ) && video_samples.iter().any(|s| s.timestamp_ms.is_some()))
+            || (located.family == LegacyFamily::IsoBaseMedia && is_vfr);
         let (timescale, default_delta, first_pts_ticks) = if has_explicit_ts {
             let ts = MOVIE_TIMESCALE;
             let def = ((u64::from(ts) * u64::from(fps.1.max(1))) / u64::from(fps.0.max(1)))
@@ -4896,8 +5003,26 @@ fn convert_operation(
         None
     };
 
-    // Determine whether convert must transcode (explicit user request OR container
-    // incompatibility such as DV -> WebM or RawYuv -> MP4/MOV).
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let (mut video_plan, mut audio_plans) =
+        build_streaming_plan(path, survey, located, opts.audio_resync_ms, &mut budget)?;
+    let source_fps = video_plan
+        .as_ref()
+        .map(|vp| vp.fps)
+        .or_else(|| survey.video.as_ref().and_then(|v| v.fps))
+        .unwrap_or((25, 1));
+    let source_vfr = video_plan
+        .as_ref()
+        .is_some_and(|vp| detect_vfr_samples(&vp.samples, vp.fps));
+
+    if is_remux && opts.needs_cfr_reencode(source_vfr, source_fps) {
+        return Err(
+            "action=\"remux\" performs lossless stream copy and cannot resample variable-frame-rate or changed-frame-rate video to CFR; use action=\"convert\"".into(),
+        );
+    }
+
+    // Determine whether convert must transcode (explicit user request, VFR->CFR
+    // resampling, target_fps change, or container incompatibility such as DV -> WebM).
     let video_codec_src = survey.video.as_ref().map(|v| v.codec);
     let container_requires_transcode = !is_remux
         && match container {
@@ -4911,7 +5036,11 @@ fn convert_operation(
             _ => false,
         };
 
-    if !is_remux && (opts.wants_reencode() || container_requires_transcode) {
+    if !is_remux
+        && (opts.wants_reencode()
+            || opts.needs_cfr_reencode(source_vfr, source_fps)
+            || container_requires_transcode)
+    {
         return convert_transcode_operation(
             source,
             path,
@@ -4923,12 +5052,10 @@ fn convert_operation(
             tv_system,
             timecode.as_ref(),
             &opts,
+            source_vfr,
         );
     }
 
-    let mut budget = IntakeBudgetTracker::from_active_policy();
-    let (mut video_plan, mut audio_plans) =
-        build_streaming_plan(path, survey, located, opts.audio_resync_ms, &mut budget)?;
     if video_plan.is_none() && audio_plans.is_empty() {
         return Err("The legacy file carries no packets that can be written".into());
     }
@@ -5075,6 +5202,7 @@ fn convert_operation(
         video_plan.as_ref().map_or(0, |track| track.samples.len())
     };
     let audio_packets: usize = audio_plans.iter().map(|track| track.samples.len()).sum();
+    let stream_copy_cfr = video_plan.as_ref().is_none_or(|_| !source_vfr);
     Ok(json!({
         "action": if is_remux { "remux" } else { "convert" },
         "source": source,
@@ -5087,6 +5215,14 @@ fn convert_operation(
         "video_packets": video_packets,
         "audio_packets": audio_packets,
         "transcoded": false,
+        "cfr": stream_copy_cfr,
+        "cfr_applied": false,
+        "source_vfr": source_vfr,
+        "fps": video_plan.as_ref().map(|v| format!("{}/{}", v.fps.0, v.fps.1)),
+        "frames_in": video_packets,
+        "frames_out": video_packets,
+        "frames_duplicated": 0,
+        "frames_dropped": 0,
         "audio_resync_ms": opts.audio_resync_ms,
         "peak_memory_bytes": budget.peak_bytes(),
         "timecode": timecode.map(|tc| json!({
@@ -5173,19 +5309,26 @@ fn decode_dv_packet_to_yuv420p(
     Ok((w, h, y, u, v))
 }
 
+struct DecodedVideoFrame {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    pts_ms: Option<u64>,
+}
+
 fn decode_source_video_frames(
     path: &Path,
     survey: &LegacySurvey,
     located: &LegacyDemux,
     tv_system: &str,
     budget: &mut IntakeBudgetTracker,
-) -> R<(usize, usize, Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>)> {
+) -> R<(usize, usize, Vec<DecodedVideoFrame>)> {
     let Some(ref v) = survey.video else {
         return Ok((0, 0, Vec::new()));
     };
     let mut reader = PacketReader::open(path, located.family, budget)?;
     let pal_hint = tv_system == "pal" || v.height == 576;
-    let mut frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut frames: Vec<DecodedVideoFrame> = Vec::new();
     let mut out_w = v.width as usize;
     let mut out_h = v.height as usize;
 
@@ -5202,7 +5345,12 @@ fn decode_source_video_frames(
                 out_h = h;
                 let fbytes = (y.len() + u.len() + cr.len()) as u64;
                 budget.reserve(fbytes, "Decoded DV YUV420p frame")?;
-                frames.push((y, u, cr));
+                frames.push(DecodedVideoFrame {
+                    y,
+                    u,
+                    v: cr,
+                    pts_ms: pkt.timestamp_ms,
+                });
             }
         }
         LegacyCodec::RawYuv => {
@@ -5230,14 +5378,22 @@ fn decode_source_video_frames(
                 drop(raw);
                 budget.release(raw_len);
                 budget.reserve(frame_len as u64, "Decoded Raw YUV420p frame")?;
-                frames.push((y, u, cr));
+                frames.push(DecodedVideoFrame {
+                    y,
+                    u,
+                    v: cr,
+                    pts_ms: pkt.timestamp_ms,
+                });
             }
         }
         LegacyCodec::Mpeg2 | LegacyCodec::Mpeg1 => {
             let mut mpeg = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+            let mut pending_pts: std::collections::VecDeque<Option<u64>> =
+                std::collections::VecDeque::new();
             for pkt in located.packets.iter().filter(|p| p.kind == PacketKind::Video && p.size > 0) {
                 let raw = reader.read(pkt, pkt.offset, budget)?;
                 let raw_len = raw.len() as u64;
+                pending_pts.push_back(pkt.timestamp_ms);
                 mpeg.push(&raw);
                 drop(raw);
                 budget.release(raw_len);
@@ -5246,7 +5402,13 @@ fn decode_source_video_frames(
                     out_h = pic.height;
                     let fbytes = (pic.y.len() + pic.cb.len() + pic.cr.len()) as u64;
                     budget.reserve(fbytes, "Decoded MPEG-2 YUV420p frame")?;
-                    frames.push((pic.y, pic.cb, pic.cr));
+                    let pts_ms = pending_pts.pop_front().flatten();
+                    frames.push(DecodedVideoFrame {
+                        y: pic.y,
+                        u: pic.cb,
+                        v: pic.cr,
+                        pts_ms,
+                    });
                 }
             }
             mpeg.finish();
@@ -5255,7 +5417,13 @@ fn decode_source_video_frames(
                 out_h = pic.height;
                 let fbytes = (pic.y.len() + pic.cb.len() + pic.cr.len()) as u64;
                 budget.reserve(fbytes, "Decoded MPEG-2 YUV420p frame")?;
-                frames.push((pic.y, pic.cb, pic.cr));
+                let pts_ms = pending_pts.pop_front().flatten();
+                frames.push(DecodedVideoFrame {
+                    y: pic.y,
+                    u: pic.cb,
+                    v: pic.cr,
+                    pts_ms,
+                });
             }
         }
         LegacyCodec::H264 => {
@@ -5301,7 +5469,12 @@ fn decode_source_video_frames(
                     drop(raw);
                     budget.release(raw_len);
                     budget.reserve(fbytes, "Decoded H.264 YUV420p frame")?;
-                    frames.push((pic.y, pic.u, pic.v));
+                    frames.push(DecodedVideoFrame {
+                        y: pic.y,
+                        u: pic.u,
+                        v: pic.v,
+                        pts_ms: pkt.timestamp_ms,
+                    });
                 } else {
                     drop(raw);
                     budget.release(raw_len);
@@ -5328,7 +5501,12 @@ fn decode_source_video_frames(
                 out_h = frame.height;
                 let fbytes = (frame.y.len() + frame.cb.len() + frame.cr.len()) as u64;
                 budget.reserve(fbytes, "Decoded mezzanine YUV420p frame")?;
-                frames.push((frame.y, frame.cb, frame.cr));
+                frames.push(DecodedVideoFrame {
+                    y: frame.y,
+                    u: frame.cb,
+                    v: frame.cr,
+                    pts_ms: pkt.timestamp_ms,
+                });
             }
         }
         other => {
@@ -5341,6 +5519,217 @@ fn decode_source_video_frames(
     }
     reader.release_from(budget);
     Ok((out_w, out_h, frames))
+}
+
+struct CfrConformPlan {
+    indices: Vec<usize>,
+    durations: Vec<u32>,
+    timescale: u32,
+    first_pts_ticks: u64,
+    actual_cfr: bool,
+    cfr_applied: bool,
+    frames_in: usize,
+    frames_out: usize,
+    frames_duplicated: usize,
+    frames_dropped: usize,
+}
+
+/// Resample decoded video frames onto an exact rational constant-frame-rate
+/// grid (with genuine frame duplication across gaps and frame dropping across
+/// bursts) when `force_cfr` is enabled, or preserve real per-frame variable
+/// timestamps at 90 kHz when `force_cfr` is false on a VFR source.
+fn build_cfr_conform_plan(
+    frames: &[DecodedVideoFrame],
+    source_fps: (u32, u32),
+    target_fps: (u32, u32),
+    source_vfr: bool,
+    force_cfr: bool,
+) -> R<CfrConformPlan> {
+    let frames_in = frames.len();
+    let (vid_ts, vid_delta) = rational_video_clock(target_fps);
+    let first_ms = frames.first().and_then(|f| f.pts_ms).unwrap_or(0);
+    let first_pts_ticks = first_ms.saturating_mul(90);
+
+    // Non-CFR transcode on a VFR source: preserve real per-frame variable deltas
+    // at 90 kHz so cfr=false truthfully emits VFR rather than silently rewriting cadence.
+    if !force_cfr {
+        if source_vfr && frames.iter().any(|f| f.pts_ms.is_some()) {
+            let def = ((u64::from(MOVIE_TIMESCALE) * u64::from(source_fps.1.max(1)))
+                / u64::from(source_fps.0.max(1)))
+            .max(1) as u32;
+            let mut durations = Vec::with_capacity(frames_in);
+            for i in 0..frames_in {
+                let d = if i + 1 < frames_in {
+                    match (frames[i].pts_ms, frames[i + 1].pts_ms) {
+                        (Some(t0), Some(t1)) if t1 > t0 => {
+                            (t1 - t0).saturating_mul(90).clamp(1, u64::from(u32::MAX)) as u32
+                        }
+                        _ => def,
+                    }
+                } else {
+                    def
+                };
+                durations.push(d);
+            }
+            return Ok(CfrConformPlan {
+                indices: (0..frames_in).collect(),
+                durations,
+                timescale: MOVIE_TIMESCALE,
+                first_pts_ticks,
+                actual_cfr: false,
+                cfr_applied: false,
+                frames_in,
+                frames_out: frames_in,
+                frames_duplicated: 0,
+                frames_dropped: 0,
+            });
+        }
+        return Ok(CfrConformPlan {
+            indices: (0..frames_in).collect(),
+            durations: vec![vid_delta; frames_in],
+            timescale: vid_ts,
+            first_pts_ticks,
+            actual_cfr: true,
+            cfr_applied: false,
+            frames_in,
+            frames_out: frames_in,
+            frames_duplicated: 0,
+            frames_dropped: 0,
+        });
+    }
+
+    // Already CFR at matching target_fps: exact 1:1 rational cadence, zero drift.
+    if !source_vfr && fps_equal(source_fps, target_fps) {
+        return Ok(CfrConformPlan {
+            indices: (0..frames_in).collect(),
+            durations: vec![vid_delta; frames_in],
+            timescale: vid_ts,
+            first_pts_ticks,
+            actual_cfr: true,
+            cfr_applied: true,
+            frames_in,
+            frames_out: frames_in,
+            frames_duplicated: 0,
+            frames_dropped: 0,
+        });
+    }
+
+    // Build monotonically non-decreasing relative timestamps (in microseconds).
+    let src_slot_us =
+        (1_000_000u128 * u128::from(source_fps.1.max(1)) / u128::from(source_fps.0.max(1))).max(1);
+    let tgt_slot_num_us = 1_000_000u128 * u128::from(target_fps.1.max(1));
+    let tgt_slot_den = u128::from(target_fps.0.max(1));
+    let tgt_slot_us = (tgt_slot_num_us / tgt_slot_den).max(1);
+
+    let mut rel_pts_us: Vec<u128> = Vec::with_capacity(frames_in);
+    let mut prev_us = 0u128;
+    for (i, frame) in frames.iter().enumerate() {
+        let cur = if let Some(ms) = frame.pts_ms {
+            u128::from(ms.saturating_sub(first_ms)).saturating_mul(1_000)
+        } else {
+            (i as u128).saturating_mul(src_slot_us)
+        };
+        let clamped = if i == 0 {
+            0
+        } else {
+            // Guard against corrupt multi-hour gaps in a single packet jump.
+            let max_step_us = 600_000_000u128; // 600 s safety cap per gap
+            cur.max(prev_us).min(prev_us.saturating_add(max_step_us))
+        };
+        rel_pts_us.push(clamped);
+        prev_us = clamped;
+    }
+
+    // Final frame lingers for one nominal frame period so total duration matches source.
+    let tail_us = if !source_vfr { src_slot_us } else { tgt_slot_us };
+    let total_us = rel_pts_us.last().copied().unwrap_or(0).saturating_add(tail_us);
+    let estimated_out = ((total_us * tgt_slot_den + tgt_slot_num_us - 1) / tgt_slot_num_us).max(1);
+    if estimated_out > 5_000_000 {
+        return Err(format!(
+            "CFR conform would emit {estimated_out} frames, exceeding safety bound"
+        ));
+    }
+
+    // 1 ms (or 10% of frame slot) rounding tolerance avoids false duplicates from
+    // integer millisecond timestamp quantization (e.g. 29.97 fps -> 33/34 ms).
+    let tol_us = (tgt_slot_us / 10).min(1_000);
+    let mut indices = Vec::with_capacity(estimated_out as usize);
+    let mut used = vec![false; frames_in];
+    let mut cur = 0usize;
+    let mut k = 0u128;
+    while k < 5_000_000 {
+        let grid_us = (k * tgt_slot_num_us) / tgt_slot_den;
+        if grid_us + tol_us >= total_us && k > 0 {
+            break;
+        }
+        while cur + 1 < frames_in && rel_pts_us[cur + 1] <= grid_us + tol_us {
+            cur += 1;
+        }
+        indices.push(cur);
+        used[cur] = true;
+        k += 1;
+    }
+    if indices.is_empty() && frames_in > 0 {
+        indices.push(0);
+        used[0] = true;
+    }
+
+    let unique_used = used.iter().filter(|&&u| u).count();
+    let frames_out = indices.len();
+    let frames_duplicated = frames_out.saturating_sub(unique_used);
+    let frames_dropped = frames_in.saturating_sub(unique_used);
+
+    Ok(CfrConformPlan {
+        durations: vec![vid_delta; frames_out],
+        indices,
+        timescale: vid_ts,
+        first_pts_ticks,
+        actual_cfr: true,
+        cfr_applied: true,
+        frames_in,
+        frames_out,
+        frames_duplicated,
+        frames_dropped,
+    })
+}
+
+/// Measure real average bitrate and peak 1-second sliding-window bitrate (kbps)
+/// from actual encoded video sample payloads and their exact media durations.
+fn measure_encoded_video_bitrate(samples: &[(Vec<u8>, bool, u32)], timescale: u32) -> (u32, u32) {
+    if samples.is_empty() || timescale == 0 {
+        return (0, 0);
+    }
+    let ts = u128::from(timescale);
+    let total_bytes: u128 = samples.iter().map(|s| s.0.len() as u128).sum();
+    let total_ticks: u128 = samples.iter().map(|s| u128::from(s.2.max(1))).sum();
+    let avg_kbps = if total_ticks > 0 {
+        ((total_bytes * 8 * ts + total_ticks * 500) / (total_ticks * 1000)) as u32
+    } else {
+        0
+    };
+
+    let mut peak_kbps = avg_kbps;
+    let mut win_bytes = 0u128;
+    let mut win_ticks = 0u128;
+    let mut left = 0usize;
+    for right in 0..samples.len() {
+        win_bytes += samples[right].0.len() as u128;
+        win_ticks += u128::from(samples[right].2.max(1));
+        while left < right && win_ticks > ts {
+            let next_ticks = win_ticks - u128::from(samples[left].2.max(1));
+            if next_ticks == 0 {
+                break;
+            }
+            win_bytes -= samples[left].0.len() as u128;
+            win_ticks = next_ticks;
+            left += 1;
+        }
+        if win_ticks >= ts || total_ticks < ts {
+            let kbps = ((win_bytes * 8 * ts + win_ticks * 500) / (win_ticks * 1000)) as u32;
+            peak_kbps = peak_kbps.max(kbps);
+        }
+    }
+    (avg_kbps, peak_kbps)
 }
 
 fn decode_audio_track_to_f32(
@@ -5444,6 +5833,9 @@ struct EncodedTrack {
     height: u16,
     fps: (u32, u32),
     timescale: u32,
+    first_pts_ticks: u64,
+    first_pts_ms: u64,
+    is_cfr: bool,
     sample_rate: u32,
     channels: u16,
     bits: u16,
@@ -5466,6 +5858,7 @@ fn convert_transcode_operation(
     tv_system: &str,
     timecode: Option<&LegacyTimecode>,
     opts: &TranscodeOptions,
+    source_vfr: bool,
 ) -> R<Value> {
     if matches!(
         container,
@@ -5494,14 +5887,14 @@ fn convert_transcode_operation(
         ));
     }
 
-    let fps = survey
+    let source_fps = survey
         .video
         .as_ref()
         .and_then(|v| v.fps)
         .unwrap_or((25, 1));
-    let (vid_ts, vid_delta) = rational_video_clock(fps);
-    let rounded_fps = ((u64::from(fps.0.max(1)) + u64::from(fps.1.max(1)) / 2)
-        / u64::from(fps.1.max(1)))
+    let out_fps = opts.target_fps.unwrap_or(source_fps);
+    let rounded_fps = ((u64::from(out_fps.0.max(1)) + u64::from(out_fps.1.max(1)) / 2)
+        / u64::from(out_fps.1.max(1)))
     .max(1) as u32;
 
     let mut encoded_video: Option<EncodedTrack> = None;
@@ -5516,6 +5909,14 @@ fn convert_transcode_operation(
             1
         }
     });
+    let mut actual_cfr = !source_vfr;
+    let mut cfr_applied = false;
+    let mut frames_in = 0usize;
+    let mut frames_out = 0usize;
+    let mut frames_duplicated = 0usize;
+    let mut frames_dropped = 0usize;
+    let mut achieved_bitrate_kbps = 0u32;
+    let mut peak_1s_bitrate_kbps = 0u32;
 
     if survey.video.is_some()
         && located.packets.iter().any(|p| p.kind == PacketKind::Video && p.size > 0)
@@ -5527,20 +5928,38 @@ fn convert_transcode_operation(
         }
         let raw_total: u64 = raw_frames
             .iter()
-            .map(|(y, u, v)| (y.len() + u.len() + v.len()) as u64)
+            .map(|f| (f.y.len() + f.u.len() + f.v.len()) as u64)
             .sum();
 
+        let plan = build_cfr_conform_plan(
+            &raw_frames,
+            source_fps,
+            out_fps,
+            source_vfr,
+            opts.cfr,
+        )?;
+        actual_cfr = plan.actual_cfr;
+        cfr_applied = plan.cfr_applied;
+        frames_in = plan.frames_in;
+        frames_out = plan.frames_out;
+        frames_duplicated = plan.frames_duplicated;
+        frames_dropped = plan.frames_dropped;
+
         if let Some(mezz) = target_video.mezzanine() {
-            let mut samples = Vec::with_capacity(raw_frames.len());
-            for (y, u, v) in &raw_frames {
+            let mut samples = Vec::with_capacity(plan.indices.len());
+            for (&src_idx, &dur) in plan.indices.iter().zip(plan.durations.iter()) {
+                let f = &raw_frames[src_idx];
                 let pkt = crate::media_pipeline::mezzanine::encode_frame_yuv420p(
-                    mezz, y, u, v, w, h, None,
+                    mezz, &f.y, &f.u, &f.v, w, h, None,
                 )?;
                 budget.reserve(pkt.len() as u64, "Encoded mezzanine frame")?;
-                samples.push((pkt, true, vid_delta));
+                samples.push((pkt, true, dur));
             }
             drop(raw_frames);
             budget.release(raw_total);
+            let (avg_kbps, peak_kbps) = measure_encoded_video_bitrate(&samples, plan.timescale);
+            achieved_bitrate_kbps = avg_kbps;
+            peak_1s_bitrate_kbps = peak_kbps;
             let legacy_codec = if mezz.is_prores() {
                 LegacyCodec::ProRes
             } else {
@@ -5558,8 +5977,11 @@ fn convert_transcode_operation(
                 fourcc: mezz.fourcc(),
                 width: w as u16,
                 height: h as u16,
-                fps,
-                timescale: vid_ts,
+                fps: out_fps,
+                timescale: plan.timescale,
+                first_pts_ticks: plan.first_pts_ticks,
+                first_pts_ms: plan.first_pts_ticks / 90,
+                is_cfr: plan.actual_cfr,
                 sample_rate: 0,
                 channels: 0,
                 bits: 0,
@@ -5573,22 +5995,29 @@ fn convert_transcode_operation(
             let bitrate = opts.bitrate_kbps.unwrap_or(2_500);
             let q = opts.qp.or(opts.crf).unwrap_or(22).clamp(4, 100);
             let mut enc = crate::media_pipeline::vp8::Vp8Encoder::new(w, h, q, bitrate);
-            let mut samples = Vec::with_capacity(raw_frames.len());
-            for (y, u, v) in &raw_frames {
-                let pkt = enc.encode_keyframe(y, u, v);
+            let mut samples = Vec::with_capacity(plan.indices.len());
+            for (&src_idx, &dur) in plan.indices.iter().zip(plan.durations.iter()) {
+                let f = &raw_frames[src_idx];
+                let pkt = enc.encode_keyframe(&f.y, &f.u, &f.v);
                 budget.reserve(pkt.len() as u64, "Encoded VP8 frame")?;
-                samples.push((pkt, true, vid_delta));
+                samples.push((pkt, true, dur));
             }
             drop(raw_frames);
             budget.release(raw_total);
+            let (avg_kbps, peak_kbps) = measure_encoded_video_bitrate(&samples, plan.timescale);
+            achieved_bitrate_kbps = avg_kbps;
+            peak_1s_bitrate_kbps = peak_kbps;
             effective_passes = 1;
             encoded_video = Some(EncodedTrack {
                 codec: LegacyCodec::Vp8,
                 fourcc: *b"vp08",
                 width: w as u16,
                 height: h as u16,
-                fps,
-                timescale: vid_ts,
+                fps: out_fps,
+                timescale: plan.timescale,
+                first_pts_ticks: plan.first_pts_ticks,
+                first_pts_ms: plan.first_pts_ticks / 90,
+                is_cfr: plan.actual_cfr,
                 sample_rate: 0,
                 channels: 0,
                 bits: 0,
@@ -5660,59 +6089,67 @@ fn convert_transcode_operation(
                 crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
             };
             let topo = ComputeTopology::discover(policy, crate::overrides::accelerators_enabled());
-            let mut samples = Vec::with_capacity(raw_frames.len());
+            let mut samples = Vec::with_capacity(plan.indices.len());
+            let mut acc_ticks = 0u64;
+            let mut pts_us_list = Vec::with_capacity(plan.indices.len());
+            for &dur in &plan.durations {
+                let pts_us = (u128::from(acc_ticks) * 1_000_000 / u128::from(plan.timescale.max(1))) as u64;
+                pts_us_list.push(pts_us);
+                acc_ticks = acc_ticks.saturating_add(u64::from(dur));
+            }
             let avcc = if rc_mode == RateControlMode::VbrTwoPass {
-                let timed: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> = raw_frames
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (y, u, v))| {
-                        let pts_us = (i as u64)
-                            .saturating_mul(1_000_000)
-                            .saturating_mul(u64::from(fps.1.max(1)))
-                            / u64::from(fps.0.max(1));
-                        (y, u, v, pts_us)
-                    })
-                    .collect();
-                let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = timed
+                let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = plan
+                    .indices
                     .iter()
-                    .map(|(y, u, v, pts)| (y.as_slice(), u.as_slice(), v.as_slice(), *pts))
+                    .zip(pts_us_list.iter())
+                    .map(|(&src_idx, &pts_us)| {
+                        let f = &raw_frames[src_idx];
+                        (f.y.as_slice(), f.u.as_slice(), f.v.as_slice(), pts_us)
+                    })
                     .collect();
                 let (avcc_rec, coded, _plan) =
                     RealH264Encoder::encode_two_pass_yuv420p(&topo, cfg, &frame_refs);
                 drop(frame_refs);
-                drop(timed);
+                drop(raw_frames);
                 budget.release(raw_total);
-                for (cf, _) in coded {
+                for ((cf, _), &dur) in coded.into_iter().zip(plan.durations.iter()) {
                     budget.reserve(cf.avcc_sample.len() as u64, "Encoded H.264 2-pass frame")?;
-                    samples.push((cf.avcc_sample, cf.keyframe, vid_delta));
+                    samples.push((cf.avcc_sample, cf.keyframe, dur));
                 }
                 avcc_rec
             } else {
                 let mut enc = RealH264Encoder::with_config(cfg);
                 let avcc_rec = enc.avcc_record();
-                for (i, (y, u, v)) in raw_frames.into_iter().enumerate() {
-                    let fbytes = (y.len() + u.len() + v.len()) as u64;
-                    let pts_us = (i as u64)
-                        .saturating_mul(1_000_000)
-                        .saturating_mul(u64::from(fps.1.max(1)))
-                        / u64::from(fps.0.max(1));
+                for (out_idx, (&src_idx, (&pts_us, &dur))) in plan
+                    .indices
+                    .iter()
+                    .zip(pts_us_list.iter().zip(plan.durations.iter()))
+                    .enumerate()
+                {
+                    let f = &raw_frames[src_idx];
                     let force_key =
-                        i == 0 || target_video == RequestedVideoCodec::H264Intra;
-                    let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts_us, force_key);
-                    drop((y, u, v));
-                    budget.release(fbytes);
+                        out_idx == 0 || target_video == RequestedVideoCodec::H264Intra;
+                    let (cf, _) = enc.encode_yuv420p(&topo, &f.y, &f.u, &f.v, pts_us, force_key);
                     budget.reserve(cf.avcc_sample.len() as u64, "Encoded H.264 frame")?;
-                    samples.push((cf.avcc_sample, cf.keyframe, vid_delta));
+                    samples.push((cf.avcc_sample, cf.keyframe, dur));
                 }
+                drop(raw_frames);
+                budget.release(raw_total);
                 avcc_rec
             };
+            let (avg_kbps, peak_kbps) = measure_encoded_video_bitrate(&samples, plan.timescale);
+            achieved_bitrate_kbps = avg_kbps;
+            peak_1s_bitrate_kbps = peak_kbps;
             encoded_video = Some(EncodedTrack {
                 codec: LegacyCodec::H264,
                 fourcc: *b"avc1",
                 width: w as u16,
                 height: h as u16,
-                fps,
-                timescale: vid_ts,
+                fps: out_fps,
+                timescale: plan.timescale,
+                first_pts_ticks: plan.first_pts_ticks,
+                first_pts_ms: plan.first_pts_ticks / 90,
+                is_cfr: plan.actual_cfr,
                 sample_rate: 0,
                 channels: 0,
                 bits: 0,
@@ -5761,6 +6198,9 @@ fn convert_transcode_operation(
                     height: 0,
                     fps: (0, 1),
                     timescale: sr,
+                    first_pts_ticks: ap.first_pts_ms.saturating_mul(90),
+                    first_pts_ms: ap.first_pts_ms,
+                    is_cfr: true,
                     sample_rate: sr,
                     channels: ch,
                     bits: 16,
@@ -5789,6 +6229,9 @@ fn convert_transcode_operation(
                     height: 0,
                     fps: (0, 1),
                     timescale: aac_sr,
+                    first_pts_ticks: ap.first_pts_ms.saturating_mul(90),
+                    first_pts_ms: ap.first_pts_ms,
+                    is_cfr: true,
                     sample_rate: aac_sr,
                     channels: ch,
                     bits: 16,
@@ -5816,6 +6259,9 @@ fn convert_transcode_operation(
                     height: 0,
                     fps: (0, 1),
                     timescale: sr,
+                    first_pts_ticks: ap.first_pts_ms.saturating_mul(90),
+                    first_pts_ms: ap.first_pts_ms,
+                    is_cfr: true,
                     sample_rate: sr,
                     channels: ch,
                     bits: 16,
@@ -5864,6 +6310,9 @@ fn convert_transcode_operation(
                     height: 0,
                     fps: (0, 1),
                     timescale: ap.sample_rate.max(1),
+                    first_pts_ticks: ap.first_pts_ms.saturating_mul(90),
+                    first_pts_ms: ap.first_pts_ms,
+                    is_cfr: true,
                     sample_rate: ap.sample_rate.max(1),
                     channels: ap.channels.max(1),
                     bits: ap.bits.max(8),
@@ -5926,7 +6375,16 @@ fn convert_transcode_operation(
         "audio_codec": opts.audio_codec.key(),
         "rate_control": effective_rc_label,
         "vbr_passes": effective_passes,
-        "cfr": opts.cfr,
+        "cfr": actual_cfr,
+        "cfr_applied": cfr_applied,
+        "source_vfr": source_vfr,
+        "fps": format!("{}/{}", out_fps.0, out_fps.1),
+        "frames_in": frames_in,
+        "frames_out": frames_out,
+        "frames_duplicated": frames_duplicated,
+        "frames_dropped": frames_dropped,
+        "achieved_bitrate_kbps": achieved_bitrate_kbps,
+        "peak_1s_bitrate_kbps": peak_1s_bitrate_kbps,
         "audio_resync_ms": opts.audio_resync_ms,
         "peak_memory_bytes": budget.peak_bytes(),
         "timecode": timecode.map(|tc| json!({
@@ -6108,6 +6566,10 @@ fn iso_pasp_square() -> Vec<u8> {
     mp4_box(b"pasp", &body)
 }
 
+fn iso_fiel_progressive() -> Vec<u8> {
+    mp4_box(b"fiel", &[1u8, 0u8])
+}
+
 fn iso_video_entry(
     fourcc: [u8; 4],
     width: u16,
@@ -6126,7 +6588,22 @@ fn iso_video_entry(
     payload.extend_from_slice(&0x0048_0000u32.to_be_bytes());
     payload.extend_from_slice(&[0u8; 4]);
     payload.extend_from_slice(&1u16.to_be_bytes());
-    payload.extend_from_slice(&[0u8; 32]);
+    let mut compressor = [0u8; 32];
+    let cname: Option<&str> = match &fourcc {
+        b"apco" => Some("Apple ProRes 422 Proxy"),
+        b"apcs" => Some("Apple ProRes 422 LT"),
+        b"apcn" => Some("Apple ProRes 422"),
+        b"apch" => Some("Apple ProRes 422 HQ"),
+        b"AVdn" => Some("AVdn"),
+        _ => None,
+    };
+    if let Some(name) = cname {
+        let b = name.as_bytes();
+        let n = b.len().min(31);
+        compressor[0] = n as u8;
+        compressor[1..1 + n].copy_from_slice(&b[..n]);
+    }
+    payload.extend_from_slice(&compressor);
     payload.extend_from_slice(&0x0018u16.to_be_bytes());
     payload.extend_from_slice(&(-1i16).to_be_bytes());
     if !config.is_empty() {
@@ -6145,6 +6622,9 @@ fn iso_video_entry(
     if write_colr {
         payload.extend_from_slice(&iso_colr_nclx(height));
         payload.extend_from_slice(&iso_pasp_square());
+        if matches!(&fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"AVdn") {
+            payload.extend_from_slice(&iso_fiel_progressive());
+        }
     }
     let mut entry = Vec::new();
     entry.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
@@ -6963,7 +7443,7 @@ fn write_encoded_iso_bmff(
                 sample_rate: 0,
                 bits: 0,
                 timescale: v.timescale,
-                lead_movie_ticks: 0,
+                lead_movie_ticks: v.first_pts_ticks,
                 media_start_ticks: 0,
                 config: &v.config,
                 extra_atoms: &v.extra_atoms,
@@ -6975,7 +7455,8 @@ fn write_encoded_iso_bmff(
             });
         }
         for (i, a) in audios.iter().enumerate() {
-            let (lead, media_start) = audio_edit_list_offsets(0, a.resync_ms, a.sample_rate);
+            let (lead, media_start) =
+                audio_edit_list_offsets(a.first_pts_ms, a.resync_ms, a.sample_rate);
             specs.push(IsoTrackBuild {
                 is_video: false,
                 codec: a.codec,
@@ -7506,7 +7987,9 @@ fn write_encoded_matroska(
         ebml_push_uint(&mut track, 0x73C5, number);
         ebml_push_uint(&mut track, 0x83, 1);
         ebml_push_bytes(&mut track, 0x86, codec_id);
-        ebml_push_uint(&mut track, 0x23E3_83, video_default_duration_ns(v.fps));
+        if v.is_cfr {
+            ebml_push_uint(&mut track, 0x23E3_83, video_default_duration_ns(v.fps));
+        }
         if !v.config.is_empty() {
             ebml_push_bytes(&mut track, 0x63A2, &v.config);
         } else if let Some(fcc) = vfw_fourcc {
@@ -7571,10 +8054,11 @@ fn write_encoded_matroska(
     if let (Some(v), Some(tnum)) = (video, video_track_number) {
         let mut acc = 0u64;
         let denom = f64::from(v.timescale.max(1));
+        let start_ms = v.first_pts_ms;
         for (data, kf, dur) in &v.samples {
-            let ts_ms = ((acc as f64) * 1000.0 / denom).round() as u64;
+            let ts_ms = start_ms.saturating_add(((acc as f64) * 1000.0 / denom).round() as u64);
             acc = acc.saturating_add(u64::from(*dur));
-            max_duration_ms = max_duration_ms.max((acc as f64) * 1000.0 / denom);
+            max_duration_ms = max_duration_ms.max(start_ms as f64 + (acc as f64) * 1000.0 / denom);
             blocks.push((ts_ms, order, tnum, *kf, data.as_slice()));
             order += 1;
         }
@@ -7583,8 +8067,9 @@ fn write_encoded_matroska(
         let tnum = audio_numbers[idx];
         let mut acc = 0u64;
         let sr = f64::from(a.sample_rate.max(1));
+        let start_ms = a.first_pts_ms;
         for (data, kf, dur) in &a.samples {
-            let ts_base = ((acc as f64) * 1000.0 / sr).round() as u64;
+            let ts_base = start_ms.saturating_add(((acc as f64) * 1000.0 / sr).round() as u64);
             let ts_ms = (ts_base as i64 + a.resync_ms).max(0) as u64;
             acc = acc.saturating_add(u64::from(*dur));
             max_duration_ms =
@@ -9258,5 +9743,42 @@ mod tests {
         let err = operation(&json!({"source": plain.display().to_string()})).unwrap_err();
         assert!(err.contains("legacy"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfr_conform_plan_duplicates_gaps_drops_bursts_and_preserves_ntsc_clock() {
+        assert_eq!(parse_rational_fps("29.97").unwrap(), (30_000, 1001));
+        assert_eq!(parse_rational_fps("30000/1001").unwrap(), (30_000, 1001));
+        assert_eq!(parse_rational_fps("23.976").unwrap(), (24_000, 1001));
+        assert_eq!(parse_rational_fps("25").unwrap(), (25, 1));
+        assert!(parse_rational_fps("0").is_err());
+
+        let mk = |pts: u64| DecodedVideoFrame {
+            y: vec![0; 4],
+            u: vec![0; 1],
+            v: vec![0; 1],
+            pts_ms: Some(pts),
+        };
+        let frames = vec![mk(0), mk(40), mk(160), mk(170), mk(200)];
+        let plan = build_cfr_conform_plan(&frames, (25, 1), (25, 1), true, true).unwrap();
+        assert!(plan.actual_cfr);
+        assert!(plan.cfr_applied);
+        assert_eq!(plan.timescale, 25_000);
+        assert_eq!(plan.indices, vec![0, 1, 1, 1, 2, 4]);
+        assert_eq!(plan.durations, vec![1000; 6]);
+        assert_eq!(plan.frames_duplicated, 2);
+        assert_eq!(plan.frames_dropped, 1);
+
+        let vfr_plan = build_cfr_conform_plan(&frames, (25, 1), (25, 1), true, false).unwrap();
+        assert!(!vfr_plan.actual_cfr);
+        assert_eq!(vfr_plan.timescale, MOVIE_TIMESCALE);
+        assert_eq!(vfr_plan.durations, vec![3600, 10800, 900, 2700, 3600]);
+
+        let samples: Vec<(Vec<u8>, bool, u32)> = (0..25)
+            .map(|_| (vec![0u8; 5_000], true, 1000))
+            .collect();
+        let (avg, peak) = measure_encoded_video_bitrate(&samples, 25_000);
+        assert_eq!(avg, 1_000);
+        assert_eq!(peak, 1_000);
     }
 }

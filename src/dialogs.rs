@@ -1699,11 +1699,12 @@ impl App {
         Ok(())
     }
     #[cfg(target_os="linux")]
-    fn open(&self,p:PathBuf)->R<()>{
-        if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
-        std::thread::spawn(move || {let _=child.wait();});
-        Ok(())
+    fn open(&self, p: PathBuf) -> R<()> {
+        if !p.is_dir() {
+            return Err("Choose a connected movie folder first".into());
+        }
+        let canon = p.canonicalize().msg()?;
+        disc_os_ffi::fs::shell_open_folder(&canon)
     }
     #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {

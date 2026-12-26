@@ -14,7 +14,7 @@ mod autopilot;
 mod bridge;
 mod capture;
 mod capture_select;
-#[allow(dead_code)] mod dazzle_audio_sub_widgets;
+mod audio_sub_widgets;
 #[allow(dead_code)] mod dazzle_capture_widgets;
 mod dazzle_capture_studio_widgets;
 // The capture engine tree is reached from the product, but several of its
@@ -61,7 +61,7 @@ mod series_planner;
 #[allow(dead_code)] mod dazzle_studio_widgets;
 #[allow(dead_code)]
 mod delivery_profiles;
-#[allow(dead_code)] mod dazzle_codec_widgets;
+mod codec_widgets;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
