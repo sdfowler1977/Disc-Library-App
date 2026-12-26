@@ -1823,6 +1823,86 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format a packaging result into human-readable lines: a build receipt, an
+/// inspection report, or a signing receipt, never raw JSON.
+fn format_packaging_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str() {
+        Some("build") => {
+            let format = response["format"].as_str().unwrap_or("package");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let files = response["files"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Built {format} package: {path}"));
+            push_wrapped(
+                &mut lines,
+                format!("Size: {}  ·  Files: {files}", format_byte_count(bytes)),
+            );
+            if let Some(hash) = response["sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("SHA-256: {hash}"));
+            }
+        }
+        Some("inspect") => {
+            let format = response["format"].as_str().unwrap_or("package");
+            let path = response["path"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Inspected {format} package: {path}"));
+            let name = response["name"].as_str().unwrap_or("");
+            let version = response["version"].as_str().unwrap_or("");
+            if !name.is_empty() || !version.is_empty() {
+                push_wrapped(&mut lines, format!("Package: {name} {version}"));
+            }
+            if let Some(files) = response["files"].as_array() {
+                push_wrapped(&mut lines, format!("Files: {}", files.len()));
+                for file in files.iter().take(12) {
+                    let path = file["path"].as_str().unwrap_or("");
+                    let mode = file["mode"].as_u64().unwrap_or(0);
+                    let size = file["size"].as_u64().unwrap_or(0);
+                    let kind = if file["symlink"].as_bool().unwrap_or(false) {
+                        "link"
+                    } else {
+                        "file"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {path}  ({kind}, mode {mode:o}, {})",
+                            format_byte_count(size)
+                        ),
+                    );
+                }
+                if files.len() > 12 {
+                    push_wrapped(&mut lines, format!("  … {} more", files.len() - 12));
+                }
+            }
+        }
+        Some("sign") => {
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let verified = if response["verified"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
+            push_wrapped(&mut lines, format!("Signed image: {path}"));
+            push_wrapped(
+                &mut lines,
+                format!("Size: {}  ·  Verified: {verified}", format_byte_count(bytes)),
+            );
+            if let Some(subject) = response["subject"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Subject: {subject}"));
+            }
+            if let Some(time) = response["signing_time"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Signed: {time}"));
+            }
+            if let Some(serial) = response["serial"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Serial: {serial}"));
+            }
+        }
+        _ => push_wrapped(&mut lines, "Packaging operation completed".to_owned()),
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1928,6 +2008,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "packaging" {
+            let lines = format_packaging_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1976,6 +2062,7 @@ fn operation_result_lines(
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "packaging"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2107,6 +2194,27 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "packaging" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "build" => matches!(
+                        key,
+                        "format"
+                            | "output"
+                            | "name"
+                            | "version"
+                            | "release"
+                            | "summary"
+                            | "license"
+                            | "arch"
+                            | "maintainer"
+                            | "files"
+                    ),
+                    "inspect" => key == "source",
+                    _ => matches!(key, "source" | "output"),
+                }
+            });
         }
         fields
     }
@@ -2162,7 +2270,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "packaging"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2654,6 +2762,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "packaging" {
+                "build"
             } else {
                 "render"
             };
@@ -2858,6 +2968,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "build" => "build",
+                "inspect" => "inspect",
+                "sign" => "sign",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -3847,6 +3960,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "packaging"
                             )
                         {
                             CYAN

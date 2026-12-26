@@ -4388,7 +4388,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "recording_pause"
+            | "packaging"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4703,6 +4708,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     }
     if name == "restore_presets" {
         crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "packaging" {
+        crate::packaging::validate_defaults(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }
@@ -5314,6 +5322,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "packaging" => crate::packaging::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

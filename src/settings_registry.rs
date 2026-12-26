@@ -3305,6 +3305,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Restoration preset catalog and plan (preset, width, height, target, ask)",
         r#"{}"#,
     ),
+    (
+        "packaging",
+        "Package builder and Authenticode signer (action build, inspect or sign; format, output, source, name, version, files)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
