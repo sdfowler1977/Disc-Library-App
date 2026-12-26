@@ -9,7 +9,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -29,6 +29,12 @@ const QUEUE: &str = "movie://queue";
 const EVENTS: &str = "studio://events";
 const DNS: &str = "_disc-library._tcp.local.";
 pub const VERSION: &str = "2025-11-25";
+pub const ACP_VERSION: &str = "1";
+pub const A2A_VERSION: &str = "0.3";
+pub const ENDPOINT_MCP: u8 = 1 << 0;
+pub const ENDPOINT_ACP: u8 = 1 << 1;
+pub const ENDPOINT_A2A: u8 = 1 << 2;
+const MAX_PROTOCOL_RECORDS: usize = 256;
 static IO: Mutex<()> = Mutex::new(());
 /// The product's own engine, registered by the first listener that starts.
 /// A local peer is answered in process by this engine; while no listener has
@@ -204,6 +210,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "hdr_tone_map"
                 | "hdr_gainmap"
                 | "hdr_dynamic_meta"
+                | "output_projector"
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
@@ -614,6 +621,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "hdr_tone_map"
                 | "hdr_gainmap"
                 | "hdr_dynamic_meta"
+                | "output_projector"
                 | "layout_scaling"
                 | "live_chapter_markers"
                 | "vhs_calibration"
@@ -806,6 +814,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "hdr_tone_map"
                             | "hdr_gainmap"
                             | "hdr_dynamic_meta"
+                            | "output_projector"
                             | "layout_scaling"
                             | "vhs_calibration"
                             | "vhs_restore"
@@ -843,123 +852,31 @@ pub fn in_process(call: &V) -> Option<V> {
     }
 }
 
-#[derive(Default)]
-struct InteropState {
-    acp_sessions: Vec<String>,
-    a2a_tasks: std::collections::BTreeMap<String, V>,
+fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
+    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
+    s.write_all(b).s()
 }
+type Subs = Mutex<std::collections::HashSet<String>>;
+type AcpSessions = Mutex<std::collections::BTreeMap<String, usize>>;
+type A2aTasks = Mutex<std::collections::BTreeMap<String, V>>;
 
-type Interop = Mutex<InteropState>;
-
-fn agent_card(a: &dyn App) -> V {
-    let skills: Vec<V> = catalog(a)
-        .into_iter()
-        .map(|tool| {
-            json!({
-                "id": tool["name"],
-                "name": tool["name"],
-                "description": tool["description"],
-                "inputSchema": tool["inputSchema"],
-            })
-        })
-        .collect();
-    json!({
-        "protocolVersion": "1.0",
-        "name": a.name(),
-        "description": "Standalone media and HDR colour engine",
-        "url": "/a2a",
-        "endpoints": {
-            "mcp": "/mcp",
-            "acp": "/acp",
-            "a2a": "/a2a",
-            "agent_card": "/.well-known/agent-card.json"
-        },
-        "capabilities": {
-            "streaming": false,
-            "pushNotifications": false,
-            "stateTransitionHistory": true
-        },
-        "defaultInputModes": ["application/json", "text/plain"],
-        "defaultOutputModes": ["application/json", "text/plain"],
-        "skills": skills
-    })
-}
-
-fn parse_tool_from_json_value(v: &V) -> Option<(String, V)> {
-    let obj = v.as_object()?;
-    let tool = obj
-        .get("tool")
-        .or_else(|| obj.get("name"))
-        .or_else(|| obj.get("operation"))
-        .and_then(V::as_str)
-        .filter(|s| !s.trim().is_empty())?;
-    let args = obj
+fn extract_structured_tool_call(value: &V) -> Option<(&str, V)> {
+    let obj = value.as_object()?;
+    let tool = obj.get("tool")?.as_str()?.trim();
+    if tool.is_empty() {
+        return None;
+    }
+    let arguments = obj
         .get("arguments")
-        .or_else(|| obj.get("input"))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    Some((tool.to_owned(), args))
+    Some((tool, arguments))
 }
 
-fn extract_tool_invocation(params: &V) -> R<(String, V)> {
-    if let Some(found) = parse_tool_from_json_value(params) {
-        return Ok(found);
-    }
-    if let Some(prompt) = params.get("prompt") {
-        if let Some(text) = prompt.as_str() {
-            if let Ok(parsed) = serde_json::from_str::<V>(text) {
-                if let Some(found) = parse_tool_from_json_value(&parsed) {
-                    return Ok(found);
-                }
-            }
-        } else if let Some(found) = parse_tool_from_json_value(prompt) {
-            return Ok(found);
-        } else if let Some(blocks) = prompt.as_array() {
-            for block in blocks {
-                if let Some(found) = parse_tool_from_json_value(block) {
-                    return Ok(found);
-                }
-                if let Some(text) = block.get("text").and_then(V::as_str) {
-                    if let Ok(parsed) = serde_json::from_str::<V>(text) {
-                        if let Some(found) = parse_tool_from_json_value(&parsed) {
-                            return Ok(found);
-                        }
-                    }
-                }
-                if let Some(data) = block.get("data") {
-                    if let Some(found) = parse_tool_from_json_value(data) {
-                        return Ok(found);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(parts) = params.pointer("/message/parts").and_then(V::as_array) {
-        for part in parts {
-            if let Some(data) = part.get("data") {
-                if let Some(found) = parse_tool_from_json_value(data) {
-                    return Ok(found);
-                }
-            }
-            if let Some(text) = part.get("text").and_then(V::as_str) {
-                if let Ok(parsed) = serde_json::from_str::<V>(text) {
-                    if let Some(found) = parse_tool_from_json_value(&parsed) {
-                        return Ok(found);
-                    }
-                }
-            }
-        }
-    }
-    Err("Provide a tool invocation object {\"tool\":\"...\",\"arguments\":{...}}".into())
-}
-
-/// Built-in ACP (Agent Client Protocol) JSON-RPC 2.0 handler backed by the
-/// same deterministic `App` engine as `/mcp` and the CLI.
-fn rpc_acp(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
+fn acp_rpc(a: &dyn App, sessions: &AcpSessions, b: &V) -> Option<V> {
     let id = &b["id"];
-    let err = |code: i64, m: &str| {
-        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
-    };
+    let err =
+        |code: i64, m: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}});
     if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
         return Some(err(-32600, "Invalid JSON-RPC request"));
     }
@@ -973,88 +890,157 @@ fn rpc_acp(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
         .unwrap_or(&empty);
     let value = match b["method"].as_str()? {
         "initialize" => json!({
-            "protocolVersion": "1.0",
-            "agentInfo": {"name": a.name(), "version": VERSION},
-            "agentCapabilities": {"tools": true, "sessions": true}
+            "protocolVersion": ACP_VERSION,
+            "supportedProtocolVersions": [ACP_VERSION],
+            "agentInfo": {"name": a.name(), "version": ACP_VERSION},
+            "agentCapabilities": {"sessions": true, "tools": true},
         }),
+        "ping" => json!({}),
         "session/new" => {
-            let sid = format!("acp-{}", &random()[..16]);
-            let mut state = interop.lock().unwrap();
-            if state.acp_sessions.len() >= 1024 {
-                state.acp_sessions.remove(0);
+            let session_id = random();
+            let mut guard = sessions.lock().unwrap();
+            if guard.len() >= MAX_PROTOCOL_RECORDS {
+                if let Some(oldest) = guard.keys().next().cloned() {
+                    guard.remove(&oldest);
+                }
             }
-            state.acp_sessions.push(sid.clone());
-            json!({"sessionId": sid})
+            guard.insert(session_id.clone(), 0);
+            json!({
+                "sessionId": session_id,
+                "protocolVersion": ACP_VERSION,
+            })
         }
         "session/list" => {
-            let state = interop.lock().unwrap();
-            json!({"sessions": state.acp_sessions})
+            let ids: Vec<String> = sessions.lock().unwrap().keys().cloned().collect();
+            json!({
+                "sessions": ids,
+                "queue": a.queue(),
+            })
         }
         "tools/list" => json!({"tools": catalog(a)}),
         "tools/call" => {
-            let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match command(a, p["name"].as_str().unwrap_or(""), &args) {
-                Ok(result) => json!({
-                    "content": [{"type": "text", "text": result.to_string()}],
-                    "structuredContent": result,
-                    "stopReason": "end_turn",
-                    "isError": false
-                }),
-                Err(e) => json!({
-                    "content": [{"type": "text", "text": e}],
-                    "stopReason": "end_turn",
-                    "isError": true
-                }),
+            let name = p["name"].as_str().unwrap_or("");
+            let arguments = p.get("arguments").cloned().unwrap_or(V::Null);
+            match command(a, name, &arguments) {
+                Ok(result) => {
+                    let text =
+                        serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned());
+                    json!({
+                        "content": [{"type": "text", "text": text}],
+                        "structuredContent": result,
+                    })
+                }
+                Err(reason) => return Some(err(-32602, &reason)),
             }
         }
         "session/prompt" => {
-            let Some(session_id) = p
-                .get("sessionId")
-                .and_then(V::as_str)
-                .filter(|s| !s.trim().is_empty())
+            let Some(session_id) = p["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
             else {
-                return Some(err(-32602, "session/prompt requires a non-empty sessionId"));
+                return Some(err(-32602, "Provide sessionId"));
+            };
+            let prompt_items = match p.get("prompt") {
+                Some(V::Array(items)) if !items.is_empty() => items.clone(),
+                Some(V::String(text)) if !text.trim().is_empty() => {
+                    vec![json!({"type": "text", "text": text})]
+                }
+                _ => return Some(err(-32602, "Provide prompt")),
             };
             {
-                let mut state = interop.lock().unwrap();
-                if !state.acp_sessions.iter().any(|s| s == session_id) {
-                    if state.acp_sessions.len() >= 1024 {
-                        state.acp_sessions.remove(0);
+                let mut guard = sessions.lock().unwrap();
+                if !guard.contains_key(session_id) && guard.len() >= MAX_PROTOCOL_RECORDS {
+                    if let Some(oldest) = guard.keys().next().cloned() {
+                        guard.remove(&oldest);
                     }
-                    state.acp_sessions.push(session_id.to_owned());
                 }
+                *guard.entry(session_id.to_owned()).or_insert(0) += 1;
             }
-            match extract_tool_invocation(p) {
-                Ok((tool, args)) => match command(a, &tool, &args) {
+            let direct_call = extract_structured_tool_call(p).map(|(t, args)| (t.to_owned(), args));
+            let prompt_call = direct_call.or_else(|| {
+                prompt_items.iter().find_map(|item| {
+                    let text = item["text"].as_str()?;
+                    let parsed = serde_json::from_str::<V>(text).ok()?;
+                    extract_structured_tool_call(&parsed).map(|(t, args)| (t.to_owned(), args))
+                })
+            });
+            if let Some((tool_name, arguments)) = prompt_call {
+                match command(a, &tool_name, &arguments) {
                     Ok(result) => json!({
                         "sessionId": session_id,
                         "stopReason": "end_turn",
                         "content": [{"type": "text", "text": result.to_string()}],
                         "structuredContent": result,
-                        "isError": false
                     }),
-                    Err(e) => json!({
-                        "sessionId": session_id,
-                        "stopReason": "end_turn",
-                        "content": [{"type": "text", "text": e}],
-                        "isError": true
-                    }),
-                },
-                Err(e) => return Some(err(-32602, &e)),
+                    Err(reason) => return Some(err(-32602, &reason)),
+                }
+            } else {
+                let summary = json!({
+                    "server": a.name(),
+                    "protocol": "acp",
+                    "protocolVersion": ACP_VERSION,
+                    "sessionId": session_id,
+                    "queue": a.queue(),
+                });
+                json!({
+                    "sessionId": session_id,
+                    "stopReason": "end_turn",
+                    "content": [{"type": "text", "text": summary.to_string()}],
+                    "structuredContent": summary,
+                })
             }
+        }
+        "session/cancel" => {
+            let Some(session_id) = p["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(err(-32602, "Provide sessionId"));
+            };
+            let removed = sessions.lock().unwrap().remove(session_id).is_some();
+            if !removed {
+                return Some(err(-32602, "Unknown session"));
+            }
+            json!({"sessionId": session_id, "cancelled": true})
         }
         _ => return Some(err(-32601, "Unknown ACP method")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": value}))
 }
 
-/// Built-in A2A (Agent-to-Agent) JSON-RPC 2.0 handler backed by the same
-/// deterministic `App` engine as `/mcp` and the CLI.
-fn rpc_a2a(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
+fn a2a_agent_card(a: &dyn App) -> V {
+    let skills: Vec<V> = catalog(a)
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry["name"],
+                "name": entry["name"],
+                "description": entry["description"],
+                "inputSchema": entry,
+            })
+        })
+        .collect();
+    json!({
+        "name": a.name(),
+        "protocolVersion": A2A_VERSION,
+        "supportedProtocolVersions": [A2A_VERSION, "0.2"],
+        "url": "/a2a",
+        "capabilities": {
+            "streaming": false,
+            "pushNotifications": false,
+        },
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json"],
+        "skills": skills,
+    })
+}
+
+fn a2a_rpc(a: &dyn App, tasks: &A2aTasks, b: &V) -> Option<V> {
     let id = &b["id"];
-    let err = |code: i64, m: &str| {
-        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
-    };
+    let err =
+        |code: i64, m: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}});
     if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
         return Some(err(-32600, "Invalid JSON-RPC request"));
     }
@@ -1067,73 +1053,105 @@ fn rpc_a2a(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
         .filter(|value| !value.is_null())
         .unwrap_or(&empty);
     let value = match b["method"].as_str()? {
-        "agent/card" => agent_card(a),
-        "tasks/get" => {
-            let Some(task_id) = p.get("id").and_then(V::as_str).filter(|s| !s.trim().is_empty())
-            else {
-                return Some(err(-32602, "tasks/get requires a task id"));
-            };
-            let state = interop.lock().unwrap();
-            match state.a2a_tasks.get(task_id) {
-                Some(task) => task.clone(),
-                None => return Some(err(-32602, "Unknown A2A task id")),
-            }
-        }
+        "agent/card" => a2a_agent_card(a),
+        "ping" => json!({}),
         "message/send" | "tasks/send" => {
-            let task_id = p
-                .get("id")
-                .and_then(V::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("task-{}", &random()[..16]));
-            let (tool, args) = match extract_tool_invocation(p) {
-                Ok(pair) => pair,
-                Err(e) => return Some(err(-32602, &e)),
+            let Some(message) = p.get("message").and_then(V::as_object) else {
+                return Some(err(-32602, "Provide message"));
             };
-            let task = match command(a, &tool, &args) {
-                Ok(result) => json!({
-                    "id": task_id,
-                    "status": {"state": "completed"},
-                    "artifacts": [{
-                        "name": tool,
-                        "parts": [
-                            {"kind": "text", "text": result.to_string()},
-                            {"kind": "data", "data": result}
-                        ]
-                    }]
-                }),
-                Err(e) => json!({
-                    "id": task_id,
-                    "status": {"state": "failed", "message": e},
-                    "artifacts": []
-                }),
+            let Some(parts) = message
+                .get("parts")
+                .and_then(V::as_array)
+                .filter(|parts| !parts.is_empty())
+            else {
+                return Some(err(-32602, "Provide message parts"));
             };
-            let mut state = interop.lock().unwrap();
-            if state.a2a_tasks.len() >= 256 {
-                if let Some(first_key) = state.a2a_tasks.keys().next().cloned() {
-                    state.a2a_tasks.remove(&first_key);
+            let tool_call = parts.iter().find_map(|part| {
+                if let Some(data) = part.get("data") {
+                    if let Some((t, args)) = extract_structured_tool_call(data) {
+                        return Some((t.to_owned(), args));
+                    }
+                }
+                let text = part.get("text").and_then(V::as_str)?;
+                let parsed = serde_json::from_str::<V>(text).ok()?;
+                extract_structured_tool_call(&parsed).map(|(t, args)| (t.to_owned(), args))
+            });
+            let (artifact_name, payload) = if let Some((tool_name, arguments)) = tool_call {
+                match command(a, &tool_name, &arguments) {
+                    Ok(result) => (tool_name, result),
+                    Err(reason) => return Some(err(-32602, &reason)),
+                }
+            } else {
+                (
+                    "status".to_owned(),
+                    json!({
+                        "server": a.name(),
+                        "protocol": "a2a",
+                        "protocolVersion": A2A_VERSION,
+                        "queue": a.queue(),
+                    }),
+                )
+            };
+            let task_id = random();
+            let task = json!({
+                "id": task_id,
+                "status": {
+                    "state": "completed",
+                    "message": format!("Completed {artifact_name}"),
+                },
+                "artifacts": [{
+                    "name": artifact_name,
+                    "parts": [{"kind": "text", "text": payload.to_string()}],
+                }],
+            });
+            let mut guard = tasks.lock().unwrap();
+            if guard.len() >= MAX_PROTOCOL_RECORDS {
+                if let Some(oldest) = guard.keys().next().cloned() {
+                    guard.remove(&oldest);
                 }
             }
-            state.a2a_tasks.insert(task_id, task.clone());
+            guard.insert(task_id, task.clone());
             task
+        }
+        "tasks/get" => {
+            let Some(task_id) = p["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(err(-32602, "Provide id"));
+            };
+            let Some(task) = tasks.lock().unwrap().get(task_id).cloned() else {
+                return Some(err(-32602, "Unknown task"));
+            };
+            task
+        }
+        "tasks/list" => {
+            let list: Vec<V> = tasks.lock().unwrap().values().cloned().collect();
+            json!({"tasks": list, "queue": a.queue()})
+        }
+        "tasks/cancel" => {
+            let Some(task_id) = p["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(err(-32602, "Provide id"));
+            };
+            let mut guard = tasks.lock().unwrap();
+            let Some(task) = guard.get_mut(task_id) else {
+                return Some(err(-32602, "Unknown task"));
+            };
+            task["status"]["state"] = json!("canceled");
+            task["status"]["message"] = json!("Task canceled");
+            task.clone()
         }
         _ => return Some(err(-32601, "Unknown A2A method")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": value}))
 }
 
-fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
-    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
-    s.write_all(b).s()
-}
-type Subs = Mutex<std::collections::HashSet<String>>;
 fn serve(
     mut s: TcpStream,
     a: &dyn App,
     key: &str,
     live: &AtomicBool,
+    endpoints: &AtomicU8,
     subscriptions: &Subs,
-    interop: &Interop,
+    acp_sessions: &AcpSessions,
+    a2a_tasks: &A2aTasks,
 ) -> R<()> {
     s.set_nonblocking(false).s()?;
     s.set_read_timeout(Some(Duration::from_secs(30))).s()?;
@@ -1205,7 +1223,11 @@ fn serve(
     let path = req.path.unwrap_or("");
     let method = req.method.unwrap_or("");
     let json = "Content-Type: application/json\r\n";
+    let active_endpoints = endpoints.load(Relaxed);
     if path == "/mcp" {
+        if (active_endpoints & ENDPOINT_MCP) == 0 {
+            return reply(&mut s, "404 Not Found", "", b"MCP endpoint disabled");
+        }
         if !matches!(
             get("MCP-Protocol-Version"),
             "" | "2025-03-26" | "2025-06-18" | "2025-11-25"
@@ -1316,14 +1338,10 @@ fn serve(
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
     }
-    if path == "/.well-known/agent-card.json" || (path == "/a2a" && method == "GET") {
-        if method != "GET" {
-            return reply(&mut s, "405 Method Not Allowed", "Allow: GET\r\n", b"");
-        }
-        let card = agent_card(a);
-        return reply(&mut s, "200 OK", json, card.to_string().as_bytes());
-    }
     if path == "/acp" {
+        if (active_endpoints & ENDPOINT_ACP) == 0 {
+            return reply(&mut s, "404 Not Found", "", b"ACP endpoint disabled");
+        }
         if method != "POST" {
             return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
         }
@@ -1344,19 +1362,17 @@ fn serve(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
             return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
         }
-        return match rpc_acp(a, interop, &call) {
+        return match acp_rpc(a, acp_sessions, &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
         };
     }
     if path == "/a2a" {
+        if (active_endpoints & ENDPOINT_A2A) == 0 {
+            return reply(&mut s, "404 Not Found", "", b"A2A endpoint disabled");
+        }
         if method != "POST" {
-            return reply(
-                &mut s,
-                "405 Method Not Allowed",
-                "Allow: POST, GET\r\n",
-                b"",
-            );
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
         }
         let call = match serde_json::from_slice::<V>(&b) {
             Ok(x) => x,
@@ -1375,10 +1391,24 @@ fn serve(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
             return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
         }
-        return match rpc_a2a(a, interop, &call) {
+        return match a2a_rpc(a, a2a_tasks, &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
         };
+    }
+    if path == "/.well-known/agent-card.json" {
+        if (active_endpoints & ENDPOINT_A2A) == 0 {
+            return reply(&mut s, "404 Not Found", "", b"A2A endpoint disabled");
+        }
+        if method != "GET" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: GET\r\n", b"");
+        }
+        return reply(
+            &mut s,
+            "200 OK",
+            json,
+            a2a_agent_card(a).to_string().as_bytes(),
+        );
     }
     let action = (|| -> R<()> {
         if let Some(id) = path
@@ -1458,6 +1488,24 @@ pub fn listen(
     ip: Option<Ipv4Addr>,
     announce: bool,
 ) -> R<Server> {
+    listen_with_endpoints(
+        a,
+        key,
+        port,
+        ip,
+        announce,
+        Arc::new(AtomicU8::new(ENDPOINT_MCP)),
+    )
+}
+
+pub fn listen_with_endpoints(
+    a: Arc<dyn App>,
+    key: &str,
+    port: u16,
+    ip: Option<Ipv4Addr>,
+    announce: bool,
+    endpoints: Arc<AtomicU8>,
+) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
     let _ = ENGINE.set(a.clone());
     let mut server = Server {
@@ -1470,14 +1518,15 @@ pub fn listen(
     let mut addresses = vec![Ipv4Addr::LOCALHOST];
     if let Some(i) = ip {
         if !private(i) {
-            return Err("Use a Tailscale IP".into());
+            return Err("Use a private network IP".into());
         }
         if !i.is_loopback() {
             addresses.push(i)
         }
     }
     let subs = Arc::new(Subs::default());
-    let interop = Arc::new(Interop::default());
+    let acp_sessions = Arc::new(AcpSessions::default());
+    let a2a_tasks = Arc::new(A2aTasks::default());
     let count = Arc::new(AtomicUsize::new(0));
     let mut bound_port = port;
     for host in addresses {
@@ -1487,7 +1536,9 @@ pub fn listen(
         }
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
-        let interop = interop.clone();
+        let acp_sessions = acp_sessions.clone();
+        let a2a_tasks = a2a_tasks.clone();
+        let endpoints = endpoints.clone();
         let a = a.clone();
         let running = live.clone();
         let token = key.to_owned();
@@ -1497,17 +1548,26 @@ pub fn listen(
                 match sock.accept() {
                     Ok((s, _)) if count.load(Relaxed) < 24 => {
                         let subscribed = subs.clone();
-                        let interop_state = interop.clone();
+                        let acp_sessions = acp_sessions.clone();
+                        let a2a_tasks = a2a_tasks.clone();
+                        let endpoints = endpoints.clone();
                         let c = count.clone();
                         c.fetch_add(1, Relaxed);
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
                         thread::spawn(move || {
-                            if let Err(e) =
-                                serve(s, a.as_ref(), &k, &l, &subscribed, &interop_state)
-                            {
-                                eprintln!("MCP connection closed: {e}")
+                            if let Err(e) = serve(
+                                s,
+                                a.as_ref(),
+                                &k,
+                                &l,
+                                &endpoints,
+                                &subscribed,
+                                &acp_sessions,
+                                &a2a_tasks,
+                            ) {
+                                eprintln!("Serve connection closed: {e}")
                             }
                             c.fetch_sub(1, Relaxed);
                         });
@@ -2174,5 +2234,299 @@ mod checks {
             existing
         );
         fs::remove_dir_all(&migrated).unwrap();
+    }
+
+    #[test]
+    fn per_endpoint_http_routing_and_live_mask_gating() {
+        let root = std::env::temp_dir().join(format!("net-endpoints-{}", random()));
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let mask = Arc::new(AtomicU8::new(ENDPOINT_ACP));
+        let server = listen_with_endpoints(
+            Arc::new(Test(root.clone())),
+            &key,
+            0,
+            None,
+            false,
+            mask.clone(),
+        )
+        .unwrap();
+        let bound_port = server.port();
+        assert_ne!(bound_port, 0);
+        let file = root.join("test.peer");
+        fs::write(&file, format!("127.0.0.1:{bound_port}\n{key}")).unwrap();
+        let peer = Client::load(&file).unwrap();
+
+        // Only ACP is enabled: /mcp, /a2a, and agent-card return 404 while /acp serves JSON-RPC.
+        assert!(peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            )
+            .is_err());
+        assert!(peer
+            .http("GET", "/.well-known/agent-card.json", "", b"")
+            .is_err());
+        assert!(peer
+            .http(
+                "POST",
+                "/a2a",
+                "Content-Type: application/json\r\n",
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            )
+            .is_err());
+
+        let acp_init: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp_init["result"]["protocolVersion"], ACP_VERSION);
+        let acp_session: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let sid = acp_session["result"]["sessionId"].as_str().unwrap().to_owned();
+        let acp_prompt: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": sid,
+                            "prompt": [{"type": "text", "text": "{\"tool\":\"get_capabilities\",\"arguments\":{}}"}]
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp_prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(acp_prompt["result"]["structuredContent"]["server"], "test");
+
+        // Enable A2A in place without restarting the listener.
+        mask.store(ENDPOINT_ACP | ENDPOINT_A2A, Relaxed);
+        let card: V = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", b"")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["name"], "test");
+        assert_eq!(card["protocolVersion"], A2A_VERSION);
+        assert_eq!(card["url"], "/a2a");
+
+        // Scoped failure on A2A must not break subsequent calls.
+        let bad_a2a: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/a2a",
+                    "Content-Type: application/json\r\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "message/send",
+                        "params": {
+                            "message": {
+                                "role": "user",
+                                "parts": [{"kind": "text", "text": "{\"tool\":\"nonexistent_tool\",\"arguments\":{}}"}]
+                            }
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(bad_a2a["error"]["code"].is_i64());
+
+        let good_a2a: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/a2a",
+                    "Content-Type: application/json\r\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "message/send",
+                        "params": {
+                            "message": {
+                                "role": "user",
+                                "parts": [{"kind": "text", "text": "{\"tool\":\"get_capabilities\",\"arguments\":{}}"}]
+                            }
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(good_a2a["result"]["status"]["state"], "completed");
+        let task_id = good_a2a["result"]["id"].as_str().unwrap().to_owned();
+        let fetched: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/a2a",
+                    "Content-Type: application/json\r\n",
+                    json!({"jsonrpc": "2.0", "id": 6, "method": "tasks/get", "params": {"id": task_id}})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fetched["result"]["id"], task_id);
+
+        // /mcp is still 404 until ENDPOINT_MCP is turned on in place.
+        assert!(peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            )
+            .is_err());
+        mask.store(ENDPOINT_MCP | ENDPOINT_ACP | ENDPOINT_A2A, Relaxed);
+        assert_eq!(peer.rpc("ping", json!({})).unwrap(), json!({}));
+
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acp_tools_and_a2a_tasks_send_alias_answer_from_the_shared_catalog() {
+        let root = std::env::temp_dir().join(format!("net-merged-interop-{}", random()));
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let mask = Arc::new(AtomicU8::new(ENDPOINT_MCP | ENDPOINT_ACP | ENDPOINT_A2A));
+        let server = listen_with_endpoints(
+            Arc::new(Test(root.clone())),
+            &key,
+            0,
+            None,
+            false,
+            mask.clone(),
+        )
+        .unwrap();
+        let bound_port = server.port();
+        let file = root.join("test.peer");
+        fs::write(&file, format!("127.0.0.1:{bound_port}\n{key}")).unwrap();
+        let peer = Client::load(&file).unwrap();
+
+        let tools: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"get_capabilities") && names.contains(&"list_upscalers"),
+            "the ACP tools list must be answered from the shared catalog: {names:?}"
+        );
+
+        let called: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_capabilities","arguments":{}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            called["result"]["structuredContent"]["server"], "test",
+            "tools/call must execute the operation and return its structured result"
+        );
+
+        let task: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/a2a",
+                    "Content-Type: application/json\r\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tasks/send",
+                        "params": {
+                            "message": {
+                                "role": "user",
+                                "parts": [{"kind": "text", "text": "{\"tool\":\"get_capabilities\",\"arguments\":{}}"}]
+                            },
+                            "configuration": {}
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(task["result"]["status"]["state"], "completed");
+        assert_eq!(
+            task["result"]["artifacts"][0]["name"], "get_capabilities",
+            "the tasks/send alias must produce the same task a message/send does"
+        );
+
+        let card: V = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", b"")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["name"], "test");
+        assert!(
+            card["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|skill| skill["inputSchema"].is_object()),
+            "every advertised skill must carry its input schema"
+        );
+        assert!(card["defaultInputModes"].is_array());
+        assert!(card["defaultOutputModes"].is_array());
+
+        drop(server);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

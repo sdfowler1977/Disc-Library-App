@@ -87,6 +87,9 @@ mod reliability;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod network_delivery;
+mod output_projector;
+mod projector_feed;
+mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
@@ -116,7 +119,7 @@ mod picture_clock;
 #[allow(dead_code)] mod preview_viewport;
 mod dazzle_viewport;
 mod queue;
-#[allow(dead_code)] mod serve_controls;
+mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
@@ -155,6 +158,12 @@ fn main() {
         if let Err(e) = bridge::headless(port.map(u64::from)) {
             eprintln!("{e}");
             std::process::exit(1)
+        }
+        // The projectors that asked for their layout to be saved keep it
+        // when the server stops.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
         }
         return;
     }
@@ -408,16 +417,26 @@ fn main() {
             }
         }
     } else if a.len() > 1 {
-        match command::cli(&a) {
+        let result = command::cli(&a);
+        // Only persist/close projector layouts if this CLI process actually
+        // opened, restored, or mutated projector sessions; unrelated commands
+        // and read-only queries never touch output_projector.json.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)
             }
         }
-    } else if let Err(e) = ui::run(None, None, "") {
-        eprintln!("{e}");
-        std::process::exit(1);
+    } else {
+        if let Err(e) = ui::run(None, None, "") {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(test)]

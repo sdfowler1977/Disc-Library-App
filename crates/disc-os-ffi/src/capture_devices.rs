@@ -1439,6 +1439,7 @@ mod platform {
     /// Open `$DISPLAY`, retrying briefly when a local X server (such as Xvfb
     /// without `-noreset`) is mid-generation-reset after a prior client closed.
     unsafe fn open_display_resilient(x: &XLib) -> P {
+        crate::platform_linux::init_threads();
         let first = unsafe { (x.open_display)(std::ptr::null_mut()) };
         if !first.is_null() {
             return first;
@@ -1667,9 +1668,12 @@ mod platform {
         }
     }
 
+    static X11_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Read the active X11 desktop density (`Xft.dpi` in milli-DPI), or `None`
     /// when no X11 display is reachable.
     pub fn current_desktop_dpi_x1000() -> Option<u32> {
+        let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let x = xlib()?;
         // SAFETY: open_display_resilient connects to $DISPLAY and closes it once read.
         unsafe {
@@ -1690,6 +1694,7 @@ mod platform {
     /// `Xft.dpi` resource reports the density. A server without XRandr falls
     /// back to its primary screen as one entry.
     pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+        let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(x) = xlib() else {
             return Vec::new();
         };

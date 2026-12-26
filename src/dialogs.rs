@@ -1614,7 +1614,9 @@ impl App {
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
-        if self.cfg.mcp && !self.network.starts_with("http") {
+        if (self.cfg.mcp || self.serve_controls.enabled.iter().any(|on| *on))
+            && !self.network.starts_with("http")
+        {
             self.status = self.network.clone();
             return Ok(());
         }
