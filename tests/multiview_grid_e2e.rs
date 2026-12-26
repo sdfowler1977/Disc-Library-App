@@ -999,7 +999,10 @@ fn served_rpc_lists_and_calls_the_multiview_tool() {
     let error = server.fails("multiview_grid", json!({"input": {"action": "bogus"}}));
     assert!(error.contains("Unknown action 'bogus'"), "{error}");
     let error = server.fails("multiview_grid", json!({"action": "status", "unknown_prop": 1}));
-    assert!(error.contains("Invalid unknown_prop"), "{error}");
+    assert!(
+        error.contains("Unknown multiview_grid field 'unknown_prop'"),
+        "{error}"
+    );
     let error = server.fails(
         "multiview_grid",
         json!({"input": {"action": "status"}, "layout": "2x2"}),
@@ -1150,13 +1153,19 @@ fn strict_validation_duplicate_cli_flags_and_settings_parity_across_cli_mcp_and_
     for dup_args in [
         vec!["--multiview-grid", "status", "--multiview-grid", "status"],
         vec!["--multiview-grid", "--multiview-grid", "status"],
-        vec!["--multiview-grid", "status", r#"{"action":"status"}"#],
+        vec!["--multiview-grid", "status", r#"{"action":"layouts"}"#],
         vec!["--multiview-grid", r#"{"action":"status"}"#, "--extra"],
         vec!["--settings-set", "multiview.layout=2x2", "--settings-set", "multiview.layout=3x3"],
     ] {
         let err = cli_fails(&data, &dup_args);
         assert!(!err.trim().is_empty(), "{dup_args:?} failed without message");
     }
+
+    // The action named in the positional argument and again in the body names
+    // one action, so the command answers with it.
+    let agreed = cli_ok(&data, &["--multiview-grid", "status", r#"{"action":"status"}"#]);
+    assert_eq!(agreed["action"], "status");
+    assert_eq!(agreed["operation"], "multiview_grid");
 
     // 2. Null, blank, and cross-action unknown fields are refused on CLI and MCP.
     let bad_payloads = [

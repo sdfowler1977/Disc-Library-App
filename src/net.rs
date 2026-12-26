@@ -170,6 +170,17 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "multiview_grid"
+                | "layout_scaling"
+                | "restore_presets"
+                | "recording_pause"
+                | "streaming_outputs"
+                | "live_chapter_markers"
+                | "scene_collections"
+                | "disc_mastering"
+                | "whep_studio"
+                | "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
         ) {
             continue;
         }
@@ -188,6 +199,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
+                "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
                 "shortcut" | "scene" | "preset" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
@@ -200,6 +214,22 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     _ => json!({"type":"string"}),
                 },
             }
+        }
+        if name == "vhs_calibration" {
+            props["delay_limit"] = json!({"type":"integer","minimum":1});
+            props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+        }
+        if name == "vhs_restore" {
+            props["head_switch"] = json!({"type":["number","string"]});
+            props["hum"] = json!({"type":["number","string"]});
+            props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+                props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            }
+            props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+            props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+            props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+            props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
         }
     }
     t
@@ -300,6 +330,214 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     f.read_exact(&mut data).s()?;
     Ok((data, n))
 }
+fn matches_schema_type(d: &V, v: &V) -> bool {
+    let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+    let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+    match d["type"].as_str() {
+        Some("string") => v.as_str().is_some_and(|s| {
+            s.len() >= min_len
+                && max_len.is_none_or(|limit| s.len() <= limit)
+                && !s.chars().any(char::is_control)
+        }),
+        Some("integer") => {
+            let min_ok = match d.get("minimum").and_then(V::as_i64) {
+                Some(min) if min >= 0 => v.as_u64().is_some_and(|n| n >= min as u64),
+                Some(min) => v.as_i64().is_some_and(|n| n >= min) || v.as_u64().is_some(),
+                None => v.is_i64() || v.is_u64(),
+            };
+            let max_ok = match d.get("maximum").and_then(V::as_u64) {
+                Some(max) => {
+                    v.as_u64().is_some_and(|n| n <= max)
+                        || v.as_i64().is_some_and(|n| n >= 0 && (n as u64) <= max)
+                }
+                None => true,
+            };
+            min_ok && max_ok
+        }
+        Some("number") => v.as_f64().is_some_and(|n| {
+            n.is_finite()
+                && d.get("minimum").and_then(V::as_f64).is_none_or(|min| n >= min)
+                && d.get("exclusiveMinimum")
+                    .and_then(V::as_f64)
+                    .is_none_or(|min| n > min)
+                && d.get("maximum").and_then(V::as_f64).is_none_or(|max| n <= max)
+                && d.get("exclusiveMaximum")
+                    .and_then(V::as_f64)
+                    .is_none_or(|max| n < max)
+        }),
+        Some("boolean") => v.is_boolean(),
+        Some("array") => v.as_array().is_some_and(|arr| {
+            let min_items_ok = d
+                .get("minItems")
+                .and_then(V::as_u64)
+                .is_none_or(|min| arr.len() >= min as usize);
+            let items_ok = match d.get("items") {
+                Some(item_schema) if item_schema.is_object() => {
+                    arr.iter().all(|elem| matches_schema_prop(item_schema, elem))
+                }
+                _ => true,
+            };
+            min_items_ok && items_ok
+        }),
+        Some("object") => matches_object_schema(d, v),
+        None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| {
+            types.iter().any(|kind| match kind.as_str() {
+                Some("string") => v.as_str().is_some_and(|s| {
+                    s.len() >= min_len
+                        && max_len.is_none_or(|limit| s.len() <= limit)
+                        && !s.chars().any(char::is_control)
+                }),
+                Some("number") => v.as_f64().is_some_and(f64::is_finite),
+                Some("integer") => v.is_i64() || v.is_u64(),
+                Some("boolean") => v.is_boolean(),
+                Some("array") => v.is_array(),
+                Some("object") => v.is_object(),
+                Some("null") => v.is_null(),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+/// The members an object value must carry, the schema of every member it
+/// carries, and whether it may carry members the schema does not name. A
+/// schema that names no type states these constraints on its own.
+fn matches_object_schema(d: &V, v: &V) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let req_ok = d
+        .get("required")
+        .and_then(V::as_array)
+        .is_none_or(|reqs| {
+            reqs.iter().all(|r| {
+                r.as_str()
+                    .is_some_and(|rk| obj.get(rk).is_some_and(|rv| !rv.is_null()))
+            })
+        });
+    let props_ok = match d.get("properties").and_then(V::as_object) {
+        Some(props) => obj.iter().all(|(k, fv)| {
+            if let Some(prop_schema) = props.get(k) {
+                matches_schema_prop(prop_schema, fv)
+            } else {
+                d.get("additionalProperties") != Some(&V::Bool(false))
+            }
+        }),
+        None => true,
+    };
+    req_ok && props_ok
+}
+
+/// The constraints one schema states on its own: the type of the value, the
+/// values it may take, and - for an object - its members. A schema that
+/// states no type and no members leaves the value to its composition
+/// keywords.
+fn matches_schema_base(d: &V, v: &V) -> bool {
+    if !d["enum"]
+        .as_array()
+        .is_none_or(|choices| choices.contains(v))
+    {
+        return false;
+    }
+    if d["type"].is_string() || d["type"].is_array() {
+        return matches_schema_type(d, v);
+    }
+    if d.get("properties").is_some() || d.get("required").is_some() {
+        return matches_object_schema(d, v);
+    }
+    d.get("oneOf").is_some() || d.get("anyOf").is_some() || d.get("not").is_some()
+}
+
+/// One schema against one value. The schema's own constraints hold together
+/// with the composition keywords it carries: `oneOf` wants exactly one
+/// alternative, `anyOf` wants at least one, and `not` wants none.
+fn matches_schema_prop(d: &V, v: &V) -> bool {
+    if !matches_schema_base(d, v) {
+        return false;
+    }
+    if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
+        return alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() == 1;
+    }
+    if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
+        return alts.iter().any(|alt| matches_schema_prop(alt, v));
+    }
+    if let Some(negated) = d.get("not") {
+        return !matches_schema_prop(negated, v);
+    }
+    true
+}
+
+/// Canonical JSON duplicate-key lexer. Lives in `net` because that is the one
+/// module compiled into every crate root (main, node, client); the CLI reaches
+/// it through `engine_cli::reject_duplicate_json_keys`.
+pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Ok(());
+    };
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Option<(std::collections::BTreeSet<String>, bool)>> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                if let Some(Some((_, exp))) = stack.last_mut() {
+                    *exp = false;
+                }
+                stack.push(Some((std::collections::BTreeSet::new(), true)));
+                i += 1;
+            }
+            b'}' => {
+                let _ = stack.pop();
+                i += 1;
+            }
+            b'[' => {
+                if let Some(Some((_, exp))) = stack.last_mut() {
+                    *exp = false;
+                }
+                stack.push(None);
+                i += 1;
+            }
+            b']' => {
+                let _ = stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Some((_, exp))) = stack.last_mut() {
+                    *exp = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i = (i + 2).min(bytes.len()),
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if let Some(Some((seen, exp))) = stack.last_mut() {
+                    if *exp {
+                        *exp = false;
+                        if let Ok(decoded) = serde_json::from_str::<String>(&text[start..i]) {
+                            if !seen.insert(decoded.clone()) {
+                                return Err(format!("Duplicate JSON key {decoded:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     let schema_name = match k {
         "settings.get" => "settings_get",
@@ -312,9 +550,22 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         .ok_or("Unknown tool")?;
     let schema = &t["inputSchema"];
     let args = x.as_object().ok_or("Expected an argument object")?;
-    for r in schema["required"].as_array().unwrap() {
-        if x[r.as_str().unwrap()].is_null() {
-            return Err(format!("Missing {r}"));
+    let wrapped_strict_op = matches!(
+        k,
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "workload_scheduler"
+            | "accel_kernels"
+            | "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+    ) && args.contains_key("input");
+    if !wrapped_strict_op {
+        for r in schema["required"].as_array().unwrap() {
+            if x[r.as_str().unwrap()].is_null() {
+                return Err(format!("Missing {}", r.as_str().unwrap()));
+            }
         }
     }
     for (key, v) in args {
@@ -327,6 +578,10 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
+        let strict_vhs_op = matches!(
+            k,
+            "vhs_calibration" | "vhs_restore" | "legacy_intake"
+        );
         if matches!(
             k,
             "network_delivery"
@@ -335,50 +590,55 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "multiview_grid"
+                | "layout_scaling"
+                | "live_chapter_markers"
+                | "vhs_calibration"
+                | "vhs_restore"
+                | "legacy_intake"
+                | "restore_presets"
+                | "recording_pause"
+                | "captions"
+                | "streaming_outputs"
+                | "scene_collections"
+                | "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
+                | "disc_mastering"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
-            return Err("Use either input or direct operation arguments".into());
+            if args.len() != 1 || !(v.is_string() || v.is_object()) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+            continue;
         }
-        let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
-        let ok = match d["type"].as_str() {
-            Some("string") => v
-                .as_str()
-                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-            Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
-                } else {
-                    v.is_i64() || v.is_u64()
-                }
+        if strict_vhs_op && key != "input" {
+            if d.is_null() {
+                return Err(format!("Unknown {k} field {key:?}"));
             }
-            Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
+            if v.is_null() {
+                return Err(format!("{key} must not be null"));
             }
-            Some("boolean") => v.is_boolean(),
-            Some("array") => v.is_array(),
-            Some("object") => v.is_object(),
-            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-                Some("number") => v.is_number(),
-                Some("integer") => v.is_i64() || v.is_u64(),
-                Some("boolean") => v.is_boolean(),
-                Some("array") => v.is_array(),
-                Some("object") => v.is_object(),
-                Some("null") => v.is_null(),
-                _ => false,
-            })),
-            _ => false,
-        };
-        if !ok
-            || d["enum"]
-                .as_array()
-                .is_some_and(|choices| !choices.contains(v))
-        {
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("{key} must not be empty"));
+            }
+        } else if d.is_null() {
+            return Err(format!("Unknown {k} field '{key}'"));
+        }
+        let ok = matches_schema_type(d, v);
+        let enum_ok = d["enum"].as_array().is_none_or(|choices| {
+            choices.contains(v)
+                || (k == "scene_collections"
+                    && matches!(key.as_str(), "format" | "export_format")
+                    && v.as_str()
+                        .and_then(disc_library::scene_collections::normalize_export_format)
+                        .is_some())
+        });
+        if !ok || !enum_ok {
+            if d["enum"].is_array() {
+                let shown: String = v.to_string().chars().take(80).collect();
+                return Err(format!("Invalid {key}: {shown}"));
+            }
             return Err(format!("Invalid {key}"));
         }
     }
@@ -520,6 +780,19 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "workload_scheduler"
                             | "accel_kernels"
                             | "multiview_grid"
+                            | "layout_scaling"
+                            | "vhs_calibration"
+                            | "vhs_restore"
+                            | "legacy_intake"
+                            | "restore_presets"
+                            | "recording_pause"
+                            | "streaming_outputs"
+                            | "live_chapter_markers"
+                            | "scene_collections"
+                            | "audio_loudness"
+                            | "audio_mastering"
+                            | "audio_route"
+                            | "disc_mastering"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
@@ -700,6 +973,15 @@ fn serve(
                 br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
             ),
         };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            let id = call.get("id").cloned().unwrap_or(V::Null);
+            let err_payload = if call["method"] == "tools/call" {
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":dup_err}],"isError":true}})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}})
+            };
+            return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
+        }
         let mut reply_headers = json.to_string();
         if call["method"] == "initialize" {
             reply_headers.push_str(&format!("Mcp-Session-Id: {}\r\n", random()))

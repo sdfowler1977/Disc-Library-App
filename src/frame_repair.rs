@@ -26,7 +26,7 @@ use std::path::Path;
 use crate::media_pipeline::{
     aac, ac3, analysis, cleanup,
     compute::{parallel_for, SyncPtr},
-    h264::{DecodedYuvFrame, H264EncoderConfig, RealH264Encoder},
+    h264::{DecodedYuvFrame, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Writer},
     MediaTags,
 };
@@ -451,6 +451,7 @@ pub(crate) fn synthesize_gap_frames(
                 y: out_y,
                 u: out_u,
                 v: out_v,
+                field_order: H264FieldOrder::Unknown,
             });
         }
         return (frames, GapBridgeKind::MotionInterpolated, mean_bidir_mad);
@@ -540,6 +541,7 @@ pub(crate) fn synthesize_gap_frames(
             y: out_y,
             u: out_u,
             v: out_v,
+            field_order: H264FieldOrder::Unknown,
         });
     }
     (frames, GapBridgeKind::SceneCutDissolve, mean_bidir_mad)
@@ -739,6 +741,7 @@ mod tests {
             y,
             u,
             v,
+            field_order: H264FieldOrder::Unknown,
         }
     }
 
@@ -795,6 +798,7 @@ mod tests {
             y: vec![24u8; w * h],
             u: vec![90u8; (w / 2) * (h / 2)],
             v: vec![160u8; (w / 2) * (h / 2)],
+            field_order: H264FieldOrder::Unknown,
         };
         let right = DecodedYuvFrame {
             width: w,
@@ -802,6 +806,7 @@ mod tests {
             y: vec![210u8; w * h],
             u: vec![160u8; (w / 2) * (h / 2)],
             v: vec![95u8; (w / 2) * (h / 2)],
+            field_order: H264FieldOrder::Unknown,
         };
         let (synth, kind, _mad) = synthesize_gap_frames(&left, None, &right, None, 5);
         assert_eq!(synth.len(), 5);

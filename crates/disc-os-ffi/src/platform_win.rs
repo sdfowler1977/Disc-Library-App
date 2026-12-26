@@ -93,6 +93,7 @@ extern "system" {
     fn GetForegroundWindow() -> H;
     fn SetFocus(w: H) -> H;
     fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
+    fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
     fn RegisterHotKey(w: H, id: i32, modifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(w: H, id: i32) -> i32;
@@ -625,4 +626,146 @@ pub fn draw_text(dc: H, s: &[u16], r: &mut Rect, flags: u32) {
     unsafe {
         DrawTextW(dc, s.as_ptr(), -1, r, flags);
     }
+}
+/// Resize a top-level Win32 window so its client area matches `cw x ch` pixels.
+pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
+    if w == 0 || cw <= 0 || ch <= 0 {
+        return;
+    }
+    let mut r = Rect { l: 0, t: 0, r: cw, b: ch };
+    // SAFETY: r is a valid writable Rect; SetWindowPos resizes without moving or changing z-order.
+    unsafe {
+        AdjustWindowRect(&mut r, style, 0);
+        let swp_nomove = 0x0002;
+        let swp_nozorder = 0x0004;
+        let swp_noactivate = 0x0010;
+        SetWindowPos(
+            w,
+            0,
+            0,
+            0,
+            r.r - r.l,
+            r.b - r.t,
+            swp_nomove | swp_nozorder | swp_noactivate,
+        );
+    }
+}
+
+#[repr(C)]
+struct DataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const DataBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        p_data_in: *const DataBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+/// Encrypt secret bytes for the current Windows user with DPAPI (`CryptProtectData`).
+pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(plain.len()).map_err(|_| "Secret payload exceeds DPAPI size bound")?;
+    let input = DataBlob {
+        cb_data: len,
+        pb_data: plain.as_ptr() as *mut u8,
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    // SAFETY: `input` points to `plain` for the duration of the call; `output` is initialized
+    // by `CryptProtectData` and freed unconditionally with `LocalFree` when non-null.
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptProtectData failed".into());
+    }
+    let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `CryptProtectData` succeeded and returned `cb_data` valid bytes at `pb_data`.
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let copied = slice.to_vec();
+        // SAFETY: `output.pb_data` was allocated by `CryptProtectData` and must be freed via `LocalFree`.
+        unsafe {
+            LocalFree(output.pb_data.cast());
+        }
+        copied
+    };
+    Ok(bytes)
+}
+
+/// Decrypt secret bytes protected with [`dpapi_protect`] (`CryptUnprotectData`).
+pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(cipher.len()).map_err(|_| "Encrypted payload exceeds DPAPI size bound")?;
+    let input = DataBlob {
+        cb_data: len,
+        pb_data: cipher.as_ptr() as *mut u8,
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    // SAFETY: `input` points to `cipher` for the duration of the call; `output` is allocated
+    // by `CryptUnprotectData` and freed unconditionally with `LocalFree` when non-null.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptUnprotectData failed".into());
+    }
+    let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `CryptUnprotectData` succeeded and returned `cb_data` valid bytes at `pb_data`.
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let copied = slice.to_vec();
+        // SAFETY: `output.pb_data` was allocated by `CryptUnprotectData` and must be freed via `LocalFree`.
+        unsafe {
+            LocalFree(output.pb_data.cast());
+        }
+        copied
+    };
+    Ok(bytes)
 }
