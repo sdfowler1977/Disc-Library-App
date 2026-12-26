@@ -3355,7 +3355,7 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
 #[cfg(test)]
 mod active_topology_tests {
     use super::*;
-    use crate::memory_budget::{BudgetConfig, ResourceMode};
+    use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
     use types::MemoryPolicy;
 
     #[test]
@@ -3381,12 +3381,22 @@ mod active_topology_tests {
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        // The active pipeline overrides the standalone topology estimate
+        // with the shared policy's measured capacity and OS reservation.
+        let total = perf_topo.memory.total_system_bytes;
+        let reserve = crate::memory_budget::shared_policy().reserve;
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            total.saturating_sub(reserve).max(total / 2)
         );
 
-        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
+        let mut configured = BudgetConfig::new(ResourceMode::Performance);
+        configured.ceiling = Ceiling::Bytes(512 * 1024 * 1024);
+        crate::memory_budget::apply_shared_config(configured);
+        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 512 * 1024 * 1024);
+
+        configured.mode = ResourceMode::Yolo;
+        crate::memory_budget::apply_shared_config(configured);
         let yolo_topo = active_topology(false);
         assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
         assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
