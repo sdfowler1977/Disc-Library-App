@@ -5891,12 +5891,12 @@ impl Desktop {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "source": {"type": "string"},
-                    "second": {"type": "string"},
-                    "output": {"type": "string"},
+                    "source": {"type": "string", "minLength": 1},
+                    "second": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
                     "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
-                    "split_ratio": {"type": "number"},
-                    "difference_gain": {"type": "number"},
+                    "split_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "difference_gain": {"type": "number", "exclusiveMinimum": 0.0},
                     "metrics": {"type": "boolean"}
                 });
             } else if name == "audio_track_splitter" {

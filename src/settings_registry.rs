@@ -5129,6 +5129,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key == "ab_compare"
+        || key.starts_with("ab_compare.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
     {

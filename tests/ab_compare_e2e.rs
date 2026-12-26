@@ -374,7 +374,7 @@ impl Serve {
         let _ = self.child.wait();
     }
 
-    fn rpc(&self, body: &Value) -> Value {
+    fn rpc_raw(&self, body: &Value) -> Value {
         let payload = serde_json::to_vec(body).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
         stream
@@ -396,8 +396,11 @@ impl Serve {
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
             .expect("the reply has headers");
-        let reply: Value =
-            serde_json::from_slice(&response[split + 4..]).expect("JSON-RPC reply");
+        serde_json::from_slice(&response[split + 4..]).expect("JSON-RPC reply")
+    }
+
+    fn rpc(&self, body: &Value) -> Value {
+        let reply = self.rpc_raw(body);
         assert!(reply.get("error").is_none(), "RPC failed: {reply}");
         reply["result"].clone()
     }
@@ -829,11 +832,34 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(properties["input"]["type"], json!(["object", "string"]));
     for key in ["source", "second", "output"] {
         assert_eq!(properties[key]["type"], "string", "{key} is a string");
+        assert_eq!(
+            properties[key]["minLength"], 1,
+            "{key} must advertise minLength: 1 in closed MCP inputSchema"
+        );
     }
     assert_eq!(properties["mode"]["enum"], json!(["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]));
     assert_eq!(properties["split_ratio"]["type"], "number");
+    assert_eq!(properties["split_ratio"]["minimum"], json!(0.0));
+    assert_eq!(properties["split_ratio"]["maximum"], json!(1.0));
     assert_eq!(properties["difference_gain"]["type"], "number");
+    assert_eq!(properties["difference_gain"]["exclusiveMinimum"], json!(0.0));
     assert_eq!(properties["metrics"]["type"], "boolean");
+
+    // All 5 ab_compare settings keys must report category "nle_color" via settings_get.
+    for key in [
+        "ab_compare",
+        "ab_compare.mode",
+        "ab_compare.split_ratio",
+        "ab_compare.difference_gain",
+        "ab_compare.metrics",
+    ] {
+        let got = server.call("settings_get", json!({"key": key}));
+        assert_eq!(got["isError"], false, "settings_get {key} failed: {got}");
+        assert_eq!(
+            got["structuredContent"]["category"], "nle_color",
+            "{key} must report category nle_color over RPC"
+        );
+    }
 
     // A wrapped input runs the comparison and writes a real file.
     let heat = dir.join("heat.png");
@@ -896,6 +922,68 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     );
     assert_eq!(result["isError"], true);
     assert!(!dir.join("bad.png").exists());
+
+    // Out-of-bounds numeric values and empty paths are rejected directly at the
+    // MCP schema validation layer (-32602 on direct RPC, isError: true on tools/call).
+    let bad_out = dir.join("schema_refused.png");
+    for bad_args in [
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": bad_out.to_string_lossy(),
+            "split_ratio": 1.5,
+        }),
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": bad_out.to_string_lossy(),
+            "split_ratio": -0.01,
+        }),
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": bad_out.to_string_lossy(),
+            "difference_gain": 0.0,
+        }),
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": bad_out.to_string_lossy(),
+            "difference_gain": -2.0,
+        }),
+        json!({
+            "source": "",
+            "second": second.to_string_lossy(),
+            "output": bad_out.to_string_lossy(),
+        }),
+        json!({
+            "source": first.to_string_lossy(),
+            "second": "",
+            "output": bad_out.to_string_lossy(),
+        }),
+        json!({
+            "source": first.to_string_lossy(),
+            "second": second.to_string_lossy(),
+            "output": "",
+        }),
+    ] {
+        let tool_res = server.call("ab_compare", bad_args.clone());
+        assert_eq!(
+            tool_res["isError"], true,
+            "tools/call must refuse schema violation {bad_args}: {tool_res}"
+        );
+        let direct_reply = server.rpc_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "ab_compare",
+            "params": bad_args,
+        }));
+        assert_eq!(
+            direct_reply["error"]["code"], -32602,
+            "direct JSON-RPC must return -32602 for schema violation: {direct_reply}"
+        );
+        assert!(!bad_out.exists());
+    }
 }
 
 #[test]
@@ -1937,4 +2025,159 @@ fn r16_memory_budget_ceiling_refuses_in_standard_mode_and_yolo_lifts_cap() {
     assert_eq!(ok["width"], 128);
     assert_eq!(ok["height"], 128);
     assert!(yolo_out.exists());
+}
+
+#[test]
+fn r16_standard_ceiling_enforces_exact_ssim_and_scale_working_set() {
+    let scratch = scratch_dir("r16-ssim-scale");
+    let dir = scratch.path();
+
+    // 1. Two 128x128 PNGs: resident inputs (98,304 B) + 6-plane SSIM (786,432 B) = 884,736 B.
+    //    An 800,000 B ceiling allows decoding both inputs individually (~246 KB), yet must
+    //    refuse before SSIM allocates beyond the Standard ceiling.
+    let first_128 = dir.join("a_128.png");
+    let second_128 = dir.join("b_128.png");
+    fs::write(&first_128, make_png(128, 128, &vec![30u8; 128 * 128 * 3])).unwrap();
+    fs::write(&second_128, make_png(128, 128, &vec![60u8; 128 * 128 * 3])).unwrap();
+
+    run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
+    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=800000"]);
+
+    let refused_ssim = dir.join("refused_ssim.png");
+    let err = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first_128.to_string_lossy(),
+                "second": second_128.to_string_lossy(),
+                "output": refused_ssim.to_string_lossy(),
+                "mode": "difference",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("memory budget ceiling") && err.contains("800000"),
+        "Standard ceiling must refuse when inputs + 6-plane SSIM exceed 800 KB: {err}"
+    );
+    assert!(!refused_ssim.exists());
+
+    // At 1,000,000 B, true peak (884,736 B) now stays strictly under ceiling and succeeds.
+    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=1000000"]);
+    let ok_1m = dir.join("ok_1m.png");
+    let res = run_json(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": first_128.to_string_lossy(),
+                "second": second_128.to_string_lossy(),
+                "output": ok_1m.to_string_lossy(),
+                "mode": "difference",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res["width"], 128);
+    assert_eq!(res["height"], 128);
+    assert!(ok_1m.exists());
+
+    // 2. Resampling scratch: 64x64 first vs 256x256 second.
+    //    resident_inputs = 12,288 + 196,608 = 208,896 B;
+    //    scale_horiz f64 = 256 * 64 * 3 * 8 = 393,216 B; aligned_b = 12,288 B;
+    //    total peak = 614,400 B (> 550,000 B ceiling).
+    let first_64 = dir.join("a_64.png");
+    let second_256 = dir.join("b_256.png");
+    fs::write(&first_64, make_png(64, 64, &vec![40u8; 64 * 64 * 3])).unwrap();
+    fs::write(&second_256, make_png(256, 256, &vec![80u8; 256 * 256 * 3])).unwrap();
+
+    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=550000"]);
+    let refused_scale = dir.join("refused_scale.png");
+    let scale_req = json!({
+        "source": first_64.to_string_lossy(),
+        "second": second_256.to_string_lossy(),
+        "output": refused_scale.to_string_lossy(),
+        "mode": "difference",
+    })
+    .to_string();
+    let err = run_refused(dir, &["--ab-compare", &scale_req]);
+    assert!(
+        err.contains("memory budget ceiling") && err.contains("550000"),
+        "Standard ceiling must account for Lanczos-3 horizontal f64 scratch: {err}"
+    );
+    assert!(!refused_scale.exists());
+
+    // Passing --yolo lifts the cap and completes the scaled comparison cleanly.
+    let ok_scale = dir.join("ok_scale_yolo.png");
+    let res = run_json(
+        dir,
+        &[
+            "--yolo",
+            "--ab-compare",
+            &json!({
+                "source": first_64.to_string_lossy(),
+                "second": second_256.to_string_lossy(),
+                "output": ok_scale.to_string_lossy(),
+                "mode": "difference",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res["width"], 64);
+    assert_eq!(res["height"], 64);
+    assert!(ok_scale.exists());
+}
+
+#[test]
+fn png_zlib_fdict_preset_dictionary_is_rejected_end_to_end() {
+    let scratch = scratch_dir("fdict-reject");
+    let dir = scratch.path();
+
+    // Build a valid-CRC 4x4 PNG whose zlib header sets FDICT=1 (CMF=0x78, FLG=0xBB).
+    let valid_ref = dir.join("valid.png");
+    fs::write(&valid_ref, make_png(4, 4, &vec![50u8; 4 * 4 * 3])).unwrap();
+
+    let mut raw = Vec::new();
+    for _ in 0..4 {
+        raw.push(0u8);
+        raw.extend_from_slice(&[50u8; 12]);
+    }
+    let mut fdict_zlib = vec![0x78, 0xBB, 0xDE, 0xAD, 0xBE, 0xEF];
+    fdict_zlib.push(1);
+    let len = raw.len() as u16;
+    fdict_zlib.extend_from_slice(&len.to_le_bytes());
+    fdict_zlib.extend_from_slice(&(!len).to_le_bytes());
+    fdict_zlib.extend_from_slice(&raw);
+    fdict_zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut bad_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_chunk(&mut bad_png, b"IHDR", &ihdr);
+    push_chunk(&mut bad_png, b"IDAT", &fdict_zlib);
+    push_chunk(&mut bad_png, b"IEND", &[]);
+
+    let fdict_path = dir.join("fdict.png");
+    fs::write(&fdict_path, &bad_png).unwrap();
+    let out = dir.join("should_not_exist.png");
+    let err = run_refused(
+        dir,
+        &[
+            "--ab-compare",
+            &json!({
+                "source": fdict_path.to_string_lossy(),
+                "second": valid_ref.to_string_lossy(),
+                "output": out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("FDICT") || err.contains("preset dictionary"),
+        "PNG with FDICT=1 must be rejected per ISO/IEC 15948: {err}"
+    );
+    assert!(!out.exists());
 }

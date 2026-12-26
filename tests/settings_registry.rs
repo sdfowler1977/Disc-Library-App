@@ -1513,3 +1513,25 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
         );
     }
 }
+
+#[test]
+fn ab_compare_and_child_keys_map_to_nle_color_category() {
+    let registry = SettingsRegistry::new();
+    for key in [
+        "ab_compare",
+        "ab_compare.mode",
+        "ab_compare.split_ratio",
+        "ab_compare.difference_gain",
+        "ab_compare.metrics",
+    ] {
+        assert!(
+            registry.descriptor(key).is_some(),
+            "{key} must be registered in SettingsRegistry"
+        );
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "nle_color",
+            "{key} must belong to the nle_color Settings category"
+        );
+    }
+}

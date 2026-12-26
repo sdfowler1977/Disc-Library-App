@@ -18,6 +18,7 @@
 //! refused before any file is written, so a comparison never lands MP4 bytes
 //! under a Matroska name.
 
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -59,9 +60,16 @@ const MIN_VIDEO_EDGE: usize = 16;
 /// keeping full-resolution and 4K/8K stills parallelized.
 const PARALLEL_ROW_PIXEL_THRESHOLD: usize = 4096;
 
-/// Maximum frames queued in one concurrent comparison batch so video
-/// comparisons stream into the muxer with bounded working memory.
+/// Base frame batch size for bounded streaming comparisons in Standard and
+/// Performance modes. High-core hosts scale above this bound to match their
+/// worker count whenever RAM headroom permits, and R16 YOLO mode lifts the
+/// batch cap completely.
 const MAX_STREAM_BATCH_FRAMES: usize = 32;
+
+/// Peak number of full-frame `f64` planes held simultaneously by windowed SSIM
+/// (`ya`/`mean_square_x`, `yb`/`mean_square_y`, `horizontal`, `mu_x`, `mu_y`,
+/// and `product`/`mean_product`).
+const SSIM_PEAK_PLANES: u64 = 6;
 
 // ---------------------------------------------------------------------------
 // R16 memory budget & R20 compute topology
@@ -71,6 +79,7 @@ const MAX_STREAM_BATCH_FRAMES: usize = 32;
 struct BudgetGuard {
     mode: ResourceMode,
     ceiling_bytes: u64,
+    reserved_bytes: u64,
 }
 
 impl BudgetGuard {
@@ -80,6 +89,7 @@ impl BudgetGuard {
         Self {
             mode: shared.mode,
             ceiling_bytes: shared.system_ceiling(),
+            reserved_bytes: 0,
         }
     }
 
@@ -92,6 +102,7 @@ impl BudgetGuard {
         Self {
             mode,
             ceiling_bytes: topology.memory.resident_ceiling_bytes,
+            reserved_bytes: 0,
         }
     }
 
@@ -100,16 +111,27 @@ impl BudgetGuard {
         Self {
             mode,
             ceiling_bytes,
+            reserved_bytes: 0,
         }
+    }
+
+    fn with_reserved(&self, additional_bytes: u64, context: &str) -> R<Self> {
+        self.check(additional_bytes, context)?;
+        Ok(Self {
+            mode: self.mode,
+            ceiling_bytes: self.ceiling_bytes,
+            reserved_bytes: self.reserved_bytes.saturating_add(additional_bytes),
+        })
     }
 
     fn check(&self, required_bytes: u64, context: &str) -> R<()> {
         if self.mode.is_yolo() || self.ceiling_bytes == UNBOUNDED_CEILING {
             return Ok(());
         }
-        if required_bytes > self.ceiling_bytes {
+        let total_bytes = self.reserved_bytes.saturating_add(required_bytes);
+        if total_bytes > self.ceiling_bytes {
             return Err(format!(
-                "ab_compare {context} requires {required_bytes} bytes, exceeding active {} memory budget ceiling of {} bytes",
+                "ab_compare {context} requires {total_bytes} bytes, exceeding active {} memory budget ceiling of {} bytes",
                 self.mode.label(),
                 self.ceiling_bytes
             ));
@@ -117,11 +139,16 @@ impl BudgetGuard {
         Ok(())
     }
 
-    fn alloc_zeroed(&self, len: usize, context: &str) -> R<Vec<u8>> {
-        self.check(len as u64, context)?;
+    fn alloc_vec_u8(&self, capacity: usize, context: &str) -> R<Vec<u8>> {
+        self.check(capacity as u64, context)?;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(len)
-            .map_err(|_| format!("ab_compare allocation failure for {context} ({len} bytes)"))?;
+        buf.try_reserve_exact(capacity)
+            .map_err(|_| format!("ab_compare allocation failure for {context} ({capacity} bytes)"))?;
+        Ok(buf)
+    }
+
+    fn alloc_zeroed(&self, len: usize, context: &str) -> R<Vec<u8>> {
+        let mut buf = self.alloc_vec_u8(len, context)?;
         buf.resize(len, 0);
         Ok(buf)
     }
@@ -136,6 +163,21 @@ impl BudgetGuard {
             .map_err(|_| format!("ab_compare allocation failure for {context} ({bytes} bytes)"))?;
         buf.resize(len, 0.0);
         Ok(buf)
+    }
+
+    fn alloc_band_slots<T>(&self, len: usize, context: &str) -> R<Vec<BandSlot<T>>> {
+        let bytes = len
+            .checked_mul(std::mem::size_of::<BandSlot<T>>())
+            .ok_or_else(|| format!("ab_compare {context} buffer size overflows"))?;
+        self.check(bytes as u64, context)?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(len)
+            .map_err(|_| format!("ab_compare allocation failure for {context} ({bytes} bytes)"))?;
+        for _ in 0..len {
+            slots.push(BandSlot::empty());
+        }
+        Ok(slots)
     }
 }
 
@@ -300,6 +342,11 @@ impl<'a> Inflate<'a> {
                 "Deflate output exceeds expected size limit ({} bytes)",
                 self.max_out
             ));
+        }
+        if self.out.len() == self.out.capacity() {
+            self.out
+                .try_reserve(1)
+                .map_err(|_| "Deflate output allocation failed".to_string())?;
         }
         self.out.push(byte);
         Ok(())
@@ -577,6 +624,10 @@ fn decode_deflate_block(
                         input.max_out
                     ));
                 }
+                input
+                    .out
+                    .try_reserve(length)
+                    .map_err(|_| "Deflate output allocation failed".to_string())?;
                 let start = input.out.len() - distance;
                 for offset in 0..length {
                     let byte = input.out[start + offset];
@@ -620,10 +671,10 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> R<Vec<u8>> {
     if ((cmf as u16) * 256 + flg as u16) % 31 != 0 {
         return Err("Corrupt zlib header".into());
     }
-    let mut start = 2usize;
     if flg & 0x20 != 0 {
-        start += 4;
+        return Err("PNG zlib preset dictionary (FDICT) is not supported".into());
     }
+    let start = 2usize;
     if start + 4 > data.len() {
         return Err("Truncated zlib header".into());
     }
@@ -646,7 +697,7 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> R<Vec<u8>> {
 // PNG reading (1/2/4/8/16-bit, colour types 0/2/3/4/6, non-interlaced & Adam7)
 // ---------------------------------------------------------------------------
 
-fn crc32(bytes: &[u8]) -> u32 {
+fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut table = [0u32; 256];
     for (i, entry) in table.iter_mut().enumerate() {
         let mut value = i as u32;
@@ -660,10 +711,16 @@ fn crc32(bytes: &[u8]) -> u32 {
         *entry = value;
     }
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    for part in parts {
+        for &byte in *part {
+            crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
     }
     crc ^ 0xFFFF_FFFF
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    crc32_parts(&[bytes])
 }
 
 fn paeth_predictor(a: i32, b: i32, c: i32) -> i32 {
@@ -894,14 +951,17 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     if bytes.len() < 8 || bytes[..8] != SIGNATURE {
         return Err("Not a PNG file".into());
     }
+    let inner_budget = budget.with_reserved(bytes.len() as u64, "PNG input buffer")?;
+
     let mut pos = 8usize;
     let mut width = 0usize;
     let mut height = 0usize;
     let mut bit_depth = 0u8;
     let mut color_type = 0u8;
     let mut interlace = 0u8;
-    let mut palette: Option<Vec<u8>> = None;
-    let mut idat: Vec<u8> = Vec::new();
+    let mut palette: Option<&[u8]> = None;
+    let mut idat_slices: Vec<&[u8]> = Vec::new();
+    let mut total_idat_len = 0usize;
     let mut have_ihdr = false;
     while pos + 8 <= bytes.len() {
         let length = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
@@ -916,10 +976,7 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
         let data = &bytes[pos + 8..pos + 8 + length];
         let stored_crc =
             u32::from_be_bytes(bytes[pos + 8 + length..chunk_end].try_into().unwrap());
-        let mut covered = Vec::with_capacity(kind.len() + data.len());
-        covered.extend_from_slice(kind);
-        covered.extend_from_slice(data);
-        if crc32(&covered) != stored_crc {
+        if crc32_parts(&[kind, data]) != stored_crc {
             return Err(format!(
                 "PNG chunk {:?} carries a bad CRC",
                 std::str::from_utf8(kind).unwrap_or("?")
@@ -954,13 +1011,19 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
                 if palette.is_some() || length == 0 || length % 3 != 0 || length > 768 {
                     return Err("Malformed PNG PLTE chunk".into());
                 }
-                palette = Some(data.to_vec());
+                palette = Some(data);
             }
             b"IDAT" => {
                 if !have_ihdr {
                     return Err("PNG IDAT chunk appears before IHDR".into());
                 }
-                idat.extend_from_slice(data);
+                total_idat_len = total_idat_len
+                    .checked_add(data.len())
+                    .ok_or_else(|| "PNG IDAT length overflows".to_string())?;
+                idat_slices
+                    .try_reserve(1)
+                    .map_err(|_| "ab_compare allocation failure for PNG IDAT index".to_string())?;
+                idat_slices.push(data);
             }
             b"IEND" => break,
             _ => {}
@@ -973,7 +1036,7 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     if color_type == 3 && palette.is_none() {
         return Err("Indexed PNG carries no PLTE chunk".into());
     }
-    if idat.is_empty() {
+    if total_idat_len == 0 {
         return Err("PNG carries no IDAT image data".into());
     }
 
@@ -1029,12 +1092,27 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
         max_pass_defilter_bytes = max_pass_defilter_bytes.max(pass_def);
     }
 
-    let peak_bytes = (expected_raw_bytes as u64)
-        .saturating_add(max_pass_defilter_bytes as u64)
-        .saturating_add(rgb_bytes as u64);
-    budget.check(peak_bytes, "PNG decode")?;
+    let idat_copy_bytes = if idat_slices.len() > 1 {
+        total_idat_len as u64
+    } else {
+        0
+    };
+    let peak_bytes = (expected_raw_bytes as u64).saturating_add(
+        idat_copy_bytes.max((max_pass_defilter_bytes as u64).saturating_add(rgb_bytes as u64)),
+    );
+    inner_budget.check(peak_bytes, "PNG decode")?;
 
+    let idat: Cow<'_, [u8]> = if idat_slices.len() == 1 {
+        Cow::Borrowed(idat_slices[0])
+    } else {
+        let mut assembled = inner_budget.alloc_vec_u8(total_idat_len, "PNG IDAT stream")?;
+        for slice in idat_slices {
+            assembled.extend_from_slice(slice);
+        }
+        Cow::Owned(assembled)
+    };
     let inflated = inflate_zlib(&idat, expected_raw_bytes)?;
+    drop(idat);
     if inflated.len() != expected_raw_bytes {
         return Err(format!(
             "PNG inflated scanlines hold {} bytes, expected {expected_raw_bytes}",
@@ -1042,7 +1120,10 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
         ));
     }
 
-    let mut rgb = budget.alloc_zeroed(rgb_bytes, "PNG RGB frame")?;
+    let unpack_budget =
+        inner_budget.with_reserved(inflated.len() as u64, "PNG inflated scanlines")?;
+    let mut rgb = unpack_budget.alloc_zeroed(rgb_bytes, "PNG RGB frame")?;
+    let pass_budget = unpack_budget.with_reserved(rgb.len() as u64, "PNG RGB frame")?;
     let mut raw_offset = 0usize;
     for (xs, ys, xstep, ystep, pw, ph, stride) in passes {
         let pass_raw_len = ph * (stride + 1);
@@ -1051,7 +1132,7 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
             stride,
             ph,
             filter_bpp,
-            budget,
+            &pass_budget,
         )?;
         raw_offset += pass_raw_len;
         unpack_png_pass_into_rgb(
@@ -1066,7 +1147,7 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
             width,
             color_type,
             bit_depth,
-            palette.as_deref(),
+            palette,
             &mut rgb,
         )?;
     }
@@ -1144,6 +1225,10 @@ fn decode_bmp_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     if bytes.len() < header_end {
         return Err("Truncated BMP header".into());
     }
+    if data_offset < header_end {
+        return Err("BMP pixel data overlaps header".into());
+    }
+    let inner_budget = budget.with_reserved(bytes.len() as u64, "BMP input buffer")?;
     let raw_width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
     let raw_height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
     let planes = u16::from_le_bytes(bytes[26..28].try_into().unwrap());
@@ -1229,7 +1314,7 @@ fn decode_bmp_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
         .checked_mul(height)
         .and_then(|p| p.checked_mul(3))
         .ok_or_else(|| "BMP RGB buffer size overflows".to_string())?;
-    let mut rgb = budget.alloc_zeroed(rgb_bytes, "BMP decode")?;
+    let mut rgb = inner_budget.alloc_zeroed(rgb_bytes, "BMP decode")?;
 
     let pixel_bytes = (bits / 8) as usize;
     for y in 0..height {
@@ -1272,52 +1357,238 @@ fn decode_bmp(bytes: &[u8]) -> R<Frame> {
     decode_bmp_with_budget(bytes, &BudgetGuard::active())
 }
 
-/// Write top-down 24-bit RGB as an uncompressed bottom-up BMP.
-fn encode_bmp(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
-    let stride = (width * 24 + 31) / 32 * 4;
-    let image_size = stride * height;
-    let mut out = Vec::with_capacity(54 + image_size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&((54 + image_size) as u32).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(image_size as u32).to_le_bytes());
-    out.extend_from_slice(&2835i32.to_le_bytes());
-    out.extend_from_slice(&2835i32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..height).rev() {
-        let row = &rgb[y * width * 3..(y + 1) * width * 3];
-        let mut packed = vec![0u8; stride];
-        for x in 0..width {
-            packed[x * 3] = row[x * 3 + 2];
-            packed[x * 3 + 1] = row[x * 3 + 1];
-            packed[x * 3 + 2] = row[x * 3];
+/// Compute the exact serialized byte size of a still output image.
+fn still_encode_bytes(format: &OutputFormat, width: usize, height: usize) -> R<u64> {
+    match format {
+        OutputFormat::Png => {
+            let row_bytes = width
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| "PNG output row stride overflows".to_string())?;
+            let raw_len = height
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "PNG output raw size overflows".to_string())?;
+            let num_blocks = if raw_len == 0 {
+                1
+            } else {
+                raw_len.div_ceil(65_535)
+            };
+            let idat_len = raw_len
+                .checked_add(2)
+                .and_then(|n| n.checked_add(num_blocks.checked_mul(5)?))
+                .and_then(|n| n.checked_add(4))
+                .ok_or_else(|| "PNG IDAT size overflows".to_string())?;
+            let _ = u32::try_from(idat_len)
+                .map_err(|_| "PNG output exceeds 4 GiB chunk size limit".to_string())?;
+            // 8-byte signature + 25-byte IHDR chunk + (12 + idat_len) IDAT + 12-byte IEND.
+            let total = idat_len
+                .checked_add(8 + 25 + 12 + 12)
+                .ok_or_else(|| "PNG output file size overflows".to_string())?;
+            Ok(total as u64)
         }
-        out.extend_from_slice(&packed);
+        OutputFormat::Bmp => {
+            let row_bits = width
+                .checked_mul(24)
+                .and_then(|b| b.checked_add(31))
+                .ok_or_else(|| "BMP output stride overflows".to_string())?;
+            let stride = (row_bits / 32)
+                .checked_mul(4)
+                .ok_or_else(|| "BMP output stride overflows".to_string())?;
+            let image_size = stride
+                .checked_mul(height)
+                .ok_or_else(|| "BMP output size overflows".to_string())?;
+            let total = image_size
+                .checked_add(54)
+                .ok_or_else(|| "BMP output file size overflows".to_string())?;
+            let _ = u32::try_from(total)
+                .map_err(|_| "BMP output exceeds 4 GiB header size limit".to_string())?;
+            Ok(total as u64)
+        }
+        OutputFormat::Video(_) => Ok(0),
     }
-    out
+}
+
+/// Write top-down 24-bit RGB directly into a single budget-checked PNG buffer
+/// with stored RFC 1951 deflate blocks, Adler-32, and chunk CRC-32 checksums.
+fn encode_png_with_budget(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+    budget: &BudgetGuard,
+) -> R<Vec<u8>> {
+    let w32 = u32::try_from(width).map_err(|_| "PNG output width overflows u32".to_string())?;
+    let h32 = u32::try_from(height).map_err(|_| "PNG output height overflows u32".to_string())?;
+    let expected_rgb = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "PNG output pixel count overflows".to_string())?;
+    if rgb.len() != expected_rgb {
+        return Err("PNG output RGB buffer length mismatch".into());
+    }
+    let total_len = still_encode_bytes(&OutputFormat::Png, width, height)? as usize;
+    let row_rgb_len = width * 3;
+    let raw_len = height * (row_rgb_len + 1);
+    let num_blocks = if raw_len == 0 {
+        1
+    } else {
+        raw_len.div_ceil(65_535)
+    };
+    let idat_len = 2 + raw_len + num_blocks * 5 + 4;
+
+    let mut out = budget.alloc_vec_u8(total_len, "PNG output encode")?;
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    // IHDR
+    out.extend_from_slice(&13u32.to_be_bytes());
+    let ihdr_body_start = out.len();
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&w32.to_be_bytes());
+    out.extend_from_slice(&h32.to_be_bytes());
+    out.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let ihdr_crc = crc32(&out[ihdr_body_start..]);
+    out.extend_from_slice(&ihdr_crc.to_be_bytes());
+
+    // IDAT
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let idat_body_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]);
+
+    const MAX_BLOCK: usize = 65_535;
+    let mut remaining = raw_len;
+    let mut block_left = 0usize;
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+    let mut adler_run = 0usize;
+
+    let push_slice = |out: &mut Vec<u8>,
+                      mut slice: &[u8],
+                      remaining: &mut usize,
+                      block_left: &mut usize,
+                      adler_a: &mut u32,
+                      adler_b: &mut u32,
+                      adler_run: &mut usize| {
+        while !slice.is_empty() {
+            if *block_left == 0 {
+                let take = (*remaining).min(MAX_BLOCK);
+                let is_final = take == *remaining;
+                out.push(if is_final { 1 } else { 0 });
+                let len16 = take as u16;
+                out.extend_from_slice(&len16.to_le_bytes());
+                out.extend_from_slice(&(!len16).to_le_bytes());
+                *block_left = take;
+            }
+            let take = slice.len().min(*block_left);
+            let part = &slice[..take];
+            out.extend_from_slice(part);
+            for &byte in part {
+                *adler_a += byte as u32;
+                *adler_b += *adler_a;
+                *adler_run += 1;
+                if *adler_run == 5552 {
+                    *adler_a %= 65521;
+                    *adler_b %= 65521;
+                    *adler_run = 0;
+                }
+            }
+            slice = &slice[take..];
+            *remaining -= take;
+            *block_left -= take;
+        }
+    };
+
+    if raw_len == 0 {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    } else {
+        for y in 0..height {
+            push_slice(
+                &mut out,
+                &[0u8],
+                &mut remaining,
+                &mut block_left,
+                &mut adler_a,
+                &mut adler_b,
+                &mut adler_run,
+            );
+            let row = &rgb[y * row_rgb_len..(y + 1) * row_rgb_len];
+            push_slice(
+                &mut out,
+                row,
+                &mut remaining,
+                &mut block_left,
+                &mut adler_a,
+                &mut adler_b,
+                &mut adler_run,
+            );
+        }
+    }
+    adler_a %= 65521;
+    adler_b %= 65521;
+    let checksum = (adler_b << 16) | adler_a;
+    out.extend_from_slice(&checksum.to_be_bytes());
+    let idat_crc = crc32(&out[idat_body_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+
+    // IEND
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
+/// Write top-down 24-bit RGB as an uncompressed bottom-up BMP inside a single
+/// budget-checked allocation.
+fn encode_bmp_with_budget(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+    budget: &BudgetGuard,
+) -> R<Vec<u8>> {
+    let w32 = i32::try_from(width).map_err(|_| "BMP output width overflows i32".to_string())?;
+    let h32 = i32::try_from(height).map_err(|_| "BMP output height overflows i32".to_string())?;
+    let total_size = still_encode_bytes(&OutputFormat::Bmp, width, height)? as usize;
+    let image_size = total_size - 54;
+    let stride = if height == 0 { 0 } else { image_size / height };
+    let mut out = budget.alloc_zeroed(total_size, "BMP output encode")?;
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&(total_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&w32.to_le_bytes());
+    out[22..26].copy_from_slice(&h32.to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(image_size as u32).to_le_bytes());
+    out[38..42].copy_from_slice(&2835i32.to_le_bytes());
+    out[42..46].copy_from_slice(&2835i32.to_le_bytes());
+    for y in 0..height {
+        let src_row = &rgb[y * width * 3..(y + 1) * width * 3];
+        let dst_row_idx = height - 1 - y;
+        let dst_row = &mut out[54 + dst_row_idx * stride..54 + (dst_row_idx + 1) * stride];
+        for x in 0..width {
+            dst_row[x * 3] = src_row[x * 3 + 2];
+            dst_row[x * 3 + 1] = src_row[x * 3 + 1];
+            dst_row[x * 3 + 2] = src_row[x * 3];
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
 // Input loading
 // ---------------------------------------------------------------------------
 
-/// Peek at the leading bytes of a regular input file so we can verify its
-/// declared extension against its magic bytes before decoding.
-fn peek_head(path: &Path) -> R<Vec<u8>> {
+/// Peek at the leading bytes and size of a regular input file so we can verify
+/// its declared extension against its magic bytes and enforce R16 budgets
+/// before reading the full file into memory.
+fn peek_head(path: &Path) -> R<(Vec<u8>, u64)> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: expected a regular media file", path.display()));
     }
+    let file_len = meta.len();
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut head = [0u8; 576];
     let mut filled = 0usize;
@@ -1330,7 +1601,38 @@ fn peek_head(path: &Path) -> R<Vec<u8>> {
         }
         filled += count;
     }
-    Ok(head[..filled].to_vec())
+    Ok((head[..filled].to_vec(), file_len))
+}
+
+/// Read an entire file under the active R16 memory budget using checked
+/// reservation before and during the read.
+fn read_file_with_budget(path: &Path, expected_len: u64, budget: &BudgetGuard) -> R<Vec<u8>> {
+    use std::io::Read;
+    budget.check(expected_len, "input file read")?;
+    let initial_cap = usize::try_from(expected_len)
+        .map_err(|_| format!("{}: file size exceeds addressable memory", path.display()))?;
+    let mut buf = budget.alloc_vec_u8(initial_cap, "input file read")?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut chunk = [0u8; 65_536];
+    loop {
+        let count = file
+            .read(&mut chunk)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        let next_len = buf
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| format!("{}: file size overflows", path.display()))?;
+        budget.check(next_len as u64, "input file read")?;
+        if buf.capacity() < next_len {
+            buf.try_reserve(count)
+                .map_err(|_| format!("ab_compare allocation failure reading {}", path.display()))?;
+        }
+        buf.extend_from_slice(&chunk[..count]);
+    }
+    Ok(buf)
 }
 
 /// Read one comparison input: a PNG or BMP still image, or a video stream
@@ -1338,7 +1640,7 @@ fn peek_head(path: &Path) -> R<Vec<u8>> {
 /// extension contradicts their magic bytes are refused. Exact source
 /// dimensions are preserved without padding.
 fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
-    let head = peek_head(path)?;
+    let (head, file_len) = peek_head(path)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1353,7 +1655,7 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
                 path.display()
             ));
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_file_with_budget(path, file_len, budget)?;
         let frame = decode_png_with_budget(&bytes, budget)?;
         let meta = InputMeta {
             path: path.to_path_buf(),
@@ -1374,7 +1676,7 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
                 path.display()
             ));
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_file_with_budget(path, file_len, budget)?;
         let frame = decode_bmp_with_budget(&bytes, budget)?;
         let meta = InputMeta {
             path: path.to_path_buf(),
@@ -1667,7 +1969,9 @@ fn scale_frame(
     parallel_rows: bool,
 ) -> R<Frame> {
     if source.width == dst_w && source.height == dst_h {
-        return Ok(source.clone());
+        let mut copy = budget.alloc_vec_u8(source.rgb.len(), "RGB frame copy")?;
+        copy.extend_from_slice(&source.rgb);
+        return Ok(Frame::new(dst_w, dst_h, copy));
     }
     if source.width == 0 || source.height == 0 || dst_w == 0 || dst_h == 0 {
         return Err("Cannot resample a zero-dimension frame".into());
@@ -1741,7 +2045,8 @@ fn scale_frame(
     }
 
     // Pass 2: vertical Lanczos-3 per destination row.
-    let mut rgb = budget.alloc_zeroed(out_len, "RGB resample output")?;
+    let pass2_budget = budget.with_reserved(horiz_bytes, "RGB resample horizontal pass")?;
+    let mut rgb = pass2_budget.alloc_zeroed(out_len, "RGB resample output")?;
     let horiz_ref = &horiz;
     if parallel_rows && dst_h >= 8 {
         let out_ptr = SyncPtr(rgb.as_mut_ptr());
@@ -1834,10 +2139,26 @@ fn metrics_json(metrics: &FrameMetrics, index: usize) -> Value {
     })
 }
 
-fn luma_plane(frame: &Frame, parallel_rows: bool) -> Vec<f64> {
+fn ssim_working_bytes(width: usize, height: usize) -> R<u64> {
+    let planes = if width < 11 || height < 11 {
+        2u64
+    } else {
+        SSIM_PEAK_PLANES
+    };
+    (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|p| p.checked_mul(std::mem::size_of::<f64>() as u64))
+        .and_then(|b| b.checked_mul(planes))
+        .ok_or_else(|| "SSIM working buffer size overflows".to_string())
+}
+
+fn luma_plane(frame: &Frame, budget: &BudgetGuard, parallel_rows: bool) -> R<Vec<f64>> {
     let width = frame.width;
     let height = frame.height;
-    let mut out = vec![0.0f64; width * height];
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "SSIM luma plane dimensions overflow".to_string())?;
+    let mut out = budget.alloc_f64(pixels, "SSIM luma plane")?;
     let rgb = &frame.rgb;
     if parallel_rows && height >= 8 {
         let out_ptr = SyncPtr(out.as_mut_ptr());
@@ -1858,7 +2179,7 @@ fn luma_plane(frame: &Frame, parallel_rows: bool) -> Vec<f64> {
                 + 0.114 * pixel[2] as f64;
         }
     }
-    out
+    Ok(out)
 }
 
 fn gaussian_kernel() -> [f64; 11] {
@@ -1876,15 +2197,15 @@ fn gaussian_kernel() -> [f64; 11] {
     kernel
 }
 
-fn convolve_separable(
+fn convolve_horizontal(
     plane: &[f64],
+    horizontal: &mut [f64],
     kernel: &[f64],
     width: usize,
     height: usize,
     parallel_rows: bool,
-) -> Vec<f64> {
+) {
     let radius = (kernel.len() / 2) as i64;
-    let mut horizontal = vec![0.0f64; width * height];
     if parallel_rows && height >= 8 {
         let h_ptr = SyncPtr(horizontal.as_mut_ptr());
         parallel_for(height, |y| unsafe {
@@ -1916,9 +2237,17 @@ fn convolve_separable(
             }
         }
     }
+}
 
-    let mut vertical = vec![0.0f64; width * height];
-    let h_ref = &horizontal;
+fn convolve_vertical(
+    horizontal: &[f64],
+    vertical: &mut [f64],
+    kernel: &[f64],
+    width: usize,
+    height: usize,
+    parallel_rows: bool,
+) {
+    let radius = (kernel.len() / 2) as i64;
     if parallel_rows && height >= 8 {
         let v_ptr = SyncPtr(vertical.as_mut_ptr());
         parallel_for(height, |y| unsafe {
@@ -1928,7 +2257,7 @@ fn convolve_separable(
                 for (i, &weight) in kernel.iter().enumerate() {
                     let sy = y as i64 + i as i64 - radius;
                     if sy >= 0 && (sy as usize) < height {
-                        acc += weight * h_ref[sy as usize * width + x];
+                        acc += weight * horizontal[sy as usize * width + x];
                     }
                 }
                 dst[x] = acc;
@@ -1941,14 +2270,38 @@ fn convolve_separable(
                 for (i, &weight) in kernel.iter().enumerate() {
                     let sy = y as i64 + i as i64 - radius;
                     if sy >= 0 && (sy as usize) < height {
-                        acc += weight * h_ref[sy as usize * width + x];
+                        acc += weight * horizontal[sy as usize * width + x];
                     }
                 }
                 vertical[y * width + x] = acc;
             }
         }
     }
-    vertical
+}
+
+fn convolve_separable_into(
+    plane: &[f64],
+    horizontal: &mut [f64],
+    vertical: &mut [f64],
+    kernel: &[f64],
+    width: usize,
+    height: usize,
+    parallel_rows: bool,
+) {
+    convolve_horizontal(plane, horizontal, kernel, width, height, parallel_rows);
+    convolve_vertical(horizontal, vertical, kernel, width, height, parallel_rows);
+}
+
+fn convolve_separable_in_place(
+    plane: &mut [f64],
+    horizontal: &mut [f64],
+    kernel: &[f64],
+    width: usize,
+    height: usize,
+    parallel_rows: bool,
+) {
+    convolve_horizontal(plane, horizontal, kernel, width, height, parallel_rows);
+    convolve_vertical(horizontal, plane, kernel, width, height, parallel_rows);
 }
 
 const SSIM_C1: f64 = 6.5025;
@@ -1964,14 +2317,31 @@ fn ssim_value(mu_x: f64, mu_y: f64, var_x: f64, var_y: f64, cov: f64) -> f64 {
 /// Windowed SSIM on the luminance channel: an 11x11 Gaussian window, the
 /// structural constants of Wang et al., averaged over every window that sits
 /// fully inside the picture. A picture smaller than the window is measured
-/// as one whole-picture window.
-fn ssim(first: &Frame, second: &Frame, parallel_rows: bool) -> f64 {
+/// as one whole-picture window. Peak live allocation is strictly bounded to
+/// `SSIM_PEAK_PLANES` (6) `f64` planes (2 for sub-window frames) with every
+/// allocation checked against the active R16 [`BudgetGuard`].
+fn ssim(
+    first: &Frame,
+    second: &Frame,
+    budget: &BudgetGuard,
+    parallel_rows: bool,
+) -> R<f64> {
     let width = first.width;
     let height = first.height;
-    let ya = luma_plane(first, parallel_rows);
-    let yb = luma_plane(second, parallel_rows);
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "SSIM frame dimensions overflow".to_string())?;
+    let plane_bytes = (pixels as u64)
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .ok_or_else(|| "SSIM plane size overflows".to_string())?;
+    let peak_bytes = ssim_working_bytes(width, height)?;
+    budget.check(peak_bytes, "SSIM working planes")?;
+
+    let mut ya = luma_plane(first, budget, parallel_rows)?;
+    let b1 = budget.with_reserved(plane_bytes, "SSIM luma X plane")?;
+    let mut yb = luma_plane(second, &b1, parallel_rows)?;
     if width < 11 || height < 11 {
-        let n = (width * height) as f64;
+        let n = pixels as f64;
         let mu_x = ya.iter().sum::<f64>() / n;
         let mu_y = yb.iter().sum::<f64>() / n;
         let var_x = ya.iter().map(|v| (v - mu_x) * (v - mu_x)).sum::<f64>() / n;
@@ -1982,50 +2352,77 @@ fn ssim(first: &Frame, second: &Frame, parallel_rows: bool) -> f64 {
             .map(|(x, y)| (x - mu_x) * (y - mu_y))
             .sum::<f64>()
             / n;
-        return ssim_value(mu_x, mu_y, var_x.max(0.0), var_y.max(0.0), cov);
+        return Ok(ssim_value(mu_x, mu_y, var_x.max(0.0), var_y.max(0.0), cov));
     }
+
     let kernel = gaussian_kernel();
-    let mu_x = convolve_separable(&ya, &kernel, width, height, parallel_rows);
-    let mu_y = convolve_separable(&yb, &kernel, width, height, parallel_rows);
-    let mut square_x = vec![0.0f64; width * height];
-    let mut square_y = vec![0.0f64; width * height];
-    let mut product = vec![0.0f64; width * height];
+    let b2 = b1.with_reserved(plane_bytes, "SSIM luma Y plane")?;
+    let mut horizontal = b2.alloc_f64(pixels, "SSIM convolution scratch")?;
+    let b3 = b2.with_reserved(plane_bytes, "SSIM convolution scratch")?;
+    let mut mu_x = b3.alloc_f64(pixels, "SSIM mean X plane")?;
+    convolve_separable_into(&ya, &mut horizontal, &mut mu_x, &kernel, width, height, parallel_rows);
+
+    let b4 = b3.with_reserved(plane_bytes, "SSIM mean X plane")?;
+    let mut mu_y = b4.alloc_f64(pixels, "SSIM mean Y plane")?;
+    convolve_separable_into(&yb, &mut horizontal, &mut mu_y, &kernel, width, height, parallel_rows);
+
+    let b5 = b4.with_reserved(plane_bytes, "SSIM mean Y plane")?;
+    let mut product = b5.alloc_f64(pixels, "SSIM cross-product plane")?;
+    // Reuse `ya` and `yb` in place for `square_x` and `square_y` so live
+    // allocation never exceeds 6 `f64` planes (`SSIM_PEAK_PLANES`).
     if parallel_rows && height >= 8 {
-        let sx_ptr = SyncPtr(square_x.as_mut_ptr());
-        let sy_ptr = SyncPtr(square_y.as_mut_ptr());
+        let ya_ptr = SyncPtr(ya.as_mut_ptr());
+        let yb_ptr = SyncPtr(yb.as_mut_ptr());
         let pr_ptr = SyncPtr(product.as_mut_ptr());
         parallel_for(height, |y| unsafe {
             let base = y * width;
-            let sx = std::slice::from_raw_parts_mut(sx_ptr.offset(base), width);
-            let sy = std::slice::from_raw_parts_mut(sy_ptr.offset(base), width);
+            let sx = std::slice::from_raw_parts_mut(ya_ptr.offset(base), width);
+            let sy = std::slice::from_raw_parts_mut(yb_ptr.offset(base), width);
             let pr = std::slice::from_raw_parts_mut(pr_ptr.offset(base), width);
             for x in 0..width {
-                let a = ya[base + x];
-                let b = yb[base + x];
+                let a = sx[x];
+                let b = sy[x];
                 sx[x] = a * a;
                 sy[x] = b * b;
                 pr[x] = a * b;
             }
         });
     } else {
-        for i in 0..width * height {
-            square_x[i] = ya[i] * ya[i];
-            square_y[i] = yb[i] * yb[i];
-            product[i] = ya[i] * yb[i];
+        for i in 0..pixels {
+            let a = ya[i];
+            let b = yb[i];
+            ya[i] = a * a;
+            yb[i] = b * b;
+            product[i] = a * b;
         }
     }
-    let mean_square_x = convolve_separable(&square_x, &kernel, width, height, parallel_rows);
-    let mean_square_y = convolve_separable(&square_y, &kernel, width, height, parallel_rows);
-    let mean_product = convolve_separable(&product, &kernel, width, height, parallel_rows);
+
+    // Convolve `square_x`, `square_y`, and `product` in place using the
+    // single `horizontal` scratch plane so peak remains exactly 6 planes.
+    convolve_separable_in_place(&mut ya, &mut horizontal, &kernel, width, height, parallel_rows);
+    convolve_separable_in_place(&mut yb, &mut horizontal, &kernel, width, height, parallel_rows);
+    convolve_separable_in_place(
+        &mut product,
+        &mut horizontal,
+        &kernel,
+        width,
+        height,
+        parallel_rows,
+    );
+    drop(horizontal);
+
+    let mean_square_x = ya;
+    let mean_square_y = yb;
+    let mean_product = product;
 
     let inner_rows = height - 10;
     let inner_cols = width - 10;
     let count = (inner_rows * inner_cols) as u64;
     if count == 0 {
-        return 1.0;
+        return Ok(1.0);
     }
     let total = if parallel_rows && inner_rows >= 8 {
-        let slots: Vec<BandSlot<f64>> = (0..inner_rows).map(|_| BandSlot::empty()).collect();
+        let slots: Vec<BandSlot<f64>> = b5.alloc_band_slots(inner_rows, "SSIM row reduction")?;
         parallel_for(inner_rows, |row_idx| {
             let y = row_idx + 5;
             let mut row_sum = 0.0f64;
@@ -2056,7 +2453,7 @@ fn ssim(first: &Frame, second: &Frame, parallel_rows: bool) -> f64 {
         }
         sum
     };
-    total / count as f64
+    Ok(total / count as f64)
 }
 
 #[derive(Clone, Copy)]
@@ -2096,13 +2493,25 @@ fn accumulate_row(first_row: &[u8], second_row: &[u8]) -> RowAccum {
     acc
 }
 
-/// Measure one frame pair on the exact decoded pixels.
-fn compare_frames(first: &Frame, second: &Frame, parallel_rows: bool) -> FrameMetrics {
+/// Measure one frame pair on the exact decoded pixels under the active R16
+/// memory budget.
+fn compare_frames(
+    first: &Frame,
+    second: &Frame,
+    budget: &BudgetGuard,
+    parallel_rows: bool,
+) -> R<FrameMetrics> {
     let width = first.width;
     let height = first.height;
-    let pixels = width * height;
-    let total = pixels * 3;
-    let row_bytes = width * 3;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "Comparison frame dimensions overflow".to_string())?;
+    let total = pixels
+        .checked_mul(3)
+        .ok_or_else(|| "Comparison frame sample count overflows".to_string())?;
+    let row_bytes = width
+        .checked_mul(3)
+        .ok_or_else(|| "Comparison frame row stride overflows".to_string())?;
 
     let mut squared = 0f64;
     let mut absolute = 0f64;
@@ -2111,7 +2520,8 @@ fn compare_frames(first: &Frame, second: &Frame, parallel_rows: bool) -> FrameMe
     let mut channel_absolute = [0f64; 3];
 
     if parallel_rows && height >= 8 {
-        let slots: Vec<BandSlot<RowAccum>> = (0..height).map(|_| BandSlot::empty()).collect();
+        let slots: Vec<BandSlot<RowAccum>> =
+            budget.alloc_band_slots(height, "frame metric row reduction")?;
         parallel_for(height, |y| {
             let start = y * row_bytes;
             let acc = accumulate_row(
@@ -2175,16 +2585,17 @@ fn compare_frames(first: &Frame, second: &Frame, parallel_rows: bool) -> FrameMe
             rmse: (channel_squared[2] / pixels as f64).sqrt(),
         },
     ];
-    FrameMetrics {
+    let ssim_score = ssim(first, second, budget, parallel_rows)?;
+    Ok(FrameMetrics {
         mse,
         rmse: mse.sqrt(),
         psnr_db,
         identical,
-        ssim: ssim(first, second, parallel_rows),
+        ssim: ssim_score,
         mae,
         max_delta,
         channels,
-    }
+    })
 }
 
 fn aggregate_json(all: &[FrameMetrics]) -> Value {
@@ -2247,20 +2658,29 @@ fn heat_colour(t: f64) -> [u8; 3] {
     STOPS[4].1
 }
 
-/// Render one comparison frame for the requested mode.
+/// Render one comparison frame for the requested mode under the active R16
+/// memory budget.
 fn render_comparison(
     mode: &str,
     first: &Frame,
     second: &Frame,
     split_ratio: f64,
     gain: f64,
+    budget: &BudgetGuard,
     parallel_rows: bool,
-) -> Frame {
+) -> R<Frame> {
     match mode {
         "side_by_side" => {
-            let width = first.width + second.width;
+            let width = first
+                .width
+                .checked_add(second.width)
+                .ok_or_else(|| "Comparison output width overflows".to_string())?;
             let height = first.height.max(second.height);
-            let mut rgb = vec![0u8; width * height * 3];
+            let rgb_len = width
+                .checked_mul(height)
+                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
+            let mut rgb = budget.alloc_zeroed(rgb_len, "comparison side_by_side frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 if row < first.height {
                     let src = &first.rgb[row * first.width * 3..(row + 1) * first.width * 3];
@@ -2284,11 +2704,16 @@ fn render_comparison(
                     render_row(row, dst);
                 }
             }
-            Frame::new(width, height, rgb)
+            Ok(Frame::new(width, height, rgb))
         }
         "split_vertical" => {
             let cut = ((split_ratio * first.width as f64).round() as usize).min(first.width);
-            let mut rgb = vec![0u8; first.width * first.height * 3];
+            let rgb_len = first
+                .width
+                .checked_mul(first.height)
+                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
+            let mut rgb = budget.alloc_zeroed(rgb_len, "comparison split_vertical frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 let f_row = &first.rgb[row * first.width * 3..(row + 1) * first.width * 3];
                 dst_row.copy_from_slice(f_row);
@@ -2316,11 +2741,16 @@ fn render_comparison(
                     render_row(row, dst);
                 }
             }
-            Frame::new(first.width, first.height, rgb)
+            Ok(Frame::new(first.width, first.height, rgb))
         }
         "split_horizontal" => {
             let cut = ((split_ratio * first.height as f64).round() as usize).min(first.height);
-            let mut rgb = vec![0u8; first.width * first.height * 3];
+            let rgb_len = first
+                .width
+                .checked_mul(first.height)
+                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
+            let mut rgb = budget.alloc_zeroed(rgb_len, "comparison split_horizontal frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 if row < cut {
                     let src = &first.rgb[row * first.width * 3..(row + 1) * first.width * 3];
@@ -2347,10 +2777,10 @@ fn render_comparison(
                     render_row(row, dst);
                 }
             }
-            Frame::new(first.width, first.height, rgb)
+            Ok(Frame::new(first.width, first.height, rgb))
         }
         "difference" => {
-            let mut rgb = vec![0u8; first.rgb.len()];
+            let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison difference frame")?;
             let row_bytes = first.width * 3;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 let base = row * row_bytes;
@@ -2373,10 +2803,10 @@ fn render_comparison(
                     render_row(row, dst);
                 }
             }
-            Frame::new(first.width, first.height, rgb)
+            Ok(Frame::new(first.width, first.height, rgb))
         }
         _ => {
-            let mut rgb = vec![0u8; first.rgb.len()];
+            let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison heatmap frame")?;
             let row_bytes = first.width * 3;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 let base = row * row_bytes;
@@ -2409,7 +2839,7 @@ fn render_comparison(
                     render_row(row, dst);
                 }
             }
-            Frame::new(first.width, first.height, rgb)
+            Ok(Frame::new(first.width, first.height, rgb))
         }
     }
 }
@@ -2418,8 +2848,17 @@ fn render_comparison(
 /// suitable for 4:2:0 video container muxing. Any 1-pixel right/bottom odd
 /// border is padded with opaque black solely at the video encoding boundary,
 /// after metrics have already been measured on exact source pixels.
-fn frame_to_even_bgra(frame: &Frame, enc_width: usize, enc_height: usize) -> Vec<u8> {
-    let mut bgra = vec![0u8; enc_width * enc_height * 4];
+fn frame_to_even_bgra(
+    frame: &Frame,
+    enc_width: usize,
+    enc_height: usize,
+    budget: &BudgetGuard,
+) -> R<Vec<u8>> {
+    let bgra_len = enc_width
+        .checked_mul(enc_height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Comparison video BGRA buffer size overflows".to_string())?;
+    let mut bgra = budget.alloc_zeroed(bgra_len, "comparison video BGRA frame")?;
     for px in bgra.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -2433,7 +2872,7 @@ fn frame_to_even_bgra(frame: &Frame, enc_width: usize, enc_height: usize) -> Vec
             dst_row[x * 4 + 3] = 255;
         }
     }
-    bgra
+    Ok(bgra)
 }
 
 // ---------------------------------------------------------------------------
@@ -2654,15 +3093,20 @@ fn commit_pair(
     }
 }
 
-fn stage_still(path: &Path, format: &OutputFormat, frame: &Frame) -> R<TempFileGuard> {
-    let pixels: Vec<u32> = frame
-        .rgb
-        .chunks_exact(3)
-        .map(|p| ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32)
-        .collect();
+fn stage_still(
+    path: &Path,
+    format: &OutputFormat,
+    frame: &Frame,
+    budget: &BudgetGuard,
+) -> R<TempFileGuard> {
+    let stage_budget = budget.with_reserved(frame.rgb.len() as u64, "still output frame")?;
     let bytes = match format {
-        OutputFormat::Png => crate::snapshot_png::encode(frame.width, frame.height, &pixels, &[]),
-        OutputFormat::Bmp => encode_bmp(frame.width, frame.height, &frame.rgb),
+        OutputFormat::Png => {
+            encode_png_with_budget(frame.width, frame.height, &frame.rgb, &stage_budget)?
+        }
+        OutputFormat::Bmp => {
+            encode_bmp_with_budget(frame.width, frame.height, &frame.rgb, &stage_budget)?
+        }
         OutputFormat::Video(_) => unreachable!("the still path never carries a video"),
     };
     write_bytes_staged(path, &bytes)
@@ -2691,8 +3135,13 @@ fn input_json(meta: &InputMeta) -> Value {
     })
 }
 
-/// Choose a bounded frame batch size that keeps all CPU cores busy without
-/// materializing full-clip scaled/rendered copies in RAM.
+/// Choose a frame batch size that saturates available CPU cores while honoring
+/// R16 memory budgets:
+/// - In YOLO mode, software batch caps (`MAX_STREAM_BATCH_FRAMES`) are lifted
+///   completely so every available core runs without artificial throttling.
+/// - In Standard and Performance modes, the batch bound scales with
+///   `topology.default_workers` (never capping >32-core hosts below their core
+///   count when RAM headroom permits) while staying within `budget.ceiling_bytes`.
 fn choose_stream_batch_size(
     topology: &ComputeTopology,
     budget: &BudgetGuard,
@@ -2700,12 +3149,18 @@ fn choose_stream_batch_size(
     resident_input_bytes: u64,
     per_frame_working_bytes: u64,
 ) -> R<usize> {
+    let frames = common_frames.max(1);
+    let workers = topology.default_workers.max(1);
+    if budget.mode.is_yolo() {
+        return Ok(frames);
+    }
     let single_total = resident_input_bytes.saturating_add(per_frame_working_bytes);
     budget.check(single_total, "comparison working set")?;
-    let max_batch = (topology.default_workers.max(1) * 2)
-        .min(MAX_STREAM_BATCH_FRAMES)
-        .min(common_frames.max(1));
-    if budget.mode.is_yolo() || budget.ceiling_bytes == UNBOUNDED_CEILING {
+    let worker_bound = workers
+        .saturating_mul(2)
+        .min(MAX_STREAM_BATCH_FRAMES.max(workers));
+    let max_batch = worker_bound.min(frames);
+    if budget.ceiling_bytes == UNBOUNDED_CEILING {
         return Ok(max_batch);
     }
     let headroom = budget.ceiling_bytes.saturating_sub(resident_input_bytes);
@@ -2834,7 +3289,12 @@ pub fn operation(input: &Value) -> R<Value> {
     let budget = BudgetGuard::from_topology(&topology);
 
     let mut first = load_input(&source, &budget)?;
-    let mut second = load_input(&second, &budget)?;
+    let first_loaded_bytes = (first.meta.width as u64)
+        .saturating_mul(first.meta.height as u64)
+        .saturating_mul(3)
+        .saturating_mul(first.frames.len() as u64);
+    let second_budget = budget.with_reserved(first_loaded_bytes, "first comparison input")?;
+    let mut second = load_input(&second, &second_budget)?;
     let first_meta = first.meta.clone();
     let second_meta = second.meta.clone();
     let common_frames = first.frames.len().min(second.frames.len());
@@ -2842,7 +3302,9 @@ pub fn operation(input: &Value) -> R<Value> {
         return Err("The two inputs hold no frames in common".into());
     }
     first.frames.truncate(common_frames);
+    first.frames.shrink_to_fit();
     second.frames.truncate(common_frames);
+    second.frames.shrink_to_fit();
 
     let raw_out_w = if mode == "side_by_side" {
         first_meta
@@ -2860,27 +3322,55 @@ pub fn operation(input: &Value) -> R<Value> {
     let second_frame_bytes = (second_meta.width as u64)
         .saturating_mul(second_meta.height as u64)
         .saturating_mul(3);
-    let resident_input_bytes = first_frame_bytes
-        .saturating_add(second_frame_bytes)
-        .saturating_mul(common_frames as u64);
-    let needs_scale = second_meta.width != first_meta.width || second_meta.height != first_meta.height;
+    let needs_scale =
+        second_meta.width != first_meta.width || second_meta.height != first_meta.height;
     let out_frame_rgb_bytes = (raw_out_w as u64)
         .saturating_mul(raw_out_h as u64)
         .saturating_mul(3);
-    let ssim_scratch_bytes = (first_meta.width as u64)
-        .saturating_mul(first_meta.height as u64)
-        .saturating_mul(8)
-        .saturating_mul(6);
+    let retained_still_bytes = if common_frames > 1 && !matches!(format, OutputFormat::Video(_)) {
+        out_frame_rgb_bytes
+    } else {
+        0
+    };
+    let resident_input_bytes = first_frame_bytes
+        .saturating_add(second_frame_bytes)
+        .saturating_mul(common_frames as u64)
+        .saturating_add(retained_still_bytes);
+    let scale_horiz_bytes = if needs_scale {
+        (second_meta.height as u64)
+            .checked_mul(first_meta.width as u64)
+            .and_then(|p| p.checked_mul(3))
+            .and_then(|c| c.checked_mul(std::mem::size_of::<f64>() as u64))
+            .ok_or_else(|| "Resample horizontal scratch size overflows".to_string())?
+    } else {
+        0
+    };
+    let aligned_b_bytes = if needs_scale { first_frame_bytes } else { 0 };
+    let ssim_scratch_bytes = ssim_working_bytes(first_meta.width, first_meta.height)?;
     let bgra_bytes = match &format {
         OutputFormat::Video(_) => ((raw_out_w + raw_out_w % 2) as u64)
             .saturating_mul((raw_out_h + raw_out_h % 2) as u64)
             .saturating_mul(4),
         _ => 0,
     };
-    let per_frame_working_bytes = (if needs_scale { first_frame_bytes } else { 0 })
+    let scale_peak = if needs_scale {
+        scale_horiz_bytes.saturating_add(first_frame_bytes)
+    } else {
+        0
+    };
+    let compare_peak = aligned_b_bytes.saturating_add(ssim_scratch_bytes);
+    let render_peak = aligned_b_bytes
         .saturating_add(out_frame_rgb_bytes)
-        .saturating_add(bgra_bytes)
-        .saturating_add(ssim_scratch_bytes);
+        .saturating_add(bgra_bytes);
+    let per_frame_working_bytes = scale_peak.max(compare_peak).max(render_peak);
+
+    if !matches!(format, OutputFormat::Video(_)) {
+        let still_bytes = still_encode_bytes(&format, raw_out_w, raw_out_h)?;
+        budget.check(
+            out_frame_rgb_bytes.saturating_add(still_bytes),
+            "still output encode",
+        )?;
+    }
 
     let batch_size = choose_stream_batch_size(
         &topology,
@@ -2889,6 +3379,7 @@ pub fn operation(input: &Value) -> R<Value> {
         resident_input_bytes,
         per_frame_working_bytes,
     )?;
+    let work_budget = budget.with_reserved(resident_input_bytes, "comparison inputs")?;
 
     let mut all_metrics: Vec<FrameMetrics> = Vec::with_capacity(common_frames);
     let mut first_iter = first.frames.into_iter();
@@ -2942,15 +3433,33 @@ pub fn operation(input: &Value) -> R<Value> {
                         &pairs,
                         |(a, b)| {
                             let aligned_b;
-                            let b_ref = if b.width == a.width && b.height == a.height {
-                                b
+                            let (b_ref, frame_budget) = if b.width == a.width && b.height == a.height
+                            {
+                                (b, work_budget)
                             } else {
-                                aligned_b = scale_frame(b, a.width, a.height, &budget, false)?;
-                                &aligned_b
+                                aligned_b =
+                                    scale_frame(b, a.width, a.height, &work_budget, false)?;
+                                let fb = work_budget.with_reserved(
+                                    aligned_b.rgb.len() as u64,
+                                    "scaled comparison frame",
+                                )?;
+                                (&aligned_b, fb)
                             };
-                            let metrics = compare_frames(a, b_ref, false);
-                            let rendered = render_comparison(&mode, a, b_ref, split_ratio, gain, false);
-                            let bgra = frame_to_even_bgra(&rendered, enc_w, enc_h);
+                            let metrics = compare_frames(a, b_ref, &frame_budget, false)?;
+                            let rendered = render_comparison(
+                                &mode,
+                                a,
+                                b_ref,
+                                split_ratio,
+                                gain,
+                                &frame_budget,
+                                false,
+                            )?;
+                            let bgra_budget = frame_budget.with_reserved(
+                                rendered.rgb.len() as u64,
+                                "rendered comparison frame",
+                            )?;
+                            let bgra = frame_to_even_bgra(&rendered, enc_w, enc_h, &bgra_budget)?;
                             Ok((metrics, bgra))
                         },
                     );
@@ -2960,16 +3469,32 @@ pub fn operation(input: &Value) -> R<Value> {
                     for (a, b) in &pairs {
                         let par_rows = should_parallelize_rows(&topology, a.width, a.height, false);
                         let aligned_b;
-                        let b_ref = if b.width == a.width && b.height == a.height {
-                            b
+                        let (b_ref, frame_budget) = if b.width == a.width && b.height == a.height {
+                            (b, work_budget)
                         } else {
-                            aligned_b = scale_frame(b, a.width, a.height, &budget, par_rows)?;
-                            &aligned_b
+                            aligned_b =
+                                scale_frame(b, a.width, a.height, &work_budget, par_rows)?;
+                            let fb = work_budget.with_reserved(
+                                aligned_b.rgb.len() as u64,
+                                "scaled comparison frame",
+                            )?;
+                            (&aligned_b, fb)
                         };
-                        let metrics = compare_frames(a, b_ref, par_rows);
-                        let rendered =
-                            render_comparison(&mode, a, b_ref, split_ratio, gain, par_rows);
-                        let bgra = frame_to_even_bgra(&rendered, enc_w, enc_h);
+                        let metrics = compare_frames(a, b_ref, &frame_budget, par_rows)?;
+                        let rendered = render_comparison(
+                            &mode,
+                            a,
+                            b_ref,
+                            split_ratio,
+                            gain,
+                            &frame_budget,
+                            par_rows,
+                        )?;
+                        let bgra_budget = frame_budget.with_reserved(
+                            rendered.rgb.len() as u64,
+                            "rendered comparison frame",
+                        )?;
+                        let bgra = frame_to_even_bgra(&rendered, enc_w, enc_h, &bgra_budget)?;
                         res.push(Ok((metrics, bgra)));
                     }
                     res
@@ -2982,6 +3507,8 @@ pub fn operation(input: &Value) -> R<Value> {
                 }
                 processed += take;
             }
+            drop(first_iter);
+            drop(second_iter);
             sink.finish()?;
             (guard, enc_w, enc_h)
         }
@@ -3006,16 +3533,32 @@ pub fn operation(input: &Value) -> R<Value> {
                         &pairs,
                         |(idx, a, b)| {
                             let aligned_b;
-                            let b_ref = if b.width == a.width && b.height == a.height {
-                                b
+                            let (b_ref, frame_budget) = if b.width == a.width && b.height == a.height
+                            {
+                                (b, work_budget)
                             } else {
-                                aligned_b = scale_frame(b, a.width, a.height, &budget, false)?;
-                                &aligned_b
+                                aligned_b =
+                                    scale_frame(b, a.width, a.height, &work_budget, false)?;
+                                let fb = work_budget.with_reserved(
+                                    aligned_b.rgb.len() as u64,
+                                    "scaled comparison frame",
+                                )?;
+                                (&aligned_b, fb)
                             };
-                            let metrics = compare_frames(a, b_ref, false);
-                            let rendered = (*idx == 0).then(|| {
-                                render_comparison(&mode, a, b_ref, split_ratio, gain, false)
-                            });
+                            let metrics = compare_frames(a, b_ref, &frame_budget, false)?;
+                            let rendered = if *idx == 0 {
+                                Some(render_comparison(
+                                    &mode,
+                                    a,
+                                    b_ref,
+                                    split_ratio,
+                                    gain,
+                                    &frame_budget,
+                                    false,
+                                )?)
+                            } else {
+                                None
+                            };
                             Ok((metrics, rendered))
                         },
                     );
@@ -3025,16 +3568,31 @@ pub fn operation(input: &Value) -> R<Value> {
                     for (idx, a, b) in &pairs {
                         let par_rows = should_parallelize_rows(&topology, a.width, a.height, false);
                         let aligned_b;
-                        let b_ref = if b.width == a.width && b.height == a.height {
-                            b
+                        let (b_ref, frame_budget) = if b.width == a.width && b.height == a.height {
+                            (b, work_budget)
                         } else {
-                            aligned_b = scale_frame(b, a.width, a.height, &budget, par_rows)?;
-                            &aligned_b
+                            aligned_b =
+                                scale_frame(b, a.width, a.height, &work_budget, par_rows)?;
+                            let fb = work_budget.with_reserved(
+                                aligned_b.rgb.len() as u64,
+                                "scaled comparison frame",
+                            )?;
+                            (&aligned_b, fb)
                         };
-                        let metrics = compare_frames(a, b_ref, par_rows);
-                        let rendered = (*idx == 0).then(|| {
-                            render_comparison(&mode, a, b_ref, split_ratio, gain, par_rows)
-                        });
+                        let metrics = compare_frames(a, b_ref, &frame_budget, par_rows)?;
+                        let rendered = if *idx == 0 {
+                            Some(render_comparison(
+                                &mode,
+                                a,
+                                b_ref,
+                                split_ratio,
+                                gain,
+                                &frame_budget,
+                                par_rows,
+                            )?)
+                        } else {
+                            None
+                        };
                         res.push(Ok((metrics, rendered)));
                     }
                     res
@@ -3049,11 +3607,13 @@ pub fn operation(input: &Value) -> R<Value> {
                 }
                 processed += take;
             }
+            drop(first_iter);
+            drop(second_iter);
             let frame = rendered_first
                 .ok_or_else(|| "Comparison rendered no output frame".to_string())?;
             let w = frame.width;
             let h = frame.height;
-            let guard = stage_still(&output, still, &frame)?;
+            let guard = stage_still(&output, still, &frame, &budget)?;
             (guard, w, h)
         }
     };
@@ -3425,7 +3985,7 @@ mod tests {
         }
         let fa = Frame::new(17, 13, red);
         let fb = Frame::new(17, 13, green);
-        let m = compare_frames(&fa, &fb, false);
+        let m = compare_frames(&fa, &fb, &BudgetGuard::active(), false).unwrap();
         // True MSE = (255^2 + 255^2 + 0^2) / 3 = 43350.0 exactly.
         assert!((m.mse - 43350.0).abs() < 1e-9, "expected 43350.0, got {}", m.mse);
         assert_eq!(m.max_delta, 255);
@@ -3504,24 +4064,25 @@ mod tests {
         }
         let fa = Frame::new(w, h, rgb_a);
         let fb = Frame::new(w, h, rgb_b);
+        let budget = BudgetGuard::active();
 
-        let seq_m = compare_frames(&fa, &fb, false);
-        let par_m = compare_frames(&fa, &fb, true);
+        let seq_m = compare_frames(&fa, &fb, &budget, false).unwrap();
+        let par_m = compare_frames(&fa, &fb, &budget, true).unwrap();
         assert_eq!(seq_m.max_delta, par_m.max_delta);
         assert_eq!(seq_m.mse.to_bits(), par_m.mse.to_bits());
         assert_eq!(seq_m.mae.to_bits(), par_m.mae.to_bits());
         assert_eq!(seq_m.ssim.to_bits(), par_m.ssim.to_bits());
 
         for mode in MODES {
-            let seq_f = render_comparison(mode, &fa, &fb, 0.37, 2.5, false);
-            let par_f = render_comparison(mode, &fa, &fb, 0.37, 2.5, true);
+            let seq_f = render_comparison(mode, &fa, &fb, 0.37, 2.5, &budget, false).unwrap();
+            let par_f = render_comparison(mode, &fa, &fb, 0.37, 2.5, &budget, true).unwrap();
             assert_eq!(seq_f.width, par_f.width);
             assert_eq!(seq_f.height, par_f.height);
             assert_eq!(seq_f.rgb, par_f.rgb, "mode {mode} diverged under row parallelism");
         }
 
-        let seq_scaled = scale_frame(&fb, 73, 55, &BudgetGuard::active(), false).unwrap();
-        let par_scaled = scale_frame(&fb, 73, 55, &BudgetGuard::active(), true).unwrap();
+        let seq_scaled = scale_frame(&fb, 73, 55, &budget, false).unwrap();
+        let par_scaled = scale_frame(&fb, 73, 55, &budget, true).unwrap();
         assert_eq!(seq_scaled.rgb, par_scaled.rgb);
     }
 
@@ -3546,20 +4107,242 @@ mod tests {
         }
 
         let topology = active_topology();
+        let budget = BudgetGuard::from_topology(&topology);
         let indices: Vec<usize> = (0..frames_a.len()).collect();
         let (parallel, _) = parallel_map(&topology, "ab_compare_frames", &indices, |&i| {
             (
-                compare_frames(&frames_a[i], &frames_b[i], false),
-                render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0, false),
+                compare_frames(&frames_a[i], &frames_b[i], &budget, false).unwrap(),
+                render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0, &budget, false)
+                    .unwrap(),
             )
         });
         for (i, (par_m, par_f)) in parallel.iter().enumerate() {
-            let seq_m = compare_frames(&frames_a[i], &frames_b[i], false);
-            let seq_f = render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0, false);
+            let seq_m = compare_frames(&frames_a[i], &frames_b[i], &budget, false).unwrap();
+            let seq_f =
+                render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0, &budget, false)
+                    .unwrap();
             assert_eq!(par_m.max_delta, seq_m.max_delta);
             assert_eq!(par_m.mse.to_bits(), seq_m.mse.to_bits());
             assert_eq!(par_m.ssim.to_bits(), seq_m.ssim.to_bits());
             assert_eq!(par_f.rgb, seq_f.rgb);
         }
+    }
+
+    #[test]
+    fn ssim_render_bgra_stage_still_and_load_input_enforce_r16_budget_guard() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("ab-compare-r16-guards");
+
+        // 1. SSIM exact 6-plane peak enforcement (32x32 -> 6 * 32 * 32 * 8 = 49,152 B).
+        let (w, h) = (32usize, 32usize);
+        let mut rgb_a = vec![0u8; w * h * 3];
+        let mut rgb_b = vec![0u8; w * h * 3];
+        for i in 0..w * h {
+            rgb_a[i * 3] = (i % 200) as u8;
+            rgb_a[i * 3 + 1] = ((i * 3) % 200) as u8;
+            rgb_a[i * 3 + 2] = ((i * 7) % 200) as u8;
+            rgb_b[i * 3] = rgb_a[i * 3].saturating_add(15);
+            rgb_b[i * 3 + 1] = rgb_a[i * 3 + 1];
+            rgb_b[i * 3 + 2] = rgb_a[i * 3 + 2];
+        }
+        let fa = Frame::new(w, h, rgb_a);
+        let fb = Frame::new(w, h, rgb_b);
+
+        let exact_ssim_bytes = ssim_working_bytes(w, h).unwrap();
+        assert_eq!(exact_ssim_bytes, 6 * (w * h * 8) as u64);
+
+        let tight_ssim = BudgetGuard::with_ceiling(ResourceMode::Standard, exact_ssim_bytes - 1);
+        let err = ssim(&fa, &fb, &tight_ssim, false)
+            .expect_err("SSIM must refuse when ceiling is 1 byte below exact 6-plane peak");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+
+        let exact_budget = BudgetGuard::with_ceiling(ResourceMode::Standard, exact_ssim_bytes);
+        let score_seq = ssim(&fa, &fb, &exact_budget, false)
+            .expect("SSIM must succeed at exact 6-plane peak (scalar)");
+        let score_par = ssim(&fa, &fb, &exact_budget, true)
+            .expect("SSIM must succeed at exact 6-plane peak (parallel)");
+        assert_eq!(score_seq.to_bits(), score_par.to_bits());
+        assert!(score_seq > 0.0 && score_seq < 1.0);
+
+        // 2. render_comparison enforces BudgetGuard across all 5 modes.
+        for mode in MODES {
+            let expected_out = if mode == "side_by_side" {
+                (w * 2 * h * 3) as u64
+            } else {
+                (w * h * 3) as u64
+            };
+            let too_small = BudgetGuard::with_ceiling(ResourceMode::Standard, expected_out - 1);
+            let err = render_comparison(mode, &fa, &fb, 0.5, 2.0, &too_small, false)
+                .expect_err("render_comparison must enforce R16 ceiling");
+            assert!(err.contains("memory budget ceiling"), "{mode}: {err}");
+
+            let exact = BudgetGuard::with_ceiling(ResourceMode::Standard, expected_out);
+            let rendered = render_comparison(mode, &fa, &fb, 0.5, 2.0, &exact, false)
+                .expect("render_comparison must succeed at exact output size");
+            assert_eq!(rendered.rgb.len() as u64, expected_out);
+        }
+
+        // 3. frame_to_even_bgra enforces BudgetGuard.
+        let bgra_bytes = (w * h * 4) as u64;
+        let bgra_too_small = BudgetGuard::with_ceiling(ResourceMode::Standard, bgra_bytes - 1);
+        let err = frame_to_even_bgra(&fa, w, h, &bgra_too_small)
+            .expect_err("frame_to_even_bgra must enforce R16 ceiling");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+        let bgra_ok = frame_to_even_bgra(
+            &fa,
+            w,
+            h,
+            &BudgetGuard::with_ceiling(ResourceMode::Standard, bgra_bytes),
+        )
+        .expect("frame_to_even_bgra must succeed at exact BGRA size");
+        assert_eq!(bgra_ok.len() as u64, bgra_bytes);
+
+        // 4. stage_still enforces BudgetGuard for both PNG and BMP and round-trips bit-exact
+        //    (including multi-block >65535 B PNGs).
+        for (ext, format) in [("png", OutputFormat::Png), ("bmp", OutputFormat::Bmp)] {
+            let encoded_bytes = still_encode_bytes(&format, w, h).unwrap();
+            let exact_stage = fa.rgb.len() as u64 + encoded_bytes;
+            let out_path = dir.path.join(format!("stage_test.{ext}"));
+            let too_small = BudgetGuard::with_ceiling(ResourceMode::Standard, exact_stage - 1);
+            let err = stage_still(&out_path, &format, &fa, &too_small)
+                .err()
+                .expect("stage_still must enforce R16 ceiling");
+            assert!(err.contains("memory budget ceiling"), "{ext}: {err}");
+
+            let guard = stage_still(
+                &out_path,
+                &format,
+                &fa,
+                &BudgetGuard::with_ceiling(ResourceMode::Standard, exact_stage),
+            )
+            .expect("stage_still must succeed at exact frame+encoded ceiling");
+            let staged_bytes = std::fs::read(guard.path()).unwrap();
+            assert_eq!(staged_bytes.len() as u64, encoded_bytes);
+            let decoded = match format {
+                OutputFormat::Png => decode_png(&staged_bytes).unwrap(),
+                OutputFormat::Bmp => decode_bmp(&staged_bytes).unwrap(),
+                OutputFormat::Video(_) => unreachable!(),
+            };
+            assert_eq!(decoded.rgb, fa.rgb);
+        }
+
+        // Verify multi-block (>65535 B) encode_png_with_budget round-trips bit-exact.
+        let (mw, mh) = (256usize, 256usize);
+        let mut big_rgb = vec![0u8; mw * mh * 3];
+        for (i, byte) in big_rgb.iter_mut().enumerate() {
+            *byte = ((i * 13 + 7) & 0xFF) as u8;
+        }
+        let big_png = encode_png_with_budget(mw, mh, &big_rgb, &BudgetGuard::active())
+            .expect("multi-block PNG encodes");
+        assert!(big_png.len() > 65_535);
+        let big_dec = decode_png(&big_png).expect("multi-block PNG decodes");
+        assert_eq!(big_dec.width, mw);
+        assert_eq!(big_dec.height, mh);
+        assert_eq!(big_dec.rgb, big_rgb);
+
+        // 5. load_input enforces meta.len() before reading AND accounts for cumulative
+        //    first + second residency via reserved_bytes.
+        let png_path = dir.path.join("input_32.png");
+        let png_bytes = encode_png_with_budget(w, h, &fa.rgb, &BudgetGuard::active()).unwrap();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let tiny_file_budget =
+            BudgetGuard::with_ceiling(ResourceMode::Standard, (png_bytes.len() - 1) as u64);
+        let err = load_input(&png_path, &tiny_file_budget)
+            .err()
+            .expect("load_input must refuse before reading when file size exceeds ceiling");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+
+        // Single PNG decode fits in 4 * rgb_len + file_len, but reserving first input pushes
+        // combined residency over a tight ceiling.
+        let single_peak = png_bytes.len() as u64 + (h * (w * 3 + 1)) as u64 + (w * h * 3) as u64 * 2;
+        let combined_ceiling = single_peak + 1024;
+        let base_budget = BudgetGuard::with_ceiling(ResourceMode::Standard, combined_ceiling);
+        let loaded_first = load_input(&png_path, &base_budget)
+            .expect("first input fits within ceiling");
+        let first_bytes = loaded_first.frames[0].rgb.len() as u64;
+        let budget_with_first = base_budget
+            .with_reserved(first_bytes, "first comparison input")
+            .unwrap();
+        let err = load_input(&png_path, &budget_with_first)
+            .err()
+            .expect("second input must be refused when first + second decode exceeds ceiling");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+    }
+
+    #[test]
+    fn r16_yolo_lifts_max_stream_batch_frames_and_high_core_scales_with_workers() {
+        let mut high_core = active_topology();
+        high_core.cpu_cores = 64;
+        high_core.default_workers = 64;
+
+        // YOLO mode lifts MAX_STREAM_BATCH_FRAMES (32) completely and ignores tight ceiling.
+        let yolo_budget = BudgetGuard::with_ceiling(ResourceMode::Yolo, 1024);
+        let yolo_batch = choose_stream_batch_size(&high_core, &yolo_budget, 128, 1_000_000, 500_000)
+            .expect("YOLO mode lifts all software memory and batch caps");
+        assert_eq!(yolo_batch, 128);
+        assert!(yolo_batch > MAX_STREAM_BATCH_FRAMES);
+
+        // Standard mode on a 64-core host scales batch size up to worker count (64 > 32)
+        // when RAM headroom permits.
+        let generous_std = BudgetGuard::with_ceiling(ResourceMode::Standard, 16 * 1024 * 1024 * 1024);
+        let std_high_core =
+            choose_stream_batch_size(&high_core, &generous_std, 128, 10_000_000, 1_000_000)
+                .expect("Standard mode scales batch to high-core worker count");
+        assert_eq!(std_high_core, 64);
+
+        // Standard mode still clamps batch size strictly when RAM headroom is tight.
+        let tight_std = BudgetGuard::with_ceiling(ResourceMode::Standard, 22_000_000);
+        let std_clamped =
+            choose_stream_batch_size(&high_core, &tight_std, 128, 10_000_000, 1_000_000)
+                .expect("Standard mode clamps batch to available RAM headroom");
+        assert_eq!(std_clamped, 12);
+
+        // Smaller hosts (8 cores) keep bounded streaming batches (workers * 2 = 16).
+        let mut small_host = high_core;
+        small_host.cpu_cores = 8;
+        small_host.default_workers = 8;
+        let std_small =
+            choose_stream_batch_size(&small_host, &generous_std, 128, 10_000_000, 1_000_000)
+                .expect("Standard mode bounds batch for smaller hosts");
+        assert_eq!(std_small, 16);
+    }
+
+    #[test]
+    fn inflate_zlib_and_decode_png_reject_fdict_preset_dictionary() {
+        // Construct a valid RFC 1950 header with FDICT=1 (CMF=0x78, FLG=0xBB:
+        // (0x78 * 256 + 0xBB) = 30907, 30907 % 31 == 0, FLG & 0x20 == 0x20),
+        // followed by a 4-byte DICTID and a valid stored deflate block + Adler-32.
+        let raw_scanlines = [0u8, 10, 20, 30]; // 1x1 RGB PNG scanline
+        let mut fdict_zlib = vec![0x78, 0xBB, 0x01, 0x02, 0x03, 0x04];
+        fdict_zlib.push(1); // final stored block
+        let len = raw_scanlines.len() as u16;
+        fdict_zlib.extend_from_slice(&len.to_le_bytes());
+        fdict_zlib.extend_from_slice(&(!len).to_le_bytes());
+        fdict_zlib.extend_from_slice(&raw_scanlines);
+        fdict_zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+
+        let err = inflate_zlib(&fdict_zlib, raw_scanlines.len())
+            .expect_err("ISO/IEC 15948 forbids PNG zlib preset dictionaries (FDICT=1)");
+        assert!(
+            err.contains("FDICT") || err.contains("preset dictionary"),
+            "{err}"
+        );
+
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IDAT", &fdict_zlib);
+        push_png_chunk(&mut png, b"IEND", &[]);
+
+        let err = decode_png(&png)
+            .expect_err("decode_png must reject valid-CRC PNG carrying FDICT=1 zlib stream");
+        assert!(
+            err.contains("FDICT") || err.contains("preset dictionary"),
+            "{err}"
+        );
     }
 }
