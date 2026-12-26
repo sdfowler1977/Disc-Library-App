@@ -187,6 +187,29 @@ pub fn apply_studio(
     use crate::settings_registry::{Origin, SettingValue};
     use super::config::EncoderPreference;
 
+    // Existing manual Studio sessions keep their scene and timing unless
+    // automation is selected. Standard guided sessions use the same keys.
+    if engine.guided.is_some() || registry.mode() == crate::settings_registry::Mode::Professional {
+        engine.automation = super::config::CaptureAutomation {
+            grab: registry.get_bool("capture.auto_grab").map_err(|e| e.to_string())?,
+            crop: registry.get_bool("capture.auto_crop").map_err(|e| e.to_string())?,
+            upscale: registry.get_bool("capture.auto_upscale").map_err(|e| e.to_string())?,
+            start: registry.get_bool("capture.auto_start").map_err(|e| e.to_string())?,
+            levels: registry.get_bool("capture.auto_levels").map_err(|e| e.to_string())?,
+            calculate: registry.get_bool("capture.auto_calculate").map_err(|e| e.to_string())?,
+        };
+    }
+    for (key, value) in [
+        ("cap.basic.auto_start", &mut engine.basic.auto_start),
+        ("cap.basic.auto_crop", &mut engine.basic.auto_crop),
+    ] {
+        if let Ok((SettingValue::Bool(v), Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession)) =
+            registry.get_with_origin(key)
+        {
+            *value = v;
+        }
+    }
+
     // Mode-default and user-selected recording container (`output.container`):
     // Basic Mode defaults to `mp4`; Professional Mode defaults to `hybrid_mp4`;
     // explicit user/profile/session overrides apply to both capture engines.
@@ -611,7 +634,11 @@ pub fn audio_tracks(engine: &EngineSettings, mode: EngineMode) -> Vec<AudioTrack
         EngineMode::Studio => &engine.studio.audio_tracks,
     };
     if choices.is_empty() {
-        return vec![audio_track_settings(&default_audio_track())];
+        let mut track = default_audio_track();
+        if mode == EngineMode::Studio && engine.automation.calculate {
+            track.bitrate_kbps = engine.studio.audio_bitrate_kbps;
+        }
+        return vec![audio_track_settings(&track)];
     }
     choices.iter().map(audio_track_settings).collect()
 }
