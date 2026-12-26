@@ -54,7 +54,7 @@ impl InstantClip {
     /// configuration record of the encoder that is writing the capture, so
     /// the clip the window becomes can be decoded on its own.
     pub fn new(mode: CaptureMode, width: u32, height: u32, fps: u32, avcc: Vec<u8>) -> Self {
-        let policy = memory_budget::shared_policy();
+        let policy = memory_budget::shared_system_policy();
         Self::with_policy(mode, width, height, fps, avcc, &policy)
     }
 
