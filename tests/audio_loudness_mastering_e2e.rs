@@ -181,7 +181,7 @@ fn serve(dir: &Path) -> Endpoint {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(endpoint_line.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     Endpoint {
         addr,
         key,
@@ -2610,7 +2610,7 @@ fn relocated_binary_works_without_source_design_directory() {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(line.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
     let ep = Endpoint {
         addr,
         key,
