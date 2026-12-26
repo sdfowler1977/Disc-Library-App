@@ -10,7 +10,8 @@ use std::{
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("bloat/tmp")
+        .join("bloat")
+        .join("tmp")
         .join(format!(
             "scene-collections-{tag}-{}-{}",
             std::process::id(),
@@ -626,9 +627,19 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     );
     assert_eq!(after["all_present"], true);
     assert_eq!(after["count"], 0);
-    let stored = fs::read_to_string(dir.join("collections/Show.json")).unwrap();
-    assert!(stored.contains(&path_text(&nested.join("show-clip.mp4")).replace('/', "\\/")) || stored.contains(&path_text(&nested.join("show-clip.mp4"))));
-    assert!(stored.contains(&path_text(&replacement_lut).replace('/', "\\/")) || stored.contains(&path_text(&replacement_lut)));
+    let stored = fs::read_to_string(dir.join("collections").join("Show.json")).unwrap();
+    let clip_json = serde_json::to_string(&path_text(&nested.join("show-clip.mp4"))).unwrap();
+    let lut_json = serde_json::to_string(&path_text(&replacement_lut)).unwrap();
+    assert!(
+        stored.contains(&clip_json)
+            || stored.contains(&path_text(&nested.join("show-clip.mp4")).replace('/', "\\/"))
+            || stored.contains(&path_text(&nested.join("show-clip.mp4")))
+    );
+    assert!(
+        stored.contains(&lut_json)
+            || stored.contains(&path_text(&replacement_lut).replace('/', "\\/"))
+            || stored.contains(&path_text(&replacement_lut))
+    );
 
     // A replacement path that does not exist is refused and stays missing,
     // and a path with no candidate is still reported.
@@ -1289,8 +1300,8 @@ fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
     let dir = scratch("xshm-group-lut");
     let collection_dir = dir.join("collections");
     fs::create_dir_all(&collection_dir).unwrap();
-    let missing_lut = dir.join("missing/grade.cube");
-    let found_lut = dir.join("found/grade.cube");
+    let missing_lut = dir.join("missing").join("grade.cube");
+    let found_lut = dir.join("found").join("grade.cube");
     fs::create_dir_all(found_lut.parent().unwrap()).unwrap();
     fs::write(&found_lut, b"TITLE \"Grade\"\n").unwrap();
 

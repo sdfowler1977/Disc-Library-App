@@ -1023,7 +1023,7 @@ impl App {
             top,
             rw,
             top_h,
-            "RECORDING SETTINGS · BASIC MODE",
+            "RECORDING SETTINGS · STANDARD MODE",
             &basic_badge,
             CYAN,
         );
@@ -1141,7 +1141,7 @@ impl App {
         let cs_mode_full = if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
-            "Basic Mode"
+            "Standard Mode"
         };
         let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
         let cs_paused = cs_pause
@@ -1641,7 +1641,7 @@ impl App {
         let pad_mode_full = if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
-            "Basic Mode"
+            "Standard Mode"
         };
         let mode_w = 136;
         let mode_x = inner_x + inner_w - mode_w;

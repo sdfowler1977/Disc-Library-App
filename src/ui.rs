@@ -1342,7 +1342,7 @@ impl App {
             }
             c.seg_track(mode_x, 9, mode_w, 30);
             let basic_w = (mode_w * 43) / 100;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -1443,7 +1443,7 @@ impl App {
             }
             c.seg_track(mode_x, 9, mode_w, 30);
             let basic_w = 112;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -1861,7 +1861,7 @@ impl App {
         c.fill_rect(0, h - 28, w, 1, LINE);
         c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
         c.txt(32, h - 22, (w - 392).max(160), &self.status, 12, false, SOFT);
-        let mode_tag = if professional { "Professional Mode" } else { "Basic Mode" };
+        let mode_tag = if professional { "Professional Mode" } else { "Standard Mode" };
         let container_tag = self
             .studio_settings
             .get_text("output.container")

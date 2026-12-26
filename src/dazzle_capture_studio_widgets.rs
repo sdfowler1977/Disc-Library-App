@@ -1162,7 +1162,7 @@ impl ProductMode {
     /// The label the mode carries.
     pub fn label(self) -> &'static str {
         match self {
-            ProductMode::Basic => "Basic",
+            ProductMode::Basic => "Standard",
             ProductMode::Professional => "Professional",
         }
     }
@@ -1170,7 +1170,7 @@ impl ProductMode {
     /// The mode a declaration string names.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "basic" => Some(ProductMode::Basic),
+            "basic" | "standard" => Some(ProductMode::Basic),
             "professional" => Some(ProductMode::Professional),
             _ => None,
         }
@@ -1410,9 +1410,10 @@ fn default_sources() -> Vec<SourceEntry> {
     .collect()
 }
 
-/// The message a Basic-mode control edit is refused with.
+/// Informational description of Standard Mode automation defaults.
+#[allow(dead_code)]
 const ENGINE_HELD_MESSAGE: &str =
-    "Basic Mode holds the capture controls; Professional Mode carries them";
+    "Standard Mode provides automated defaults while keeping all capture controls tunable";
 
 /// The capture studio's live state.
 pub struct CaptureStudioState {
@@ -1494,11 +1495,6 @@ impl CaptureStudioState {
 
     /// Take the source at a position.
     pub fn select_source(&mut self, index: usize) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if index >= self.sources.len() {
             return Err(BindingError::Engine {
                 message: format!("the studio holds no source at index {index}"),
@@ -1510,11 +1506,6 @@ impl CaptureStudioState {
 
     /// Take the source a name answers to.
     pub fn select_source_named(&mut self, name: &str) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         match self.sources.iter().position(|source| source.name == name) {
             Some(index) => {
                 self.selected = index;
@@ -1528,22 +1519,12 @@ impl CaptureStudioState {
 
     /// Take the source before the selected one.
     pub fn select_previous_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.selected = (self.selected + self.sources.len() - 1) % self.sources.len();
         Ok(())
     }
 
     /// Take the source after the selected one.
     pub fn select_next_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.selected = (self.selected + 1) % self.sources.len();
         Ok(())
     }
@@ -1585,11 +1566,6 @@ impl CaptureStudioState {
     /// Set the frame rate. The control carries no ceiling: any rate of one
     /// frame per second or more is accepted.
     pub fn set_frame_rate(&mut self, fps: u32) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if fps == 0 {
             return Err(BindingError::Engine {
                 message: "the frame rate must be at least one frame per second".to_owned(),
@@ -1607,11 +1583,6 @@ impl CaptureStudioState {
     /// Set the bitrate. The control carries no ceiling: any rate of one
     /// kilobit per second or more is accepted.
     pub fn set_bitrate_kbps(&mut self, kbps: u64) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if kbps == 0 {
             return Err(BindingError::Engine {
                 message: "the bitrate must be at least one kilobit per second".to_owned(),
@@ -1628,11 +1599,6 @@ impl CaptureStudioState {
 
     /// Encode with another codec.
     pub fn set_codec(&mut self, codec: VideoCodec) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.codec = codec;
         Ok(())
     }
@@ -1644,11 +1610,6 @@ impl CaptureStudioState {
 
     /// Hold every frame to a constant rate, or let the encoder drop frames.
     pub fn set_constant_frame_rate(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.constant_frame_rate = on;
         Ok(())
     }
@@ -1660,11 +1621,6 @@ impl CaptureStudioState {
 
     /// Carry each audio track on its own channel, or mix them together.
     pub fn set_multi_track_audio(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.multi_track_audio = on;
         self.audio_tracks = if on {
             vec![
@@ -1701,11 +1657,6 @@ impl CaptureStudioState {
 
     /// Switch between two scenes with another transition.
     pub fn set_transition(&mut self, transition: SceneTransition) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.transition = transition;
         Ok(())
     }

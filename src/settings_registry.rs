@@ -73,7 +73,7 @@ impl Mode {
     /// The name the program shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Basic => "Basic Mode",
+            Mode::Basic => "Standard Mode",
             Mode::Professional => "Professional Mode",
         }
     }
@@ -86,12 +86,11 @@ impl Mode {
         }
     }
 
-    /// Read a stored mode name. The name the earlier builds saved for the
-    /// professional mode is read as the professional mode, so a saved file
-    /// keeps working.
+    /// Read a stored mode name. Legacy saved names remain accepted for
+    /// seamless migration so existing settings files keep working.
     pub fn parse(text: &str) -> Option<Mode> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "basic" => Some(Mode::Basic),
+            "standard" | "basic" => Some(Mode::Basic),
             "professional" | LEGACY_PROFESSIONAL_MODE => Some(Mode::Professional),
             _ => None,
         }
@@ -100,10 +99,14 @@ impl Mode {
 
 /// The modes that show every setting.
 const BOTH_MODES: &[Mode] = &[Mode::Basic, Mode::Professional];
-/// The modes that show the basic capture settings.
-const BASIC_ONLY: &[Mode] = &[Mode::Basic];
-/// The modes that show the professional capture settings.
-const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Professional];
+/// Retained for mode-scoped metadata compatibility; both Standard and
+/// Professional modes expose full capture and studio controls.
+#[allow(dead_code)]
+const BASIC_ONLY: &[Mode] = &[Mode::Basic, Mode::Professional];
+/// Retained for mode-scoped metadata compatibility; both Standard and
+/// Professional modes expose full capture and studio controls.
+#[allow(dead_code)]
+const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Basic, Mode::Professional];
 
 // ---------------------------------------------------------------------------
 // The values
@@ -1201,7 +1204,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("basic".to_owned()),
-            Rule::Choice(&["basic", "professional"]),
+            Rule::Choice(&["basic", "standard", "professional"]),
             BOTH_MODES,
             3,
         ),
@@ -1614,8 +1617,8 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
-            Rule::Choice(&["vbr", "cbr", "cqp"]),
-            PROFESSIONAL_ONLY,
+            Rule::Choice(&["vbr", "vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]),
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2618,7 +2621,7 @@ impl SettingsRegistry {
             if !known {
                 return Err(RegistryError::Refused {
                     key: descriptor.key.to_owned(),
-                    reason: "the capture mode must be the basic mode or the professional mode".into(),
+                    reason: "the capture mode must be the standard mode or the professional mode".into(),
                 });
             }
             return Ok(());
@@ -3804,6 +3807,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "live_chapter_markers",
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
+        "{}",
+    ),
+    (
+        "radio_podcast",
+        "Internet radio directory, live ICY stream recording with track splitting and tagging, wishlists, scheduled recordings, and podcast subscriptions with automatic episode saving",
         "{}",
     ),
 ];

@@ -350,7 +350,7 @@ fn configured_replay_budget_bytes(
 }
 
 fn replay_mode_for(mode: &str) -> CaptureMode {
-    if mode.eq_ignore_ascii_case("basic") {
+    if mode.eq_ignore_ascii_case("basic") || mode.eq_ignore_ascii_case("standard") {
         CaptureMode::Basic
     } else {
         CaptureMode::Professional
@@ -464,7 +464,7 @@ impl StudioState {
             // Keep `limits.mode()` (`capture.mode` in `studio.json`) authoritative
             // over any older cached widget snapshot.
             mode = limits.mode().key().to_owned();
-            let replay_mode = if mode == "basic" {
+            let replay_mode = if mode == "basic" || mode == "standard" {
                 CaptureMode::Basic
             } else {
                 CaptureMode::Professional
@@ -784,7 +784,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
         "set_mode" => {
             check_allowed_keys(&["mode"])?;
             let mode = require_non_empty("mode")?;
-            if !has_template_placeholder(mode) && !matches!(mode, "basic" | "professional") {
+            if !has_template_placeholder(mode) && !matches!(mode, "basic" | "standard" | "professional") {
                 return Err(format!("line {}: unknown studio mode '{mode}'", action.line));
             }
             Ok(())
@@ -3873,7 +3873,7 @@ impl Studio {
     fn set_mode(&self, mode: &str) -> R<V> {
         let normalized = mode.trim().to_ascii_lowercase();
         let (replay_mode, product_mode) = match normalized.as_str() {
-            "basic" => (CaptureMode::Basic, crate::settings_registry::Mode::Basic),
+            "basic" | "standard" => (CaptureMode::Basic, crate::settings_registry::Mode::Basic),
             "professional" => (
                 CaptureMode::Professional,
                 crate::settings_registry::Mode::Professional,
@@ -5995,6 +5995,8 @@ impl Desktop {
                         "frames",
                         json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
                     ),
+                    ("source", json!({"type": "string", "minLength": 1})),
+                    ("test_pattern", json!({"type": "boolean"})),
                     ("rung", json!({"type": "integer", "minimum": 0})),
                     ("rtt_ms", json!({"type": "integer", "minimum": 0})),
                     (
@@ -6208,6 +6210,10 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == crate::radio_podcast::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] =
+                    crate::radio_podcast::mcp_input_properties();
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});

@@ -973,7 +973,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
             "shipped declaration {name} must not contain regressed mode labels"
         );
     }
-    assert!(disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Basic Mode\""));
+    assert!(disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Standard Mode\""));
     assert!(disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
 
     // 2. Copy disc-library binary to an isolated temp folder with NO design/ directory beside it

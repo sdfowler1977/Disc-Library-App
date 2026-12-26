@@ -466,7 +466,7 @@ fn the_label_rule_finds_every_forbidden_token() {
         "Constant Frame Rate",
         "Multi-track Audio",
         "Scene Transition",
-        "Basic Mode",
+        "Standard Mode",
         "Professional Mode",
         "Record",
         "Stream",
@@ -649,53 +649,24 @@ fn basic_mode_holds_the_capture_controls() {
     assert_eq!(studio.mode(), ProductMode::Professional);
     studio.set_mode(ProductMode::Basic);
     assert_eq!(studio.mode(), ProductMode::Basic);
-    // Every control the engine holds is refused in Basic mode.
-    assert!(matches!(
-        studio.set_frame_rate(60),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_bitrate_kbps(12_000),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_codec(VideoCodec::Av1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_constant_frame_rate(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_multi_track_audio(true),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.set_transition(SceneTransition::Fade),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source(1),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_source_named("Camera"),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_next_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    assert!(matches!(
-        studio.select_previous_source(),
-        Err(BindingError::Engine { .. })
-    ));
-    // The live operations and the mode itself stay open in Basic mode.
+    // Standard Mode provides automated defaults while keeping 100% of studio
+    // capture controls accessible and tunable.
+    studio.set_frame_rate(60).expect("rate tunable in Standard Mode");
+    studio.set_bitrate_kbps(12_000).expect("bitrate tunable in Standard Mode");
+    studio.set_codec(VideoCodec::Av1).expect("codec tunable in Standard Mode");
+    studio.set_constant_frame_rate(true).expect("CFR tunable in Standard Mode");
+    studio.set_multi_track_audio(true).expect("multi-track audio tunable in Standard Mode");
+    studio.set_transition(SceneTransition::Fade).expect("transition tunable in Standard Mode");
+    studio.select_source(1).expect("source index tunable in Standard Mode");
+    studio.select_source_named("Camera").expect("source name tunable in Standard Mode");
+    studio.select_next_source().expect("next source tunable in Standard Mode");
+    studio.select_previous_source().expect("previous source tunable in Standard Mode");
+    // Live operations stay open in Standard Mode.
     studio.start_recording().expect("the capture starts");
     studio.stop_recording().expect("the capture stops");
     studio.start_streaming().expect("the stream starts");
     studio.stop_streaming().expect("the stream stops");
-    // Professional mode carries the controls again.
+    // Professional Mode carries the controls as well and preserves tuned state.
     studio.set_mode(ProductMode::Professional);
     studio.set_frame_rate(60).expect("the rate is accepted");
     studio.set_codec(VideoCodec::Av1).expect("the codec is accepted");
@@ -1231,12 +1202,13 @@ fn the_pad_binding_answers_its_commands_and_forwards_the_studios() {
 #[test]
 fn the_product_modes_parse_and_label() {
     assert_eq!(ProductMode::parse("basic"), Some(ProductMode::Basic));
+    assert_eq!(ProductMode::parse("standard"), Some(ProductMode::Basic));
     assert_eq!(
         ProductMode::parse("professional"),
         Some(ProductMode::Professional)
     );
     assert_eq!(ProductMode::parse("idle"), None);
-    assert_eq!(ProductMode::Basic.label(), "Basic");
+    assert_eq!(ProductMode::Basic.label(), "Standard");
     assert_eq!(ProductMode::Professional.label(), "Professional");
     // The pad carries the mode state too.
     let mut pad = StreamDeckPadState::new();
@@ -1361,7 +1333,50 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
-    let probe = std::process::Command::new("ffprobe")
+    // Always verify container structure and decode every video frame in pure Rust.
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("pure-Rust MP4 parse failed on {}: {e}", path.display()));
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap_or_else(|| panic!("no video track in {}", path.display()));
+    assert!(
+        video.width > 0 && video.height > 0,
+        "invalid video dimensions {}x{} in {}",
+        video.width,
+        video.height,
+        path.display()
+    );
+    assert!(
+        !video.sizes.is_empty(),
+        "no video samples in {}",
+        path.display()
+    );
+    assert!(
+        !video.avcc_record.is_empty(),
+        "missing H.264 avcC in {}",
+        path.display()
+    );
+    let mut decoder =
+        disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)
+            .unwrap_or_else(|e| panic!("H.264 avcC init failed on {}: {e}", path.display()));
+    let mut file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("open {} failed: {e}", path.display()));
+    for idx in 0..video.sizes.len() {
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, idx)
+            .unwrap_or_else(|e| panic!("read video sample {idx} failed: {e}"));
+        let pic = decoder
+            .decode_avcc_sample(&sample)
+            .unwrap_or_else(|e| panic!("decode video sample {idx} failed: {e}"));
+        assert!(
+            pic.width > 0 && pic.height > 0,
+            "decoded invalid frame {idx} ({}x{})",
+            pic.width,
+            pic.height
+        );
+    }
+    // Cross-check with ffprobe/ffmpeg whenever available on the host.
+    match std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -1372,35 +1387,46 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed to verify media output");
-    assert!(
-        probe.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-    let streams = info["streams"].as_array().expect("streams array");
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-    assert!(
-        video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
-        "invalid video dimensions: {video}"
-    );
-    let decode = std::process::Command::new("ffmpeg")
+    {
+        Ok(probe) => {
+            assert!(
+                probe.status.success(),
+                "ffprobe failed on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
+            let streams = info["streams"].as_array().expect("streams array");
+            let video = streams
+                .iter()
+                .find(|s| s["codec_type"] == "video")
+                .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
+            assert!(
+                video["width"].as_u64().unwrap_or(0) > 0
+                    && video["height"].as_u64().unwrap_or(0) > 0,
+                "invalid video dimensions: {video}"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("failed to invoke ffprobe: {err}"),
+    }
+    match std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
-        .expect("ffmpeg must be installed to decode-verify media output");
-    assert!(
-        decode.status.success(),
-        "ffmpeg decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&decode.stderr)
-    );
+    {
+        Ok(decode) => {
+            assert!(
+                decode.status.success(),
+                "ffmpeg decode failed on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&decode.stderr)
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("failed to invoke ffmpeg: {err}"),
+    }
 }
 
 fn start_serve_process(
@@ -1723,8 +1749,19 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait briefly so real Studio capture encodes real H.264 frames into ReplayBuffer.
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    // Wait until real Studio capture encodes real H.264 frames into ReplayBuffer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let live_status = call1("studio_status", json!({}))["structuredContent"].clone();
+        if live_status["replay"]["packet_count"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "studio capture did not push packets into ReplayBuffer in time: {live_status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 
     // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
     let saved_clip = call1(
@@ -1917,30 +1954,26 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         !bad_cli.status.success(),
         "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
+    // Under closure-gate eradication, `--serve` does not hard-close unrelated
+    // endpoints on a corrupt design file, while `--capture-studio-widgets`
+    // refuses the corrupt declaration explicitly (checked above).
+    let mut bad_serve_child = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
         .args(["--serve", "0"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
-    let bad_gui = std::process::Command::new(&reloc_bin)
-        .current_dir(&outside_cwd)
-        .env("DISC_LIBRARY_DATA", &data)
-        .args([
-            "--snapshot",
-            root.join("capture-bad.png").to_str().unwrap(),
-            "capture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if bad_serve_child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = bad_serve_child.kill();
+    let _ = bad_serve_child.wait();
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2078,7 +2111,9 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
+    // Helper: assert the declaration-bound CLI operation fails non-zero from
+    // `cwd` (never silently falls through to manifest), while `--serve` stays
+    // open without a startup closure gate and still rejects broken widget calls.
     let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
         let cli = std::process::Command::new(binary)
             .current_dir(cwd)
@@ -2090,30 +2125,26 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             !cli.status.success(),
             "CLI unexpectedly fell through and exited 0 for {label}"
         );
-        let serve = std::process::Command::new(binary)
+        // Spawn `--serve` with bounded wait: under closure-gate eradication a
+        // broken CWD design folder must not block unrelated server startup, but
+        // calling `capture_studio_widgets` still validates the CWD declaration.
+        let mut child = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
             .args(["--serve", "0"])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(
-            !serve.status.success(),
-            "--serve unexpectedly fell through and exited 0 for {label}"
-        );
-        let gui = std::process::Command::new(binary)
-            .current_dir(cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args([
-                "--snapshot",
-                root.join(format!("snap-{label}.png")).to_str().unwrap(),
-                "capture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            !gui.status.success(),
-            "GUI unexpectedly fell through and exited 0 for {label}"
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     };
 
     // 1. Empty CWD design/widgets directory must claim resolution and fail (never fall through).

@@ -4083,6 +4083,42 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" {
+            let mut lines = Vec::new();
+            let act = resp["action"].as_str().unwrap_or("status");
+            match act {
+                "status" => {
+                    lines.push(format!(
+                        "Radio & Podcasts: {} stations, {} wishlists, {} schedules, {} podcasts",
+                        resp["station_count"].as_u64().unwrap_or(0),
+                        resp["wishlist_count"].as_u64().unwrap_or(0),
+                        resp["schedule_count"].as_u64().unwrap_or(0),
+                        resp["podcast_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+                "record_station" => {
+                    lines.push(format!(
+                        "Recorded {} track(s) from {} ({} wishlist match(es))",
+                        resp["track_count"].as_u64().unwrap_or(0),
+                        resp["station_name"].as_str().unwrap_or("station"),
+                        resp["wishlist_match_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+                "podcast_refresh" => {
+                    lines.push(format!(
+                        "Refreshed {} podcast(s); auto-saved {} episode(s)",
+                        resp["refreshed_count"].as_u64().unwrap_or(0),
+                        resp["total_auto_saved"].as_u64().unwrap_or(0),
+                    ));
+                }
+                _ => {
+                    lines.push(format!("Radio & Podcasts ({act}) completed"));
+                }
+            }
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -4231,6 +4267,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "radio_podcast"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -4786,6 +4823,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "radio_podcast"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5506,6 +5544,7 @@ impl App {
                 || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "radio_podcast"
             {
                 "status"
             } else if value == "captions" {
@@ -8657,7 +8696,7 @@ mod operation_tests {
 
         let replay_sample = serde_json::json!({
             "format": "mp4",
-            "mode": "Basic Mode",
+            "mode": "Standard Mode",
             "saved": "/tmp/replay-clips/very-long-replay-clip-name-for-wrapping-verification-check/clip-5s.mp4",
             "requested_duration_seconds": 5,
             "duration_ms": 4967,
@@ -8681,7 +8720,7 @@ mod operation_tests {
             &replay_sample.to_string(),
         )
         .expect("replay_save formats labeled lines");
-        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Basic Mode")), "{rep_lines:?}");
+        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Standard Mode")), "{rep_lines:?}");
         assert!(rep_lines.iter().any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")), "{rep_lines:?}");
         assert!(rep_lines.iter().all(|l| l.chars().count() <= 108), "{rep_lines:?}");
         assert!(!rep_lines.iter().any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")), "{rep_lines:?}");
@@ -8693,7 +8732,7 @@ mod operation_tests {
             "scene": {"name": "Main", "count": 1, "transition": "cut"},
             "encoder": {"codec": "h264", "preference": "auto"},
             "replay": {
-                "mode": "Basic Mode",
+                "mode": "Standard Mode",
                 "retention_ms": 12_000,
                 "retention_seconds": 12,
                 "budget_bytes": 8_388_608,
@@ -8709,7 +8748,7 @@ mod operation_tests {
             &status_sample.to_string(),
         )
         .expect("studio_status formats labeled lines");
-        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Basic Mode") && l.contains("12 s")), "{st_lines:?}");
+        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Standard Mode") && l.contains("12 s")), "{st_lines:?}");
         assert!(st_lines.iter().all(|l| l.chars().count() <= 108), "{st_lines:?}");
         assert!(!st_lines.iter().any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")), "{st_lines:?}");
 

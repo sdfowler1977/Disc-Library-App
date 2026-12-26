@@ -204,7 +204,7 @@ mod linux_impl {
         (!s.is_null()).then_some(s)
     }
 
-    /// Detect whether PipeWire's runtime socket or client library is present.
+    /// Detect whether PipeWire's runtime socket (`pipewire-0`) is active.
     pub fn pipewire_daemon_active() -> bool {
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
             let sock = std::path::Path::new(&runtime_dir).join("pipewire-0");
@@ -212,7 +212,7 @@ mod linux_impl {
                 return true;
             }
         }
-        dl_open("libpipewire-0.3.so.0").is_some()
+        false
     }
 
     pub fn probe_linux_audio_stack() -> LinuxAudioProbe {

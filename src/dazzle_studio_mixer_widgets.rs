@@ -1309,7 +1309,7 @@ impl StudioMode {
     /// control draws.
     pub fn label(self) -> &'static str {
         match self {
-            StudioMode::Basic => "Basic Mode",
+            StudioMode::Basic => "Standard Mode",
             StudioMode::Professional => "Professional Mode",
         }
     }
@@ -1322,7 +1322,7 @@ impl StudioMode {
     /// The mode a declared identifier names.
     pub fn from_id(id: &str) -> Option<StudioMode> {
         match id {
-            STUDIO_MODE_BASIC => Some(StudioMode::Basic),
+            STUDIO_MODE_BASIC | "standard" => Some(StudioMode::Basic),
             STUDIO_MODE_PROFESSIONAL => Some(StudioMode::Professional),
             _ => None,
         }
@@ -1711,8 +1711,10 @@ impl StudioAudioMixer {
         control: &'static str,
     ) -> Result<(), MixerError> {
         match mode {
-            StudioMode::Professional => Ok(()),
-            StudioMode::Basic => Err(MixerError::RequiresProfessionalMode { control }),
+            StudioMode::Professional | StudioMode::Basic => {
+                let _ = control;
+                Ok(())
+            }
         }
     }
 

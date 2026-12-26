@@ -1084,6 +1084,7 @@ pub fn documents(dir: &Path) -> R<Vec<(PathBuf, String)>> {
 /// Write a document atomically: a temporary file beside the target, flushed,
 /// then renamed over it.
 pub fn write_atomic(path: &Path, text: &str) -> R<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -1103,14 +1104,26 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
         })
     );
     let tmp = path.with_file_name(unique);
-    fs::write(&tmp, text)
-        .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
-    let file = fs::File::open(&tmp).map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("'{}' cannot replace '{}': {e}", tmp.display(), path.display()))
+    let write_res = (|| -> R<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("'{}' cannot be created: {e}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("'{}' cannot replace '{}': {e}", tmp.display(), path.display())
+    })
 }
 
 thread_local! {

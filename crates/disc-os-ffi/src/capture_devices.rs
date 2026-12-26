@@ -1800,9 +1800,10 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
 #[cfg(target_os = "linux")]
 pub use platform::X11CaptureSession;
 
-/// Unified Linux persistent display capture session: prefers native Wayland
-/// PipeWire ScreenCast (`xdg-desktop-portal` + `libpipewire-0.3.so.0`) when
-/// running under Wayland, and falls back seamlessly to `X11CaptureSession`.
+/// Unified Linux persistent display capture session: prefers pure-Rust Wayland
+/// capture (`zwlr_screencopy_manager_v1` / `xdg-desktop-portal` + PipeWire
+/// socket wire protocol) when running under Wayland, and falls back seamlessly
+/// to `X11CaptureSession`.
 #[cfg(target_os = "linux")]
 pub enum LinuxDisplaySession {
     WaylandPipeWire(crate::wayland_pipewire::WaylandPipeWireSession),

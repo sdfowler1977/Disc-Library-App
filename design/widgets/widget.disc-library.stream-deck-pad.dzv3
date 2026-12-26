@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:88e1135c2acb31eee6db0f8215cb0a1e065e8256e495d57aa43f61944977ae5d",
+  "content_digest": "sha256:d9b305e2a510913f1282755cfd710d0c2b873e4d3632aefccd16e68ee0b59188",
   "data_contracts": [
     "stream-deck.pad",
     "stream-deck.pad.status",
@@ -274,19 +274,19 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "label": "Basic Mode",
+                  "label": "Standard Mode",
                   "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Hands-free capture: the pad triggers the actions the engine holds.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Hands-free capture: the pad triggers the actions the engine holds.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",

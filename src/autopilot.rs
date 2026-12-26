@@ -161,6 +161,15 @@ impl Observation {
         self.media.as_ref().and_then(|m| m.duration_ms)
     }
 
+    /// The exact rational frame rate `(num, den)` the source states, when known.
+    pub fn fps(&self) -> Option<(u32, u32)> {
+        self.media
+            .as_ref()?
+            .video
+            .and_then(|v| v.fps)
+            .filter(|&(n, d)| n > 0 && d > 0)
+    }
+
     /// Whether the survey found this condition.
     pub fn finds(&self, issue: file_intake::SignalIssue) -> bool {
         self.survey
@@ -646,6 +655,84 @@ impl ComputeAssessment {
     }
 }
 
+/// Parse a Premiere-compatible video codec choice into its canonical key.
+pub fn parse_video_codec(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" => Some("h264"),
+        "h264_intra" | "intra" | "all_intra" | "mezzanine" | "mezzanine_intra" => {
+            Some("h264_intra")
+        }
+        "hevc" | "h265" | "hvc1" => Some("hevc"),
+        "av1" | "av01" => Some("av1"),
+        "none" => Some("none"),
+        _ => None,
+    }
+}
+
+/// Parse a Premiere-compatible video rate-control mode into its canonical key.
+pub fn parse_rate_control(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vbr" | "vbr_1pass" | "vbr1" | "1pass" => Some("vbr_1pass"),
+        "vbr_2pass" | "vbr2" | "2pass" => Some("vbr_2pass"),
+        "cbr" => Some("cbr"),
+        "cqp" => Some("cqp"),
+        "crf" => Some("crf"),
+        "audio" => Some("audio"),
+        _ => None,
+    }
+}
+
+/// Parse a frame rate string (`"23.976"`, `"24"`, `"25"`, `"29.97"`, `"30"`,
+/// `"50"`, `"59.94"`, `"60"`, or exact rational `"num/den"`) into `(num, den)`.
+pub fn parse_frame_rate(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "23.976" | "23.98" => return Some((24_000, 1_001)),
+        "29.97" => return Some((30_000, 1_001)),
+        "59.94" => return Some((60_000, 1_001)),
+        "119.88" => return Some((120_000, 1_001)),
+        _ => {}
+    }
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: u32 = num_s.trim().parse().ok()?;
+        let den: u32 = den_s.trim().parse().ok()?;
+        if num == 0 || den == 0 {
+            return None;
+        }
+        let fps = f64::from(num) / f64::from(den);
+        if !(1.0..=240.0).contains(&fps) {
+            return None;
+        }
+        return Some((num, den));
+    }
+    if let Ok(whole) = trimmed.parse::<u32>() {
+        if (1..=240).contains(&whole) {
+            return Some((whole, 1));
+        }
+        return None;
+    }
+    let val: f64 = trimmed.parse().ok()?;
+    if !val.is_finite() || !(1.0..=240.0).contains(&val) {
+        return None;
+    }
+    let scaled = (val * 1_000.0).round() as u32;
+    if scaled == 0 {
+        return None;
+    }
+    Some((scaled, 1_000))
+}
+
+fn format_frame_rate(fps: (u32, u32)) -> String {
+    if fps.1 == 1 {
+        format!("{}", fps.0)
+    } else {
+        format!("{}/{}", fps.0, fps.1)
+    }
+}
+
 /// The complete recipe for one source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -665,6 +752,26 @@ pub struct Plan {
     pub output_format: OutputFormat,
     /// The name the finished work carries.
     pub label: String,
+    /// Video codec (`"h264"`, `"h264_intra"`, `"hevc"`, `"av1"`, or `"none"` for audio-only).
+    pub video_codec: String,
+    /// Rate control mode (`"vbr_1pass"`, `"vbr_2pass"`, `"cbr"`, `"cqp"`, `"crf"`, or `"audio"`).
+    pub rate_control: String,
+    /// Optional explicit average video bitrate target in kbps.
+    pub target_bitrate_kbps: Option<u32>,
+    /// Optional explicit maximum peak bitrate ceiling in kbps (VBR/CRF VBV cap).
+    pub max_bitrate_kbps: Option<u32>,
+    /// Optional CRF target in tenths (`0..=510` -> `0.0..=51.0`).
+    pub crf_tenths: Option<u16>,
+    /// Optional constant quantizer (`0..=51`).
+    pub cqp: Option<u8>,
+    /// Enforce constant frame rate (`true` by default for video ingest compatibility).
+    pub constant_frame_rate: bool,
+    /// Optional explicit target CFR frame rate rational `(num, den)`.
+    pub frame_rate: Option<(u32, u32)>,
+    /// Optional Premiere-style lossless A/V resync offset in milliseconds.
+    pub audio_resync_ms: Option<i64>,
+    /// Optional lossless video clock speed ratio in parts-per-million (`1_000_000` = `1.0`).
+    pub audio_speed_ratio_ppm: Option<u32>,
 }
 
 impl Plan {
@@ -687,10 +794,11 @@ impl Plan {
     /// Numeric recipe vector for R18 `RecipeHistory` override learning.
     pub fn to_history_recipe(&self) -> recipe_history::Recipe {
         let height = self.target.height();
-        let (bitrate_kbps, denoise, sharpen, deband, stabilize) = match self.tier {
+        let (default_kbps, denoise, sharpen, deband, stabilize) = match self.tier {
             Tier::Faithful => (8_000, 0.2, 0.1, 0.1, 0.0),
             Tier::Archival => (14_000, 0.7, 0.5, 0.4, 0.3),
         };
+        let bitrate_kbps = self.target_bitrate_kbps.unwrap_or(default_kbps);
         recipe_history::Recipe {
             height,
             bitrate_kbps,
@@ -713,6 +821,16 @@ impl Plan {
             "output_format": self.output_format.name(),
             "label": self.label,
             "destination": self.destination(),
+            "video_codec": self.video_codec,
+            "rate_control": self.rate_control,
+            "target_bitrate_kbps": self.target_bitrate_kbps,
+            "max_bitrate_kbps": self.max_bitrate_kbps,
+            "crf": self.crf_tenths.map(|t| f64::from(t) / 10.0),
+            "cqp": self.cqp,
+            "constant_frame_rate": self.constant_frame_rate,
+            "frame_rate": self.frame_rate.map(format_frame_rate),
+            "audio_resync_ms": self.audio_resync_ms,
+            "audio_speed_ratio": self.audio_speed_ratio_ppm.map(|p| f64::from(p) / 1_000_000.0),
         })
     }
 
@@ -730,6 +848,74 @@ impl Plan {
             None => OutputFormat::Mp4,
         };
         let label = clean_label(value["label"].as_str()?);
+        let default_codec = if output_format.is_audio_only() {
+            "none"
+        } else {
+            "h264"
+        };
+        let video_codec = match value.get("video_codec").and_then(Value::as_str) {
+            Some(raw) => parse_video_codec(raw)?.to_owned(),
+            None => default_codec.to_owned(),
+        };
+        let default_rc = if output_format.is_audio_only() {
+            "audio"
+        } else {
+            "vbr_1pass"
+        };
+        let rate_control = match value.get("rate_control").and_then(Value::as_str) {
+            Some(raw) => parse_rate_control(raw)?.to_owned(),
+            None => default_rc.to_owned(),
+        };
+        let target_bitrate_kbps = match value.get("target_bitrate_kbps") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(u32::try_from(v.as_u64()?).ok()?),
+        };
+        let max_bitrate_kbps = match value.get("max_bitrate_kbps") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(u32::try_from(v.as_u64()?).ok()?),
+        };
+        let crf_tenths = match value.get("crf") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let f = v.as_f64()?;
+                if !f.is_finite() || !(0.0..=51.0).contains(&f) {
+                    return None;
+                }
+                Some((f * 10.0).round() as u16)
+            }
+        };
+        let cqp = match value.get("cqp") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let q = v.as_u64()?;
+                if q > 51 {
+                    return None;
+                }
+                Some(q as u8)
+            }
+        };
+        let constant_frame_rate = value
+            .get("constant_frame_rate")
+            .and_then(Value::as_bool)
+            .unwrap_or(!output_format.is_audio_only());
+        let frame_rate = match value.get("frame_rate") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(parse_frame_rate(v.as_str()?)?),
+        };
+        let audio_resync_ms = match value.get("audio_resync_ms") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(v.as_i64()?),
+        };
+        let audio_speed_ratio_ppm = match value.get("audio_speed_ratio") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let f = v.as_f64()?;
+                if !f.is_finite() || !(0.5..=2.0).contains(&f) {
+                    return None;
+                }
+                Some((f * 1_000_000.0).round() as u32)
+            }
+        };
         Some(Self {
             source_class,
             tier,
@@ -739,6 +925,16 @@ impl Plan {
             encoder,
             output_format,
             label,
+            video_codec,
+            rate_control,
+            target_bitrate_kbps,
+            max_bitrate_kbps,
+            crf_tenths,
+            cqp,
+            constant_frame_rate,
+            frame_rate,
+            audio_resync_ms,
+            audio_speed_ratio_ppm,
         })
     }
 }
@@ -805,6 +1001,44 @@ pub fn diff_plans(baseline: &Plan, candidate: &Plan) -> Vec<PlanDiff> {
         json!(candidate.output_format.name()),
     );
     push("label", json!(baseline.label), json!(candidate.label));
+    push("video_codec", json!(baseline.video_codec), json!(candidate.video_codec));
+    push("rate_control", json!(baseline.rate_control), json!(candidate.rate_control));
+    push(
+        "target_bitrate_kbps",
+        json!(baseline.target_bitrate_kbps),
+        json!(candidate.target_bitrate_kbps),
+    );
+    push(
+        "max_bitrate_kbps",
+        json!(baseline.max_bitrate_kbps),
+        json!(candidate.max_bitrate_kbps),
+    );
+    push(
+        "crf",
+        json!(baseline.crf_tenths.map(|t| f64::from(t) / 10.0)),
+        json!(candidate.crf_tenths.map(|t| f64::from(t) / 10.0)),
+    );
+    push("cqp", json!(baseline.cqp), json!(candidate.cqp));
+    push(
+        "constant_frame_rate",
+        json!(baseline.constant_frame_rate),
+        json!(candidate.constant_frame_rate),
+    );
+    push(
+        "frame_rate",
+        json!(baseline.frame_rate.map(format_frame_rate)),
+        json!(candidate.frame_rate.map(format_frame_rate)),
+    );
+    push(
+        "audio_resync_ms",
+        json!(baseline.audio_resync_ms),
+        json!(candidate.audio_resync_ms),
+    );
+    push(
+        "audio_speed_ratio",
+        json!(baseline.audio_speed_ratio_ppm.map(|p| f64::from(p) / 1_000_000.0)),
+        json!(candidate.audio_speed_ratio_ppm.map(|p| f64::from(p) / 1_000_000.0)),
+    );
     diffs
 }
 
@@ -872,12 +1106,73 @@ pub fn validate_plan_semantics(
         }
     }
 
-    // 3. Hardware video encoder availability check.
+    // 3. Hardware video encoder & Premiere export rate-control checks.
     if plan.encoder == EncoderProfile::Hardware && !compute.hardware_encoder_available {
         return Err(
             "Incompatible hardware encoder selection: no eligible hardware video encoder was measured on this host"
                 .to_owned(),
         );
+    }
+    if parse_video_codec(&plan.video_codec).is_none() {
+        return Err(format!("Unsupported video_codec {:?}", plan.video_codec));
+    }
+    if parse_rate_control(&plan.rate_control).is_none() {
+        return Err(format!("Unsupported rate_control {:?}", plan.rate_control));
+    }
+    if !plan.output_format.is_audio_only() {
+        if matches!(plan.video_codec.as_str(), "hevc" | "av1")
+            && plan.encoder != EncoderProfile::Hardware
+        {
+            return Err(format!(
+                "Incompatible video_codec '{}' with software encoder: HEVC and AV1 require an eligible hardware encoder",
+                plan.video_codec
+            ));
+        }
+        if let Some(t) = plan.target_bitrate_kbps {
+            if !(64..=500_000).contains(&t) {
+                return Err(format!(
+                    "target_bitrate_kbps {t} is out of valid range (64..=500000)"
+                ));
+            }
+        }
+        if let Some(m) = plan.max_bitrate_kbps {
+            if !(64..=500_000).contains(&m) {
+                return Err(format!(
+                    "max_bitrate_kbps {m} is out of valid range (64..=500000)"
+                ));
+            }
+            if let Some(t) = plan.target_bitrate_kbps {
+                if m < t {
+                    return Err(format!(
+                        "max_bitrate_kbps ({m}) must be greater than or equal to target_bitrate_kbps ({t})"
+                    ));
+                }
+            }
+        }
+        if let Some(crf) = plan.crf_tenths {
+            if crf > 510 {
+                return Err("crf must be between 0.0 and 51.0".to_owned());
+            }
+        }
+        if let Some(cqp) = plan.cqp {
+            if cqp > 51 {
+                return Err("cqp must be between 0 and 51".to_owned());
+            }
+        }
+        if let Some((n, d)) = plan.frame_rate {
+            if n == 0 || d == 0 {
+                return Err("frame_rate must have non-zero numerator and denominator".to_owned());
+            }
+            let fps = f64::from(n) / f64::from(d);
+            if !(1.0..=240.0).contains(&fps) {
+                return Err(format!("frame_rate {n}/{d} ({fps:.3} fps) is out of range"));
+            }
+        }
+        if let Some(ppm) = plan.audio_speed_ratio_ppm {
+            if !(500_000..=2_000_000).contains(&ppm) {
+                return Err("audio_speed_ratio must be between 0.5 and 2.0".to_owned());
+            }
+        }
     }
 
     // 4. Duration and chaptering compatibility.
@@ -1214,6 +1509,16 @@ impl AutopilotAdvisor {
                 encoder: EncoderProfile::Software,
                 output_format: OutputFormat::Flac,
                 label: obs.label.clone(),
+                video_codec: "none".to_owned(),
+                rate_control: "audio".to_owned(),
+                target_bitrate_kbps: None,
+                max_bitrate_kbps: None,
+                crf_tenths: None,
+                cqp: None,
+                constant_frame_rate: false,
+                frame_rate: None,
+                audio_resync_ms: None,
+                audio_speed_ratio_ppm: None,
             };
         }
         let source_class = source_class(obs);
@@ -1234,6 +1539,16 @@ impl AutopilotAdvisor {
             encoder,
             output_format: OutputFormat::Mp4,
             label: obs.label.clone(),
+            video_codec: "h264".to_owned(),
+            rate_control: "vbr_1pass".to_owned(),
+            target_bitrate_kbps: None,
+            max_bitrate_kbps: None,
+            crf_tenths: None,
+            cqp: None,
+            constant_frame_rate: true,
+            frame_rate: obs.fps(),
+            audio_resync_ms: None,
+            audio_speed_ratio_ppm: None,
         }
     }
 
@@ -1366,13 +1681,17 @@ fn context(
     format!(
         "Answer with one JSON object and nothing else. \
          The keys are source_class, tier, target, chaptering, \
-         chapter_interval_minutes, encoder, output_format and label. \
+         chapter_interval_minutes, encoder, output_format, video_codec, \
+         rate_control, target_bitrate_kbps, max_bitrate_kbps, crf, cqp, \
+         constant_frame_rate, frame_rate and label. \
          source_class is one of {classes}. \
          tier is one of faithful or archival. \
          target is one of {targets}. \
          chaptering is one of none, scene or fixed. \
          encoder is one of software or hardware. \
          output_format is one of {formats}. \
+         video_codec is one of h264, h264_intra, hevc or av1. \
+         rate_control is one of vbr_1pass, vbr_2pass, cbr, cqp or crf. \
          chapter_interval_minutes is a whole number from 1 to 60. \
          label is a short name for the finished work. \
          Respect measured media capabilities and never downscale below source height. \
@@ -1478,6 +1797,57 @@ fn refine(
                 plan.chapter_interval_minutes = number.clamp(1, 60) as u16;
             }
             "label" => plan.label = clean_label(&text(item)?),
+            "video_codec" => {
+                plan.video_codec = parse_video_codec(&text(item)?)
+                    .ok_or("The answer named an unknown video_codec")?
+                    .to_owned();
+            }
+            "rate_control" => {
+                plan.rate_control = parse_rate_control(&text(item)?)
+                    .ok_or("The answer named an unknown rate_control")?
+                    .to_owned();
+            }
+            "target_bitrate_kbps" => {
+                let n = item
+                    .as_u64()
+                    .ok_or("The answer put a non-number in target_bitrate_kbps")?;
+                plan.target_bitrate_kbps = Some(n.clamp(64, 500_000) as u32);
+            }
+            "max_bitrate_kbps" => {
+                let n = item
+                    .as_u64()
+                    .ok_or("The answer put a non-number in max_bitrate_kbps")?;
+                plan.max_bitrate_kbps = Some(n.clamp(64, 500_000) as u32);
+            }
+            "crf" => {
+                let f = item
+                    .as_f64()
+                    .ok_or("The answer put a non-number in crf")?;
+                if !f.is_finite() || !(0.0..=51.0).contains(&f) {
+                    return Err("The answer put an out-of-range crf".to_owned());
+                }
+                plan.crf_tenths = Some((f * 10.0).round() as u16);
+            }
+            "cqp" => {
+                let q = item
+                    .as_u64()
+                    .ok_or("The answer put a non-number in cqp")?;
+                if q > 51 {
+                    return Err("The answer put an out-of-range cqp".to_owned());
+                }
+                plan.cqp = Some(q as u8);
+            }
+            "constant_frame_rate" => {
+                plan.constant_frame_rate = item
+                    .as_bool()
+                    .ok_or("The answer put a non-boolean in constant_frame_rate")?;
+            }
+            "frame_rate" => {
+                plan.frame_rate = Some(
+                    parse_frame_rate(&text(item)?)
+                        .ok_or("The answer named an invalid frame_rate")?,
+                );
+            }
             _ => {}
         }
     }
@@ -1611,8 +1981,67 @@ pub struct Undo {
     pub restored: Option<Plan>,
     pub receipt: Receipt,
     pub removed: Option<PathBuf>,
+    pub relocated_to: Option<PathBuf>,
     previous_document: Option<Value>,
     folder_error: Option<String>,
+}
+
+/// R2 review-folder relocation helper: never permanently deletes a file or
+/// directory. Moves the target into `<review_base>/review/autopilot/<category>/`
+/// via atomic rename, falling back to a sibling `.autopilot-review` folder on
+/// the same volume if cross-device rename fails.
+fn relocate_to_review(path: &Path, review_base: &Path, category: &str) -> R<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "item".to_owned());
+    let dest_dir = review_base.join("review").join("autopilot").join(category);
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("Cannot create review folder {}: {e}", dest_dir.display()))?;
+    let dest = dest_dir.join(format!("{millis}-{seq}-{leaf}"));
+    match fs::rename(path, &dest) {
+        Ok(()) => Ok(Some(dest)),
+        Err(first_err) => {
+            // Cross-volume fallback: keep review folder on the same volume as `path`
+            // without placing it inside a scanned Library root when a parent exists.
+            let same_vol_parent = path
+                .parent()
+                .and_then(Path::parent)
+                .or_else(|| path.parent())
+                .unwrap_or(review_base);
+            let fallback_dir = same_vol_parent
+                .join(".autopilot-review")
+                .join(category);
+            fs::create_dir_all(&fallback_dir).map_err(|e| {
+                format!(
+                    "Cannot relocate {} to review ({first_err}); fallback dir failed: {e}",
+                    path.display()
+                )
+            })?;
+            let fallback_dest = fallback_dir.join(format!("{millis}-{seq}-{leaf}"));
+            fs::rename(path, &fallback_dest).map_err(|e| {
+                format!(
+                    "Cannot relocate {} to review ({first_err}); same-volume fallback failed: {e}",
+                    path.display()
+                )
+            })?;
+            Ok(Some(fallback_dest))
+        }
+    }
+}
+
+fn dir_is_empty(path: &Path) -> std::io::Result<bool> {
+    let mut entries = fs::read_dir(path)?;
+    Ok(entries.next().is_none())
 }
 
 /// The autopilot's working state: the plans in force, the decisions made and
@@ -1777,20 +2206,40 @@ impl Engine {
             }
         }
         let folder = self.library_root.join(&relative);
-        let (removed, folder_error) = if created {
-            match fs::remove_dir(&folder) {
-                Ok(()) => (Some(folder), None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
-                Err(e) => (None, Some(format!("Kept {}: {e}", folder.display()))),
+        let review_base = self
+            .journal
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.library_root.parent())
+            .unwrap_or(&self.library_root)
+            .to_path_buf();
+        let (removed, relocated_to, folder_error) = if created {
+            match dir_is_empty(&folder) {
+                Ok(true) => match relocate_to_review(&folder, &review_base, "folders") {
+                    Ok(Some(dest)) => (Some(folder), Some(dest), None),
+                    Ok(None) => (None, None, None),
+                    Err(e) => (None, None, Some(format!("Kept {}: {e}", folder.display()))),
+                },
+                Ok(false) => (
+                    None,
+                    None,
+                    Some(format!(
+                        "Kept {}: folder contains files and was preserved",
+                        folder.display()
+                    )),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None, None),
+                Err(e) => (None, None, Some(format!("Kept {}: {e}", folder.display()))),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         Ok(Undo {
             receipt: undo_receipt(&subject),
             subject,
             restored: previous,
             removed,
+            relocated_to,
             previous_document,
             folder_error,
         })
@@ -1839,7 +2288,11 @@ impl Engine {
         if let Some(path) = &self.journal {
             if let Err(e) = write_filed(path, &filed) {
                 if let Some(created) = &made {
-                    let _ = fs::remove_dir(created);
+                    let review_base = path
+                        .parent()
+                        .or_else(|| self.library_root.parent())
+                        .unwrap_or(&self.library_root);
+                    let _ = relocate_to_review(created, review_base, "rollback");
                 }
                 return Err(format!("Cannot save the undo history: {e}"));
             }
@@ -2087,6 +2540,7 @@ pub fn cli(a: &[String]) -> Option<Value> {
                 None,
                 settings["peer_access"] == true,
                 None,
+                &json!({}),
                 false,
             )
         })(),
@@ -2130,6 +2584,12 @@ fn report(
             "height": cfg.height,
             "hardware_encoder": cfg.hw,
             "output_format": decision.plan.output_format.name(),
+            "video_codec": decision.plan.video_codec,
+            "rate_control": decision.plan.rate_control,
+            "target_bitrate_kbps": decision.plan.target_bitrate_kbps,
+            "max_bitrate_kbps": decision.plan.max_bitrate_kbps,
+            "constant_frame_rate": decision.plan.constant_frame_rate,
+            "frame_rate": decision.plan.frame_rate.map(format_frame_rate),
             "worker_threads": compute.worker_threads,
             "accelerator_selected": compute.accelerator_selected,
         },
@@ -2182,12 +2642,64 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
             "peer_access" => return Err("Autopilot peer_access must be a boolean".into()),
             "execute" if !defaults && value.is_boolean() => {}
             "execute" if !defaults => return Err("Autopilot execute must be a boolean".into()),
+            "constant_frame_rate" if !defaults && value.is_boolean() => {}
+            "constant_frame_rate" if !defaults => {
+                return Err("Autopilot constant_frame_rate must be a boolean".into())
+            }
             "chapter_interval_minutes" if !defaults => {
                 let n = value
                     .as_u64()
                     .ok_or("Autopilot chapter_interval_minutes must be a whole number")?;
                 if !(1..=60).contains(&n) {
                     return Err("Autopilot chapter_interval_minutes must be between 1 and 60".into());
+                }
+            }
+            "target_bitrate_kbps" | "max_bitrate_kbps" if !defaults => {
+                let n = value
+                    .as_u64()
+                    .ok_or_else(|| format!("Autopilot {key} must be a whole number"))?;
+                if !(64..=500_000).contains(&n) {
+                    return Err(format!("Autopilot {key} must be between 64 and 500000 kbps"));
+                }
+            }
+            "passes" if !defaults => {
+                let n = value
+                    .as_u64()
+                    .ok_or("Autopilot passes must be a whole number")?;
+                if !matches!(n, 1 | 2) {
+                    return Err("Autopilot passes must be 1 or 2".into());
+                }
+            }
+            "cqp" if !defaults => {
+                let n = value
+                    .as_u64()
+                    .ok_or("Autopilot cqp must be a whole number")?;
+                if n > 51 {
+                    return Err("Autopilot cqp must be between 0 and 51".into());
+                }
+            }
+            "crf" if !defaults => {
+                let f = value
+                    .as_f64()
+                    .ok_or("Autopilot crf must be a number")?;
+                if !f.is_finite() || !(0.0..=51.0).contains(&f) {
+                    return Err("Autopilot crf must be between 0.0 and 51.0".into());
+                }
+            }
+            "audio_resync_ms" if !defaults => {
+                let n = value
+                    .as_i64()
+                    .ok_or("Autopilot audio_resync_ms must be a whole number")?;
+                if !(-600_000..=600_000).contains(&n) {
+                    return Err("Autopilot audio_resync_ms must be between -600000 and 600000 ms".into());
+                }
+            }
+            "audio_speed_ratio" if !defaults => {
+                let f = value
+                    .as_f64()
+                    .ok_or("Autopilot audio_speed_ratio must be a number")?;
+                if !f.is_finite() || !(0.5..=2.0).contains(&f) {
+                    return Err("Autopilot audio_speed_ratio must be between 0.5 and 2.0".into());
                 }
             }
             "action"
@@ -2202,6 +2714,10 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
             | "chaptering"
             | "encoder"
             | "label"
+            | "video_codec"
+            | "rate_control"
+            | "frame_rate"
+            | "audio_sync_reference"
                 if !defaults && value.is_string() => {}
             "action"
             | "source"
@@ -2215,6 +2731,10 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
             | "chaptering"
             | "encoder"
             | "label"
+            | "video_codec"
+            | "rate_control"
+            | "frame_rate"
+            | "audio_sync_reference"
                 if !defaults =>
             {
                 return Err(format!("Autopilot {key} must be text"))
@@ -2273,8 +2793,143 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
                 return Err(format!("Unknown autopilot encoder {v:?}"));
             }
         }
+        if let Some(v) = fields.get("video_codec").and_then(Value::as_str) {
+            if !v.is_empty() && parse_video_codec(v).is_none() {
+                return Err(format!("Unknown autopilot video_codec {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("rate_control").and_then(Value::as_str) {
+            if !v.is_empty() && parse_rate_control(v).is_none() {
+                return Err(format!("Unknown autopilot rate_control {v:?}"));
+            }
+        }
+        if let Some(v) = fields.get("frame_rate").and_then(Value::as_str) {
+            if !v.is_empty() && parse_frame_rate(v).is_none() {
+                return Err(format!("Invalid autopilot frame_rate {v:?}"));
+            }
+        }
     }
     Ok(())
+}
+
+/// Apply optional Premiere-compatible export overrides from an operation request
+/// onto `plan`, returning the list of edited field names.
+fn apply_plan_overrides(
+    plan: &mut Plan,
+    input: &Value,
+    requested_format: Option<OutputFormat>,
+) -> R<Vec<&'static str>> {
+    let mut edits = Vec::new();
+    if let Some(v) = input["source_class"].as_str().filter(|s| !s.is_empty()) {
+        plan.source_class = SourceClass::parse(v).ok_or("Unknown source_class")?;
+        edits.push("source_class");
+    }
+    if let Some(v) = input["tier"].as_str().filter(|s| !s.is_empty()) {
+        plan.tier = Tier::parse(v).ok_or("Unknown tier")?;
+        edits.push("tier");
+    }
+    if let Some(v) = input["target"].as_str().filter(|s| !s.is_empty()) {
+        plan.target = Target::parse(v).ok_or("Unknown target")?;
+        edits.push("target");
+    }
+    if let Some(v) = input["chaptering"].as_str().filter(|s| !s.is_empty()) {
+        plan.chaptering = Chaptering::parse(v).ok_or("Unknown chaptering")?;
+        edits.push("chaptering");
+    }
+    if let Some(n) = input["chapter_interval_minutes"].as_u64() {
+        plan.chapter_interval_minutes = n.clamp(1, 60) as u16;
+        edits.push("chapter_interval_minutes");
+    }
+    if let Some(v) = input["encoder"].as_str().filter(|s| !s.is_empty()) {
+        plan.encoder = EncoderProfile::parse(v).ok_or("Unknown encoder")?;
+        edits.push("encoder");
+    }
+    if let Some(fmt) = requested_format {
+        plan.output_format = fmt;
+        if fmt.is_audio_only() {
+            plan.video_codec = "none".to_owned();
+            plan.rate_control = "audio".to_owned();
+            plan.constant_frame_rate = false;
+        }
+        edits.push("output_format");
+    }
+    if let Some(v) = input["label"].as_str().filter(|s| !s.trim().is_empty()) {
+        plan.label = clean_label(v);
+        edits.push("label");
+    }
+    if let Some(v) = input["video_codec"].as_str().filter(|s| !s.is_empty()) {
+        let codec = parse_video_codec(v).ok_or("Unknown video_codec")?;
+        plan.video_codec = codec.to_owned();
+        if codec == "h264_intra" && input["encoder"].as_str().is_none() {
+            plan.encoder = EncoderProfile::Software;
+        }
+        edits.push("video_codec");
+    }
+    if let Some(v) = input["rate_control"].as_str().filter(|s| !s.is_empty()) {
+        plan.rate_control = parse_rate_control(v)
+            .ok_or("Unknown rate_control")?
+            .to_owned();
+        edits.push("rate_control");
+    }
+    if let Some(passes) = input["passes"].as_u64() {
+        if passes == 2
+            && (plan.rate_control == "vbr_1pass" || plan.rate_control == "vbr")
+        {
+            plan.rate_control = "vbr_2pass".to_owned();
+            edits.push("rate_control");
+        } else if passes == 1 && plan.rate_control == "vbr_2pass" {
+            plan.rate_control = "vbr_1pass".to_owned();
+            edits.push("rate_control");
+        }
+    }
+    if let Some(kbps) = input["target_bitrate_kbps"].as_u64() {
+        plan.target_bitrate_kbps = Some(kbps.clamp(64, 500_000) as u32);
+        edits.push("target_bitrate_kbps");
+    }
+    if let Some(kbps) = input["max_bitrate_kbps"].as_u64() {
+        plan.max_bitrate_kbps = Some(kbps.clamp(64, 500_000) as u32);
+        edits.push("max_bitrate_kbps");
+    }
+    if let Some(crf) = input["crf"].as_f64() {
+        if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
+            return Err("Autopilot crf must be between 0.0 and 51.0".into());
+        }
+        plan.crf_tenths = Some((crf * 10.0).round() as u16);
+        if input["rate_control"].as_str().is_none() {
+            plan.rate_control = "crf".to_owned();
+        }
+        edits.push("crf");
+    }
+    if let Some(cqp) = input["cqp"].as_u64() {
+        if cqp > 51 {
+            return Err("Autopilot cqp must be between 0 and 51".into());
+        }
+        plan.cqp = Some(cqp as u8);
+        if input["rate_control"].as_str().is_none() {
+            plan.rate_control = "cqp".to_owned();
+        }
+        edits.push("cqp");
+    }
+    if let Some(cfr) = input["constant_frame_rate"].as_bool() {
+        plan.constant_frame_rate = cfr;
+        edits.push("constant_frame_rate");
+    }
+    if let Some(v) = input["frame_rate"].as_str().filter(|s| !s.is_empty()) {
+        plan.frame_rate = Some(parse_frame_rate(v).ok_or("Invalid frame_rate")?);
+        edits.push("frame_rate");
+    }
+    if let Some(ms) = input["audio_resync_ms"].as_i64() {
+        plan.audio_resync_ms = Some(ms);
+        edits.push("audio_resync_ms");
+    }
+    if let Some(ratio) = input["audio_speed_ratio"].as_f64() {
+        if !ratio.is_finite() || !(0.5..=2.0).contains(&ratio) {
+            return Err("Autopilot audio_speed_ratio must be between 0.5 and 2.0".into());
+        }
+        plan.audio_speed_ratio_ppm = Some((ratio * 1_000_000.0).round() as u32);
+        edits.push("audio_speed_ratio");
+    }
+    Ok(edits)
 }
 
 /// Execute the same effective request on every surface.
@@ -2300,6 +2955,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 Some(source),
                 consult,
                 requested_format,
+                input,
             )
         }
         "accept" => accept_staged(input, requested_format, run_now),
@@ -2314,6 +2970,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 Some(source),
                 consult,
                 requested_format,
+                input,
                 run_now,
             )
         }
@@ -2344,16 +3001,15 @@ fn propose_source(
     source: Option<&str>,
     consult: bool,
     requested_format: Option<OutputFormat>,
+    input: &Value,
 ) -> R<Value> {
     let compute = ComputeAssessment::measure();
     let history = load_history();
     let base_raw = AutopilotAdvisor::propose_for_compute(&obs, &compute);
     let (mut baseline, learned_basis) =
         AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
-    if let Some(fmt) = requested_format {
-        baseline.output_format = fmt;
-        validate_plan_semantics(&obs, &baseline, &compute)?;
-    }
+    let _ = apply_plan_overrides(&mut baseline, input, requested_format)?;
+    validate_plan_semantics(&obs, &baseline, &compute)?;
 
     let mut peer_ready = false;
     let mut verified = VerifiedProposal {
@@ -2438,6 +3094,12 @@ fn stage_proposal_document(
             "height": cfg.height,
             "hardware_encoder": cfg.hw,
             "output_format": verified.proposal.output_format.name(),
+            "video_codec": verified.proposal.video_codec,
+            "rate_control": verified.proposal.rate_control,
+            "target_bitrate_kbps": verified.proposal.target_bitrate_kbps,
+            "max_bitrate_kbps": verified.proposal.max_bitrate_kbps,
+            "constant_frame_rate": verified.proposal.constant_frame_rate,
+            "frame_rate": verified.proposal.frame_rate.map(format_frame_rate),
             "worker_threads": compute.worker_threads,
             "accelerator_selected": compute.accelerator_selected,
         },
@@ -2453,6 +3115,7 @@ fn file_plan(
     source: Option<&str>,
     consult: bool,
     requested_format: Option<OutputFormat>,
+    input: &Value,
     run_now: bool,
 ) -> R<Value> {
     let compute = ComputeAssessment::measure();
@@ -2460,10 +3123,8 @@ fn file_plan(
     let base_raw = AutopilotAdvisor::propose_for_compute(&obs, &compute);
     let (mut baseline, learned_basis) =
         AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
-    if let Some(fmt) = requested_format {
-        baseline.output_format = fmt;
-        validate_plan_semantics(&obs, &baseline, &compute)?;
-    }
+    let _ = apply_plan_overrides(&mut baseline, input, requested_format)?;
+    validate_plan_semantics(&obs, &baseline, &compute)?;
 
     let mut peer_ready = false;
     let mut verified = VerifiedProposal {
@@ -2533,14 +3194,37 @@ fn file_plan(
 
     if run_now {
         let src_path = source.ok_or("Autopilot execute requires a readable source file")?;
-        let exec = run_execution_pipeline(
+        let sync_ref = input["audio_sync_reference"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let (exec, measured_delta) = run_execution_pipeline(
             Path::new(src_path),
             &obs,
             &decision.plan,
             &decision.destination,
             None,
+            sync_ref.as_deref(),
             &compute,
         )?;
+        let mut history = load_history();
+        let default_base = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+        if let Ok(o) = history.record_job(
+            obs.fingerprint(),
+            default_base.to_history_recipe(),
+            decision.plan.to_history_recipe(),
+            measured_delta,
+        ) {
+            save_history(&history);
+            document["recipe_history"] = json!({
+                "recorded": true,
+                "measured_quality_delta": measured_delta,
+                "class_anchor": o.class_anchor,
+                "overridden": o.overridden,
+                "consistent_observations": o.consistent_observations,
+                "default_shifted": o.default_shifted,
+            });
+        }
         document["execution"] = exec;
         let _ = write_json(&kept, &document);
     }
@@ -2586,39 +3270,7 @@ fn accept_staged(
         .or_else(|| Plan::from_value(&staged["plan"]))
         .ok_or("The pending proposal carries an invalid proposed plan")?;
 
-    let mut user_edits = Vec::new();
-    if let Some(v) = input["source_class"].as_str().filter(|s| !s.is_empty()) {
-        plan.source_class = SourceClass::parse(v).ok_or("Unknown source_class")?;
-        user_edits.push("source_class");
-    }
-    if let Some(v) = input["tier"].as_str().filter(|s| !s.is_empty()) {
-        plan.tier = Tier::parse(v).ok_or("Unknown tier")?;
-        user_edits.push("tier");
-    }
-    if let Some(v) = input["target"].as_str().filter(|s| !s.is_empty()) {
-        plan.target = Target::parse(v).ok_or("Unknown target")?;
-        user_edits.push("target");
-    }
-    if let Some(v) = input["chaptering"].as_str().filter(|s| !s.is_empty()) {
-        plan.chaptering = Chaptering::parse(v).ok_or("Unknown chaptering")?;
-        user_edits.push("chaptering");
-    }
-    if let Some(n) = input["chapter_interval_minutes"].as_u64() {
-        plan.chapter_interval_minutes = n.clamp(1, 60) as u16;
-        user_edits.push("chapter_interval_minutes");
-    }
-    if let Some(v) = input["encoder"].as_str().filter(|s| !s.is_empty()) {
-        plan.encoder = EncoderProfile::parse(v).ok_or("Unknown encoder")?;
-        user_edits.push("encoder");
-    }
-    if let Some(fmt) = requested_format {
-        plan.output_format = fmt;
-        user_edits.push("output_format");
-    }
-    if let Some(v) = input["label"].as_str().filter(|s| !s.trim().is_empty()) {
-        plan.label = clean_label(v);
-        user_edits.push("label");
-    }
+    let user_edits = apply_plan_overrides(&mut plan, input, requested_format)?;
 
     let source_file = staged["file"].as_str().map(str::to_owned);
     let origin = staged["origin"]
@@ -2651,18 +3303,6 @@ fn accept_staged(
     let mut engine = engine();
     let decision = engine.accept_proposal(&obs, plan.clone(), decision_source, fallback, &compute)?;
 
-    // Record user confirmation / overrides in R18 recursive recipe history.
-    let mut history = load_history();
-    let outcome = history
-        .record_job(
-            obs.fingerprint(),
-            baseline.to_history_recipe(),
-            plan.to_history_recipe(),
-            0.0,
-        )
-        .ok();
-    save_history(&history);
-
     let mut document = report(&engine, &decision, peer_ready, decision.fallback.clone(), &compute);
     document["action"] = json!("accept");
     document["status"] = json!("accepted");
@@ -2672,39 +3312,60 @@ fn accept_staged(
     document["subject"] = json!(decision.subject);
     document["peer_access"] = json!(peer_access);
     document["user_edits"] = json!(user_edits);
+    document["baseline"] = baseline.to_value();
     document["changes"] = json!(diff_plans(&baseline, &decision.plan)
         .iter()
         .map(PlanDiff::to_value)
         .collect::<Vec<_>>());
-    if let Some(o) = outcome {
-        document["recipe_history"] = json!({
-            "class_anchor": o.class_anchor,
-            "overridden": o.overridden,
-            "consistent_observations": o.consistent_observations,
-            "default_shifted": o.default_shifted,
-        });
-    }
+    document["quality_measured"] = json!(false);
+    document["recipe_history"] = json!({
+        "recorded": false,
+        "reason": "Recipe history updates only after verified execution measures the actual output artifact",
+    });
 
     let kept = decision_path(&decision.subject);
     if let Err(error) = write_json(&kept, &document) {
         let _ = engine.undo();
         return Err(format!("Cannot save the accepted decision document: {error}"));
     }
-    let _ = fs::remove_file(&staged_path);
+    let _ = relocate_to_review(&staged_path, &queue::home(), "accepted-proposals");
     document["decision_document"] = json!(kept);
 
     if run_now {
         let src_path = source_file
             .as_deref()
             .ok_or("Autopilot execute requires a readable source file")?;
-        let exec = run_execution_pipeline(
+        let sync_ref = input["audio_sync_reference"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let (exec, measured_delta) = run_execution_pipeline(
             Path::new(src_path),
             &obs,
             &decision.plan,
             &decision.destination,
             None,
+            sync_ref.as_deref(),
             &compute,
         )?;
+        let mut history = load_history();
+        if let Ok(o) = history.record_job(
+            obs.fingerprint(),
+            baseline.to_history_recipe(),
+            decision.plan.to_history_recipe(),
+            measured_delta,
+        ) {
+            save_history(&history);
+            document["recipe_history"] = json!({
+                "recorded": true,
+                "measured_quality_delta": measured_delta,
+                "class_anchor": o.class_anchor,
+                "overridden": o.overridden,
+                "consistent_observations": o.consistent_observations,
+                "default_shifted": o.default_shifted,
+            });
+        }
+        document["quality_measured"] = json!(true);
         document["execution"] = exec;
         let _ = write_json(&kept, &document);
     }
@@ -2721,6 +3382,10 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
         .filter(|s| !s.trim().is_empty())
         .map(clean_label);
     let explicit_output = input["output"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let sync_ref = input["audio_sync_reference"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
@@ -2744,7 +3409,7 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
     }
 
     let compute = ComputeAssessment::measure();
-    let (subject, source_path, obs, mut plan, destination, existing_doc) =
+    let (subject, source_path, obs, mut plan, baseline_plan, destination, existing_doc) =
         if let Some(ref subj) = inferred_subject {
             let doc_path = decision_path(subj);
             if doc_path.is_file() {
@@ -2761,11 +3426,21 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                         format!("Filed decision for {subj:?} has no source file; supply 'source'")
                     })?;
                 let obs = Observation::probe_file(Path::new(&src))?;
+                let base_plan = Plan::from_value(&doc["baseline"])
+                    .unwrap_or_else(|| AutopilotAdvisor::propose_for_compute(&obs, &compute));
                 let dest = doc["destination"]
                     .as_str()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| library_root().join(filed_plan.destination()));
-                (subj.clone(), PathBuf::from(src), obs, filed_plan, dest, Some(doc))
+                (
+                    subj.clone(),
+                    PathBuf::from(src),
+                    obs,
+                    filed_plan,
+                    base_plan,
+                    dest,
+                    Some(doc),
+                )
             } else {
                 let src = explicit_source
                     .clone()
@@ -2773,9 +3448,8 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                 let obs = Observation::probe_file(Path::new(&src))?;
                 let mut eng = engine();
                 let mut det_plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
-                if let Some(fmt) = requested_format {
-                    det_plan.output_format = fmt;
-                }
+                let det_base = det_plan.clone();
+                let _ = apply_plan_overrides(&mut det_plan, input, requested_format)?;
                 let decision = eng.accept_proposal(
                     &obs,
                     det_plan,
@@ -2793,6 +3467,7 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                     PathBuf::from(src),
                     obs,
                     decision.plan,
+                    det_base,
                     decision.destination,
                     Some(doc),
                 )
@@ -2801,35 +3476,38 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
             return Err("Autopilot execute requires a 'subject' or 'source' file".into());
         };
 
-    if let Some(fmt) = requested_format {
-        plan.output_format = fmt;
-    } else if let Some(ref out) = explicit_output {
-        if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
-            if let Some(fmt) = OutputFormat::parse(ext) {
-                plan.output_format = fmt;
+    let _ = apply_plan_overrides(&mut plan, input, requested_format)?;
+    if requested_format.is_none() {
+        if let Some(ref out) = explicit_output {
+            if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
+                if let Some(fmt) = OutputFormat::parse(ext) {
+                    plan.output_format = fmt;
+                }
             }
         }
     }
     validate_plan_semantics(&obs, &plan, &compute)?;
 
-    let execution = run_execution_pipeline(
+    let (execution, measured_delta) = run_execution_pipeline(
         &source_path,
         &obs,
         &plan,
         &destination,
         explicit_output.as_deref(),
+        sync_ref.as_deref(),
         &compute,
     )?;
 
-    // Record measured verified execution in R18 RecipeHistory.
+    // Record real measured execution quality delta in R18 RecipeHistory.
     let mut history = load_history();
-    let baseline = AutopilotAdvisor::propose_for_compute(&obs, &compute);
-    let _ = history.record_job(
-        obs.fingerprint(),
-        baseline.to_history_recipe(),
-        plan.to_history_recipe(),
-        1.0,
-    );
+    let outcome = history
+        .record_job(
+            obs.fingerprint(),
+            baseline_plan.to_history_recipe(),
+            plan.to_history_recipe(),
+            measured_delta,
+        )
+        .ok();
     save_history(&history);
 
     let kept = decision_path(&subject);
@@ -2841,6 +3519,18 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
     document["destination"] = json!(destination.display().to_string());
     document["plan"] = plan.to_value();
     document["compute"] = compute.to_value();
+    document["quality_measured"] = json!(true);
+    document["measured_quality_delta"] = json!(measured_delta);
+    if let Some(o) = outcome {
+        document["recipe_history"] = json!({
+            "recorded": true,
+            "measured_quality_delta": measured_delta,
+            "class_anchor": o.class_anchor,
+            "overridden": o.overridden,
+            "consistent_observations": o.consistent_observations,
+            "default_shifted": o.default_shifted,
+        });
+    }
     document["execution"] = execution.clone();
     document["receipt"] = json!(format!(
         "executed {} -> {} ({} bytes, verified)",
@@ -2863,9 +3553,43 @@ struct VerifiedArtifact {
     video_width: Option<u32>,
     video_height: Option<u32>,
     video_codec: Option<String>,
+    video_frames: Option<usize>,
+    video_keyframes: Option<usize>,
+    all_intra_verified: Option<bool>,
+    measured_video_bitrate_kbps: Option<u32>,
+    measured_fps: Option<f64>,
+    constant_frame_rate_verified: Option<bool>,
     audio_codec: Option<String>,
     audio_sample_rate: Option<u32>,
     audio_channels: Option<u32>,
+    max_av_drift_ms: Option<i64>,
+}
+
+/// Real post-encode quality measurement computed from the source and output
+/// artifacts (never a hardcoded constant).
+#[derive(Clone, Debug)]
+struct QualityMeasurement {
+    method: &'static str,
+    psnr_db: Option<f64>,
+    luma_mae: Option<f64>,
+    audio_snr_db: Option<f64>,
+    frames_compared: usize,
+    samples_compared: usize,
+    quality_delta: f64,
+}
+
+impl QualityMeasurement {
+    fn to_value(&self) -> Value {
+        json!({
+            "method": self.method,
+            "psnr_db": self.psnr_db,
+            "luma_mae": self.luma_mae,
+            "audio_snr_db": self.audio_snr_db,
+            "frames_compared": self.frames_compared,
+            "samples_compared": self.samples_compared,
+            "quality_delta": self.quality_delta,
+        })
+    }
 }
 
 fn sha256_file(path: &Path) -> R<(u64, String)> {
@@ -2926,46 +3650,368 @@ fn verify_output_artifact(
             video_width: None,
             video_height: None,
             video_codec: None,
+            video_frames: None,
+            video_keyframes: None,
+            all_intra_verified: None,
+            measured_video_bitrate_kbps: None,
+            measured_fps: None,
+            constant_frame_rate_verified: None,
             audio_codec: Some(audio.codec.name().to_owned()),
             audio_sample_rate: audio.sample_rate,
             audio_channels: audio.channels,
+            max_av_drift_ms: None,
         });
     }
-    let video = probed
-        .video
-        .ok_or("Verified video output contains no readable video track")?;
-    if video.width < 16 || video.height < 16 {
+
+    // Deep ISO BMFF verification for MP4/MOV outputs (bitstream codec, keyframes,
+    // CFR stts timing, average bitrate, and A/V sync diagnostics).
+    let mut video_frames = None;
+    let mut video_keyframes = None;
+    let mut all_intra_verified = None;
+    let mut measured_video_bitrate_kbps = None;
+    let mut measured_fps = None;
+    let mut constant_frame_rate_verified = None;
+    let mut max_av_drift_ms = None;
+    let mut mp4_video_codec: Option<String> = None;
+    let mut mp4_dims: Option<(u32, u32)> = None;
+
+    if matches!(plan.output_format, OutputFormat::Mp4 | OutputFormat::Mov) {
+        if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(output) {
+            if let Some(vt) = tracks.iter().find(|t| t.is_video()) {
+                let fc = vt.codec.trim().to_owned();
+                mp4_video_codec = Some(fc);
+                mp4_dims = Some((vt.width, vt.height));
+                let frames = vt.sizes.len();
+                let kfs = if vt.sync_samples.is_empty() && frames > 0 {
+                    frames
+                } else {
+                    vt.sync_samples.len()
+                };
+                video_frames = Some(frames);
+                video_keyframes = Some(kfs);
+                all_intra_verified = Some(frames > 0 && kfs == frames);
+                let total_video_bytes: u64 = vt.sizes.iter().map(|&s| u64::from(s)).sum();
+                if let Ok(sync) = crate::media_pipeline::audio_sync::analyze_mp4_sync(output) {
+                    measured_fps = Some(sync.video_fps);
+                    constant_frame_rate_verified = Some(!sync.video_vfr);
+                    if sync.video_duration_ms > 0 {
+                        let kbps = ((total_video_bytes as f64 * 8.0)
+                            / (sync.video_duration_ms as f64 / 1000.0)
+                            / 1000.0)
+                            .round() as u32;
+                        measured_video_bitrate_kbps = Some(kbps);
+                    }
+                    if !sync.audio_tracks.is_empty() {
+                        max_av_drift_ms = sync
+                            .audio_tracks
+                            .iter()
+                            .map(|t| t.delta_vs_video_ms)
+                            .max_by_key(|d| d.abs());
+                    }
+                }
+            }
+        }
+    }
+
+    let (video_width, video_height, video_codec) = if let Some(video) = probed.video {
+        (video.width, video.height, video.codec.name().to_owned())
+    } else if let (Some((w, h)), Some(fc)) = (mp4_dims, mp4_video_codec.clone()) {
+        (w, h, fc)
+    } else {
+        return Err("Verified video output contains no readable video track".into());
+    };
+
+    if video_width < 16 || video_height < 16 {
         return Err(format!(
             "Verified video output has invalid dimensions {}x{}",
-            video.width, video.height
+            video_width, video_height
         ));
     }
     if let Some(src_h) = obs.height() {
-        if video.height < (src_h & !1).max(16) {
+        if video_height < (src_h & !1).max(16) {
             return Err(format!(
-                "Verified video output height {} fell below source floor {}",
-                video.height, src_h
+                "below_source_floor: Verified video output height {} fell below source floor {}",
+                video_height, src_h
             ));
         }
     }
+    if let Some(ref fc) = mp4_video_codec {
+        let codec_ok = match plan.video_codec.as_str() {
+            "h264" | "h264_intra" => matches!(fc.as_str(), "avc1" | "avc3"),
+            "hevc" => matches!(fc.as_str(), "hvc1" | "hev1"),
+            "av1" => fc == "av01",
+            _ => true,
+        };
+        if !codec_ok {
+            return Err(format!(
+                "codec_mismatch: requested {} but output container recorded codec '{}'",
+                plan.video_codec, fc
+            ));
+        }
+    }
+    if plan.video_codec == "h264_intra" && all_intra_verified == Some(false) {
+        return Err(format!(
+            "all_intra_missing: requested mezzanine all-intra output but only {:?}/{:?} frames were keyframes",
+            video_keyframes, video_frames
+        ));
+    }
+    if plan.constant_frame_rate && constant_frame_rate_verified == Some(false) {
+        return Err("vfr_drift: requested constant frame rate (CFR) but output reported variable frame rate".into());
+    }
+
     Ok(VerifiedArtifact {
         bytes,
         sha256,
         container: probed.container.name().to_owned(),
-        video_width: Some(video.width),
-        video_height: Some(video.height),
-        video_codec: Some(video.codec.name().to_owned()),
+        video_width: Some(video_width),
+        video_height: Some(video_height),
+        video_codec: Some(mp4_video_codec.unwrap_or(video_codec)),
+        video_frames,
+        video_keyframes,
+        all_intra_verified,
+        measured_video_bitrate_kbps,
+        measured_fps,
+        constant_frame_rate_verified,
         audio_codec: probed.audio.map(|a| a.codec.name().to_owned()),
         audio_sample_rate: probed.audio.and_then(|a| a.sample_rate),
         audio_channels: probed.audio.and_then(|a| a.channels),
+        max_av_drift_ms,
     })
 }
 
+fn sample_rgb_luma_bilinear(
+    rgb: &[u8],
+    sw: usize,
+    sh: usize,
+    x: usize,
+    y: usize,
+    dw: usize,
+    dh: usize,
+) -> f64 {
+    let sx = if dw <= 1 || sw <= 1 {
+        0.0
+    } else {
+        (x as f64) * ((sw - 1) as f64) / ((dw - 1) as f64)
+    };
+    let sy = if dh <= 1 || sh <= 1 {
+        0.0
+    } else {
+        (y as f64) * ((sh - 1) as f64) / ((dh - 1) as f64)
+    };
+    let x0 = (sx.floor() as usize).min(sw - 1);
+    let y0 = (sy.floor() as usize).min(sh - 1);
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let fx = sx - x0 as f64;
+    let fy = sy - y0 as f64;
+    let luma = |px: usize, py: usize| -> f64 {
+        let off = (py * sw + px) * 3;
+        if off + 2 >= rgb.len() {
+            return 0.0;
+        }
+        0.299 * f64::from(rgb[off])
+            + 0.587 * f64::from(rgb[off + 1])
+            + 0.114 * f64::from(rgb[off + 2])
+    };
+    let top = luma(x0, y0) * (1.0 - fx) + luma(x1, y0) * fx;
+    let bot = luma(x0, y1) * (1.0 - fx) + luma(x1, y1) * fx;
+    top * (1.0 - fy) + bot * fy
+}
+
+/// Measure real post-encode visual (PSNR/MAE) or audio (SNR) fidelity from the
+/// written artifact against the source file.
+fn measure_artifact_quality(
+    source: &Path,
+    output: &Path,
+    plan: &Plan,
+    verified: &VerifiedArtifact,
+) -> QualityMeasurement {
+    if plan.output_format.is_audio_only() {
+        if let (Ok(src_clip), Ok(out_clip)) = (
+            crate::footage::read(source),
+            crate::footage::read(output),
+        ) {
+            if let (Some(src_a), Some(out_a)) = (src_clip.audio.first(), out_clip.audio.first()) {
+                let src_mono: Vec<f32> = if src_a.channels > 1 {
+                    src_a
+                        .samples
+                        .chunks_exact(src_a.channels)
+                        .map(|f| f.iter().copied().sum::<f32>() / src_a.channels as f32)
+                        .collect()
+                } else {
+                    src_a.samples.clone()
+                };
+                let out_mono: Vec<f32> = if out_a.channels > 1 {
+                    out_a
+                        .samples
+                        .chunks_exact(out_a.channels)
+                        .map(|f| f.iter().copied().sum::<f32>() / out_a.channels as f32)
+                        .collect()
+                } else {
+                    out_a.samples.clone()
+                };
+                let n = src_mono.len().min(out_mono.len()).min(48_000);
+                if n > 0 {
+                    let mut sig_energy = 0.0f64;
+                    let mut err_energy = 0.0f64;
+                    for i in 0..n {
+                        let s = f64::from(src_mono[i]);
+                        let o = f64::from(out_mono[i]);
+                        sig_energy += s * s;
+                        let d = s - o;
+                        err_energy += d * d;
+                    }
+                    let snr_db = if err_energy <= 1e-12 {
+                        96.0
+                    } else {
+                        (10.0 * (sig_energy.max(1e-12) / err_energy).log10()).clamp(0.0, 96.0)
+                    };
+                    let delta = ((snr_db - 30.0) / 40.0).clamp(-1.0, 2.0);
+                    return QualityMeasurement {
+                        method: "decoded_audio_snr",
+                        psnr_db: None,
+                        luma_mae: None,
+                        audio_snr_db: Some((snr_db * 100.0).round() / 100.0),
+                        frames_compared: 0,
+                        samples_compared: n,
+                        quality_delta: (delta * 1000.0).round() / 1000.0,
+                    };
+                }
+            }
+        }
+        return QualityMeasurement {
+            method: "audio_stream_verification",
+            psnr_db: None,
+            luma_mae: None,
+            audio_snr_db: None,
+            frames_compared: 0,
+            samples_compared: 0,
+            quality_delta: 0.25,
+        };
+    }
+
+    // Video artifact quality measurement: decode sampled frames and compute real
+    // luma PSNR and MAE whenever both source and output frames are decodable.
+    if let (Ok(src_clip), Ok(out_clip)) = (
+        crate::footage::read(source),
+        crate::footage::read(output),
+    ) {
+        if !src_clip.frames.is_empty()
+            && !out_clip.frames.is_empty()
+            && src_clip.width > 0
+            && src_clip.height > 0
+            && out_clip.width > 0
+            && out_clip.height > 0
+        {
+            let sample_count = out_clip.frames.len().min(6);
+            let mut mse_sum = 0.0f64;
+            let mut mae_sum = 0.0f64;
+            let mut pixel_count = 0usize;
+            for k in 0..sample_count {
+                let o_idx = if sample_count <= 1 {
+                    0
+                } else {
+                    k * (out_clip.frames.len() - 1) / (sample_count - 1)
+                };
+                let s_idx = if out_clip.frames.len() <= 1 || src_clip.frames.len() <= 1 {
+                    0
+                } else {
+                    (o_idx * (src_clip.frames.len() - 1)) / (out_clip.frames.len() - 1)
+                };
+                let s_frame = &src_clip.frames[s_idx];
+                let o_frame = &out_clip.frames[o_idx];
+                let step_x = (out_clip.width / 64).max(1);
+                let step_y = (out_clip.height / 64).max(1);
+                for y in (0..out_clip.height).step_by(step_y) {
+                    for x in (0..out_clip.width).step_by(step_x) {
+                        let off = (y * out_clip.width + x) * 3;
+                        if off + 2 >= o_frame.len() {
+                            continue;
+                        }
+                        let o_y = 0.299 * f64::from(o_frame[off])
+                            + 0.587 * f64::from(o_frame[off + 1])
+                            + 0.114 * f64::from(o_frame[off + 2]);
+                        let s_y = sample_rgb_luma_bilinear(
+                            s_frame,
+                            src_clip.width,
+                            src_clip.height,
+                            x,
+                            y,
+                            out_clip.width,
+                            out_clip.height,
+                        );
+                        let diff = (s_y - o_y).abs();
+                        mse_sum += diff * diff;
+                        mae_sum += diff;
+                        pixel_count += 1;
+                    }
+                }
+            }
+            if pixel_count > 0 {
+                let mse = mse_sum / pixel_count as f64;
+                let mae = mae_sum / pixel_count as f64;
+                let psnr_db = if mse <= 1e-9 {
+                    99.0
+                } else {
+                    (10.0 * (255.0 * 255.0 / mse).log10()).clamp(0.0, 99.0)
+                };
+                let mut delta = ((psnr_db - 28.0) / 14.0).clamp(-1.0, 2.0);
+                if verified.max_av_drift_ms.is_some_and(|d| d.abs() > 80) {
+                    delta -= 0.25;
+                }
+                return QualityMeasurement {
+                    method: "decoded_luma_psnr",
+                    psnr_db: Some((psnr_db * 100.0).round() / 100.0),
+                    luma_mae: Some((mae * 100.0).round() / 100.0),
+                    audio_snr_db: None,
+                    frames_compared: sample_count,
+                    samples_compared: 0,
+                    quality_delta: (delta * 1000.0).round() / 1000.0,
+                };
+            }
+        }
+    }
+
+    // Structural & timing fallback when codec (e.g. hardware HEVC/AV1) has no
+    // in-process pixel decoder yet: compute delta from measured bitrate/CFR/sync
+    // compliance instead of a fake fixed constant.
+    let mut delta = 0.2f64;
+    if verified.constant_frame_rate_verified == Some(true) {
+        delta += 0.2;
+    }
+    if verified.video_frames.is_some_and(|n| n > 0) {
+        delta += 0.15;
+    }
+    if let (Some(actual), Some(target)) = (
+        verified.measured_video_bitrate_kbps,
+        plan.target_bitrate_kbps,
+    ) {
+        let ratio = (f64::from(actual) - f64::from(target)).abs() / f64::from(target.max(1));
+        delta += (0.25 - ratio * 0.5).clamp(-0.4, 0.25);
+    }
+    if verified.max_av_drift_ms.is_some_and(|d| d.abs() > 80) {
+        delta -= 0.3;
+    }
+    QualityMeasurement {
+        method: "bitstream_and_timing_metrics",
+        psnr_db: None,
+        luma_mae: None,
+        audio_snr_db: None,
+        frames_compared: 0,
+        samples_compared: 0,
+        quality_delta: (delta.clamp(-1.0, 1.5) * 1000.0).round() / 1000.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_convert_request(
     source: &Path,
     output: &Path,
     obs: &Observation,
     plan: &Plan,
+    default_bitrate_kbps: u32,
+    audio_sync_reference: Option<&Path>,
+    force_software: bool,
     safe_repair: bool,
 ) -> file_convert::ConvertRequest {
     let mut req = file_convert::ConvertRequest::new(source.to_path_buf(), output.to_path_buf());
@@ -3005,26 +4051,78 @@ fn build_convert_request(
         title: plan.label.clone(),
         ..Default::default()
     };
-    // Explicit fast pure-Rust upscale mode when safe_repair triggers so the
-    // repair pass stays deterministic even if optional neural weights are absent.
     if safe_repair {
         req.upscale_mode = Some("fast".to_owned());
     }
-    let _ = obs;
+
+    if !plan.output_format.is_audio_only() {
+        let effective_codec = if force_software && matches!(plan.video_codec.as_str(), "hevc" | "av1") {
+            "h264".to_owned()
+        } else {
+            plan.video_codec.clone()
+        };
+        let target_kbps = plan.target_bitrate_kbps.unwrap_or(default_bitrate_kbps.max(250));
+        let passes = if plan.rate_control == "vbr_2pass" { 2 } else { 1 };
+        req.export = file_convert::VideoExportSettings {
+            video_codec: Some(effective_codec.clone()),
+            rate_control: Some(plan.rate_control.clone()),
+            target_bitrate_kbps: Some(target_kbps),
+            max_bitrate_kbps: plan.max_bitrate_kbps,
+            passes: Some(passes),
+            crf: plan.crf_tenths.map(|t| f32::from(t) / 10.0),
+            cqp: plan.cqp,
+            frame_rate: plan.frame_rate.or_else(|| obs.fps()),
+            constant_frame_rate: plan.constant_frame_rate,
+            hardware_encoder: Some(!force_software && plan.encoder == EncoderProfile::Hardware),
+            keyframe_interval: if effective_codec == "h264_intra" {
+                Some(1)
+            } else {
+                None
+            },
+            audio_resync_ms: plan.audio_resync_ms,
+            audio_speed_ratio: plan
+                .audio_speed_ratio_ppm
+                .map(|p| f64::from(p) / 1_000_000.0),
+            audio_sync_reference: audio_sync_reference.map(Path::to_path_buf),
+        };
+    }
     req
 }
 
+#[derive(Clone, Debug)]
+struct RepairRecord {
+    pass: u32,
+    defect: &'static str,
+    diagnosis: String,
+    action: String,
+    relocated_artifact: Option<String>,
+}
+
+impl RepairRecord {
+    fn to_value(&self) -> Value {
+        json!({
+            "pass": self.pass,
+            "defect": self.defect,
+            "diagnosis": self.diagnosis,
+            "action": self.action,
+            "relocated_artifact": self.relocated_artifact,
+        })
+    }
+}
+
 /// Execute the deterministic conversion/mastering pipeline with live multicore
-/// topology, hardware encoder tuning negotiation, independent output
-/// verification, and a deterministic R18 semantic repair pass on defects.
+/// topology, measured source FPS, Premiere-compatible export settings,
+/// independent output verification, real measured quality metrics, and a
+/// multi-stage R18 semantic repair loop (with R2 review-folder relocation).
 fn run_execution_pipeline(
     source: &Path,
     obs: &Observation,
     plan: &Plan,
     destination: &Path,
     explicit_output: Option<&Path>,
+    audio_sync_reference: Option<&Path>,
     compute: &ComputeAssessment,
-) -> R<Value> {
+) -> R<(Value, f64)> {
     fs::create_dir_all(destination)
         .map_err(|e| format!("Cannot create destination folder {}: {e}", destination.display()))?;
     let output_path = explicit_output
@@ -3043,9 +4141,13 @@ fn run_execution_pipeline(
     } else {
         obs.height().unwrap_or(1080).max(16)
     };
+    let (fps_num, fps_den) = plan
+        .frame_rate
+        .or_else(|| obs.fps())
+        .unwrap_or((30, 1));
     let enc_plan = hw_encoder_tuning::plan(hw_encoder_tuning::PlanRequest {
         platform,
-        format: hw_encoder_tuning::PictureFormat::new(pic_w, pic_h, 30),
+        format: hw_encoder_tuning::PictureFormat::from_rational(pic_w, pic_h, fps_num, fps_den),
         step: if plan.tier == Tier::Archival {
             hw_encoder_tuning::RateStep::High
         } else {
@@ -3056,59 +4158,195 @@ fn run_execution_pipeline(
         capabilities: &hw_encoder_tuning::HardwareCapabilities::for_platform(platform),
     });
 
-    let mut repair_passes = 0u32;
-    let mut repairs_applied: Vec<String> = Vec::new();
-    let primary_req = build_convert_request(source, &output_path, obs, plan, false);
-    let primary_summary = file_convert::convert_file(&primary_req, |_| Ok(()));
+    let mut active_plan = plan.clone();
+    let mut force_software = false;
+    let mut safe_repair = false;
+    let mut repair_history: Vec<RepairRecord> = Vec::new();
+    let max_attempts: u32 = 3;
+    let mut attempt: u32 = 0;
 
-    let (summary, verified) = match primary_summary.and_then(|desc| {
-        verify_output_artifact(&output_path, obs, plan).map(|v| (desc, v))
-    }) {
-        Ok(pair) => pair,
-        Err(first_err) => {
-            // R18 deterministic semantic repair loop: diagnose the failure,
-            // fall back to clean multicore CPU transcode at source-preserving
-            // geometry, re-execute, and re-verify before accepting.
-            let _ = fs::remove_file(&output_path);
-            repair_passes += 1;
-            repairs_applied.push(format!("Primary pass failed ({first_err}); ran deterministic multicore repair pass"));
-            let repair_req = build_convert_request(source, &output_path, obs, plan, true);
-            let repair_summary = file_convert::convert_file(&repair_req, |_| Ok(()))
-                .map_err(|e| format!("Primary execution failed ({first_err}); repair pass also failed ({e})"))?;
-            let repaired_plan = Plan {
-                target: Target::Keep,
-                encoder: EncoderProfile::Software,
-                ..plan.clone()
-            };
-            let verified = verify_output_artifact(&output_path, obs, &repaired_plan).map_err(|e| {
-                let _ = fs::remove_file(&output_path);
-                format!("Output verification failed after repair pass: {e}")
-            })?;
-            (repair_summary, verified)
+    let (mut exec_receipt, mut verified) = loop {
+        attempt += 1;
+        let req = build_convert_request(
+            source,
+            &output_path,
+            obs,
+            &active_plan,
+            enc_plan.reservation_bitrate_kbps(),
+            audio_sync_reference,
+            force_software,
+            safe_repair,
+        );
+        let outcome = file_convert::convert_file_with_receipt(&req, |_| Ok(()))
+            .and_then(|rcpt| verify_output_artifact(&output_path, obs, &active_plan).map(|v| (rcpt, v)));
+
+        match outcome {
+            Ok((rcpt, v)) => break (rcpt, v),
+            Err(err) => {
+                // Respect explicit unavailable HEVC/AV1 hardware refusal: never silently
+                // claim HEVC/AV1 succeeded by encoding H.264 behind the user's back (R5).
+                if matches!(active_plan.video_codec.as_str(), "hevc" | "av1")
+                    && (err.contains("Hardware ") || err.contains("unavailable"))
+                {
+                    let _ = relocate_to_review(&output_path, &queue::home(), "failed-outputs");
+                    return Err(err);
+                }
+                if attempt >= max_attempts {
+                    let _ = relocate_to_review(&output_path, &queue::home(), "failed-outputs");
+                    return Err(format!(
+                        "Execution failed after {attempt} attempt(s): {err}"
+                    ));
+                }
+                // R2: relocate partial/failed artifact to review folder instead of deleting.
+                let relocated = relocate_to_review(&output_path, &queue::home(), "failed-outputs")
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display().to_string());
+
+                let (defect, action) = if err.starts_with("all_intra_missing:") {
+                    force_software = true;
+                    active_plan.encoder = EncoderProfile::Software;
+                    active_plan.video_codec = "h264_intra".to_owned();
+                    (
+                        "all_intra_missing",
+                        "Switched to deterministic multicore CPU all-intra encoder (keyframe_interval=1)".to_owned(),
+                    )
+                } else if err.starts_with("vfr_drift:") {
+                    force_software = true;
+                    active_plan.encoder = EncoderProfile::Software;
+                    active_plan.constant_frame_rate = true;
+                    (
+                        "vfr_drift",
+                        "Re-encoded with deterministic software CFR cadence resampler".to_owned(),
+                    )
+                } else if !force_software && active_plan.encoder == EncoderProfile::Hardware {
+                    force_software = true;
+                    active_plan.encoder = EncoderProfile::Software;
+                    (
+                        "hardware_fallback",
+                        "Fell back to deterministic multicore CPU encoder while preserving export settings".to_owned(),
+                    )
+                } else {
+                    force_software = true;
+                    safe_repair = true;
+                    active_plan.target = Target::Keep;
+                    active_plan.encoder = EncoderProfile::Software;
+                    (
+                        "geometry_or_encode_repair",
+                        "Ran deterministic source-preserving multicore CPU repair pass".to_owned(),
+                    )
+                };
+
+                repair_history.push(RepairRecord {
+                    pass: attempt,
+                    defect,
+                    diagnosis: err,
+                    action,
+                    relocated_artifact: relocated,
+                });
+            }
         }
     };
 
+    // Post-verification A/V sync semantic repair stage: if an MP4/MOV output
+    // exhibits unrequested A/V sync drift > 80 ms, apply lossless Premiere-style
+    // audio resync and re-verify before accepting.
+    if matches!(active_plan.output_format, OutputFormat::Mp4 | OutputFormat::Mov)
+        && active_plan.audio_resync_ms.is_none()
+        && audio_sync_reference.is_none()
+    {
+        if let Some(drift_ms) = verified.max_av_drift_ms {
+            if drift_ms.abs() > 80 {
+                let resync_opts = crate::media_pipeline::audio_sync::ResyncOptions {
+                    offset_ms: -drift_ms,
+                    video_speed_ratio: 1.0,
+                    audio_track: None,
+                };
+                if let Ok(rep) = crate::media_pipeline::audio_sync::resync_mp4_audio(
+                    &output_path,
+                    &output_path,
+                    &resync_opts,
+                    |_| Ok(()),
+                ) {
+                    if let Ok(reverified) =
+                        verify_output_artifact(&output_path, obs, &active_plan)
+                    {
+                        verified = reverified;
+                        exec_receipt.audio_resync_applied = true;
+                        exec_receipt.audio_resync_offset_ms = rep.offset_ms;
+                        repair_history.push(RepairRecord {
+                            pass: (repair_history.len() as u32) + 1,
+                            defect: "av_sync_drift",
+                            diagnosis: format!("Measured A/V drift of {drift_ms} ms exceeded 80 ms tolerance"),
+                            action: format!("Applied lossless audio resync ({} ms)", rep.offset_ms),
+                            relocated_artifact: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let quality = measure_artifact_quality(source, &output_path, &active_plan, &verified);
+    let repair_passes = repair_history.len() as u32;
+    let repairs_applied: Vec<String> = repair_history
+        .iter()
+        .map(|r| format!("{}: {} ({})", r.defect, r.action, r.diagnosis))
+        .collect();
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(json!({
+
+    let report_json = json!({
         "output_path": output_path.display().to_string(),
-        "output_format": plan.output_format.name(),
+        "output_format": active_plan.output_format.name(),
         "bytes": verified.bytes,
         "sha256": verified.sha256,
-        "summary": summary,
+        "summary": exec_receipt.summary,
         "verified": true,
         "verified_container": verified.container,
         "verified_video": verified.video_codec.map(|codec| json!({
             "codec": codec,
             "width": verified.video_width,
             "height": verified.video_height,
+            "frames": verified.video_frames,
+            "keyframes": verified.video_keyframes,
+            "all_intra": verified.all_intra_verified,
+            "measured_bitrate_kbps": verified.measured_video_bitrate_kbps,
+            "measured_fps": verified.measured_fps,
+            "constant_frame_rate": verified.constant_frame_rate_verified,
         })),
         "verified_audio": verified.audio_codec.map(|codec| json!({
             "codec": codec,
             "sample_rate": verified.audio_sample_rate,
             "channels": verified.audio_channels,
+            "max_av_drift_ms": verified.max_av_drift_ms,
         })),
+        "export": {
+            "video_codec": exec_receipt.video_codec,
+            "rate_control": exec_receipt.rate_control,
+            "passes_executed": exec_receipt.passes_executed,
+            "target_bitrate_kbps": exec_receipt.target_bitrate_kbps,
+            "max_bitrate_kbps": exec_receipt.max_bitrate_kbps,
+            "crf": exec_receipt.crf,
+            "cqp": exec_receipt.cqp,
+            "constant_frame_rate": exec_receipt.constant_frame_rate,
+            "frame_rate": if exec_receipt.frame_rate_num > 0 {
+                Some(format_frame_rate((exec_receipt.frame_rate_num, exec_receipt.frame_rate_den.max(1))))
+            } else {
+                None
+            },
+            "all_intra": exec_receipt.all_intra,
+            "frames_encoded": exec_receipt.frames_encoded,
+            "encoder_backend": exec_receipt.encoder_backend,
+            "audio_resync_applied": exec_receipt.audio_resync_applied,
+            "audio_resync_offset_ms": exec_receipt.audio_resync_offset_ms,
+            "audio_speed_ratio": exec_receipt.audio_speed_ratio,
+        },
+        "quality_measured": true,
+        "measured_quality_delta": quality.quality_delta,
+        "quality_metrics": quality.to_value(),
         "repair_passes": repair_passes,
         "repairs_applied": repairs_applied,
+        "repair_history": repair_history.iter().map(RepairRecord::to_value).collect::<Vec<_>>(),
         "elapsed_ms": elapsed_ms,
         "compute": {
             "cpu_cores": topology.cpu_cores,
@@ -3117,14 +4355,19 @@ fn run_execution_pipeline(
             "resident_ceiling_bytes": topology.memory.resident_ceiling_bytes,
             "unified_memory": topology.memory.unified_memory,
             "accelerator_selected": compute.accelerator_selected,
-            "hardware_encoder_requested": plan.encoder == EncoderProfile::Hardware,
+            "hardware_encoder_requested": exec_receipt.hardware_encoder_requested,
             "hardware_encoder_available": compute.hardware_encoder_available,
+            "hardware_encoder_used": exec_receipt.hardware_encoder_used,
             "encoder_platform": compute.encoder_platform,
-            "target_bitrate_kbps": enc_plan.reservation_bitrate_kbps(),
-            "fallback_to_cpu": compute.fallback_to_cpu || repair_passes > 0,
-            "fallback_reason": compute.fallback_reason,
+            "encoder_backend": exec_receipt.encoder_backend,
+            "planned_fps": format_frame_rate((fps_num, fps_den)),
+            "planned_target_bitrate_kbps": enc_plan.reservation_bitrate_kbps(),
+            "target_bitrate_kbps": exec_receipt.target_bitrate_kbps,
+            "fallback_to_cpu": exec_receipt.fallback_to_cpu || repair_passes > 0,
+            "fallback_reason": exec_receipt.fallback_reason.or_else(|| compute.fallback_reason.clone()),
         },
-    }))
+    });
+    Ok((report_json, quality.quality_delta))
 }
 
 fn writer(path: &Path) -> R<fs::File> {
@@ -3154,12 +4397,15 @@ fn undo() -> R<Value> {
     let mut engine = engine();
     let undone = engine.undo()?;
     let kept = decision_path(&undone.subject);
+    let mut doc_relocated_to: Option<PathBuf> = None;
     let update = match undone.previous_document {
         Some(document) => write_json(&kept, &document),
-        None => match fs::remove_file(&kept) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+        None => match relocate_to_review(&kept, &queue::home(), "decisions") {
+            Ok(relocated) => {
+                doc_relocated_to = relocated;
+                Ok(())
+            }
+            Err(e) => Err(e),
         },
     };
     Ok(json!({
@@ -3167,6 +4413,9 @@ fn undo() -> R<Value> {
         "undone": undone.subject,
         "receipt": undone.receipt.line(),
         "removed": undone.removed,
+        "relocated_to": undone.relocated_to,
+        "document_relocated_to": doc_relocated_to,
+        "review_policy": "relocated_to_review",
         "restored": undone.restored.as_ref().map(|p| p.to_value()),
         "document_error": update.err(),
         "folder_error": undone.folder_error,

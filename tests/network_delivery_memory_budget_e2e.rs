@@ -1973,6 +1973,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         "width": mid_side,
         "height": mid_side,
         "channels": 3,
+        "preferred": "cpu",
     })
     .to_string();
     let ws_std_mid_err = cli_fails(&data, &["--workload-scheduler", &mid_payload], &[]);
@@ -2008,7 +2009,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         &data,
         &[
             "--workload-scheduler",
-            r#"{"action":"schedule","width":200000,"height":200000}"#,
+            r#"{"action":"schedule","width":200000,"height":200000,"preferred":"cpu"}"#,
         ],
         &[],
     );
@@ -2024,7 +2025,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         &[
             "--yolo",
             "--workload-scheduler",
-            r#"{"action":"schedule","width":200000,"height":200000}"#,
+            r#"{"action":"schedule","width":200000,"height":200000,"preferred":"cpu"}"#,
         ],
         &[],
     );
@@ -2213,7 +2214,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     server.handshake();
     let rpc_ws = server.call(
         "workload_scheduler",
-        json!({ "action": "schedule", "width": 200000, "height": 200000 }),
+        json!({ "action": "schedule", "width": 200000, "height": 200000, "preferred": "cpu" }),
     );
     assert_eq!(rpc_ws["budget"]["mode"], json!("yolo"));
     assert_eq!(rpc_ws["selected"], json!("CPU"));

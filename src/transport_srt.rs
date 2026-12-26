@@ -2166,13 +2166,14 @@ pub struct KeyMaterial {
 }
 
 impl KeyMaterial {
-    /// Derive the key of a link from the passphrase.
+    /// Derive the key of a link from the passphrase across available CPU cores.
     pub fn establish(config: &EncryptionConfig) -> R<Self> {
-        let secret_key = derive_key(config, 0)?;
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let keys = derive_keys_parallel(config, &[0, 1, 2, 3, 4])?;
+        let secret_key = keys[0];
+        let wrap_key = keys[1];
+        let wrap_iv = keys[2];
+        let data_iv = keys[3];
+        let mac_key = keys[4];
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2186,10 +2187,11 @@ impl KeyMaterial {
 
     /// Take the key of a link back from the wrapped form the peer sent.
     pub fn restore(config: &EncryptionConfig, wrapped_secret: &[u8]) -> R<Self> {
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let keys = derive_keys_parallel(config, &[1, 2, 3, 4])?;
+        let wrap_key = keys[0];
+        let wrap_iv = keys[1];
+        let data_iv = keys[2];
+        let mac_key = keys[3];
         let secret = ctr_apply(&wrap_key, &wrap_iv, wrapped_secret)?;
         if secret.len() != 16 {
             return Err("the wrapped key does not hold a session key".into());
@@ -2203,6 +2205,18 @@ impl KeyMaterial {
             secret_key,
             data_iv,
             mac_key,
+        })
+    }
+
+    fn from_derived(config: &EncryptionConfig, keys: &[[u8; 16]; 5]) -> R<Self> {
+        let wrapped_secret = ctr_apply(&keys[1], &keys[2], &keys[0])?;
+        Ok(Self {
+            salt: config.salt,
+            iterations: config.iterations,
+            wrapped_secret,
+            secret_key: keys[0],
+            data_iv: keys[3],
+            mac_key: keys[4],
         })
     }
 
@@ -2256,8 +2270,30 @@ fn derive_key(config: &EncryptionConfig, tag: u8) -> R<[u8; 16]> {
     Ok(key)
 }
 
-/// The keyed hash of a message.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+/// Derive multiple independent link keys concurrently across CPU cores (R4).
+fn derive_keys_parallel(config: &EncryptionConfig, tags: &[u8]) -> R<Vec<[u8; 16]>> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if tags.len() <= 1 || cores <= 1 {
+        return tags.iter().map(|&tag| derive_key(config, tag)).collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tags
+            .iter()
+            .map(|&tag| scope.spawn(move || derive_key(config, tag)))
+            .collect();
+        let mut out = Vec::with_capacity(tags.len());
+        for handle in handles {
+            let key = handle
+                .join()
+                .map_err(|_| "key derivation worker panicked".to_string())??;
+            out.push(key);
+        }
+        Ok(out)
+    })
+}
+
+/// Precomputed HMAC-SHA256 inner and outer hash states for a fixed key.
+fn hmac_sha256_states(key: &[u8]) -> (Sha256, Sha256) {
     let mut block = [0u8; 64];
     if key.len() > 64 {
         let digest = Sha256::digest(key);
@@ -2273,21 +2309,33 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(inner_pad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
     let mut outer = Sha256::new();
     outer.update(outer_pad);
+    (inner, outer)
+}
+
+#[inline]
+fn hmac_sha256_with_states(inner_base: &Sha256, outer_base: &Sha256, message: &[u8]) -> [u8; 32] {
+    let mut inner = inner_base.clone();
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = outer_base.clone();
     outer.update(inner_digest);
     let mut out = [0u8; 32];
     out.copy_from_slice(&outer.finalize());
     out
 }
 
+/// The keyed hash of a message.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let (inner, outer) = hmac_sha256_states(key);
+    hmac_sha256_with_states(&inner, &outer, message)
+}
+
 /// Derive a key of the stated length from a passphrase and a salt.
 ///
-/// The derivation runs the keyed hash of the message over the salt and the
-/// number of the block, once for the first round and again for every round
-/// after it, and folds the results into one another.
+/// The derivation precomputes the HMAC inner and outer hash states once for
+/// `password`, then runs every round without re-hashing the key block.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
@@ -2300,15 +2348,18 @@ pub fn pbkdf2_hmac_sha256(
     if length == 0 {
         return Err("the derived key has no length".into());
     }
+    let (inner_base, outer_base) = hmac_sha256_states(password);
     let mut out: Vec<u8> = Vec::with_capacity(length + 32);
     let mut block: u32 = 1;
+    let mut seeded = Vec::with_capacity(salt.len() + 4);
     while out.len() < length {
-        let mut seeded = salt.to_vec();
+        seeded.clear();
+        seeded.extend_from_slice(salt);
         seeded.extend_from_slice(&block.to_be_bytes());
-        let mut previous = hmac_sha256(password, &seeded);
+        let mut previous = hmac_sha256_with_states(&inner_base, &outer_base, &seeded);
         let mut folded = previous;
         for _ in 1..iterations {
-            previous = hmac_sha256(password, &previous);
+            previous = hmac_sha256_with_states(&inner_base, &outer_base, &previous);
             for index in 0..32 {
                 folded[index] ^= previous[index];
             }
@@ -3341,7 +3392,8 @@ impl SocketLink {
         let digest = Sha256::digest(&salt_input);
         let mut salt = [0u8; 16]; salt.copy_from_slice(&digest[..16]);
         let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
-        let proof_key = derive_key(&config, 5)?;
+        let derived = derive_keys_parallel(&config, &[0, 1, 2, 3, 4, 5])?;
+        let proof_key = derived[5];
         let mut own_input = Vec::from(local); own_input.extend_from_slice(&peer);
         let own_proof = hmac_sha256(&proof_key, &own_input);
         self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
@@ -3359,7 +3411,8 @@ impl SocketLink {
                     let mut diff = 0u8;
                     for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
                     if diff != 0 { return Err("passphrase proof failed".into()); }
-                    self.link.key = Some(KeyMaterial::establish(&config)?);
+                    let km_keys = [derived[0], derived[1], derived[2], derived[3], derived[4]];
+                    self.link.key = Some(KeyMaterial::from_derived(&config, &km_keys)?);
                     return Ok(());
                 }
             }
@@ -3561,7 +3614,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     if self.peer.is_some() {
                         action = self.handshake.on_timer(now_us());
                         if matches!(action, HandshakeAction::Wait) {
@@ -3629,7 +3688,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     action = self.handshake.on_timer(now_us());
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
@@ -3695,7 +3760,12 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }

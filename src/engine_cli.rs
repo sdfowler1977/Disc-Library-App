@@ -1633,6 +1633,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             };
             reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
         }
+        "radio_podcast" => {
+            crate::radio_podcast::validate_request(fields)?;
+        }
         "streaming_outputs" => {
             let action = fields
                 .get("action")
@@ -4950,6 +4953,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "radio_podcast"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5661,6 +5665,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "radio_podcast"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -6320,6 +6325,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "radio_podcast" => crate::radio_podcast::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

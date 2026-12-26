@@ -1635,7 +1635,7 @@ mod tests {
 
     #[test]
     fn the_labels_carry_the_migrated_vocabulary() {
-        assert_eq!(CaptureMode::Basic.label(), "Basic Mode");
+        assert_eq!(CaptureMode::Basic.label(), "Standard Mode");
         assert_eq!(CaptureMode::Professional.label(), "Professional Mode");
         for mode in CaptureMode::all() {
             assert_ne!(mode.label(), "Advanced");

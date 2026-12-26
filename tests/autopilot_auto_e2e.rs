@@ -1063,3 +1063,128 @@ fn audio_source_propose_accept_execute_produces_verified_flac() {
     let status = scratch.autopilot(json!({"action": "status"}));
     assert_eq!(status["executed_artifacts"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_to_end() {
+    let scratch = Scratch::new("premiere-exports-r2-r18");
+    let clip = scratch.clip("Studio Master.m2v");
+
+    // 1. Propose + accept WITHOUT execute must NOT fabricate quality_delta = 0.0 into RecipeHistory.
+    let proposed = scratch.autopilot(json!({
+        "action": "propose",
+        "source": clip,
+        "peer_access": false,
+        "target": "keep",
+        "rate_control": "vbr_2pass",
+        "target_bitrate_kbps": 1800,
+        "max_bitrate_kbps": 3200,
+        "constant_frame_rate": true,
+        "frame_rate": "30"
+    }));
+    assert_eq!(proposed["status"], "pending_acceptance");
+    assert_eq!(proposed["plan"]["rate_control"], "vbr_2pass");
+    assert_eq!(proposed["plan"]["target_bitrate_kbps"], 1800);
+    assert_eq!(proposed["plan"]["max_bitrate_kbps"], 3200);
+    assert_eq!(proposed["plan"]["constant_frame_rate"], true);
+
+    let accepted = scratch.autopilot(json!({
+        "action": "accept",
+        "proposal_id": proposed["proposal_id"],
+    }));
+    assert_eq!(accepted["quality_measured"], false);
+    assert_eq!(accepted["recipe_history"]["recorded"], false);
+    // R2: consumed staged proposal was relocated to review folder, not deleted.
+    assert!(
+        scratch.path("review").join("autopilot").join("accepted-proposals").is_dir(),
+        "consumed proposal must be relocated to review folder under R2"
+    );
+
+    // 2. Execute VBR 2-pass with target + max bitrate + CFR and verify real measured PSNR quality.
+    let exec_2pass = scratch.autopilot(json!({
+        "action": "execute",
+        "subject": "Studio Master",
+    }));
+    assert_eq!(exec_2pass["status"], "executed");
+    assert_eq!(exec_2pass["quality_measured"], true);
+    let e = &exec_2pass["execution"];
+    assert_eq!(e["verified"], true);
+    assert_eq!(e["export"]["rate_control"], "vbr_2pass");
+    assert_eq!(e["export"]["passes_executed"], 2);
+    assert_eq!(e["export"]["target_bitrate_kbps"], 1800);
+    assert_eq!(e["export"]["max_bitrate_kbps"], 3200);
+    assert_eq!(e["export"]["constant_frame_rate"], true);
+    assert_eq!(e["verified_video"]["constant_frame_rate"], true);
+    let psnr = e["quality_metrics"]["psnr_db"]
+        .as_f64()
+        .expect("real luma PSNR must be measured on decoded output");
+    assert!(psnr.is_finite() && psnr > 15.0, "expected real finite PSNR, got {psnr}");
+    let delta = e["measured_quality_delta"].as_f64().unwrap();
+    assert!(delta.is_finite());
+    assert_eq!(exec_2pass["recipe_history"]["recorded"], true);
+
+    // 3. Edit-ready All-Intra mezzanine (`video_codec: "h264_intra"`): every frame is a keyframe.
+    let intra_out = scratch.path("mezzanine-intra.mp4");
+    let exec_intra = scratch.autopilot(json!({
+        "action": "execute",
+        "source": clip,
+        "output": intra_out,
+        "target": "keep",
+        "video_codec": "h264_intra",
+        "encoder": "software",
+        "constant_frame_rate": true,
+        "frame_rate": "24000/1001"
+    }));
+    let ei = &exec_intra["execution"];
+    assert_eq!(ei["verified"], true);
+    assert_eq!(ei["export"]["video_codec"], "h264_intra");
+    assert_eq!(ei["export"]["all_intra"], true);
+    assert_eq!(ei["verified_video"]["all_intra"], true);
+    assert_eq!(
+        ei["verified_video"]["keyframes"],
+        ei["verified_video"]["frames"]
+    );
+    assert!(
+        ei["verified_video"]["frames"].as_u64().unwrap() >= 2,
+        "25fps->23.976fps CFR resampling of 3 source frames yields >= 2 all-intra frames: {ei}"
+    );
+
+    // 4. CRF, CQP, and CBR rate-control modes execute truthfully.
+    for (label, extra, expected_rc) in [
+        ("crf.mp4", json!({"rate_control": "crf", "crf": 20.0, "encoder": "software"}), "crf"),
+        ("cqp.mp4", json!({"rate_control": "cqp", "cqp": 18, "encoder": "software"}), "cqp"),
+        ("cbr.mp4", json!({"rate_control": "cbr", "target_bitrate_kbps": 2400, "encoder": "software"}), "cbr"),
+    ] {
+        let out = scratch.path(label);
+        let mut req = json!({
+            "action": "execute",
+            "source": clip,
+            "output": out,
+            "target": "keep",
+            "video_codec": "h264",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let res = scratch.autopilot(req);
+        assert_eq!(res["execution"]["verified"], true, "{label}: {res}");
+        assert_eq!(res["execution"]["export"]["rate_control"], expected_rc, "{label}: {res}");
+        assert!(out.is_file());
+    }
+
+    // 5. R2 undo relocation on an empty filed folder: moved to review folder, never permanently deleted.
+    let clip2 = scratch.clip("Undo Review Reel.m2v");
+    let filed = scratch.autopilot(json!({"action": "plan", "source": clip2, "peer_access": false}));
+    let dest_dir = PathBuf::from(filed["destination"].as_str().unwrap());
+    assert!(dest_dir.is_dir());
+    let undone = scratch.autopilot(json!({"action": "undo"}));
+    assert_eq!(undone["review_policy"], "relocated_to_review");
+    assert!(!dest_dir.exists());
+    let relocated_folder = PathBuf::from(undone["relocated_to"].as_str().expect("relocated_to"));
+    let relocated_doc = PathBuf::from(
+        undone["document_relocated_to"]
+            .as_str()
+            .expect("document_relocated_to"),
+    );
+    assert!(relocated_folder.is_dir(), "empty folder must be preserved in review folder");
+    assert!(relocated_doc.is_file(), "decision document must be preserved in review folder");
+}

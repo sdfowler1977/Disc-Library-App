@@ -134,7 +134,14 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(Box::new(sink))
     }
 
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<(Frame, String)> {
         if let Some(studio) = self.live_studio {
             if let Some(bgra_frame) = studio.latest_program_frame() {
                 if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
@@ -150,19 +157,97 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                             height as usize,
                         )
                     };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+                    return Ok((
+                        Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                        "live_studio_program".to_string(),
+                    ));
                 }
             }
         }
-        Ok(generate_structured_i420_frame(sequence, width, height))
+        if let Some(path) = media_source {
+            let clip = crate::footage::read(path)
+                .map_err(|e| format!("Cannot read streaming source '{}': {e}", path.display()))?;
+            if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                return Err(format!(
+                    "Streaming source '{}' contains no decodable video frames",
+                    path.display()
+                ));
+            }
+            let idx = (sequence as usize) % clip.frames.len();
+            let (y, u, v) =
+                crate::media_pipeline::color::rgb24_to_yuv420p(&clip.frames[idx], clip.width, clip.height)?;
+            let mut i420 = Vec::with_capacity(y.len() + u.len() + v.len());
+            i420.extend_from_slice(&y);
+            i420.extend_from_slice(&u);
+            i420.extend_from_slice(&v);
+            let pixels = if clip.width == width as usize && clip.height == height as usize {
+                i420
+            } else {
+                rescale_i420_bytes(&i420, clip.width, clip.height, width as usize, height as usize)
+            };
+            return Ok((
+                Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                "media_file".to_string(),
+            ));
+        }
+        if allow_test_pattern {
+            return Ok((
+                generate_structured_i420_frame(sequence, width, height),
+                "test_pattern".to_string(),
+            ));
+        }
+        Err(
+            "No live studio program frame is active; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                .into(),
+        )
     }
 
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+    fn publish_vcam(
+        &self,
+        config: &CameraConfig,
+        allow_test_pattern: bool,
+        media_source: Option<&std::path::Path>,
+    ) -> R<VcamPublishReport> {
         let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
+        let media_bgra = if live_bgra.is_none() {
+            if let Some(path) = media_source {
+                let clip = crate::footage::read(path).map_err(|e| {
+                    format!("Cannot read virtual camera source '{}': {e}", path.display())
+                })?;
+                if clip.frames.is_empty() || clip.width < 2 || clip.height < 2 {
+                    return Err(format!(
+                        "Virtual camera source '{}' contains no decodable video frames",
+                        path.display()
+                    ));
+                }
+                let rgb = &clip.frames[0];
+                let mut bgra = Vec::with_capacity(clip.width * clip.height * 4);
+                for px in rgb.chunks_exact(3) {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                Some(StudioBgraFrame::from_bgra(
+                    clip.width as u32,
+                    clip.height as u32,
+                    now_ms(),
+                    bgra,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let source = if live_bgra.is_some() {
             "live_studio_program"
-        } else {
+        } else if media_bgra.is_some() {
+            "media_file"
+        } else if allow_test_pattern {
             "test_pattern"
+        } else {
+            return Err(
+                "No live studio program frame is active for virtual camera publish; start studio capture, supply a 'source' media file, or pass '\"test_pattern\": true' for an explicit diagnostic pattern"
+                    .into(),
+            );
         };
         let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
         let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
@@ -185,7 +270,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             .ok_or("virtual camera ring failed to initialize")?;
         let seq = st.camera.published_frames();
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
+        let active_bgra = live_bgra.or(media_bgra);
+        let bgra_bytes = match active_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
             }

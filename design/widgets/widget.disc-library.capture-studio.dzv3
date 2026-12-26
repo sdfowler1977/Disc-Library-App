@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:74d4eeadab6c42771a7347ecca57e766ad581552ad720bb4fb7c088c50f772ba",
+  "content_digest": "sha256:dec9516cd9a0d46614a276de309572d5d780ec56119aee47a1f2634333481277",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -275,19 +275,19 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "label": "Basic Mode",
+                  "label": "Standard Mode",
                   "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",

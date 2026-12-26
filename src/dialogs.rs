@@ -1701,9 +1701,8 @@ impl App {
     #[cfg(target_os="linux")]
     fn open(&self,p:PathBuf)->R<()>{
         if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
-        std::thread::spawn(move || {let _=child.wait();});
-        Ok(())
+        let canon = p.canonicalize().msg()?;
+        disc_os_ffi::wayland_pipewire::open_directory_portal(&canon)
     }
     #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {
@@ -2070,7 +2069,7 @@ impl App {
                 let _ = self.mcp.studio_set_mode("basic");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Basic Mode active — streamlined disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated disc intake, full capture tuning, and standard MP4 defaults.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();
