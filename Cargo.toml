@@ -1,6 +1,5 @@
 [package]
 name="disc-library"
-publish=false
 edition="2021"
 default-run="disc-library"
 license-file = "LICENSE"

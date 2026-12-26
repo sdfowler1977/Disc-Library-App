@@ -1,5 +1,4 @@
 [package]
 name = "disc-os-ffi"
-publish = false
 edition = "2021"
 license-file = "../../LICENSE"

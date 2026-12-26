@@ -19,9 +19,11 @@ type R<T> = Result<T, String>;
 pub use crate::media_pipeline::source::Info;
 
 /// The rate control modes the machine's encoders offer.
-const MODES: [RateControlMode; 3] = [
+const MODES: [RateControlMode; 5] = [
     RateControlMode::ConstantBitrate,
     RateControlMode::VariableBitrate,
+    RateControlMode::VariableBitrateTwoPass,
+    RateControlMode::ConstantRateFactor,
     RateControlMode::ConstantQuality,
 ];
 

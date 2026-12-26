@@ -90,6 +90,8 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "../../src/media_pipeline/ffv1.rs"]
+    pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
@@ -98,6 +100,8 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -3587,7 +3591,7 @@ mod queue {
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3700,8 +3704,7 @@ mod streaming_backend {
         _fps: u32,
         _pts_ms: u64,
         _bgra: &[u8],
-    ) {
-    }
+    ) {}
 }
 
 /// The capture leaf modules the multi-monitor geometry lives in.

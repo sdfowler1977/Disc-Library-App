@@ -105,9 +105,10 @@ fn platform_mode(mode: RateControlMode) -> RateControl {
     match mode {
         RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
         RateControlMode::VariableBitrate
+        | RateControlMode::VariableBitrateTwoPass
+        | RateControlMode::ConstantRateFactor
         | RateControlMode::ConstantQuality
-        | RateControlMode::ConstantRateFactor => RateControl::VariableBitrate,
-        RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
+        | RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
     }
 }
 

@@ -96,37 +96,50 @@ impl Drop for StudioBudgetGuard {
     }
 }
 
-/// The kinds of input an Studio scene layer can name.
+/// The kinds of input a Studio scene layer can name (full OBS Studio source parity
+/// without browser views, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
-    /// A monitor region grab.
+    /// A monitor region grab (Display Capture).
     Screen,
-    /// One top-level window.
+    /// One top-level window (Window Capture).
     Window,
-    /// A camera at this device index.
+    /// Dedicated fullscreen/application game capture.
+    GameCapture,
+    /// A camera or video capture device at this device index.
     Camera,
     /// A microphone at this device index.
     Microphone,
+    /// Dedicated audio input capture device.
+    AudioInput,
+    /// Dedicated desktop/loopback audio output capture device.
+    AudioOutput,
+    /// Per-application audio capture source.
+    ApplicationAudio,
     /// A media file played through the engine.
     MediaFile,
+    /// A static image overlay source.
+    Image,
+    /// A timed image slideshow source.
+    ImageSlideshow,
+    /// A native vector/bitmap text overlay source.
+    Text,
+    /// A nested scene rendered as a source layer (OBS Scene-as-Source).
+    NestedScene,
+    /// A logical group of child sources sharing transform, visibility, and filters.
+    Group,
     /// An SDI input, key or fill included.
     Sdi,
     /// A static colour: the backdrop behind every layer.
     Color,
     /// A live encoded feed received through the protected transport.
     Srt,
-    /// A live network stream URL (HLS, MPEG-DASH, RTSP, or MPEG-TS).
+    /// A live network stream URL (HLS, MPEG-DASH, RTSP, ICY Radio, or MPEG-TS).
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
     WhepStream,
     /// A pure-Rust HTML/CSS overlay or live web widget source.
     Browser,
-    /// A static or watched image file (PNG, BMP, PPM) with full alpha compositing.
-    Image,
-    /// A pure-Rust text overlay or file-watched ticker / lower-third source.
-    Text,
-    /// A hook-free fullscreen, window, or executable game capture source.
-    GameCapture,
 }
 
 impl SourceKind {
@@ -135,40 +148,75 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::GameCapture => "game",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
+            SourceKind::AudioInput => "audio_input",
+            SourceKind::AudioOutput => "audio_output",
+            SourceKind::ApplicationAudio => "app_audio",
             SourceKind::MediaFile => "media",
+            SourceKind::Image => "image",
+            SourceKind::ImageSlideshow => "slideshow",
+            SourceKind::Text => "text",
+            SourceKind::NestedScene => "scene",
+            SourceKind::Group => "group",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
             SourceKind::Browser => "browser",
-            SourceKind::Image => "image",
-            SourceKind::Text => "text",
-            SourceKind::GameCapture => "game_capture",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
-            "screen" => SourceKind::Screen,
+            "screen" | "display" => SourceKind::Screen,
             "window" => SourceKind::Window,
-            "camera" => SourceKind::Camera,
+            "game" | "game_capture" => SourceKind::GameCapture,
+            "camera" | "video_capture" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
+            "audio_input" => SourceKind::AudioInput,
+            "audio_output" => SourceKind::AudioOutput,
+            "app_audio" | "application_audio" => SourceKind::ApplicationAudio,
             "media" => SourceKind::MediaFile,
+            "image" => SourceKind::Image,
+            "slideshow" | "image_slideshow" => SourceKind::ImageSlideshow,
+            "text" => SourceKind::Text,
+            "scene" | "nested_scene" => SourceKind::NestedScene,
+            "group" => SourceKind::Group,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
             "browser" => SourceKind::Browser,
-            "image" => SourceKind::Image,
-            "text" => SourceKind::Text,
-            "game_capture" | "game" => SourceKind::GameCapture,
             _ => return None,
         })
     }
+
+    pub const ALL: [SourceKind; 20] = [
+        SourceKind::Screen,
+        SourceKind::Window,
+        SourceKind::GameCapture,
+        SourceKind::Camera,
+        SourceKind::Microphone,
+        SourceKind::AudioInput,
+        SourceKind::AudioOutput,
+        SourceKind::ApplicationAudio,
+        SourceKind::MediaFile,
+        SourceKind::Image,
+        SourceKind::ImageSlideshow,
+        SourceKind::Text,
+        SourceKind::NestedScene,
+        SourceKind::Group,
+        SourceKind::Sdi,
+        SourceKind::Color,
+        SourceKind::Srt,
+        SourceKind::NetworkStream,
+        SourceKind::WhepStream,
+        SourceKind::Browser,
+    ];
 }
 
 /// One input the engine can offer to a scene layer.
@@ -3177,6 +3225,34 @@ impl SourceRegistry {
 
     pub fn ids(&self) -> Vec<String> {
         self.sources.keys().cloned().collect()
+    }
+}
+
+/// Pure-Rust timed image slideshow source cycling through frames every `hold_ticks` frames.
+pub struct SlideshowFrameSource {
+    frames: Vec<Frame>,
+    hold_ticks: usize,
+    tick: usize,
+}
+
+impl SlideshowFrameSource {
+    pub fn new(frames: Vec<Frame>, hold_ticks: usize) -> R<Self> {
+        if frames.is_empty() {
+            return Err("Slideshow source requires at least one image frame".into());
+        }
+        Ok(Self {
+            frames,
+            hold_ticks: hold_ticks.max(1),
+            tick: 0,
+        })
+    }
+}
+
+impl FrameSource for SlideshowFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let idx = (self.tick / self.hold_ticks) % self.frames.len();
+        self.tick = self.tick.wrapping_add(1);
+        Ok(Some(self.frames[idx].clone()))
     }
 }
 

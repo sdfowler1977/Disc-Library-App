@@ -14,9 +14,9 @@ mod autopilot;
 mod bridge;
 mod capture;
 mod capture_select;
-#[allow(dead_code)] mod dazzle_audio_sub_widgets;
-#[allow(dead_code)] mod dazzle_capture_widgets;
-mod dazzle_capture_studio_widgets;
+#[allow(dead_code)] mod audio_sub_widgets;
+#[allow(dead_code)] mod capture_widgets;
+mod capture_studio_widgets;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
@@ -25,14 +25,14 @@ mod replay_buffer;
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
-mod dazzle_drive_widgets;
-#[allow(dead_code)] mod dazzle_series_widgets;
+mod drive_widgets;
+#[allow(dead_code)] mod series_widgets;
 mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
-mod dazzle_queue_widgets;
-#[allow(dead_code)] mod dazzle_restore_widgets;
+mod queue_widgets;
+#[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
@@ -57,11 +57,11 @@ mod series_planner;
 #[allow(dead_code)] mod temporal_vsr;
 #[allow(dead_code)] mod vsr_engine;
 #[allow(dead_code)] mod frame_repair;
-#[allow(dead_code)] mod dazzle_library_widgets;
-#[allow(dead_code)] mod dazzle_studio_widgets;
+#[allow(dead_code)] mod library_widgets;
+#[allow(dead_code)] mod studio_widgets;
 #[allow(dead_code)]
 mod delivery_profiles;
-#[allow(dead_code)] mod dazzle_codec_widgets;
+#[allow(dead_code)] mod codec_widgets;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
@@ -84,7 +84,7 @@ mod reliability;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
-#[allow(dead_code)] mod dazzle_catalog_widgets;
+#[allow(dead_code)] mod catalog_widgets;
 mod net;
 mod network_delivery;
 mod output_projector;
@@ -100,7 +100,7 @@ mod restoration;
 mod tape_media;
 mod vhs_calibration;
 mod vhs_restore;
-#[allow(dead_code)] mod vhs_tbc;
+mod vhs_tbc;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
@@ -117,13 +117,13 @@ mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
 #[allow(dead_code)] mod preview_viewport;
-mod dazzle_viewport;
+mod studio_viewport;
 mod queue;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
-use disc_library::{dazzle_scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine};
+use disc_library::{scaling_widgets, memory_budget};
+use disc_library::{streaming_outputs, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
@@ -377,10 +377,6 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let text = legacy_intake::cli(&a).unwrap_or_default();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
@@ -461,10 +457,6 @@ fn main() {
         && a[1] == "--vhs-restore"
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         match vhs_restore::run(&a[1..]) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -473,10 +465,6 @@ fn main() {
             }
         }
     } else if a.len() > 1 && a[1] == "--vhs-calibrate" {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let answer = match a.get(2) {
             Some(value) if value.trim_start().starts_with('{') => {
                 crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(
