@@ -24,6 +24,64 @@ const RESTORE_PRESETS_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
 const VHS_RESTORE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.vhs-restore.dzv3");
+const RESTORE_PAGE_SOURCE: &str =
+    include_str!("../design/pages/page.disc-library.restore.dzv3");
+
+fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
+    use sha2::{Digest, Sha256};
+    let declared = doc
+        .get("content_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{label} declaration carries no content_digest"))?;
+    let mut body = doc.clone();
+    if let Some(map) = body.as_object_mut() {
+        map.remove("content_digest");
+    }
+    let canonical = serde_json::to_string(&body)
+        .map_err(|e| format!("{label} declaration canonicalize failed: {e}"))?;
+    let mut sha = Sha256::new();
+    sha.update(canonical.as_bytes());
+    let bytes = sha.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        hex.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+        hex.push(char::from_digit((b & 0x0f) as u32, 16).unwrap());
+    }
+    let computed = format!("sha256:{hex}");
+    if computed != declared {
+        return Err(format!(
+            "{label} declaration content_digest mismatch: declared {declared}, computed {computed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all shipped Restore page and widget `.dzv3` declarations embedded
+/// at compile time via `include_str!`.
+pub fn validate_shipped_restore_declarations() -> R<()> {
+    let page: Value = serde_json::from_str(RESTORE_PAGE_SOURCE)
+        .map_err(|e| format!("restore page declaration JSON invalid: {e}"))?;
+    if page["format"].as_str() != Some("dazzle.source.v3")
+        || page["id"].as_str() != Some("page.disc-library.restore")
+    {
+        return Err("restore page declaration identity mismatch".into());
+    }
+    if page["web_policy"]["authorizes_web"].as_bool() != Some(false)
+        || page["web_policy"]["html_webview"].as_bool() != Some(false)
+    {
+        return Err("restore page declaration violates native web_policy".into());
+    }
+    verify_declaration_digest(&page, "restore page")?;
+    let presets_json: Value = serde_json::from_str(RESTORE_PRESETS_SOURCE)
+        .map_err(|e| format!("restore presets declaration JSON invalid: {e}"))?;
+    verify_declaration_digest(&presets_json, "restore presets")?;
+    let vhs_json: Value = serde_json::from_str(VHS_RESTORE_SOURCE)
+        .map_err(|e| format!("VHS restore declaration JSON invalid: {e}"))?;
+    verify_declaration_digest(&vhs_json, "VHS restore")?;
+    let _ = restore_presets_declaration();
+    let _ = vhs_restore_declaration();
+    Ok(())
+}
 
 /// The declaration id of the restore presets widget.
 pub const RESTORE_PRESETS_ID: &str = "widget.disc-library.restore-presets";
@@ -229,14 +287,23 @@ impl RestorePresetsSurface {
             .collect()
     }
 
+    /// Drop any previously built plan and exported document (for example after
+    /// an invalid geometry input).
+    pub fn clear_plan(&mut self) {
+        self.plan = None;
+        self.exported = None;
+    }
+
     /// Build the plan for the selected preset over the source geometry and
-    /// keep it as the current plan.
+    /// keep it as the current plan. Any prior plan is cleared first so an
+    /// invalid input never leaves a stale plan exportable.
     pub fn build_plan(&mut self, source: (u32, u32), requested_height: Option<u32>) -> R<Plan> {
+        self.plan = None;
+        self.exported = None;
         let plan = restore_presets::plan(self.preset(), source, requested_height)?;
         self.source = source;
         self.requested_height = requested_height;
         self.plan = Some(plan);
-        self.exported = None;
         Ok(plan)
     }
 
@@ -354,9 +421,14 @@ pub struct VhsRestoreSurface {
 impl VhsRestoreSurface {
     /// A surface over one capture with the engine's default settings.
     pub fn new(frames: Vec<Clip>) -> Self {
+        Self::with_settings(frames, Settings::default())
+    }
+
+    /// A surface over one capture preserving an existing settings configuration.
+    pub fn with_settings(frames: Vec<Clip>, settings: Settings) -> Self {
         Self {
             declaration: vhs_restore_declaration(),
-            settings: Settings::default(),
+            settings,
             frames,
             report: None,
             exported: None,
@@ -419,9 +491,178 @@ impl VhsRestoreSurface {
         Ok(())
     }
 
+    fn parse_bounded_f64(raw: &str, name: &str, lo: f64, hi: f64) -> R<f64> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{name} must not be empty"));
+        }
+        let v: f64 = trimmed
+            .parse()
+            .map_err(|_| format!("{name} needs a finite number"))?;
+        if !v.is_finite() || !(lo..=hi).contains(&v) {
+            return Err(format!("{name} must sit between {lo} and {hi}, got {trimmed}"));
+        }
+        Ok(v)
+    }
+
+    fn parse_bounded_usize(raw: &str, name: &str, lo: usize, hi: usize) -> R<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{name} must not be empty"));
+        }
+        let v: usize = trimmed
+            .parse()
+            .map_err(|_| format!("{name} must sit between {lo} and {hi}, got {trimmed}"))?;
+        if !(lo..=hi).contains(&v) {
+            return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+        }
+        Ok(v)
+    }
+
+    pub fn set_motion(&mut self, field: &str) -> R<()> {
+        self.settings.picture.motion_threshold = Self::parse_bounded_f64(
+            field,
+            "motion",
+            vhs_restore::MIN_MOTION_THRESHOLD,
+            vhs_restore::MAX_MOTION_THRESHOLD,
+        )?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_luma(&mut self, field: &str) -> R<()> {
+        self.settings.picture.luma_denoise = Self::parse_bounded_f64(field, "luma", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_chroma(&mut self, field: &str) -> R<()> {
+        self.settings.picture.chroma_denoise = Self::parse_bounded_f64(field, "chroma", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_temporal(&mut self, field: &str) -> R<()> {
+        self.settings.picture.temporal_denoise =
+            Self::parse_bounded_f64(field, "temporal", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_tracking(&mut self, field: &str) -> R<()> {
+        self.settings.picture.tracking = Self::parse_bounded_f64(field, "tracking", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_jitter_limit(&mut self, field: &str) -> R<()> {
+        self.settings.picture.jitter_limit = Self::parse_bounded_usize(
+            field,
+            "jitter_limit",
+            vhs_restore::MIN_JITTER_LIMIT,
+            vhs_restore::MAX_JITTER_LIMIT,
+        )?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_hum(&mut self, field: &str) -> R<()> {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            return Err("hum must not be empty".into());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "off" | "none" => self.settings.sound.hum = false,
+            "auto" => {
+                self.settings.sound.hum = true;
+                self.settings.sound.hum_frequency = 0.0;
+            }
+            other => {
+                let freq =
+                    Self::parse_bounded_f64(other, "hum", 0.0, vhs_restore::MAX_HUM_FREQUENCY)?;
+                self.settings.sound.hum = true;
+                self.settings.sound.hum_frequency = freq;
+            }
+        }
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_hum_harmonics(&mut self, field: &str) -> R<()> {
+        self.settings.sound.hum_harmonics =
+            Self::parse_bounded_usize(field, "hum_harmonics", 0, vhs_restore::MAX_HUM_HARMONICS)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_hiss(&mut self, field: &str) -> R<()> {
+        self.settings.sound.hiss = Self::parse_bounded_f64(field, "hiss", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_clicks(&mut self, field: &str) -> R<()> {
+        self.settings.sound.clicks = match field.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" => true,
+            "false" | "off" | "no" => false,
+            other => return Err(format!("Use on or off for clicks, got {other}")),
+        };
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_click_threshold(&mut self, field: &str) -> R<()> {
+        self.settings.sound.click_threshold = Self::parse_bounded_f64(
+            field,
+            "click_threshold",
+            vhs_restore::MIN_CLICK_THRESHOLD,
+            vhs_restore::MAX_CLICK_THRESHOLD,
+        )?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_dc(&mut self, field: &str) -> R<()> {
+        self.settings.sound.dc_removal = match field.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" => true,
+            "false" | "off" | "no" => false,
+            other => return Err(format!("Use on or off for dc, got {other}")),
+        };
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
+    pub fn set_workers(&mut self, field: &str) -> R<()> {
+        self.settings.workers =
+            Self::parse_bounded_usize(field, "workers", 0, vhs_restore::MAX_WORKERS)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
     /// Run the restoration pass over the captured pictures.
     pub fn restore(&mut self) -> R<Report> {
-        let report = vhs_restore::restore(&mut self.frames, &self.settings, None)?;
+        self.restore_with_advisor(None)
+    }
+
+    /// Run the restoration pass with an optional tuning advisor.
+    pub fn restore_with_advisor(
+        &mut self,
+        advisor: Option<&dyn vhs_restore::TuningAdvisor>,
+    ) -> R<Report> {
+        let report = vhs_restore::restore(&mut self.frames, &self.settings, advisor)?;
         self.report = Some(report);
         self.exported = None;
         Ok(self.report.clone().expect("the report was just stored"))
@@ -926,5 +1167,10 @@ mod tests {
             !carries_unsafe,
             "the binding module carries an unsafe token"
         );
+    }
+
+    #[test]
+    fn shipped_restore_page_and_widget_declarations_are_embedded_and_valid() {
+        validate_shipped_restore_declarations().expect("embedded restore .dzv3 declarations valid");
     }
 }

@@ -1740,7 +1740,7 @@ fn scheduler_text<'a>(
     key: &str,
 ) -> R<Option<&'a str>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
         Some(_) => Err(format!("{key} must be a string")),
     }
@@ -1751,7 +1751,7 @@ fn scheduler_positive_u32(
     key: &str,
 ) -> R<Option<u32>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::Number(num)) => {
             let raw = num
                 .as_u64()
@@ -1764,6 +1764,24 @@ fn scheduler_positive_u32(
             Ok(Some(parsed))
         }
         Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+/// Validate persisted `workload_scheduler` defaults against the strict saved
+/// field allowlist and lowercase accelerator modes.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 4] = ["width", "height", "channels", "preferred"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let _ = scheduler_positive_u32(map, "width")?;
+    let _ = scheduler_positive_u32(map, "height")?;
+    let _ = scheduler_positive_u32(map, "channels")?;
+    match scheduler_text(map, "preferred")? {
+        None | Some("auto" | "npu" | "gpu" | "cpu") => Ok(()),
+        Some(other) => Err(format!("Unknown accelerator {other:?}")),
     }
 }
 
@@ -1802,15 +1820,12 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         Some(other) => return Err(format!("Unknown accelerator {other:?}")),
     };
     let (tile, halo) = scheduler_geometry(saved.1, saved.2, width, height)?;
-    let policy = BudgetPolicy::new(
-        crate::memory_budget::ResourceMode::Standard,
-        crate::memory_budget::measure(),
-    );
+    let policy = crate::memory_budget::shared_policy();
     let system_ceiling = policy.system_ceiling();
     let report = disc_os_ffi::compute::probe();
     let signal = disc_os_ffi::signal::probe();
     let accelerators = disc_os_ffi::accel::accelerators();
-    let capacity = crate::memory_budget::measure();
+    let capacity = policy.capacity;
     let mut out = serde_json::json!({
         "operation": "workload_scheduler",
         "action": action,
@@ -1863,7 +1878,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "format": ElementFormat::Float16.label(),
         },
         "budget": {
-            "mode": "standard",
+            "mode": policy.mode.key(),
             "system_total_bytes": capacity.system_total,
             "system_available_bytes": capacity.system_available,
             "system_ceiling_bytes": system_ceiling,
@@ -3484,5 +3499,118 @@ mod tests {
             }
         }
         assert!(!product.contains("extern crate"));
+    }
+
+    #[test]
+    fn scheduler_respects_standard_performance_and_yolo_policies() {
+        let host = MemoryCapacity::new(128 << 30, 120 << 30, 0, 0, false);
+        let tile = TileShape::new(256, 256).unwrap();
+
+        // ~90.5 GiB per-sample workload (3 x 90000 x 90000 FP16 input+output = 97.2 GB):
+        // refused by Standard (64 GiB), admitted by Performance (126 GiB) and YOLO (unbounded).
+        let mid_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 90_000, 90_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let mid_req = ComputeRequest {
+            id: 1,
+            input: mid_spec.clone(),
+            output: mid_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        // 480 GB per-sample workload (3 x 200000 x 200000 FP16 input+output):
+        // refused by Standard and Performance, admitted by YOLO.
+        let huge_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 200_000, 200_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let huge_req = ComputeRequest {
+            id: 2,
+            input: huge_spec.clone(),
+            output: huge_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        let std_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Standard, host)),
+            tile,
+            4,
+        );
+        assert!(std_sched.plan(&mid_req).is_err(), "Standard 50% ceiling must refuse mid workload");
+        let std_huge = std_sched.plan(&huge_req).unwrap_err().to_string();
+        assert!(std_huge.contains("over budget"), "{std_huge}");
+
+        let perf_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Performance, host)),
+            tile,
+            4,
+        );
+        let perf_mid = perf_sched.plan(&mid_req).expect("Performance must admit mid workload");
+        assert_eq!(perf_mid.engine, Engine::Cpu);
+        assert!(perf_sched.plan(&huge_req).is_err(), "Performance ceiling must still refuse 480 GB workload");
+
+        let yolo_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Yolo, host)),
+            tile,
+            4,
+        );
+        let yolo_mid = yolo_sched.plan(&mid_req).expect("YOLO must admit mid workload");
+        assert_eq!(yolo_mid.engine, Engine::Cpu);
+        let yolo_huge = yolo_sched.plan(&huge_req).expect("YOLO must admit 200000x200000 workload");
+        assert_eq!(yolo_huge.engine, Engine::Cpu);
+        assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
+        assert!(yolo_huge.total_dispatches > 0);
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for pref in ["auto", "npu", "gpu", "cpu"] {
+            let valid = serde_json::json!({
+                "width": 640,
+                "height": 360,
+                "channels": 3,
+                "preferred": pref,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "status" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "channels": 0 }),
+            serde_json::json!({ "channels": -1 }),
+            serde_json::json!({ "channels": null }),
+            serde_json::json!({ "preferred": "CPU" }),
+            serde_json::json!({ "preferred": "NPU" }),
+            serde_json::json!({ "preferred": "GPU" }),
+            serde_json::json!({ "preferred": "AUTO" }),
+            serde_json::json!({ "preferred": "YOLO" }),
+            serde_json::json!({ "preferred": "dsp" }),
+            serde_json::json!({ "preferred": 123 }),
+            serde_json::json!({ "preferred": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
+        }
     }
 }

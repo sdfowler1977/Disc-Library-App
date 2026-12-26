@@ -18,8 +18,8 @@
 //!   residency ledger, and [`select_memory_mode`], [`load_module`] and
 //!   [`release_module`] expose the declared widget actions over it;
 //! - [`capture_display_scale`] derives the display-scale widget view from a
-//!   layout scaling profile, and [`restore_default_scale`] and
-//!   [`fit_window_to_screen`] expose the declared widget actions over it;
+//!   layout scaling profile, and [`restore_default_scale`] and the
+//!   `fit_window_to_screen` action expose the declared widget actions over it;
 //! - [`focus_order`] builds the keyboard focus navigator from the focusable
 //!   controls the declaration marks.
 //!
@@ -27,14 +27,17 @@
 //! rendering, no unsafe.
 
 use crate::layout_scaling::{
-    fits, fit_window, overflow, shrink_to_fit, DisplayScale, FocusItem, FocusNavigator,
-    LayoutMetrics, LayoutScaling, Region, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE,
-    MAX_DISPLAY_SCALE, MAX_LAYOUT_SCALE, MIN_DISPLAY_SCALE, MIN_LAYOUT_SCALE,
+    fits, fit_window, focus_ring, overflow, shrink_to_fit, DisplayScale, FocusItem,
+    FocusNavigator, GuiLayoutTarget, LayoutMetrics, LayoutScaling, NavKey, NavOutcome, Region,
+    ResolutionClass, TypeScale, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE, MAX_DISPLAY_DPI,
+    MAX_DISPLAY_SCALE, MAX_LAYOUT_MARGIN, MAX_LAYOUT_SCALE, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
+    MIN_DISPLAY_SCALE, MIN_FITTED_HEIGHT, MIN_FITTED_WIDTH, MIN_LAYOUT_MARGIN, MIN_LAYOUT_SCALE,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use crate::memory_budget::{
     BudgetBinding, ResidencyLedger, ResourceMode, UNBOUNDED_CEILING,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -49,10 +52,18 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 pub const MEMORY_BUDGET_WIDGET_ID: &str = "widget.disc-library.memory-budget";
 pub const MEMORY_BUDGET_WIDGET_PATH: &str =
     "design/widgets/widget.disc-library.memory-budget.dzv3";
+/// Compile-time embedded memory-budget widget declaration so relocated binaries
+/// work without an on-disk `design/` tree.
+pub const MEMORY_BUDGET_WIDGET_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.memory-budget.dzv3");
 /// The display-scale widget identity and its declaration path.
 pub const DISPLAY_SCALE_WIDGET_ID: &str = "widget.disc-library.display-scale";
 pub const DISPLAY_SCALE_WIDGET_PATH: &str =
     "design/widgets/widget.disc-library.display-scale.dzv3";
+/// Compile-time embedded display-scale widget declaration so relocated binaries
+/// work without an on-disk `design/` tree.
+pub const DISPLAY_SCALE_WIDGET_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.display-scale.dzv3");
 
 /// The data contracts the two widgets bind, shared with the host.
 pub const MEMORY_BUDGET_DATA_CONTRACT: &str = "memory.budget.residency";
@@ -63,7 +74,7 @@ pub const DISPLAY_SCALE_DATA_CONTRACT: &str = "display.layout.metrics";
 pub const MEMORY_BUDGET_ACTIONS: [&str; 3] =
     ["select_memory_mode", "load_module", "release_module"];
 /// The actions the display-scale widget declares. Each one binds to a layout
-/// operation: [`restore_default_scale`] and [`fit_window_to_screen`].
+/// operation: [`restore_default_scale`] and the `fit_window_to_screen` action.
 pub const DISPLAY_SCALE_ACTIONS: [&str; 2] =
     ["restore_default_scale", "fit_to_screen"];
 
@@ -196,9 +207,18 @@ pub fn canonical_digest(document: &Value) -> String {
     out
 }
 
-/// Resolve a design-document path. The compile-time manifest directory wins
-/// so tests and the product both find the repository's own files; a
-/// relative path against the working directory is the fallback.
+/// Embedded compile-time source for the scaling widget declarations shipped
+/// with this module.
+pub fn embedded_widget_source(relative: &str) -> Option<&'static str> {
+    match relative {
+        MEMORY_BUDGET_WIDGET_PATH => Some(MEMORY_BUDGET_WIDGET_SOURCE),
+        DISPLAY_SCALE_WIDGET_PATH => Some(DISPLAY_SCALE_WIDGET_SOURCE),
+        _ => None,
+    }
+}
+
+/// Resolve a design-document path for non-embedded declarations (used by tests
+/// that cross-check on-disk `.dzv3` files against embedded constants).
 pub fn widget_document_path(relative: &str) -> std::path::PathBuf {
     let from_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
     if from_manifest.exists() {
@@ -207,13 +227,40 @@ pub fn widget_document_path(relative: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(relative)
 }
 
-/// Read and parse a design declaration.
+/// Read and parse a design declaration. Shipped scaling widgets load directly
+/// from their compile-time `include_str!` sources so relocated binaries never
+/// depend on `design/` existing on disk.
 pub fn load_widget(relative: &str) -> Result<Value, ContractError> {
+    if let Some(embedded) = embedded_widget_source(relative) {
+        return serde_json::from_str(embedded)
+            .map_err(|e| ContractError::Parse(format!("{relative}: {e}")));
+    }
     let path = widget_document_path(relative);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| ContractError::Io(format!("{}: {e}", path.display())))?;
     serde_json::from_str(&text)
         .map_err(|e| ContractError::Parse(format!("{}: {e}", path.display())))
+}
+
+/// Validate both embedded scaling widget declarations and their host contract.
+pub fn validate_shipped_scaling_declarations() -> Result<(), ContractError> {
+    let memory = load_widget(MEMORY_BUDGET_WIDGET_PATH)?;
+    validate_widget(
+        &memory,
+        MEMORY_BUDGET_WIDGET_ID,
+        &MEMORY_BUDGET_ACTIONS,
+        MEMORY_BUDGET_DATA_CONTRACT,
+    )?;
+    validate_memory_budget_host_contract(&memory)?;
+    let display = load_widget(DISPLAY_SCALE_WIDGET_PATH)?;
+    validate_widget(
+        &display,
+        DISPLAY_SCALE_WIDGET_ID,
+        &DISPLAY_SCALE_ACTIONS,
+        DISPLAY_SCALE_DATA_CONTRACT,
+    )?;
+    validate_display_scale_host_contract(&display)?;
+    Ok(())
 }
 
 fn expect_str(container: &Value, field: &str, want: &str) -> Result<(), ContractError> {
@@ -1370,7 +1417,9 @@ pub fn capture_display_scale(scaling: &LayoutScaling) -> DisplayScaleView {
 
 /// Derive the display-scale widget view from a layout scaling profile and
 /// the display report it was built from. The view refuses a profile whose
-/// display scale disagrees with the report, and reports honestly whether
+/// display scale disagrees with the report or whose layout scale disagrees
+/// with the design basis its own physical size implies, and reports honestly
+/// whether
 /// the report defaulted (unusable) or clamped (out of range).
 pub fn display_scale_from_report(
     scaling: &LayoutScaling,
@@ -1384,6 +1433,24 @@ pub fn display_scale_from_report(
                 "the profile display scale {} disagrees with the report-derived {}",
                 scaling.display.factor(),
                 expected.factor()
+            ),
+        });
+    }
+    // The layout scale has to be the scale the profile's own physical size
+    // implies over the design basis, bounded, or the view would draw metrics
+    // the window cannot carry.
+    let implied = (scaling.physical_width as f32 / DESIGN_WIDTH)
+        .min(scaling.physical_height as f32 / DESIGN_HEIGHT)
+        .clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE);
+    if (implied - scaling.scale).abs() > 1e-6 {
+        return Err(ContractError::Field {
+            field: "display".to_owned(),
+            message: format!(
+                "the profile layout scale {:.4} disagrees with the {:.4} its {}x{} size implies",
+                scaling.scale,
+                implied,
+                scaling.physical_width,
+                scaling.physical_height
             ),
         });
     }
@@ -1443,22 +1510,873 @@ pub fn restore_default_scale() -> LayoutScaling {
     )
 }
 
-/// The widget's `fit_to_screen` action: shrink the profile's window size so
-/// it fits the screen with a margin on every side, preserving the aspect
-/// ratio.
-pub fn fit_window_to_screen(
-    scaling: &LayoutScaling,
-    screen_w: u32,
-    screen_h: u32,
-    margin: u32,
-) -> (u32, u32) {
-    fit_window(
-        scaling.physical_width,
-        scaling.physical_height,
-        screen_w,
-        screen_h,
-        margin,
+// ---------------------------------------------------------------------------
+// The layout scaling operation
+// ---------------------------------------------------------------------------
+
+/// The actions the layout scaling operation understands. `profile` is the
+/// default and reports the display profile, the layout metrics and the
+/// typography ladder derived from it, and the keyboard focus order.
+///
+/// [`restore_default_scale`] and the `fit_window_to_screen` action are the two
+/// actions the display-scale widget declares; [`focus_order`] walks the
+/// declaration's focusable controls instead of deriving one profile.
+pub const LAYOUT_ACTIONS: [&str; 4] = [
+    "profile",
+    "restore_default_scale",
+    "fit_window_to_screen",
+    "focus_order",
+];
+
+/// The margin a fit leaves around the window when the request names none.
+const FIT_MARGIN: u32 = 24;
+
+/// One display report: the logical size the window occupies on a monitor and
+/// the DPI the desktop reports for that monitor.
+type DisplayReport = (u32, u32, f32);
+
+/// The top-level fields accepted by the `layout_scaling` operation.
+pub const LAYOUT_SCALING_FIELDS: [&str; 9] = [
+    "action",
+    "scale_preference",
+    "display_dpi",
+    "window_width",
+    "window_height",
+    "screen_width",
+    "screen_height",
+    "margin",
+    "displays",
+];
+
+/// One live desktop monitor enumerated by the platform layer: its exact
+/// physical framebuffer dimensions and its reported OS display DPI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveMonitor {
+    /// Physical framebuffer width in pixels.
+    pub physical_width: u32,
+    /// Physical framebuffer height in pixels.
+    pub physical_height: u32,
+    /// Reported monitor/desktop DPI.
+    pub dpi: f32,
+}
+
+/// The fields accepted inside each entry of `displays`.
+pub const LAYOUT_DISPLAY_FIELDS: [&str; 3] = ["width", "height", "dpi"];
+
+/// Read one whole-pixel count within `min..=max` from a request, or take the default.
+fn pixels_in_range(
+    input: &Value,
+    field: &str,
+    fallback: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
+    match input.get(field) {
+        None => Ok(fallback),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n >= u64::from(min) && *n <= u64::from(max))
+            .map(|n| n as u32)
+            .ok_or_else(|| {
+                format!("{field} must be a whole number of pixels between {min} and {max}")
+            }),
+    }
+}
+
+/// Read one required whole-pixel count within `min..=max` from a display entry.
+fn required_pixels_in_range(
+    input: &Value,
+    field: &str,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
+    let value = input
+        .get(field)
+        .ok_or_else(|| format!("display entry requires {field}"))?;
+    value
+        .as_u64()
+        .filter(|n| *n >= u64::from(min) && *n <= u64::from(max))
+        .map(|n| n as u32)
+        .ok_or_else(|| {
+            format!("{field} must be a whole number of pixels between {min} and {max}")
+        })
+}
+
+/// Read one optional DPI value strictly: rejects `null`, non-numbers,
+/// non-finite values, and values outside the supported 50%..400% range
+/// (`48..=384` DPI).
+fn strict_dpi(container: &Value, field: &str, fallback: f32) -> Result<f32, String> {
+    match container.get(field) {
+        None => Ok(fallback),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("{field} must be a number between 48 and 384"))?;
+            if !number.is_finite()
+                || number < f64::from(MIN_DISPLAY_DPI)
+                || number > f64::from(MAX_DISPLAY_DPI)
+            {
+                return Err(format!(
+                    "{field} must be a finite number between {} and {}",
+                    MIN_DISPLAY_DPI as u32, MAX_DISPLAY_DPI as u32
+                ));
+            }
+            Ok(number as f32)
+        }
+    }
+}
+
+/// The layout scale the request pins, or `None` when it asks for `"auto"`.
+/// Rejects `null`, empty/blank strings, non-strings, non-numbers, and values
+/// outside the supported layout scale range (`0.5..=8.0`).
+fn pinned_scale(input: &Value) -> Result<Option<(f32, bool)>, String> {
+    let Some(requested) = input.get("scale_preference") else {
+        return Ok(None);
+    };
+    let text = requested
+        .as_str()
+        .ok_or_else(|| "scale_preference must be \"auto\" or a number between 0.5 and 8.0".to_owned())?;
+    if text.is_empty() || text.trim() != text {
+        return Err("scale_preference must not be empty or blank".to_owned());
+    }
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let scale: f64 = text
+        .parse()
+        .map_err(|_| format!("scale_preference {text:?} is neither auto nor a number"))?;
+    if !scale.is_finite()
+        || scale < f64::from(MIN_LAYOUT_SCALE)
+        || scale > f64::from(MAX_LAYOUT_SCALE)
+    {
+        return Err(format!(
+            "scale_preference {text:?} must be between {MIN_LAYOUT_SCALE} and {MAX_LAYOUT_SCALE}"
+        ));
+    }
+    Ok(Some((scale as f32, false)))
+}
+
+/// Validate a `layout_scaling` JSON payload strictly across CLI, MCP,
+/// Operations GUI, and persisted `studio.json` defaults.
+pub fn validate_layout_scaling_input(input: &Value, allow_action: bool) -> Result<(), String> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "layout_scaling: expected a JSON object".to_owned())?;
+    for key in map.keys() {
+        if !LAYOUT_SCALING_FIELDS.contains(&key.as_str()) {
+            return Err(format!("layout_scaling: unknown field {key:?}"));
+        }
+        if !allow_action && key == "action" {
+            return Err("Provide action with the operation, not as a saved default".to_owned());
+        }
+    }
+    if let Some(raw_action) = map.get("action") {
+        let name = raw_action.as_str().ok_or_else(|| {
+            format!(
+                "action must be one of {}",
+                LAYOUT_ACTIONS.join(", ")
+            )
+        })?;
+        if name.is_empty() || name.trim() != name || !LAYOUT_ACTIONS.contains(&name) {
+            return Err(format!(
+                "Unknown layout action {name:?}; expected one of {}",
+                LAYOUT_ACTIONS.join(", ")
+            ));
+        }
+    }
+    let _ = pinned_scale(input)?;
+    let _ = strict_dpi(input, "display_dpi", DPI_BASELINE)?;
+    let _ = pixels_in_range(
+        input,
+        "window_width",
+        DESIGN_WIDTH as u32,
+        MIN_WINDOW_WIDTH,
+        MAX_WINDOW_DIM,
+    )?;
+    let _ = pixels_in_range(
+        input,
+        "window_height",
+        DESIGN_HEIGHT as u32,
+        MIN_WINDOW_HEIGHT,
+        MAX_WINDOW_DIM,
+    )?;
+    let _ = pixels_in_range(
+        input,
+        "screen_width",
+        DESIGN_WIDTH as u32,
+        MIN_WINDOW_WIDTH,
+        MAX_WINDOW_DIM,
+    )?;
+    let _ = pixels_in_range(
+        input,
+        "screen_height",
+        DESIGN_HEIGHT as u32,
+        MIN_WINDOW_HEIGHT,
+        MAX_WINDOW_DIM,
+    )?;
+    let _ = pixels_in_range(
+        input,
+        "margin",
+        FIT_MARGIN,
+        MIN_LAYOUT_MARGIN,
+        MAX_LAYOUT_MARGIN,
+    )?;
+    if let Some(raw_displays) = map.get("displays") {
+        let entries = raw_displays.as_array().ok_or_else(|| {
+            format!(
+                "displays must be a non-empty array of monitor reports, found {}",
+                match raw_displays {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a switch",
+                    Value::Number(_) => "a number",
+                    Value::String(_) => "a string",
+                    Value::Array(_) => "an array",
+                    Value::Object(_) => "an object",
+                }
+            )
+        })?;
+        if entries.is_empty() {
+            return Err("displays must not be empty".to_owned());
+        }
+        for entry in entries {
+            let _ = reported_display(entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate an explicit `layout_scaling` caller request before merging saved
+/// settings: enforces `validate_layout_scaling_input` and refuses ambiguous
+/// requests that combine `displays` with single-window `display_dpi`,
+/// `window_width`, or `window_height`.
+pub fn validate_explicit_layout_request(input: &Value) -> Result<(), String> {
+    validate_layout_scaling_input(input, true)?;
+    if let Some(map) = input.as_object() {
+        if map.contains_key("displays") {
+            for conflict in ["display_dpi", "window_width", "window_height"] {
+                if map.contains_key(conflict) {
+                    return Err(format!(
+                        "layout_scaling: provide either displays or {conflict}, not both in the same request"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one monitor report strictly from a request entry.
+fn reported_display(entry: &Value) -> Result<DisplayReport, String> {
+    let map = entry
+        .as_object()
+        .ok_or_else(|| "each entry in displays must be a JSON object".to_owned())?;
+    for key in map.keys() {
+        if !LAYOUT_DISPLAY_FIELDS.contains(&key.as_str()) {
+            return Err(format!("displays entry: unknown field {key:?}"));
+        }
+    }
+    if entry.get("dpi").is_none() {
+        return Err("display entry requires dpi".to_owned());
+    }
+    Ok((
+        required_pixels_in_range(entry, "width", MIN_WINDOW_WIDTH, MAX_WINDOW_DIM)?,
+        required_pixels_in_range(entry, "height", MIN_WINDOW_HEIGHT, MAX_WINDOW_DIM)?,
+        strict_dpi(entry, "dpi", DPI_BASELINE)?,
+    ))
+}
+
+/// The display reports the request describes. Absent, the request describes
+/// the shipped window on a monitor at the persisted DPI.
+fn displays_of(input: &Value) -> Result<Vec<DisplayReport>, String> {
+    let width = pixels_in_range(
+        input,
+        "window_width",
+        DESIGN_WIDTH as u32,
+        MIN_WINDOW_WIDTH,
+        MAX_WINDOW_DIM,
+    )?;
+    let height = pixels_in_range(
+        input,
+        "window_height",
+        DESIGN_HEIGHT as u32,
+        MIN_WINDOW_HEIGHT,
+        MAX_WINDOW_DIM,
+    )?;
+    let dpi = strict_dpi(input, "display_dpi", DPI_BASELINE)?;
+    match input.get("displays") {
+        None => Ok(vec![(width, height, dpi)]),
+        Some(Value::Array(entries)) => {
+            if entries.is_empty() {
+                return Err("displays must not be empty".to_owned());
+            }
+            entries.iter().map(reported_display).collect()
+        }
+        Some(other) => Err(format!(
+            "displays must be a non-empty array of monitor reports, found {}",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a switch",
+                Value::Number(_) => "a number",
+                Value::String(_) => "a string",
+                Value::Array(_) => "an array",
+                Value::Object(_) => "an object",
+            }
+        )),
+    }
+}
+
+/// The spacing, control and focus metrics as a JSON object.
+fn metrics_json(metrics: &LayoutMetrics) -> Value {
+    json!({
+        "margin": metrics.margin,
+        "gutter": metrics.gutter,
+        "padding": metrics.padding,
+        "row_height": metrics.row_height,
+        "control_height": metrics.control_height,
+        "control_height_large": metrics.control_height_large,
+        "control_min_width": metrics.control_min_width,
+        "icon": metrics.icon,
+        "focus_ring": metrics.focus_ring,
+        "min_target": metrics.min_target,
+    })
+}
+
+/// The typography ladder as a JSON object, largest tier first.
+fn type_json(tiers: &[i32; 5]) -> Value {
+    json!({
+        "page_title": tiers[0],
+        "section": tiers[1],
+        "body": tiers[2],
+        "caption": tiers[3],
+        "badge": tiers[4],
+    })
+}
+
+/// One display report rendered as the widget's status surface shows it. The
+/// physical window geometry, resolution class, summary, metrics, and typography
+/// ladder all derive from the effective scale (accounting for pinned scale and,
+/// on live monitors, screen-fitting) so the report, `fit_window_to_screen`, and
+/// the live GUI agree completely.
+fn display_report(
+    index: usize,
+    width: u32,
+    height: u32,
+    dpi: f32,
+    pinned: Option<(f32, bool)>,
+    screen_bounds: Option<(u32, u32, u32)>,
+) -> Result<Value, String> {
+    let profile = LayoutScaling::for_dpi(dpi, width, height);
+    let mut view = display_scale_from_report(&profile, dpi).map_err(|e| e.to_string())?;
+    let implied = (profile.physical_width as f32 / DESIGN_WIDTH)
+        .min(profile.physical_height as f32 / DESIGN_HEIGHT);
+    let pin_clamped = pinned.map_or(false, |(_, c)| c);
+
+    let (effective_w, effective_h, scale, screen_clamped) =
+        if let Some((screen_w, screen_h, logical_margin)) = screen_bounds {
+            let target = GuiLayoutTarget::resolve(
+                width,
+                height,
+                dpi,
+                pinned.map(|(s, _)| s),
+                logical_margin,
+            );
+            let (fitted_w, fitted_h) = target.fitted_window_size(screen_w, screen_h);
+            let effective_scale = target.effective_scale_for_client(fitted_w, fitted_h);
+            let fitted_clamped = fitted_w != target.physical_width
+                || fitted_h != target.physical_height
+                || (effective_scale - target.scale).abs() > 1e-4;
+            (fitted_w, fitted_h, effective_scale, fitted_clamped)
+        } else if let Some((pin_scale, _)) = pinned {
+            let pw = ((width as f64) * (pin_scale as f64))
+                .round()
+                .clamp(1.0, u32::MAX as f64) as u32;
+            let ph = ((height as f64) * (pin_scale as f64))
+                .round()
+                .clamp(1.0, u32::MAX as f64) as u32;
+            (pw, ph, pin_scale, false)
+        } else {
+            (profile.physical_width, profile.physical_height, profile.scale, false)
+        };
+
+    let effective_res = ResolutionClass::classify(effective_w, effective_h);
+    let nominal = effective_res.nominal_size();
+    let effective_metrics = LayoutMetrics::at(scale);
+    let effective_type = TypeScale::at(scale);
+    view.physical_width = effective_w;
+    view.physical_height = effective_h;
+    view.resolution_label = effective_res.label();
+    view.layout_scale = scale;
+    view.metrics = effective_metrics;
+    view.type_tiers = effective_type.tiers();
+    view.summary = format!(
+        "{}x{} {} at {:.0}% -> layout scale {:.2}",
+        view.physical_width,
+        view.physical_height,
+        view.resolution_label,
+        view.display_percent,
+        scale
+    );
+    let declared_summary = render_summary_format(SCALE_SUMMARY_FORMAT, &view);
+    let mut obj = serde_json::Map::new();
+    obj.insert("index".into(), json!(index));
+    obj.insert("logical_width".into(), json!(width));
+    obj.insert("logical_height".into(), json!(height));
+    if let Some((screen_w, screen_h, _)) = screen_bounds {
+        obj.insert("screen_width".into(), json!(screen_w));
+        obj.insert("screen_height".into(), json!(screen_h));
+    }
+    obj.insert("dpi".into(), json!(dpi));
+    obj.insert("display_percent".into(), json!(view.display_percent));
+    obj.insert("physical_width".into(), json!(view.physical_width));
+    obj.insert("physical_height".into(), json!(view.physical_height));
+    obj.insert("resolution".into(), json!(view.resolution_label));
+    obj.insert("nominal_width".into(), json!(nominal.0));
+    obj.insert("nominal_height".into(), json!(nominal.1));
+    obj.insert("derived_scale".into(), json!(profile.scale));
+    obj.insert("layout_scale".into(), json!(scale));
+    obj.insert("pinned".into(), json!(pinned.is_some()));
+    obj.insert(
+        "clamped".into(),
+        json!(
+            view.clamped
+                || (implied - profile.scale).abs() > 1e-6
+                || pin_clamped
+                || screen_clamped
+        ),
+    );
+    obj.insert("defaulted".into(), json!(view.defaulted));
+    obj.insert("summary".into(), json!(view.summary));
+    obj.insert("declared_summary".into(), json!(declared_summary));
+    obj.insert("metrics".into(), metrics_json(&effective_metrics));
+    obj.insert("type_scale".into(), type_json(&effective_type.tiers()));
+    Ok(Value::Object(obj))
+}
+
+/// The keyboard focus report the declaration describes: the order, the
+/// control that opens with focus, a traversal that reaches every one of them,
+/// and the outcome of every key the navigator accepts. A control disabled at
+/// construction never opens with focus, and a control disabled while the panel
+/// is open releases focus and is skipped by traversal, which is what keeps a
+/// disabled control recoverable.
+fn focus_report(document: &Value) -> Value {
+    let order = focusable_control_ids(document);
+    let mut navigator = focus_order(document);
+    let opened_with = navigator.focused();
+    let mut traversal = Vec::with_capacity(navigator.count());
+    for _ in 0..navigator.count() {
+        if let NavOutcome::Focused(index) = navigator.press(NavKey::Tab) {
+            traversal.push(index);
+        }
+    }
+    // A control disabled at construction stays in the order but never opens
+    // with focus: the navigator lands on the first enabled control instead.
+    let disabled = 0;
+    let constructed = FocusNavigator::new(
+        order
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                if index == disabled {
+                    FocusItem::disabled()
+                } else {
+                    FocusItem::enabled()
+                }
+            })
+            .collect(),
+    );
+    // A control disabled while the panel is open releases focus to the next
+    // enabled control, and traversal never lands on it.
+    let mut skipping = focus_order(document);
+    skipping.set_enabled(disabled, false);
+    let mut walked = Vec::with_capacity(skipping.count());
+    for _ in 0..skipping.count() {
+        if let NavOutcome::Focused(index) = skipping.press(NavKey::Tab) {
+            walked.push(index);
+        }
+    }
+    // The order is total: every key the navigator accepts has a defined
+    // outcome. Each press runs on a fresh navigator from the opening focus.
+    let mut key_outcomes = Vec::new();
+    for (name, key) in [
+        ("tab", NavKey::Tab),
+        ("shift_tab", NavKey::ShiftTab),
+        ("left", NavKey::Left),
+        ("right", NavKey::Right),
+        ("up", NavKey::Up),
+        ("down", NavKey::Down),
+        ("home", NavKey::Home),
+        ("end", NavKey::End),
+        ("enter", NavKey::Enter),
+        ("space", NavKey::Space),
+        ("escape", NavKey::Escape),
+    ] {
+        let mut scratch = focus_order(document);
+        key_outcomes.push(json!({
+            "key": name,
+            "outcome": nav_outcome_json(&scratch.press(key)),
+        }));
+    }
+    json!({
+        "order": order,
+        "count": navigator.count(),
+        "opened_with": opened_with,
+        "has_focusable": navigator.has_focusable(),
+        "traversal": traversal,
+        "traversal_complete": traversal.len() == navigator.count(),
+        "disabled_index": disabled,
+        "disabled_stays_in_order": constructed.count() == navigator.count(),
+        "disabled_opens_with_first_enabled": constructed.focused(),
+        "disabled_focus_refused": skipping.focus_index(disabled).is_none(),
+        "disabled_skipped": !walked.contains(&disabled),
+        "key_outcomes": key_outcomes,
+    })
+}
+
+/// One key press outcome as the report renders it.
+fn nav_outcome_json(outcome: &NavOutcome) -> Value {
+    match outcome {
+        NavOutcome::Focused(index) => json!({"name": "focused", "index": index}),
+        NavOutcome::Activated(index) => json!({"name": "activated", "index": index}),
+        NavOutcome::Dismissed => json!({"name": "dismissed"}),
+        NavOutcome::Ignored => json!({"name": "ignored"}),
+    }
+}
+
+/// The fit state as the widget's fit-state readout reports it.
+fn fit_state_json(state: &FitState) -> Value {
+    match state {
+        FitState::Fits => json!({"state": "fits", "overflow_x": 0, "overflow_y": 0}),
+        FitState::Overflow { x, y } => {
+            json!({"state": "overflow", "overflow_x": x, "overflow_y": y})
+        }
+    }
+}
+
+/// The layout scaling operation: the command surface the CLI, the settings
+/// registry and the RPC bridge all drive.
+///
+/// Every display is a monitor report - the logical size the window occupies
+/// on it and the DPI the desktop reports - so one call describes a 1080p
+/// workstation, a 1440p desk, a 4K color suite, an 8K wall and a mixed-DPI
+/// desktop alike. The persisted scale preference pins the layout scale every
+/// metric derives from; `auto`, the default, lets the display report decide.
+///
+/// The declaration is loaded and checked on every call, so the reported focus
+/// order and host contract are the shipped widget's, never a copy of them.
+/// This is the headless entry point: with no live monitors it profiles and
+/// fits against the explicit request alone.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    validate_explicit_layout_request(input)?;
+    operation_with_monitors(input, &[])
+}
+
+/// Execute `layout_scaling` against optional live desktop monitor geometry so
+/// `profile` and `fit_window_to_screen` report the exact window size, effective
+/// layout scale, and physical metrics the live GUI renders on each monitor.
+pub fn operation_with_monitors(
+    input: &Value,
+    monitors: &[LiveMonitor],
+) -> Result<Value, String> {
+    validate_layout_scaling_input(input, true)?;
+    let action = match input.get("action").and_then(Value::as_str) {
+        None => LAYOUT_ACTIONS[0],
+        Some(name) => name,
+    };
+    let document = load_widget(DISPLAY_SCALE_WIDGET_PATH).map_err(|e| e.to_string())?;
+    validate_widget(
+        &document,
+        DISPLAY_SCALE_WIDGET_ID,
+        &DISPLAY_SCALE_ACTIONS,
+        DISPLAY_SCALE_DATA_CONTRACT,
     )
+    .map_err(|e| e.to_string())?;
+    validate_display_scale_host_contract(&document).map_err(|e| e.to_string())?;
+
+    let pinned = pinned_scale(input)?;
+    let focus = focus_report(&document);
+    let margin = pixels_in_range(
+        input,
+        "margin",
+        FIT_MARGIN,
+        MIN_LAYOUT_MARGIN,
+        MAX_LAYOUT_MARGIN,
+    )?;
+
+    let result = match action {
+        "focus_order" => json!({"focus": focus}),
+        "restore_default_scale" => {
+            let profile = restore_default_scale();
+            let view = capture_display_scale(&profile);
+            json!({
+                "restored": display_report(
+                    0,
+                    DESIGN_WIDTH as u32,
+                    DESIGN_HEIGHT as u32,
+                    DPI_BASELINE,
+                    Some((profile.scale, false)),
+                    None,
+                )?,
+                "summary": view.summary,
+            })
+        }
+        "fit_window_to_screen" => {
+            let (width, height, dpi, live_screen) =
+                if input.get("displays").is_none() && !monitors.is_empty() {
+                    let w = pixels_in_range(
+                        input,
+                        "window_width",
+                        DESIGN_WIDTH as u32,
+                        MIN_WINDOW_WIDTH,
+                        MAX_WINDOW_DIM,
+                    )?;
+                    let h = pixels_in_range(
+                        input,
+                        "window_height",
+                        DESIGN_HEIGHT as u32,
+                        MIN_WINDOW_HEIGHT,
+                        MAX_WINDOW_DIM,
+                    )?;
+                    let m0 = monitors[0];
+                    let d = strict_dpi(input, "display_dpi", m0.dpi)?;
+                    (w, h, d, Some((m0.physical_width, m0.physical_height)))
+                } else {
+                    let reports = displays_of(input)?;
+                    let (w, h, d) = reports[0];
+                    (w, h, d, None)
+                };
+            let profile = LayoutScaling::for_dpi(dpi, width, height);
+            let (effective_scale, effective_w, effective_h) = match pinned {
+                Some((scale, _)) => (
+                    scale,
+                    ((width as f64) * (scale as f64))
+                        .round()
+                        .clamp(1.0, i32::MAX as f64) as u32,
+                    ((height as f64) * (scale as f64))
+                        .round()
+                        .clamp(1.0, i32::MAX as f64) as u32,
+                ),
+                None => (profile.scale, profile.physical_width, profile.physical_height),
+            };
+            let effective_metrics = LayoutMetrics::at(effective_scale);
+            // The persisted margin is authored in logical pixels, so the fit
+            // spends physical pixels on it at the effective layout scale.
+            let physical_margin_f = (margin as f64 * effective_scale as f64).round();
+            if !physical_margin_f.is_finite()
+                || physical_margin_f < 0.0
+                || physical_margin_f > i32::MAX as f64
+            {
+                return Err("margin exceeds supported physical pixel range".to_owned());
+            }
+            let physical_margin = physical_margin_f as u32;
+            let (default_sw, default_sh) = live_screen.unwrap_or((effective_w, effective_h));
+            let screen = (
+                pixels_in_range(
+                    input,
+                    "screen_width",
+                    default_sw,
+                    MIN_WINDOW_WIDTH,
+                    MAX_WINDOW_DIM,
+                )?,
+                pixels_in_range(
+                    input,
+                    "screen_height",
+                    default_sh,
+                    MIN_WINDOW_HEIGHT,
+                    MAX_WINDOW_DIM,
+                )?,
+            );
+            if physical_margin > screen.0 / 4 || physical_margin > screen.1 / 4 {
+                return Err(format!(
+                    "margin ({physical_margin} physical px at scale {effective_scale:.2}) exceeds one quarter of the {}x{} screen",
+                    screen.0, screen.1
+                ));
+            }
+            let fitted = fit_window(effective_w, effective_h, screen.0, screen.1, physical_margin);
+            if fitted.0 < MIN_FITTED_WIDTH || fitted.1 < MIN_FITTED_HEIGHT {
+                return Err(format!(
+                    "fitted window ({}x{} px) is smaller than the minimum usable surface ({MIN_FITTED_WIDTH}x{MIN_FITTED_HEIGHT} px) inside {}x{}",
+                    fitted.0, fitted.1, screen.0, screen.1
+                ));
+            }
+            let two_margin = physical_margin
+                .checked_mul(2)
+                .ok_or_else(|| "margin exceeds supported pixel range".to_owned())?;
+            let avail_w = i32::try_from(screen.0.saturating_sub(two_margin))
+                .map_err(|_| "screen_width exceeds coordinate range".to_owned())?;
+            let avail_h = i32::try_from(screen.1.saturating_sub(two_margin))
+                .map_err(|_| "screen_height exceeds coordinate range".to_owned())?;
+            let available = Region {
+                x: 0,
+                y: 0,
+                width: avail_w,
+                height: avail_h,
+            };
+            let ring_x = i32::try_from(physical_margin)
+                .map_err(|_| "margin exceeds coordinate range".to_owned())?;
+            let ring_w = i32::try_from(fitted.0)
+                .map_err(|_| "fitted width exceeds coordinate range".to_owned())?;
+            let ring_h = i32::try_from(fitted.1)
+                .map_err(|_| "fitted height exceeds coordinate range".to_owned())?;
+            let ring = focus_ring(
+                Region {
+                    x: ring_x,
+                    y: ring_x,
+                    width: ring_w,
+                    height: ring_h,
+                },
+                &effective_metrics,
+            );
+            let screen_w_i32 = i32::try_from(screen.0)
+                .map_err(|_| "screen_width exceeds coordinate range".to_owned())?;
+            let screen_h_i32 = i32::try_from(screen.1)
+                .map_err(|_| "screen_height exceeds coordinate range".to_owned())?;
+            let screen_region = Region {
+                x: 0,
+                y: 0,
+                width: screen_w_i32,
+                height: screen_h_i32,
+            };
+            let ring_inside = ring.width > 0
+                && ring.height > 0
+                && ring
+                    .x
+                    .checked_add(ring.width)
+                    .and_then(|v| v.checked_sub(1))
+                    .is_some_and(|rx1| {
+                        ring.y
+                            .checked_add(ring.height)
+                            .and_then(|v| v.checked_sub(1))
+                            .is_some_and(|ry1| {
+                                screen_region.contains(ring.x, ring.y)
+                                    && screen_region.contains(rx1, ry1)
+                            })
+                    });
+            json!({
+                "fitted": {
+                    "logical_width": width,
+                    "logical_height": height,
+                    "physical_width": effective_w,
+                    "physical_height": effective_h,
+                    "derived_scale": profile.scale,
+                    "layout_scale": effective_scale,
+                    "pinned": pinned.is_some(),
+                    "screen_width": screen.0,
+                    "screen_height": screen.1,
+                    "margin": physical_margin,
+                    "width": fitted.0,
+                    "height": fitted.1,
+                    "shrink": container_shrink(
+                        effective_w as f32,
+                        effective_h as f32,
+                        available,
+                    ),
+                    "container": fit_state_json(&container_fit(
+                        effective_w as f32,
+                        effective_h as f32,
+                        available,
+                    )),
+                    "focus_ring": {
+                        "x": ring.x,
+                        "y": ring.y,
+                        "width": ring.width,
+                        "height": ring.height,
+                    },
+                    "focus_ring_inside_screen": ring_inside,
+                },
+            })
+        }
+        _ => {
+            let explicit_screen = if input.get("screen_width").is_some()
+                || input.get("screen_height").is_some()
+            {
+                let sw = pixels_in_range(
+                    input,
+                    "screen_width",
+                    DESIGN_WIDTH as u32,
+                    MIN_WINDOW_WIDTH,
+                    MAX_WINDOW_DIM,
+                )?;
+                let sh = pixels_in_range(
+                    input,
+                    "screen_height",
+                    DESIGN_HEIGHT as u32,
+                    MIN_WINDOW_HEIGHT,
+                    MAX_WINDOW_DIM,
+                )?;
+                Some((sw, sh, margin))
+            } else {
+                None
+            };
+            let displays = if input.get("displays").is_none() && !monitors.is_empty() {
+                let width = pixels_in_range(
+                    input,
+                    "window_width",
+                    DESIGN_WIDTH as u32,
+                    MIN_WINDOW_WIDTH,
+                    MAX_WINDOW_DIM,
+                )?;
+                let height = pixels_in_range(
+                    input,
+                    "window_height",
+                    DESIGN_HEIGHT as u32,
+                    MIN_WINDOW_HEIGHT,
+                    MAX_WINDOW_DIM,
+                )?;
+                let mut out = Vec::with_capacity(monitors.len());
+                for (index, mon) in monitors.iter().copied().enumerate() {
+                    let bounds =
+                        explicit_screen.unwrap_or((mon.physical_width, mon.physical_height, margin));
+                    out.push(display_report(
+                        index,
+                        width,
+                        height,
+                        mon.dpi,
+                        pinned,
+                        Some(bounds),
+                    )?);
+                }
+                out
+            } else {
+                let reports = displays_of(input)?;
+                let mut out = Vec::with_capacity(reports.len());
+                for (index, (width, height, dpi)) in reports.iter().copied().enumerate() {
+                    out.push(display_report(
+                        index,
+                        width,
+                        height,
+                        dpi,
+                        pinned,
+                        explicit_screen,
+                    )?);
+                }
+                out
+            };
+            json!({
+                "displays": displays,
+                "scale_preference": {
+                    "requested": input
+                        .get("scale_preference")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto"),
+                    "automatic": pinned.is_none(),
+                },
+            })
+        }
+    };
+
+    let mut report = serde_json::Map::new();
+    report.insert("operation".to_owned(), json!("layout_scaling"));
+    report.insert("action".to_owned(), json!(action));
+    report.insert("widget".to_owned(), json!(DISPLAY_SCALE_WIDGET_ID));
+    report.insert(
+        "data_contract".to_owned(),
+        json!(DISPLAY_SCALE_DATA_CONTRACT),
+    );
+    report.insert("focus".to_owned(), focus);
+    if let Value::Object(action_result) = result {
+        report.extend(action_result);
+    }
+    Ok(Value::Object(report))
 }
 
 #[cfg(test)]
@@ -2079,10 +2997,11 @@ mod tests {
     fn focus_order_covers_every_focusable_control() {
         let memory = memory_widget();
         let ids = focusable_control_ids(&memory);
-        assert_eq!(ids.len(), 6, "{ids:?}");
+        assert_eq!(ids.len(), 7, "{ids:?}");
         assert!(ids.iter().any(|id| id.ends_with("memory_mode")));
         assert!(ids.iter().any(|id| id.ends_with("standard")));
         assert!(ids.iter().any(|id| id.ends_with("performance")));
+        assert!(ids.iter().any(|id| id.ends_with("yolo")));
         assert!(ids.iter().any(|id| id.ends_with("select_memory_mode")));
         assert!(ids.iter().any(|id| id.ends_with("load_module")));
         assert!(ids.iter().any(|id| id.ends_with("release_module")));
@@ -2093,25 +3012,25 @@ mod tests {
         // Traversal is total: every press has a defined outcome, focus wraps,
         // Home and End jump, and a disabled control is never landed on.
         let mut navigator = focus_order(&memory);
-        assert_eq!(navigator.count(), 6);
+        assert_eq!(navigator.count(), 7);
         assert!(navigator.has_focusable());
         assert_eq!(navigator.focused(), Some(0));
         assert!(matches!(
             navigator.press(NavKey::Tab),
             NavOutcome::Focused(1)
         ));
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert!(matches!(navigator.press(NavKey::Tab), NavOutcome::Focused(_)));
         }
-        // Five presses have landed on the last control; one more wraps to the first.
-        assert!(matches!(navigator.focused(), Some(5)));
+        // Six presses have landed on the last control; one more wraps to the first.
+        assert!(matches!(navigator.focused(), Some(6)));
         assert!(matches!(
             navigator.press(NavKey::Tab),
             NavOutcome::Focused(0)
         ));
         assert!(matches!(
             navigator.press(NavKey::ShiftTab),
-            NavOutcome::Focused(5)
+            NavOutcome::Focused(6)
         ));
         assert!(matches!(
             navigator.press(NavKey::Home),
@@ -2119,16 +3038,16 @@ mod tests {
         ));
         assert!(matches!(
             navigator.press(NavKey::End),
-            NavOutcome::Focused(5)
+            NavOutcome::Focused(6)
         ));
         assert!(matches!(
             navigator.press(NavKey::Enter),
-            NavOutcome::Activated(5)
+            NavOutcome::Activated(6)
         ));
         assert!(matches!(navigator.press(NavKey::Escape), NavOutcome::Dismissed));
         // Disabling the focused control moves focus to a live control.
-        navigator.set_enabled(5, false);
-        assert_ne!(navigator.focused(), Some(5));
+        navigator.set_enabled(6, false);
+        assert_ne!(navigator.focused(), Some(6));
         assert!(navigator.has_focusable());
         // An all-disabled order defines every outcome.
         let mut none = focus_order(&memory);
@@ -2164,8 +3083,37 @@ mod tests {
         assert_eq!(ResourceMode::parse("standard"), Some(ResourceMode::Standard));
         assert_eq!(ResourceMode::parse("Performance"), Some(ResourceMode::Performance));
         assert_eq!(ResourceMode::parse(" performance "), Some(ResourceMode::Performance));
+        assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
+        assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse("turbo"), None);
         let _ = ledger.set_mode(ResourceMode::Standard);
+    }
+
+    #[test]
+    fn yolo_selection_lifts_all_ceilings_and_standard_restores_half() {
+        let mut ledger = test_ledger();
+        let view = select_memory_mode(&mut ledger, ResourceMode::Yolo);
+        assert_eq!(view.mode, ResourceMode::Yolo);
+        assert_eq!(view.mode_label, "YOLO");
+        assert_eq!(view.system_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.accelerator_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.combined_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.system_percent, None);
+        assert_eq!(view.accelerator_percent, None);
+        assert!(view.evicted.is_empty());
+        // Oversized module loads cleanly in YOLO without eviction or budget refusal.
+        let attempt = load_module(&mut ledger, "max-work", 28 * GIB, 12 * GIB);
+        assert!(attempt.ok);
+        assert!(attempt.failure.is_none());
+        assert_eq!(attempt.view.resident_system, 28 * GIB);
+        assert_eq!(attempt.view.resident_accelerator, 12 * GIB);
+        // Switching back to Standard immediately enforces the 50% ceiling and evicts.
+        let back = select_memory_mode(&mut ledger, ResourceMode::Standard);
+        assert_eq!(back.mode, ResourceMode::Standard);
+        assert_eq!(back.system_ceiling, 16 * GIB);
+        assert_eq!(back.accelerator_ceiling, 4 * GIB);
+        assert_eq!(back.evicted, vec!["max-work".to_owned()]);
+        assert_eq!(back.resident_total, 0);
     }
 
     #[test]
@@ -2581,14 +3529,209 @@ mod tests {
     fn fit_to_screen_action() {
         let large = LayoutScaling::from_client(7680, 4320);
         // An 8K window on a 4K screen shrinks proportionally with a margin.
-        let (w, h) = fit_window_to_screen(&large, 3840, 2160, 40);
+        let (w, h) = fit_window(large.physical_width, large.physical_height, 3840, 2160, 40);
         assert!(w <= 3840 - 80);
         assert!(h <= 2160 - 80);
         let aspect = (w as f64) / (h as f64);
         assert!((aspect - (7680.0 / 4320.0)).abs() < 0.02, "{w}x{h}");
         // A window that already fits passes through unchanged.
         let small = LayoutScaling::from_client(1200, 750);
-        let (w, h) = fit_window_to_screen(&small, 3840, 2160, 40);
+        let (w, h) = fit_window(small.physical_width, small.physical_height, 3840, 2160, 40);
         assert_eq!((w, h), (1200, 750));
+    }
+
+    #[test]
+    fn shipped_scaling_widgets_embed_exact_disk_sources_and_validate() {
+        validate_shipped_scaling_declarations().expect("embedded widgets validate");
+        for (rel, embedded) in [
+            (MEMORY_BUDGET_WIDGET_PATH, MEMORY_BUDGET_WIDGET_SOURCE),
+            (DISPLAY_SCALE_WIDGET_PATH, DISPLAY_SCALE_WIDGET_SOURCE),
+        ] {
+            let disk = std::fs::read_to_string(widget_document_path(rel))
+                .expect("on-disk .dzv3 present in repository");
+            assert_eq!(embedded, disk, "{rel} embedded source drifted from disk");
+        }
+    }
+
+    #[test]
+    fn pinned_scale_updates_full_effective_metrics_summary_and_fit() {
+        let profile = operation(&json!({
+            "action": "profile",
+            "display_dpi": 96.0,
+            "window_width": 1200,
+            "window_height": 750,
+            "scale_preference": "2"
+        }))
+        .expect("pinned profile succeeds");
+        let d = &profile["displays"][0];
+        assert_eq!(d["pinned"], true);
+        assert_eq!(d["derived_scale"], 1.0);
+        assert_eq!(d["layout_scale"], 2.0);
+        assert_eq!(d["metrics"]["control_height"], 56);
+        assert_eq!(d["metrics"]["focus_ring"], 4);
+        assert_eq!(d["type_scale"]["body"], 28);
+        assert_eq!(d["type_scale"]["page_title"], 48);
+        assert!(d["summary"].as_str().unwrap().contains("2.00"), "{d}");
+        assert!(d["declared_summary"].as_str().unwrap().contains("2.00"), "{d}");
+
+        let fit = operation(&json!({
+            "action": "fit_window_to_screen",
+            "display_dpi": 96.0,
+            "window_width": 1200,
+            "window_height": 750,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "margin": 24,
+            "scale_preference": "2"
+        }))
+        .expect("pinned fit succeeds");
+        let fitted = &fit["fitted"];
+        assert_eq!(fitted["pinned"], true);
+        assert_eq!(fitted["layout_scale"], 2.0);
+        assert_eq!(fitted["derived_scale"], 1.0);
+        assert_eq!(fitted["physical_width"], 2400);
+        assert_eq!(fitted["physical_height"], 1500);
+        assert_eq!(fitted["margin"], 48);
+        assert!(fitted["width"].as_u64().unwrap() <= 1920 - 96);
+        assert!(fitted["height"].as_u64().unwrap() <= 1080 - 96);
+    }
+
+    #[test]
+    fn strict_validation_rejects_unknown_null_blank_wrong_type_and_out_of_range() {
+        let bad_cases = [
+            json!({"bogus_field": 1}),
+            json!({"action": null}),
+            json!({"action": ""}),
+            json!({"action": "   "}),
+            json!({"action": "bogus"}),
+            json!({"display_dpi": null}),
+            json!({"display_dpi": "144"}),
+            json!({"display_dpi": 0}),
+            json!({"display_dpi": -96}),
+            json!({"display_dpi": 24}),
+            json!({"display_dpi": 47.9}),
+            json!({"display_dpi": 384.1}),
+            json!({"display_dpi": 600}),
+            json!({"scale_preference": null}),
+            json!({"scale_preference": ""}),
+            json!({"scale_preference": "   "}),
+            json!({"scale_preference": true}),
+            json!({"scale_preference": "0"}),
+            json!({"scale_preference": "-1"}),
+            json!({"scale_preference": "0.25"}),
+            json!({"scale_preference": "9"}),
+            json!({"scale_preference": "fast"}),
+            json!({"window_width": null}),
+            json!({"window_width": 0}),
+            json!({"window_width": "1200"}),
+            json!({"window_height": 0}),
+            json!({"screen_width": 0}),
+            json!({"screen_height": null}),
+            json!({"margin": "24"}),
+            json!({"displays": null}),
+            json!({"displays": []}),
+            json!({"displays": "1920x1080"}),
+            json!({"displays": [{"width": 1920, "height": 1080}]}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 96, "extra": 1}]}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 24}]}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 600}]}),
+            json!({"window_width": 639}),
+            json!({"window_width": 16385}),
+            json!({"window_width": 4294967295u64}),
+            json!({"window_height": 479}),
+            json!({"window_height": 16385}),
+            json!({"screen_width": 1}),
+            json!({"screen_height": 1}),
+            json!({"margin": 0}),
+            json!({"margin": 513}),
+            json!({"margin": 4294967295u64}),
+            json!({"displays": [{"width": 320, "height": 600, "dpi": 96}]}),
+            json!({"displays": [{"width": 1920, "height": 200, "dpi": 96}]}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 96}], "display_dpi": 144}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 96}], "window_width": 1200}),
+            json!({"displays": [{"width": 1920, "height": 1080, "dpi": 96}], "window_height": 750}),
+            json!({"action": "fit_window_to_screen", "screen_width": 1200, "screen_height": 750, "margin": 350}),
+            json!({"action": "fit_window_to_screen", "window_width": 16384, "window_height": 480, "screen_width": 640, "screen_height": 480, "margin": 24}),
+        ];
+        for case in &bad_cases {
+            assert!(
+                operation(case).is_err(),
+                "expected strict rejection for {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_and_live_monitor_profile_matches_fit_and_gui_without_rounding_drift() {
+        // P2-4: Pinned scale updates physical_width, physical_height, resolution,
+        // summary, and declared_summary identically to fit_window_to_screen and GuiLayoutTarget.
+        let prof = operation(&json!({
+            "action": "profile",
+            "display_dpi": 144.0,
+            "window_width": 1600,
+            "window_height": 750,
+            "scale_preference": "2.5"
+        }))
+        .expect("pinned 2.5x profile");
+        let fit = operation(&json!({
+            "action": "fit_window_to_screen",
+            "display_dpi": 144.0,
+            "window_width": 1600,
+            "window_height": 750,
+            "scale_preference": "2.5"
+        }))
+        .expect("pinned 2.5x fit");
+        let gui = GuiLayoutTarget::resolve(1600, 750, 144.0, Some(2.5), 24);
+        let entry = &prof["displays"][0];
+        let fitted = &fit["fitted"];
+        assert_eq!(entry["physical_width"], 4000);
+        assert_eq!(entry["physical_height"], 1875);
+        assert_eq!(fitted["physical_width"], 4000);
+        assert_eq!(fitted["physical_height"], 1875);
+        assert_eq!((gui.physical_width, gui.physical_height), (4000, 1875));
+        assert_eq!(entry["resolution"], "3840x2160");
+        assert_eq!(
+            entry["summary"],
+            "4000x1875 3840x2160 at 150% -> layout scale 2.50"
+        );
+        assert_eq!(entry["summary"], entry["declared_summary"]);
+
+        // P2-5 & P3-7: Live 2560x1440 monitor reports exact monitor bounds (2560x1440, never 2561x1440)
+        // and the exact physical window, effective scale, and metrics the live GUI draws.
+        for (dpi, pin_str, pin_opt, want_w, want_h, want_scale) in [
+            (96.0f32, "auto", None, 1200u32, 750u32, 1.0f32),
+            (144.0, "auto", None, 1800, 1125, 1.5),
+            (192.0, "auto", None, 2150, 1344, 2150.0 / 1200.0),
+            (144.0, "2", Some(2.0f32), 2150, 1344, 2150.0 / 1200.0),
+        ] {
+            let monitors = [LiveMonitor {
+                physical_width: 2560,
+                physical_height: 1440,
+                dpi,
+            }];
+            let live_prof = operation_with_monitors(
+                &json!({"action": "profile", "scale_preference": pin_str}),
+                &monitors,
+            )
+            .expect("live monitor profile");
+            let d = &live_prof["displays"][0];
+            assert_eq!(d["screen_width"], 2560);
+            assert_eq!(d["screen_height"], 1440);
+            assert_eq!(d["physical_width"], want_w);
+            assert_eq!(d["physical_height"], want_h);
+            let reported_scale = d["layout_scale"].as_f64().unwrap() as f32;
+            assert!(
+                (reported_scale - want_scale).abs() < 1e-3,
+                "dpi={dpi} pin={pin_str}: got {reported_scale}, expected {want_scale}"
+            );
+            let gui_target = GuiLayoutTarget::resolve(1200, 750, dpi, pin_opt, 24);
+            let (gw, gh) = gui_target.fitted_window_size(2560, 1440);
+            let gscale = gui_target.effective_scale_for_client(gw, gh);
+            assert_eq!((gw, gh), (want_w, want_h));
+            assert!((reported_scale - gscale).abs() < 1e-5);
+            let want_metrics = LayoutMetrics::at(gscale);
+            assert_eq!(d["metrics"]["margin"], want_metrics.margin);
+            assert_eq!(d["metrics"]["row_height"], want_metrics.row_height);
+        }
     }
 }

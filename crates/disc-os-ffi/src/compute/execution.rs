@@ -376,12 +376,19 @@ struct BindingTableDesc {
     gpu_handle: u64,
     count: u32,
 }
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct BufferBinding {
     buffer: Raw,
     offset: u64,
     bytes: u64,
 }
+#[repr(C)]
+struct BufferArrayBinding {
+    binding_count: u32,
+    bindings: *const BufferBinding,
+}
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct BindingDesc {
     kind: u32,
@@ -896,10 +903,12 @@ unsafe fn readback(resource: Raw, count: usize) -> Result<Vec<f32>, String> {
     if mapped.is_null() {
         return Err("Map readback resource returned no data".into());
     }
-    let values = core::slice::from_raw_parts(mapped as *const u16, count)
-        .iter()
-        .map(|&value| half::from_f16(value))
-        .collect();
+    let lut = half::from_f16_lut();
+    let src = core::slice::from_raw_parts(mapped as *const u16, count);
+    let mut values = Vec::with_capacity(count);
+    for &value in src {
+        values.push(lut[usize::from(value)]);
+    }
     let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) = transmute(method(resource, 9));
     unmap(resource, 0, null());
     Ok(values)
@@ -1410,4 +1419,595 @@ fn execute(
         }
         Ok(result)
     }
+}
+
+struct ModelExecState {
+    shared: bool,
+    queue: Com,
+    allocator: Com,
+    list: Com,
+    fence: Com,
+    recorder: Com,
+    exec_heap: Com,
+    exec_table: Com,
+    input: Com,
+    output: Com,
+    upload_pixels: Option<Com>,
+    readback_buffer: Option<Com>,
+    exec_temp: Option<Com>,
+    fence_value: u64,
+    list_open: bool,
+    input_f16: Vec<u16>,
+    _op_reservation: Arc<Reservation>,
+}
+
+// SAFETY: Access to ModelExecState is serialized behind CachedModelGraph::exec_state Mutex.
+unsafe impl Send for ModelExecState {}
+
+struct CachedModelGraph {
+    d3d: Com,
+    graph: graph::CompiledModelGraph,
+    persistent: Option<Com>,
+    _reservation: Arc<Reservation>,
+    exec_state: Mutex<Option<ModelExecState>>,
+    last_used: AtomicU64,
+}
+
+unsafe impl Send for CachedModelGraph {}
+unsafe impl Sync for CachedModelGraph {}
+
+#[derive(Default)]
+struct ModelGraphCache {
+    entries: HashMap<(String, u32, u32, [u64; 2]), Arc<CachedModelGraph>>,
+    clock: u64,
+}
+
+static MODEL_GRAPHS: OnceLock<Mutex<ModelGraphCache>> = OnceLock::new();
+
+fn model_graphs() -> &'static Mutex<ModelGraphCache> {
+    MODEL_GRAPHS.get_or_init(|| Mutex::new(ModelGraphCache::default()))
+}
+
+unsafe fn bind_model_initializer(
+    table: Raw,
+    init_inputs: &[BufferBinding],
+    persistent: Option<&BufferBinding>,
+) {
+    let array_binding = BufferArrayBinding {
+        binding_count: init_inputs.len() as u32,
+        bindings: init_inputs.as_ptr(),
+    };
+    let input_desc = BindingDesc {
+        kind: 2, // DML_BINDING_TYPE_BUFFER_ARRAY
+        desc: &array_binding as *const _ as *const c_void,
+    };
+    let output_desc = persistent.map_or(
+        BindingDesc {
+            kind: 0,
+            desc: null(),
+        },
+        |item| BindingDesc {
+            kind: 1,
+            desc: item as *const _ as *const c_void,
+        },
+    );
+    let inputs: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+        transmute(method(table, 8));
+    let outputs: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+        transmute(method(table, 9));
+    inputs(table, 1, &input_desc);
+    outputs(table, 1, &output_desc);
+}
+
+fn prepare_model(
+    device: &Device,
+    width: u32,
+    height: u32,
+    layers: &[super::ModelLayer<'_>],
+    mut reservation: Reservation,
+    cache: &mut GraphCache,
+) -> Result<CachedModelGraph, String> {
+    let d3d = create_device(device)?;
+    let mut compiled_model = graph::compile_model(d3d.0, width, height, layers)?;
+    let exec_props = unsafe { binding_properties(compiled_model.compiled) };
+    let weights_bytes = ((compiled_model.weights_blob.len() * 2) as u64).max(4);
+    let cache_bytes = compiled_model
+        .input_bytes
+        .saturating_add(compiled_model.output_bytes)
+        .saturating_add(exec_props.persistent_bytes)
+        .saturating_add(exec_props.temporary_bytes)
+        .saturating_add(weights_bytes);
+    expand_reservation(cache, &mut reservation, cache_bytes)?;
+
+    let (persistent, reservation) = unsafe {
+        let initializer = create_initializer(compiled_model.dml_device, compiled_model.compiled)?;
+        let init_props = binding_properties(initializer.0);
+        expand_reservation(
+            cache,
+            &mut reservation,
+            cache_bytes.saturating_add(init_props.temporary_bytes),
+        )?;
+        let reservation = Arc::new(reservation);
+
+        let persistent = if exec_props.persistent_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.persistent_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let init_temp = if init_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, init_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        // Upload the packed static weights blob once into a default GPU buffer
+        // so IDMLOperatorInitializer copies & transforms all 34 layers into `persistent`.
+        let weights_gpu = create_buffer(d3d.0, 1, weights_bytes, 0x400, 4)?;
+        let weights_upload = create_buffer(
+            d3d.0,
+            2,
+            weights_bytes,
+            0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200,
+            0,
+        )?;
+        upload(weights_upload.0, &compiled_model.weights_blob)?;
+
+        let mut init_inputs = vec![
+            BufferBinding {
+                buffer: null_mut(),
+                offset: 0,
+                bytes: 0,
+            };
+            compiled_model.total_graph_inputs
+        ];
+        for slice in &compiled_model.weight_slices {
+            init_inputs[slice.graph_input] = BufferBinding {
+                buffer: weights_gpu.0,
+                offset: slice.offset_bytes,
+                bytes: slice.size_bytes,
+            };
+        }
+
+        let heap = create_descriptor_heap(d3d.0, init_props.count)?;
+        let table = create_binding_table(
+            compiled_model.dml_device,
+            initializer.0,
+            heap.0,
+            init_props.count,
+        )?;
+        let temp_binding = init_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: init_props.temporary_bytes,
+        });
+        let persistent_binding = persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        bind_single(table.0, 10, temp_binding.as_ref());
+        bind_model_initializer(table.0, &init_inputs, persistent_binding.as_ref());
+
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let recorder = create_recorder(compiled_model.dml_device)?;
+
+        copy(list.0, weights_gpu.0, weights_upload.0, weights_bytes);
+        transition(list.0, weights_gpu.0, 0x400, 8);
+        set_heap(list.0, heap.0);
+        record_dispatch(recorder.0, list.0, initializer.0, table.0);
+        submit(
+            false,
+            queue.0,
+            list.0,
+            fence.0,
+            1,
+            &[
+                d3d.0,
+                compiled_model.dml_device,
+                compiled_model.compiled,
+                initializer.0,
+                queue.0,
+                allocator.0,
+                list.0,
+                fence.0,
+                recorder.0,
+                heap.0,
+                table.0,
+                weights_gpu.0,
+                weights_upload.0,
+                persistent.as_ref().map_or(null_mut(), |item| item.0),
+                init_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[Arc::clone(&reservation)],
+        )?;
+        // Static weights are now owned inside DirectML's persistent VRAM buffer.
+        compiled_model.weights_blob.clear();
+        compiled_model.weights_blob.shrink_to_fit();
+        (persistent, reservation)
+    };
+
+    Ok(CachedModelGraph {
+        d3d,
+        graph: compiled_model,
+        persistent,
+        _reservation: reservation,
+        exec_state: Mutex::new(None),
+        last_used: AtomicU64::new(0),
+    })
+}
+
+fn create_model_exec_state(
+    cached: &CachedModelGraph,
+    shared_allowed: bool,
+    operation_reservation: &Arc<Reservation>,
+) -> Result<ModelExecState, String> {
+    let d3d = &cached.d3d;
+    let graph = &cached.graph;
+    unsafe {
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let recorder = create_recorder(graph.dml_device)?;
+        let exec_props = binding_properties(graph.compiled);
+
+        let shared = if shared_allowed {
+            (|| {
+                Some((
+                    create_shared_buffer(d3d.0, graph.input_bytes).ok()?,
+                    create_shared_buffer(d3d.0, graph.output_bytes).ok()?,
+                ))
+            })()
+        } else {
+            None
+        };
+        let use_shared = shared.is_some();
+        let (input, output) = match shared {
+            Some(pair) => pair,
+            None => (
+                create_buffer(d3d.0, 1, graph.input_bytes, 0x400, 4)?,
+                create_buffer(d3d.0, 1, graph.output_bytes, 8, 4)?,
+            ),
+        };
+        let upload_pixels = if use_shared {
+            None
+        } else {
+            Some(create_buffer(
+                d3d.0,
+                2,
+                graph.input_bytes,
+                0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200,
+                0,
+            )?)
+        };
+        let readback_buffer = if use_shared {
+            None
+        } else {
+            Some(create_buffer(d3d.0, 3, graph.output_bytes, 0x400, 0)?)
+        };
+        let exec_temp = if exec_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let exec_heap = create_descriptor_heap(d3d.0, exec_props.count)?;
+        let exec_table = create_binding_table(
+            graph.dml_device,
+            graph.compiled,
+            exec_heap.0,
+            exec_props.count,
+        )?;
+
+        let input_binding = BufferBinding {
+            buffer: input.0,
+            offset: 0,
+            bytes: graph.input_bytes,
+        };
+        let mut input_descs = vec![
+            BindingDesc {
+                kind: 0, // DML_BINDING_TYPE_NONE for OWNED_BY_DML static weight inputs
+                desc: null(),
+            };
+            graph.total_graph_inputs
+        ];
+        input_descs[0] = BindingDesc {
+            kind: 1, // DML_BINDING_TYPE_BUFFER for frame input
+            desc: &input_binding as *const _ as *const c_void,
+        };
+        let bind_inputs_fn: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+            transmute(method(exec_table.0, 8));
+        bind_inputs_fn(exec_table.0, input_descs.len() as u32, input_descs.as_ptr());
+
+        bind_buffers(
+            exec_table.0,
+            9,
+            &[BufferBinding {
+                buffer: output.0,
+                offset: 0,
+                bytes: graph.output_bytes,
+            }],
+        );
+        let temp_binding = exec_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.temporary_bytes,
+        });
+        let persistent_binding = cached.persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        bind_single(exec_table.0, 10, temp_binding.as_ref());
+        bind_single(exec_table.0, 11, persistent_binding.as_ref());
+
+        Ok(ModelExecState {
+            shared: use_shared,
+            queue,
+            allocator,
+            list,
+            fence,
+            recorder,
+            exec_heap,
+            exec_table,
+            input,
+            output,
+            upload_pixels,
+            readback_buffer,
+            exec_temp,
+            fence_value: 0,
+            list_open: true,
+            input_f16: Vec::new(),
+            _op_reservation: Arc::clone(operation_reservation),
+        })
+    }
+}
+
+fn execute_model_cached(
+    cached: &CachedModelGraph,
+    pixels: &[f32],
+    output_count: usize,
+    shared_allowed: bool,
+    operation_reservation: &Arc<Reservation>,
+) -> Result<Vec<f32>, String> {
+    let d3d = &cached.d3d;
+    let graph = &cached.graph;
+    let mut guard = cached
+        .exec_state
+        .lock()
+        .map_err(|_| "DirectML execution state lock poisoned")?;
+    if guard.as_ref().is_some_and(|st| st.shared && !shared_allowed) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        *guard = Some(create_model_exec_state(
+            cached,
+            shared_allowed,
+            operation_reservation,
+        )?);
+    }
+    let state = guard.as_mut().expect("ModelExecState initialized");
+    let exec_result = unsafe {
+        if !state.list_open {
+            // ID3D12CommandAllocator::Reset (slot 8) + ID3D12GraphicsCommandList::Reset (slot 10).
+            let reset_alloc: unsafe extern "system" fn(Raw) -> i32 =
+                transmute(method(state.allocator.0, 8));
+            status(reset_alloc(state.allocator.0), "Reset command allocator")?;
+            let reset_list: unsafe extern "system" fn(Raw, Raw, Raw) -> i32 =
+                transmute(method(state.list.0, 10));
+            status(
+                reset_list(state.list.0, state.allocator.0, null_mut()),
+                "Reset command list",
+            )?;
+            state.list_open = true;
+        }
+        state.input_f16.clear();
+        if state.input_f16.capacity() < pixels.len() {
+            state.input_f16.reserve(pixels.len() - state.input_f16.len());
+        }
+        for &v in pixels {
+            state.input_f16.push(super::npu_tiles::half_finite(v)?);
+        }
+        upload(
+            state
+                .upload_pixels
+                .as_ref()
+                .map_or(state.input.0, |item| item.0),
+            &state.input_f16,
+        )?;
+        if let Some(upload_pixels) = &state.upload_pixels {
+            copy(state.list.0, state.input.0, upload_pixels.0, graph.input_bytes);
+            transition(state.list.0, state.input.0, 0x400, 8);
+        }
+        set_heap(state.list.0, state.exec_heap.0);
+        record_dispatch(
+            state.recorder.0,
+            state.list.0,
+            graph.compiled,
+            state.exec_table.0,
+        );
+        uav_barrier(state.list.0, state.output.0);
+        if let Some(readback_buffer) = &state.readback_buffer {
+            transition(state.list.0, state.output.0, 8, 0x800);
+            copy(
+                state.list.0,
+                readback_buffer.0,
+                state.output.0,
+                graph.output_bytes,
+            );
+            // Restore input to COPY_DEST (0x400) and output to UNORDERED_ACCESS (8)
+            // so the next frame starts in the exact initial resource states.
+            transition(state.list.0, state.output.0, 0x800, 8);
+            transition(state.list.0, state.input.0, 8, 0x400);
+        }
+        state.fence_value = state.fence_value.saturating_add(1);
+        state.list_open = false;
+        submit(
+            false,
+            state.queue.0,
+            state.list.0,
+            state.fence.0,
+            state.fence_value,
+            &[
+                d3d.0,
+                graph.dml_device,
+                graph.compiled,
+                state.queue.0,
+                state.allocator.0,
+                state.list.0,
+                state.fence.0,
+                state.recorder.0,
+                state.exec_heap.0,
+                state.exec_table.0,
+                state.input.0,
+                state.output.0,
+                state
+                    .upload_pixels
+                    .as_ref()
+                    .map_or(null_mut(), |item| item.0),
+                state
+                    .readback_buffer
+                    .as_ref()
+                    .map_or(null_mut(), |item| item.0),
+                cached.persistent.as_ref().map_or(null_mut(), |item| item.0),
+                state.exec_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[
+                Arc::clone(&cached._reservation),
+                Arc::clone(&state._op_reservation),
+            ],
+        )?;
+        let result = readback(
+            state
+                .readback_buffer
+                .as_ref()
+                .map_or(state.output.0, |item| item.0),
+            output_count,
+        )?;
+        let removed: unsafe extern "system" fn(Raw) -> i32 = transmute(method(d3d.0, 37));
+        status(removed(d3d.0), "compute device status")?;
+        if result.iter().any(|value| !value.is_finite()) {
+            return Err("DirectML model graph returned non-finite output".into());
+        }
+        Ok(result)
+    };
+    if exec_result.is_err() {
+        *guard = None;
+    }
+    exec_result
+}
+
+/// Execute an entire 3x3 Conv2d + Bias + PReLU neural SR model as one fused
+/// DirectML GPU graph on Windows (NVIDIA RTX 3090/4090/5090, AMD Radeon,
+/// Intel Arc/Iris/UHD, Qualcomm Adreno X1-85).
+pub(super) fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
+    let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
+    let output_count = width
+        .checked_mul(height)
+        .and_then(|c| c.checked_mul(output_channels))
+        .ok_or("DirectML model output overflow")?;
+    let device_key = super::JOB_DEVICE
+        .with_borrow(|choice| choice.clone())
+        .unwrap_or_default();
+    let key = (device_key, width_u32, height_u32, model_key);
+
+    let (cached, _operation_reservation) = {
+        let mut mcache = model_graphs()
+            .lock()
+            .map_err(|_| "DirectML model cache lock poisoned")?;
+        let mut gcache = graphs()
+            .lock()
+            .map_err(|_| "DirectML compute cache lock poisoned")?;
+        mcache.clock = mcache.clock.wrapping_add(1);
+        let now = mcache.clock;
+        if !mcache.entries.contains_key(&key) {
+            // Keep at most 4 fused model graphs cached so VRAM stays bounded.
+            while mcache.entries.len() >= 4 {
+                let oldest = mcache
+                    .entries
+                    .iter()
+                    .filter(|(_, item)| Arc::strong_count(item) == 1)
+                    .min_by_key(|(_, item)| item.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        mcache.entries.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            let projected = u64::try_from(pixels.len() + output_count)
+                .map_err(|_| "DirectML model projection overflow")?
+                .saturating_mul(2);
+            let reservation = reserve(&mut gcache, projected)?;
+            let device = adapters::select(false)?;
+            let prepared = prepare_model(&device, width_u32, height_u32, layers, reservation, &mut gcache)?;
+            prepared.last_used.store(now, Ordering::Relaxed);
+            mcache.entries.insert(key.clone(), Arc::new(prepared));
+        }
+        let cached = Arc::clone(
+            mcache
+                .entries
+                .get(&key)
+                .ok_or("DirectML cached model graph vanished")?,
+        );
+        cached.last_used.store(now, Ordering::Relaxed);
+        let has_exec = cached
+            .exec_state
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let op_res = if has_exec {
+            Arc::new(Reservation(0))
+        } else {
+            let properties = unsafe { binding_properties(cached.graph.compiled) };
+            let op_bytes = cached
+                .graph
+                .input_bytes
+                .saturating_add(cached.graph.output_bytes)
+                .saturating_mul(2)
+                .saturating_add(properties.temporary_bytes);
+            Arc::new(reserve(&mut gcache, op_bytes)?)
+        };
+        (cached, op_res)
+    };
+
+    let shared_allowed = unsafe { coherent_memory(cached.d3d.0) };
+    let result = match execute_model_cached(
+        &cached,
+        pixels,
+        output_count,
+        shared_allowed,
+        &_operation_reservation,
+    ) {
+        Err(_) if shared_allowed && check_pending(false).is_ok() => execute_model_cached(
+            &cached,
+            pixels,
+            output_count,
+            false,
+            &_operation_reservation,
+        ),
+        other => other,
+    };
+    if result.is_err() {
+        if let Ok(mut mcache) = model_graphs().lock() {
+            if mcache
+                .entries
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &cached))
+            {
+                mcache.entries.remove(&key);
+            }
+        }
+    }
+    result
 }

@@ -9,14 +9,17 @@ fn product(values: &[usize]) -> Result<usize, String> {
     })
 }
 
-fn half_finite(value: f32) -> Result<u16, String> {
+pub(super) fn half_finite(value: f32) -> Result<u16, String> {
     if !value.is_finite() {
         return Err("NPU tensor contains non-finite input".into());
     }
     let bits = half::to_f16(value);
     let roundtrip = half::from_f16(bits);
-    if !roundtrip.is_finite() || (value != 0.0 && roundtrip == 0.0) {
-        return Err("NPU binary16 cannot represent input; use CPU fallback".into());
+    // A magnitude below binary16's smallest subnormal flushes to signed zero,
+    // which matches the device's FP16 path. Overflow is the only
+    // representability failure that must keep a layer on the CPU fallback.
+    if !roundtrip.is_finite() {
+        return Err("NPU binary16 overflow; use CPU fallback".into());
     }
     Ok(bits)
 }
@@ -117,7 +120,7 @@ pub(super) fn dispatch(
     Ok((result, detail))
 }
 
-fn model_filters(
+pub(super) fn model_filters(
     weights: &[f32],
     input_channels: usize,
     output_channels: usize,
@@ -213,6 +216,133 @@ pub(super) fn convolve(
     Ok((result, detail))
 }
 
+#[cfg(windows)]
+pub(super) fn convolve_model_nhwc_f16_into(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+    input_buf: &mut Vec<u16>,
+    output_buf: &mut Vec<u16>,
+) -> Result<String, String> {
+    let plane = product(&[width, height])?;
+    if width == 0
+        || height == 0
+        || layers.is_empty()
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != product(&[plane, input_channels])?
+    {
+        return Err("NPU model dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("NPU model layers do not form one channel chain".into());
+    }
+    let in_count = product(&[plane, input_channels])?;
+    input_buf.clear();
+    if input_buf.capacity() < in_count {
+        input_buf
+            .try_reserve_exact(in_count - input_buf.capacity())
+            .map_err(|e| e.to_string())?;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..input_channels {
+                input_buf.push(half_finite(pixels[c * plane + y * width + x])?);
+            }
+        }
+    }
+    let shape = [
+        1,
+        u32::try_from(height).map_err(|_| "NPU height exceeds u32")?,
+        u32::try_from(width).map_err(|_| "NPU width exceeds u32")?,
+        u32::try_from(input_channels).map_err(|_| "NPU channels exceed u32")?,
+    ];
+    let detail =
+        super::npu_graph::execute_model_into(input_buf, shape, layers, model_key, output_buf)?;
+    let count = product(&[plane, output_channels])?;
+    if output_buf.len() != count {
+        return Err(format!(
+            "NPU model graph returned {} values; expected {count}",
+            output_buf.len()
+        ));
+    }
+    Ok(detail)
+}
+
+#[cfg(windows)]
+pub(super) fn convolve_model_nhwc_f16(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<(Vec<u16>, String), String> {
+    let mut input_buf = Vec::new();
+    let mut output_buf = Vec::new();
+    let detail = convolve_model_nhwc_f16_into(
+        pixels,
+        width,
+        height,
+        layers,
+        input_channels,
+        output_channels,
+        model_key,
+        &mut input_buf,
+        &mut output_buf,
+    )?;
+    Ok((output_buf, detail))
+}
+
+#[cfg(windows)]
+pub(super) fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<(Vec<f32>, String), String> {
+    let (output, detail) = convolve_model_nhwc_f16(
+        pixels,
+        width,
+        height,
+        layers,
+        input_channels,
+        output_channels,
+        model_key,
+    )?;
+    let plane = product(&[width, height])?;
+    let count = product(&[plane, output_channels])?;
+    let lut = half::from_f16_lut();
+    let mut result = vec![0.0f32; count];
+    for y in 0..height {
+        for x in 0..width {
+            let base = (y * width + x) * output_channels;
+            let px = y * width + x;
+            for o in 0..output_channels {
+                let value = lut[usize::from(output[base + o])];
+                if !value.is_finite() {
+                    return Err("NPU model graph returned non-finite output".into());
+                }
+                result[o * plane + px] = value;
+            }
+        }
+    }
+    Ok((result, detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,9 +355,13 @@ mod tests {
         assert_eq!(half::from_f16(packed[35]), 1.0);
     }
     #[test]
-    fn rejects_unrepresentable_and_nonfinite() {
+    fn flushes_tiny_values_and_rejects_overflow_or_nonfinite() {
         assert!(half_finite(f32::INFINITY).is_err());
-        assert!(half_finite(f32::MIN_POSITIVE).is_err());
+        assert!(half_finite(f32::NAN).is_err());
+        assert!(half_finite(f32::MAX).is_err());
+        // Below binary16's smallest subnormal the packing flushes to signed zero.
+        assert_eq!(half_finite(f32::MIN_POSITIVE).unwrap(), 0);
+        assert_eq!(half_finite(-f32::MIN_POSITIVE).unwrap(), 0x8000);
     }
     #[test]
     fn filter_layout_and_phase_sums() {

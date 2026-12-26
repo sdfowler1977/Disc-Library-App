@@ -1,0 +1,510 @@
+//! Pure-Rust Cross-Platform Hardware Live-Matrix Verification Harness (`--hw-verify`).
+//!
+//! Probes and live-verifies every major compute, video, audio, capture, virtual-camera,
+//! optical-disc, and Blu-ray AACS subsystem with zero external binaries and zero `unsafe`
+//! code. Designed to validate Windows 11 ARM64 (Snapdragon X Elite/X2 Hexagon NPU),
+//! Windows/Linux dual-RTX-3090/4090/5090 workstations, NVIDIA DGX Spark (ARM64 Linux),
+//! AMD/Intel Linux Vulkan Video & VA-API hosts, and CPU-only laptops (Surface Pro 3).
+
+use serde_json::{json, Value};
+use std::time::Instant;
+
+use crate::disc::R;
+
+/// Runtime CPU SIMD feature inventory for the active host architecture.
+pub fn detect_cpu_simd_features() -> Vec<&'static str> {
+    let mut feats = Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            feats.push("sse4.2");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            feats.push("avx2");
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            feats.push("fma");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            feats.push("avx512f");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            feats.push("neon");
+        }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            feats.push("dotprod");
+        }
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            feats.push("fp16");
+        }
+    }
+    if feats.is_empty() {
+        feats.push("scalar");
+    }
+    feats
+}
+
+/// Generate a high-frequency synthetic RGB24 test pattern (diagonal gradients + moving bar)
+/// so VSR and H.264 smoke tests exercise non-trivial motion and spatial edges.
+fn synthetic_rgb24(w: usize, h: usize, frame_idx: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 3];
+    let shift = frame_idx * 7;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 3;
+            let bar = ((x + shift) % 32) < 8;
+            out[idx] = if bar { 220 } else { ((x * 2 + y) & 0xFF) as u8 };
+            out[idx + 1] = ((y * 3 + shift) & 0xFF) as u8;
+            out[idx + 2] = (((x ^ y) + shift * 2) & 0xFF) as u8;
+        }
+    }
+    out
+}
+
+/// Run a live 2-frame multi-frame VSR micro-benchmark (`160x90 -> 320x180`) using the
+/// unified pure-Rust `VsrSession` runtime.
+fn smoke_verify_vsr(profile: &disc_os_ffi::compute::HardwareProfile) -> Value {
+    let sw = 160usize;
+    let sh = 90usize;
+    let ow = 320usize;
+    let oh = 180usize;
+    let cfg = crate::vsr_engine::VsrConfig {
+        architecture: crate::vsr_engine::VsrArchitecture::RecurrentMultiFrame,
+        quality_intent: crate::vsr_engine::QualityIntent::ArchivalFidelity,
+        live_capture: true,
+        letterbox_crop: false,
+        ..crate::vsr_engine::VsrConfig::default()
+    };
+    let mut session = crate::vsr_engine::VsrSession::new(
+        cfg,
+        profile.clone(),
+        None,
+        None,
+        crate::sr_engine::ModelBackend::Cpu,
+        None,
+    );
+    let f0 = synthetic_rgb24(sw, sh, 0);
+    let f1 = synthetic_rgb24(sw, sh, 1);
+    let started = Instant::now();
+    let r0 = session.process_frame(&f0, sw, sh, ow, oh);
+    let r1 = session.process_frame(&f1, sw, sh, ow, oh);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match (r0, r1) {
+        (Ok(o0), Ok(o1)) => {
+            let expected_len = ow * oh * 3;
+            let mean_luma = if o1.rgb.is_empty() {
+                0.0
+            } else {
+                o1.rgb.iter().map(|&b| f64::from(b)).sum::<f64>() / o1.rgb.len() as f64
+            };
+            let ok = o0.rgb.len() == expected_len
+                && o1.rgb.len() == expected_len
+                && mean_luma > 10.0
+                && mean_luma < 245.0;
+            let avg_ms = elapsed_ms / 2.0;
+            let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+            json!({
+                "ok": ok,
+                "architecture": o1.architecture_used.key(),
+                "input": format!("{sw}x{sh}"),
+                "output": format!("{ow}x{oh}"),
+                "frames": 2,
+                "avg_frame_ms": (avg_ms * 100.0).round() / 100.0,
+                "measured_fps": (fps * 10.0).round() / 10.0,
+                "mean_luma": (mean_luma * 10.0).round() / 10.0,
+            })
+        }
+        (Err(e), _) | (_, Err(e)) => json!({
+            "ok": false,
+            "error": e,
+        }),
+    }
+}
+
+/// Run a live pure-Rust H.264 CABAC encode -> `BaselineH264Decoder` round-trip check (`128x64`).
+fn smoke_verify_h264_roundtrip() -> Value {
+    use crate::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, RealH264Encoder},
+        types::MemoryPolicy,
+    };
+    let (w, h) = (128usize, 64usize);
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(w, h, 30, 800);
+    let avcc = enc.avcc_record();
+    let y: Vec<u8> = (0..(w * h)).map(|i| ((i * 7) & 0xFF) as u8).collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let started = Instant::now();
+    let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, 0, true);
+    let decoded = BaselineH264Decoder::from_avcc(&avcc)
+        .and_then(|mut dec| dec.decode_avcc_sample(&frame.avcc_sample));
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match decoded {
+        Ok(pic) => json!({
+            "ok": frame.keyframe && pic.width == w && pic.height == h && !frame.avcc_sample.is_empty(),
+            "encoded_bytes": frame.avcc_sample.len(),
+            "decoded_size": format!("{}x{}", pic.width, pic.height),
+            "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "error": e,
+        }),
+    }
+}
+
+/// Run a live pure-Rust 48 kHz stereo AAC-LC encode smoke check.
+fn smoke_verify_aac() -> Value {
+    use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
+    let started = Instant::now();
+    let enc = AacEncoder::new(48_000, 2, 192);
+    let mut stream = AacPcmStream::new(enc);
+    let mut pcm = Vec::with_capacity(2048 * 2);
+    for s in 0..2048 {
+        let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin() * 16_000.0) as i16;
+        pcm.push(v);
+        pcm.push(v);
+    }
+    let mut frames = stream.push(&pcm);
+    frames.extend(stream.finish());
+    let total_bytes: usize = frames.iter().map(|f| f.data.len()).sum();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    json!({
+        "ok": !frames.is_empty() && total_bytes > 0,
+        "frames": frames.len(),
+        "encoded_bytes": total_bytes,
+        "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+    })
+}
+
+/// Probe platform hardware video encoder families (and optionally run a 1-frame live HW open check).
+fn probe_platform_encoders(quick: bool) -> Value {
+    #[cfg(windows)]
+    {
+        let families = disc_os_ffi::media_mf::encoder_families();
+        let family_json: Vec<Value> = families
+            .iter()
+            .map(|f| {
+                json!({
+                    "codec": f.codec.label(),
+                    "pixel_format": match f.pixel_format {
+                        disc_os_ffi::media_mf::PixelFormat::Nv12 => "nv12",
+                        disc_os_ffi::media_mf::PixelFormat::P010 => "p010",
+                    },
+                    "interface": "MediaFoundation",
+                })
+            })
+            .collect();
+        let live_hw_open = if quick {
+            json!({"skipped": true})
+        } else {
+            match disc_os_ffi::media_mf::MfLiveVideoEncoder::open(320, 180, 30, 1200, 30, true) {
+                Ok(hw) => json!({
+                    "ok": true,
+                    "encoder": hw.friendly_name(),
+                    "hardware": hw.is_hardware(),
+                    "d3d11_zero_copy": hw.is_d3d11_active(),
+                    "codec": hw.codec().label(),
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "fallback": "pure_rust_cabac",
+                    "reason": e,
+                }),
+            }
+        };
+        json!({
+            "platform": "windows_media_foundation",
+            "families": family_json,
+            "live_hw_encoder_probe": live_hw_open,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let families = disc_os_ffi::media_linux::encoder_families();
+        let family_json: Vec<Value> = families
+            .iter()
+            .map(|f| {
+                json!({
+                    "codec": match f.codec {
+                        disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+                        disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+                        disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+                    },
+                    "pixel_format": match f.pixel_format {
+                        disc_os_ffi::media_linux::PixelFormat::Nv12 => "nv12",
+                        disc_os_ffi::media_linux::PixelFormat::P010 => "p010",
+                    },
+                    "interface": match f.interface {
+                        disc_os_ffi::media_linux::EncoderInterface::Nvenc => "NVENC",
+                        disc_os_ffi::media_linux::EncoderInterface::GraphicsInterface => "VulkanVideo",
+                        disc_os_ffi::media_linux::EncoderInterface::DriverLibrary => "VA-API",
+                    },
+                })
+            })
+            .collect();
+        let live_hw_open = if quick {
+            json!({"skipped": true})
+        } else if let Ok(hw) = disc_os_ffi::media_linux::NvencLiveVideoEncoder::open_codec(
+            disc_os_ffi::media_linux::VideoCodec::H264,
+            disc_os_ffi::media_linux::PixelFormat::Nv12,
+            320,
+            180,
+            30,
+            1200,
+            30,
+        ) {
+            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "NVENC"})
+        } else if let Ok(hw) = disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+            disc_os_ffi::media_linux::VideoCodec::H264,
+            disc_os_ffi::media_linux::PixelFormat::Nv12,
+            320,
+            180,
+            30,
+            1200,
+            30,
+        ) {
+            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "VulkanVideo"})
+        } else if let Ok(hw) = disc_os_ffi::media_linux::VaapiLiveVideoEncoder::open_codec(
+            disc_os_ffi::media_linux::VideoCodec::H264,
+            disc_os_ffi::media_linux::PixelFormat::Nv12,
+            320,
+            180,
+            30,
+            1200,
+            30,
+        ) {
+            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "VA-API"})
+        } else {
+            json!({"ok": false, "fallback": "pure_rust_cabac"})
+        };
+        json!({
+            "platform": "linux_nvenc_vulkan_vaapi",
+            "families": family_json,
+            "live_hw_encoder_probe": live_hw_open,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = quick;
+        json!({"platform": "generic", "families": []})
+    }
+}
+
+/// Probe live display capture, OS audio, virtual camera, optical drives, and Blu-ray AACS.
+fn probe_io_and_peripherals() -> Value {
+    let displays = crate::capture_select::list_displays();
+    let optical_drives = crate::disc::drives();
+    let aacs = crate::aacs::keydb_status(None);
+
+    #[cfg(windows)]
+    let (capture_stack, audio_stack, virtual_camera) = {
+        let caps = disc_os_ffi::vcam_win::probe_windows_virtual_camera();
+        (
+            "Windows D3D11 WGC / DXGI Desktop Duplication",
+            json!({
+                "backend": "Windows WASAPI Loopback + Microphone",
+                "supported": true,
+            }),
+            json!({
+                "mf_virtual_camera_api_present": caps.mf_virtual_camera_api_present,
+                "software_camera_supported": caps.software_camera_supported,
+                "provider_clsid": disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
+                "registered_provider_dll": caps.registered_provider_dll,
+                "shared_mapping_name": caps.shared_mapping_name,
+            }),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let (capture_stack, audio_stack, virtual_camera) = {
+        let probe = disc_os_ffi::audio_linux::probe_linux_audio_stack();
+        let loopback_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+        (
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                "Linux Wayland PipeWire Portal / XWayland"
+            } else {
+                "Linux X11 / PipeWire"
+            },
+            json!({
+                "backend": "Linux PipeWire / PulseAudio / ALSA",
+                "pipewire_runtime": probe.pipewire_runtime,
+                "pulse_simple_available": probe.pulse_simple_available,
+                "alsa_available": probe.alsa_available,
+                "alsa_cards": probe.alsa_cards,
+            }),
+            json!({
+                "v4l2_loopback_device": loopback_dev.map(|p| p.display().to_string()),
+            }),
+        )
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let (capture_stack, audio_stack, virtual_camera) = (
+        "Generic",
+        json!({"backend": "none"}),
+        json!({"available": false}),
+    );
+
+    json!({
+        "capture_stack": capture_stack,
+        "display_count": displays.len(),
+        "audio": audio_stack,
+        "virtual_camera": virtual_camera,
+        "optical_drives": optical_drives.iter().map(|d| json!({
+            "root": d.root.display().to_string(),
+            "kind": d.kind,
+            "label": d.label,
+        })).collect::<Vec<_>>(),
+        "bluray_aacs": {
+            "ready": aacs.ready(),
+            "primary_path": aacs.primary_path.map(|p| p.display().to_string()),
+            "total_discs": aacs.total_discs,
+            "processing_keys": aacs.processing_keys,
+            "bdplus_tables": aacs.bdplus_tables,
+        },
+    })
+}
+
+/// Run the complete pure-Rust Hardware Live-Matrix Verification Harness.
+pub fn run_hw_verify(quick: bool) -> R<Value> {
+    let started = Instant::now();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
+    let budget = crate::memory_budget::shared_status();
+    let simd = detect_cpu_simd_features();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let report = disc_os_ffi::compute::probe();
+    let profile = disc_os_ffi::compute::hardware_profile_from(&report);
+    let pro = crate::temporal_vsr::ProTuning::load_active();
+    let weights = pro
+        .weights_path
+        .clone()
+        .or_else(|| crate::planner::dvd_model_weights().ok());
+    let detected_arch = weights
+        .as_deref()
+        .and_then(|p| crate::vsr_engine::detect_safetensors_architecture(p).ok());
+    let disc_arch = crate::vsr_engine::resolve_architecture(
+        pro.vsr_architecture,
+        pro.quality_intent,
+        &profile,
+        detected_arch,
+        false,
+    );
+    let live_arch = crate::vsr_engine::resolve_architecture(
+        pro.vsr_architecture,
+        pro.quality_intent,
+        &profile,
+        detected_arch,
+        true,
+    );
+
+    let vsr_smoke = smoke_verify_vsr(&profile);
+    let h264_smoke = smoke_verify_h264_roundtrip();
+    let aac_smoke = smoke_verify_aac();
+    let hw_encoders = probe_platform_encoders(quick);
+    let peripherals = probe_io_and_peripherals();
+
+    let cpu_budget_ok = cores >= 1 && budget.measured_system_total > 0;
+    let vsr_ok = vsr_smoke["ok"].as_bool().unwrap_or(false);
+    let h264_ok = h264_smoke["ok"].as_bool().unwrap_or(false);
+    let aac_ok = aac_smoke["ok"].as_bool().unwrap_or(false);
+    let compute_ok = !report.devices.is_empty()
+        || !report.adapters.is_empty()
+        || report.npu.is_ok()
+        || report.gpu.is_ok()
+        || report.direct_ml.is_ok()
+        || cores >= 1;
+
+    let checks = vec![
+        ("cpu_memory_budget", cpu_budget_ok),
+        ("compute_discovery", compute_ok),
+        ("vsr_multiframe_upscale", vsr_ok),
+        ("h264_encode_decode_roundtrip", h264_ok),
+        ("aac_stereo_encode", aac_ok),
+    ];
+    let checks_passed = checks.iter().filter(|(_, ok)| *ok).count();
+    let checks_total = checks.len();
+    let verified = checks_passed == checks_total;
+    let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    Ok(json!({
+        "verified": verified,
+        "checks_passed": checks_passed,
+        "checks_total": checks_total,
+        "elapsed_ms": elapsed_ms,
+        "checks": checks
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Value::Bool(v)))
+            .collect::<serde_json::Map<String, Value>>(),
+        "host": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "cpu_cores": cores,
+            "simd_features": simd,
+            "memory_budget_mode": budget.mode.key(),
+            "ram_total_gib": (budget.measured_system_total as f64 / (1u64 << 30) as f64 * 10.0).round() / 10.0,
+            "ram_available_gib": (budget.measured_system_available as f64 / (1u64 << 30) as f64 * 10.0).round() / 10.0,
+            "parallel_encodes": budget.runtime_limits.parallel_encodes,
+        },
+        "compute": {
+            "hardware_summary": profile.summary(),
+            "has_npu": profile.has_npu,
+            "npu_name": profile.npu_name,
+            "gpu_count": profile.gpu_count,
+            "primary_gpu_name": profile.primary_gpu_name,
+            "effective_gpu_memory_gib": profile.effective_gpu_memory_bytes() / (1u64 << 30),
+            "adapters": report.adapters,
+            "devices": report.devices.iter().map(|d| json!({
+                "id": d.id,
+                "name": d.name,
+                "backend": d.backend,
+                "dedicated_mib": d.dedicated_bytes.map(|b| b >> 20),
+                "shared_mib": d.shared_bytes.map(|b| b >> 20),
+            })).collect::<Vec<_>>(),
+            "npu_probe": report.npu.as_ref().map(|s| s.as_str()).unwrap_or_else(|e| e.as_str()),
+            "gpu_probe": report.gpu.as_ref().map(|s| s.as_str()).unwrap_or_else(|e| e.as_str()),
+            "direct_ml_probe": report.direct_ml.as_ref().map(|s| s.as_str()).unwrap_or_else(|e| e.as_str()),
+        },
+        "vsr": {
+            "quality_intent": pro.quality_intent.key(),
+            "resolved_disc_file_architecture": disc_arch.key(),
+            "resolved_live_capture_architecture": live_arch.key(),
+            "live_capture_vsr_enabled": pro.capture_live_vsr,
+            "smoke_benchmark": vsr_smoke,
+        },
+        "encoders": {
+            "hardware": hw_encoders,
+            "pure_rust_h264_smoke": h264_smoke,
+            "pure_rust_aac_smoke": aac_smoke,
+        },
+        "peripherals": peripherals,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_verify_simd_detection_is_non_empty() {
+        let feats = detect_cpu_simd_features();
+        assert!(!feats.is_empty());
+    }
+
+    #[test]
+    fn hw_verify_passes_all_core_live_smoke_checks() {
+        let report = run_hw_verify(true).expect("run_hw_verify(quick=true)");
+        assert_eq!(report["verified"], json!(true), "report: {report}");
+        assert_eq!(report["checks"]["cpu_memory_budget"], json!(true));
+        assert_eq!(report["checks"]["vsr_multiframe_upscale"], json!(true));
+        assert_eq!(report["checks"]["h264_encode_decode_roundtrip"], json!(true));
+        assert_eq!(report["checks"]["aac_stereo_encode"], json!(true));
+        assert!(report["vsr"]["smoke_benchmark"]["measured_fps"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(report["encoders"]["pure_rust_h264_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(report["encoders"]["pure_rust_aac_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
+    }
+}

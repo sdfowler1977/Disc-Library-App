@@ -55,7 +55,7 @@ use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::mp4::{read_sample, read_tracks, Mp4Track, Mp4Writer};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::source::{self, SourceKind as SourceFileKind};
-use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+use crate::media_pipeline::types::MediaTags;
 use crate::replay_buffer::CaptureMode;
 
 /// The title the proof files carry. A fixed title keeps the metadata free of
@@ -708,7 +708,7 @@ impl BasicRecorder {
             writer: None,
             encoder: None,
             clip: None,
-            topology: ComputeTopology::discover(MemoryPolicy::Standard, false),
+            topology: crate::media_pipeline::active_topology(false),
             width: 0,
             height: 0,
             frames: 0,
@@ -997,7 +997,7 @@ impl StudioSink {
                 avcc,
             )),
             clip_target,
-            topology: ComputeTopology::discover(MemoryPolicy::Standard, false),
+            topology: crate::media_pipeline::active_topology(false),
             width: geometry.width,
             height: geometry.height,
             pts_us: 0,

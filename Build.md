@@ -1,28 +1,70 @@
-# Disc Library 0.2 source
+# Building & Testing Disc Library
 
-The application owns its Rust Win32 UI, movie queue, disc parsing, OS codec bridge, processing scheduler, MCP toolkit, HTTP transport and client. The .cargo directory configures offline builds against the included versioned Rust sources in vendor. The lockfile pins the graph. Source licenses are included alongside the libraries. The direct libraries provide JSON parsing, Base64, SHA-256, random bytes, HTTP header parsing and mDNS. They compile into the executables.
+Disc Library is a single pure-Rust workspace (`disc-library` desktop/CLI, `disc-node` compute/media worker, `disc-client` CLI, and `crates/disc-os-ffi` isolated OS ABI crate). There are **zero third-party runtime binaries** (no `ffmpeg`, `ffprobe`, `vlc`, `obs`, or `python`) and **zero bundled QNN/CUDA/NVENC SDK libraries**—OS/driver runtimes are discovered dynamically at runtime.
 
-## Windows build
+See **[BUILD_PLAN.md](BUILD_PLAN.md)** for the full State-of-the-Art architecture and completed progress ledger.
 
-Use stable Rust with the MSVC build tools and SDK. Open a terminal in this directory. The desktop binary reads Dazzle layout IDs and labels at build time and links the included icon resource. There is no runtime dependency on Dazzle, Python or the build machine.
+## Prerequisites
+
+- **Rust**: Stable toolchain (2021 edition).
+- **Windows**: MSVC build tools + Windows SDK (Win32, D3D11/D3D12, DXGI, Media Foundation, `mfsensorgroup.dll`, WinHTTP, Schannel, WASAPI).
+- **Linux**: Standard C linker (`cc`/`rust-lld`) and system libraries present at runtime (`libX11`, `libgtk-3`, `libcairo`, `libpangocairo`, `libssl`, optional `libcuda.so.1` / `libnvidia-encode.so.1` / `libva.so.2` / `libva-drm.so.2` / `libvulkan.so.1` / `libpipewire-0.3.so.0` / `libpulse-simple.so.0` / `libasound.so.2`).
+
+## Release Builds (Stripped ThinLTO)
 
 ```powershell
-cargo build --offline --locked --release --target aarch64-pc-windows-msvc --bin disc-library --bin disc-client
-cargo build --offline --locked --release --target x86_64-pc-windows-msvc --bin disc-library --bin disc-client
-cargo test --offline --locked --release --bin disc-library
+# Windows ARM64 (Snapdragon X Elite / X2) + Windows Virtual Camera COM Provider DLL
+cargo build --release --bins
+cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml
+
+# Windows x64 cross-check / build
+cargo check --bins --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc --bins
+
+# Linux x86_64 / aarch64 (DGX Spark / QNAP) cross-check / build
+cargo check --bins --target x86_64-unknown-linux-gnu
+cargo build --release --target x86_64-unknown-linux-gnu --bins
+# On Linux hosts: ./packaging/linux/build-release.sh  or  ./packaging/qnap/build-qpkg.sh
 ```
 
-The full suite needs a dedicated empty DISC_LIBRARY_DATA test directory and the path of a short 1080p H.264/AAC MP4 in DISC_LIBRARY_SAMPLE. Close any other local MCP listener on port 18767. Run `cargo test --offline --locked --release --bin disc-library -- --include-ignored --test-threads=1`. Keep your normal user settings separate from test data.
+## Verification Suites
 
-## Linux build
+```powershell
+# Isolated OS FFI crate (includes zero-copy D3D11 WGC->HW MFT 1080p bench, HW AV1 1080p bench, Windows Virtual Camera, Wayland PipeWire/VA-API, Linux audio, Annex-B/hvcC/av1C, TLS, NPU)
+cargo test -p disc-os-ffi -- --test-threads=1
 
-```sh
-cargo build --release --locked --offline --bin disc-node --bin disc-client
-rustc --edition=2021 src/worker.rs -O -o disc-worker
+# Core library unit suite (219+ tests, including HLS/DASH/RTSP/MPEG-TS Direct Stream Ingest E2E)
+cargo test --lib
+
+# Studio capture, RTMP/RTMPS/E-RTMP v2/SRT/WHIP (Opus CELT + DTLS 1.2 + SRTP + STUN), HW MFT/NVENC/VA-API/CABAC, Audio Restoration & LUFS (110+ tests)
+cargo test --bin disc-library "screen_capture::studio::"
+
+# Desktop GUI E2E, Pro Studio workspace, Settings studio.json round-trip & live Replay Clip tests
+cargo test --bin disc-library "ui::ui_tests::" -- --test-threads=1
+
+# MP4 lossless title metadata, chapter rescue, damaged-disc recovery, AACS, MKV/FLAC converter & VSR tests
+cargo test --bin disc-library "media_pipeline::mp4"
+cargo test --bin disc-library "chapter_rescue"
+cargo test --bin disc-library "vsr_engine"
 ```
 
-The delivered Linux binaries use the x86_64-unknown-linux-musl target and rust-lld. For cross building add that target to Rust, set CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER to rust-lld and pass --target x86_64-unknown-linux-musl. Add -C linker=rust-lld to the rustc command. Linux deployment requires the system tools and model listed in Node.md. The model weights ship separately with the Linux package. Do not copy service credentials into source control.
+## Useful CLI Commands
 
-## Verification
-
-See Windows tests.txt and End to end.txt. The packaged ARM64 GUI connected to the paired Linux service. A real neural clip crossed from the Surface to Bodhi and back on CPU. Authenticated tool discovery was tested from Bodhi to Windows. DNS-SD discovery was tested locally. The physical 3090 cards, a full-length neural movie, a production NAS write, commercial encrypted video conversion, Plex playback and an actual third-party harness UI were not tested. A Linux terminal service and client are included. The graphical interface targets Windows.
+```text
+--drives                                      List optical drives and mounted discs
+--scan DISC_ROOT                              Inspect DVD / Blu-ray structure
+--probe VIDEO                                 Pure-Rust container/stream probe
+--hw-verify [--quick]                         Cross-platform live hardware matrix & VSR/H.264/AAC smoke verification
+--vsr-status                                  Inspect active HardwareProfile & VSR architecture routing
+--accel-probe                                 Probe DXCore/DirectML/WinML QNN/CUDA accelerators
+--vcam-status                                 Inspect Windows Virtual Camera COM & MFCreateVirtualCamera readiness
+--vcam-register [DLL_PATH]                    Register per-user HKCU COM server for disc_vcam_source.dll (zero admin)
+--vcam-unregister                             Remove per-user HKCU COM registration for disc_vcam_source.dll
+--aacs-status [KEYDB_PATH]                    Inspect Blu-ray AACS KEYDB.cfg & BD+ readiness
+--aacs-import PATH_TO_KEYDB.CFG               Validate and install KEYDB.cfg atomically for Blu-ray AACS decryption
+--convert INPUT OUTPUT [options]              Universal pure-Rust video/FLAC/WAV/M4A/AC3/SRT converter
+--stream-ingest URL --out DIR --title NAME    Pure-Rust HLS / MPEG-DASH / RTSP / MPEG-TS direct stream capture
+--set-title VIDEO.mp4 "Clean Movie Title"     Losslessly update MP4 ©nam title metadata in place
+--serve [PORT]                                Headless MCP/JSON-RPC server (default port 18767)
+--help                                        Full CLI reference
+```

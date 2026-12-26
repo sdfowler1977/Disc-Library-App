@@ -8,6 +8,7 @@ pub mod drives;
 pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
+pub mod optical_burn;
 pub mod signal;
 pub mod tls_http;
 pub mod tray_win;
@@ -17,9 +18,15 @@ pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 
+pub mod audio_linux;
+pub mod h264_annexb;
+pub mod vcam_com;
+pub mod vcam_win;
+pub mod wayland_pipewire;
 #[cfg(windows)]
 pub mod media_mf;
 #[cfg(target_os = "linux")]
 pub mod media_linux;
+pub mod vulkan_video;
 #[cfg(windows)]
 pub mod capture_win;

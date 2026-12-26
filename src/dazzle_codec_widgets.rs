@@ -947,13 +947,11 @@ fn measure_encoder_rate(
     tuning: &crate::hw_encoder_tuning::TuningInput,
     target_bitrate_kbps: u32,
 ) -> Result<(u32, u64), String> {
-    use crate::media_pipeline::compute::ComputeTopology;
     use crate::media_pipeline::h264::RealH264Encoder;
-    use crate::media_pipeline::types::MemoryPolicy;
     let width = MEASUREMENT_WIDTH as usize;
     let height = MEASUREMENT_HEIGHT as usize;
     let frame_rate = tuning.format.rate().max(1);
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
     let mut encoder = RealH264Encoder::new(width, height, frame_rate, target_bitrate_kbps);
     let mut bytes = 0u64;
     for frame in 0..MEASUREMENT_FRAMES {

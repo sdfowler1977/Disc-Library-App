@@ -1,5 +1,7 @@
 #[allow(dead_code)] mod disc_optical;
-#[allow(dead_code)] mod overrides;
+pub use disc_library::overrides;
+#[allow(dead_code)] mod aacs;
+pub use disc_library::pgs_subtitles;
 #[allow(dead_code)] mod disc;
 #[allow(dead_code)] mod bdmv_reader;
 #[allow(dead_code)] mod restoration;
@@ -7,6 +9,8 @@ use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
+#[allow(dead_code)] mod temporal_vsr;
+#[allow(dead_code)] mod vsr_engine;
 mod accelerator;
 mod frame_bench;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
@@ -196,6 +200,19 @@ fn process(
         task.update("Converting", (fraction as f64 * 0.98).min(0.98), mode);
         Ok(())
     };
+    let parallel_pool = if neural {
+        let ex = load_node_extra();
+        let mode_cfg = overrides::resolve_upscale_mode(&ex).value;
+        upscale_rust::ParallelNeuralPool::try_open_with_mode(
+            &overrides::resolve_upscale_ai_backend(&ex).value,
+            Some(weights),
+            overrides::resolve_upscale_denoise(&ex).value,
+            overrides::resolve_upscale_sharpen(&ex).value,
+            &mode_cfg,
+        )?
+    } else {
+        None
+    };
     let mut request = crate::media_pipeline::EncodeRequest {
         source: input,
         output: &dest,
@@ -217,7 +234,10 @@ fn process(
         progress: &mut progress,
     };
     task.update("Converting", 0., mode);
-    crate::media_pipeline::transcode(&mut request)?;
+    match parallel_pool.as_ref() {
+        Some(pool) => crate::media_pipeline::transcode_with_neural_pool(&mut request, pool)?,
+        None => crate::media_pipeline::transcode(&mut request)?,
+    };
     task.check()?;
     task.update("Verifying", 0.995, mode);
     let out = probe(&dest)?;

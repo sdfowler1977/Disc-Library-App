@@ -23,6 +23,23 @@ fn names() {
     );
 }
 #[test]
+fn generic_dvd_label_gets_a_stable_working_title() {
+    let root = std::env::temp_dir().join(format!("disclib-dvd-fallback-{}", id()));
+    fs::create_dir_all(&root).unwrap();
+    let drive = Drive {
+        root: root.clone(),
+        label: "DVD_VIDEO".into(),
+        key: "ce03d8f9-DVD_VIDEO".into(),
+        kind: "DVD".into(),
+    };
+    assert_eq!(
+        drive_title(&root, "DVD_VIDEO", &drive),
+        "Untitled DVD ce03d8f9"
+    );
+    assert_eq!(guess("DVD_VIDEO"), "");
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn details_do_not_touch_color() {
     let mut data = (0..6144).map(|k| (k % 220 + 16) as u8).collect::<Vec<_>>();
     let orig = data.clone();

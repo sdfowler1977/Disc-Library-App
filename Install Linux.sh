@@ -2,7 +2,10 @@
 set -eu
 umask 077
 cd "$(dirname "$0")"
-test "$(uname -sm)" = "Linux x86_64" || { echo "Use Linux x86-64."; exit 1; }
+case "$(uname -sm)" in
+    "Linux x86_64"|"Linux aarch64") ;;
+    *) echo "Use Linux x86_64 or aarch64 (e.g. NVIDIA DGX Spark)."; exit 1 ;;
+esac
 sha256sum -c checksums.txt
 root="$HOME/Disc-Library"
 config="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -57,12 +60,14 @@ cat > "$apps/disc-library.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Disc Library
-Comment=Choose DVD features and save verified movies
+Comment=Pure-Rust optical disc intake, AI VSR upscaling, and live capture studio
 Exec="$root/engine/disc-library"
 Icon=media-optical
+StartupWMClass=DiscLibrary
 Terminal=false
 Categories=AudioVideo;Video;
 EOF
-cp "Linux 0.4.32.md" "$root/"
-echo "Disc Library 0.4.32 installed. Open Disc Library in Applications or run $root/engine/disc-library."
+if [ -f "Linux 0.4.41.md" ]; then cp "Linux 0.4.41.md" "$root/"; fi
+echo "Disc Library 0.4.41 installed. Open Disc Library in Applications or run $root/engine/disc-library."
+echo "Run $root/engine/disc-library --hw-verify to inspect GPU/NVENC/Vulkan/VA-API & VSR capabilities."
 echo "Previous engine files saved in $backup."
