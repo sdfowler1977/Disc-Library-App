@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:986247e12b62ff0dc252b6d7cc97a5658289e07d963eca7c937465f255e3e8aa",
+  "content_digest": "sha256:ed625857c1faad5b1997ceb2d758bc0e1dc61a7af841020d03fa52b7ec778c7b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -122,6 +122,16 @@
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    },
+    "radio_recorder": {
+      "label": "Radio recorder",
+      "actions": ["status", "stations_list", "station_add", "station_remove", "record_station", "schedule_list", "schedule_add", "schedule_remove", "schedule_run_due", "wishlist_list", "wishlist_add", "history"],
+      "fields": ["id:text", "station_id:text", "name:text", "url:text", "genre:text", "country:text", "query:text", "artist:text", "title:text", "output_dir:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff", "duration_seconds:uint", "split_on_metadata:bool", "write_tags:bool", "start_utc:text", "now_utc:text", "recurrence:choice:once|daily|weekly|weekdays|weekends", "enabled:bool"]
+    },
+    "podcast_manager": {
+      "label": "Podcast manager",
+      "actions": ["status", "list_subscriptions", "subscribe", "unsubscribe", "refresh", "episodes", "download_episode", "schedule_set", "schedule_run_due"],
+      "fields": ["subscription_id:text", "feed_url:text", "guid:text", "episode_index:uint", "output_dir:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff", "write_tags:bool", "poll_interval_minutes:uint", "auto_download:bool", "auto_download_limit:uint", "max_episodes_retained:uint", "schedule_enabled:bool", "now_utc:text", "downloaded_only:bool"]
     }
   }
 }

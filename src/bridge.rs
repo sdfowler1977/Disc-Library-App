@@ -5515,6 +5515,63 @@ impl Desktop {
                     "action": {"type": "string", "enum": crate::recording_recovery_prompt::ACTIONS},
                     "path": {"type": "string", "minLength": 1}
                 });
+            } else if name == "radio_recorder" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::RADIO_ALL_ACTIONS},
+                    "id": {"type": "string"},
+                    "station_id": {"type": "string"},
+                    "station_ids": {"type": "array", "items": {"type": "string"}},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "codec": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "query": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "max_bytes": {"type": "integer", "minimum": 1024},
+                    "split_on_metadata": {"type": "boolean"},
+                    "split_on_silence": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "start_utc": {"type": "string"},
+                    "now_utc": {"type": "string"},
+                    "recurrence": {"type": "string", "enum": crate::radio_podcast::SCHEDULE_RECURRENCES},
+                    "days_of_week": {"type": "array", "items": {"type": "string"}},
+                    "enabled": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+                });
+            } else if name == "podcast_manager" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::PODCAST_ACTIONS},
+                    "id": {"type": "string"},
+                    "subscription_id": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "url": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "episode_index": {"type": "integer", "minimum": 0},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "write_tags": {"type": "boolean"},
+                    "poll_interval_minutes": {"type": "integer", "minimum": 5, "maximum": 43200},
+                    "auto_download": {"type": "boolean"},
+                    "auto_download_limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "max_episodes_retained": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "schedule_enabled": {"type": "boolean"},
+                    "now_utc": {"type": "string"},
+                    "downloaded_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+                });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
                 // host and the renderer impose: a window edge is the edge
@@ -6437,6 +6494,8 @@ impl App for Desktop {
                             | "output_projector"
                             | "crash_safe_recover"
                             | "recording_recovery_prompt"
+                            | "radio_recorder"
+                            | "podcast_manager"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"

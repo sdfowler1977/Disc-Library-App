@@ -270,6 +270,304 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let stations = response["stations_count"].as_u64().unwrap_or(0);
+            let schedules = response["schedules_count"].as_u64().unwrap_or(0);
+            let active = response["active_schedules"].as_u64().unwrap_or(0);
+            let due = response["due_schedules"].as_u64().unwrap_or(0);
+            let wishlist = response["wishlist_count"].as_u64().unwrap_or(0);
+            let history = response["history_count"].as_u64().unwrap_or(0);
+            let fmt = response["output_format"].as_str().unwrap_or("source");
+            let dir = response["default_output_dir"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Radio recorder  ·  Stations: {stations}  ·  Schedules: {schedules} ({active} active, {due} due)"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Wishlist: {wishlist}  ·  Captured history: {history}  ·  Format: {fmt}"),
+            );
+            if !dir.is_empty() {
+                push_wrapped(&mut lines, format!("Output folder: {dir}"));
+            }
+        }
+        "stations_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Saved stations: {count}"));
+            if let Some(arr) = response["stations"].as_array() {
+                for st in arr.iter().take(12) {
+                    let id = st["id"].as_str().unwrap_or("");
+                    let name = st["name"].as_str().unwrap_or("");
+                    let genre = st["genre"].as_str().unwrap_or("");
+                    let url = st["url"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{name} [{id}] ({genre}) — {url}"));
+                }
+            }
+        }
+        "station_add" => {
+            let st = &response["station"];
+            let name = st["name"].as_str().unwrap_or("Station");
+            let id = st["id"].as_str().unwrap_or("");
+            let genre = st["genre"].as_str().unwrap_or("");
+            let url = st["url"].as_str().unwrap_or("");
+            let total = response["stations_count"].as_u64().unwrap_or(0);
+            let genre_tag = if genre.is_empty() { String::new() } else { format!(" ({genre})") };
+            push_wrapped(
+                &mut lines,
+                format!("Saved station: {name} [{id}]{genre_tag}  ·  Total stations: {total}"),
+            );
+            if !url.is_empty() {
+                push_wrapped(&mut lines, format!("Stream URL: {url}"));
+            }
+        }
+        "station_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["stations_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed station [{id}]  ·  Remaining stations: {total}"),
+            );
+        }
+        "record_station" => {
+            let name = response["station_name"].as_str().unwrap_or("Radio");
+            let tracks = response["tracks_written"].as_u64().unwrap_or(0);
+            let bytes = response["total_audio_bytes"].as_u64().unwrap_or(0);
+            let wl = response["wishlist_matches"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recorded {name}  ·  Tracks: {tracks}  ·  Audio: {}  ·  Wishlist hits: {wl}",
+                    format_byte_count(bytes)
+                ),
+            );
+            if let Some(arr) = response["tracks"].as_array() {
+                for t in arr.iter().take(8) {
+                    let title = t["title"].as_str().unwrap_or("Track");
+                    let path = t["path"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("Track: {title} -> {path}"));
+                }
+            }
+        }
+        "record_multi" => {
+            let req = response["requested"].as_u64().unwrap_or(0);
+            let ok = response["succeeded"].as_u64().unwrap_or(0);
+            let fail = response["failed"].as_u64().unwrap_or(0);
+            let par = response["parallel_limit"].as_u64().unwrap_or(1);
+            push_wrapped(
+                &mut lines,
+                format!("Multi-station capture: {ok}/{req} succeeded ({fail} failed, parallel limit {par})"),
+            );
+        }
+        "wishlist_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Radio wishlist items: {count}"));
+            if let Some(arr) = response["items"].as_array() {
+                for item in arr.iter().take(12) {
+                    let id = item["id"].as_str().unwrap_or("");
+                    let query = item["query"].as_str().unwrap_or("");
+                    let hits = item["match_count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("{query} [{id}] — {hits} match(es)"));
+                }
+            }
+        }
+        "wishlist_add" => {
+            let item = &response["item"];
+            let id = item["id"].as_str().unwrap_or("");
+            let query = item["query"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Added wishlist rule: {query} [{id}]  ·  Total rules: {total}"),
+            );
+        }
+        "wishlist_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed wishlist rule [{id}]  ·  Remaining: {total}"),
+            );
+        }
+        "schedule_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Scheduled radio recordings: {count}"));
+            if let Some(arr) = response["schedules"].as_array() {
+                for sc in arr.iter().take(12) {
+                    let name = sc["name"].as_str().unwrap_or("");
+                    let rec = sc["recurrence"].as_str().unwrap_or("once");
+                    let next = sc["next_run_utc"].as_str().unwrap_or("");
+                    let dur = sc["duration_seconds"].as_u64().unwrap_or(0);
+                    let on = if sc["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" };
+                    push_wrapped(&mut lines, format!("{name} ({rec}, {dur}s, {on}) — next {next}"));
+                }
+            }
+        }
+        "schedule_add" => {
+            let sc = &response["schedule"];
+            let name = sc["name"].as_str().unwrap_or("Schedule");
+            let id = sc["id"].as_str().unwrap_or("");
+            let rec = sc["recurrence"].as_str().unwrap_or("once");
+            let next = sc["next_run_utc"].as_str().unwrap_or("");
+            let dur = sc["duration_seconds"].as_u64().unwrap_or(0);
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Saved radio schedule: {name} [{id}] ({rec}, {dur}s)  ·  Total: {total}"),
+            );
+            if !next.is_empty() {
+                push_wrapped(&mut lines, format!("Next run (UTC): {next}"));
+            }
+        }
+        "schedule_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed radio schedule [{id}]  ·  Remaining: {total}"),
+            );
+        }
+        "schedule_run_due" => {
+            let ran = response["executed_count"].as_u64().unwrap_or(0);
+            let ok = response["succeeded"].as_u64().unwrap_or(0);
+            let fail = response["failed"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Due schedules executed: {ran}  ·  Succeeded: {ok}  ·  Failed: {fail}"),
+            );
+        }
+        "history" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Recorded track history: {count}"));
+            if let Some(arr) = response["entries"].as_array() {
+                for e in arr.iter().take(10) {
+                    let st = e["station_name"].as_str().unwrap_or("");
+                    let title = e["title"].as_str().unwrap_or("");
+                    let ts = e["recorded_utc"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{ts}  ·  {st}: {title}"));
+                }
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Radio recorder action completed: {other}"));
+        }
+    }
+    lines
+}
+
+fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let subs = response["subscriptions_count"].as_u64().unwrap_or(0);
+            let eps = response["total_episodes"].as_u64().unwrap_or(0);
+            let dl = response["downloaded_episodes"].as_u64().unwrap_or(0);
+            let due = response["due_refreshes"].as_u64().unwrap_or(0);
+            let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
+            let fmt = response["output_format"].as_str().unwrap_or("source");
+            push_wrapped(
+                &mut lines,
+                format!("Podcast manager  ·  Subscriptions: {subs}  ·  Episodes: {eps} ({dl} downloaded)  ·  Due polls: {due}"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Default poll: {poll} min  ·  Format: {fmt}"),
+            );
+        }
+        "list_subscriptions" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Podcast subscriptions: {count}"));
+            if let Some(arr) = response["subscriptions"].as_array() {
+                for s in arr.iter().take(12) {
+                    let id = s["id"].as_str().unwrap_or("");
+                    let title = s["title"].as_str().unwrap_or("");
+                    let eps = s["episodes_count"].as_u64().unwrap_or(0);
+                    let dl = s["downloaded_count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("{title} [{id}] — {eps} episodes ({dl} saved)"));
+                }
+            }
+        }
+        "subscribe" => {
+            let id = response["subscription_id"].as_str().unwrap_or("");
+            let title = response["title"].as_str().unwrap_or("");
+            let eps = response["episodes_count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Subscribed: {title} [{id}]  ·  Episodes: {eps}"));
+        }
+        "unsubscribe" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let left = response["subscriptions_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Unsubscribed [{id}] (downloaded files preserved)  ·  Remaining feeds: {left}"),
+            );
+        }
+        "refresh" => {
+            let count = response["refreshed_count"].as_u64().unwrap_or(0);
+            let new_eps = response["new_episodes_total"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Refreshed {count} feed(s)  ·  New episodes found: {new_eps}"),
+            );
+        }
+        "episodes" => {
+            let title = response["title"].as_str().unwrap_or("Podcast");
+            let count = response["count"].as_u64().unwrap_or(0);
+            let total = response["total"].as_u64().unwrap_or(count);
+            push_wrapped(&mut lines, format!("{title}  ·  Showing {count} of {total} episodes"));
+            if let Some(arr) = response["episodes"].as_array() {
+                for (i, ep) in arr.iter().take(10).enumerate() {
+                    let etitle = ep["title"].as_str().unwrap_or("Episode");
+                    let saved = if ep["local_path"].as_str().is_some_and(|p| !p.is_empty()) {
+                        "saved"
+                    } else {
+                        "remote"
+                    };
+                    push_wrapped(&mut lines, format!("#{i} {etitle} ({saved})"));
+                }
+            }
+        }
+        "download_episode" => {
+            let title = response["episode_title"].as_str().unwrap_or("");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let fmt = response["format"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Downloaded: {title} ({fmt}, {}) -> {path}", format_byte_count(bytes)),
+            );
+        }
+        "schedule_set" => {
+            let title = response["title"].as_str().unwrap_or("Podcast");
+            let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
+            let auto_dl = if response["auto_download"].as_bool().unwrap_or(false) { "on" } else { "off" };
+            let next = response["next_refresh_utc"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Podcast schedule updated: {title}  ·  Poll: {poll} min  ·  Auto-download: {auto_dl}"),
+            );
+            if !next.is_empty() {
+                push_wrapped(&mut lines, format!("Next poll (UTC): {next}"));
+            }
+        }
+        "schedule_run_due" => {
+            let ran = response["executed_count"].as_u64().unwrap_or(0);
+            let dl = response["total_downloaded"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Due podcast polls run: {ran}  ·  Episodes downloaded: {dl}"),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Podcast manager action completed: {other}"));
+        }
+    }
+    lines
+}
+
 fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let audio_summary = |value: u64| {
@@ -4082,6 +4380,18 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_recorder" {
+            let lines = format_radio_recorder_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "podcast_manager" {
+            let lines = format_podcast_manager_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "workload_scheduler" {
             let lines = format_workload_scheduler_lines(resp);
             if !lines.is_empty() {
@@ -4222,6 +4532,8 @@ fn operation_result_lines(
                 | "replay_save"
                 | "crash_safe_recover"
                 | "recording_recovery_prompt"
+                | "radio_recorder"
+                | "podcast_manager"
                 | "studio_status"
                 | "hw_encoder_tuning"
                 | "workload_scheduler"
@@ -4447,6 +4759,84 @@ impl OperationPanel {
             // The list action scans everything; the decision actions name one
             // recording.
             fields.retain(|field| *field == "path:path" && self.action != "list");
+        } else if self.kind == "radio_recorder" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "schedule_list" | "wishlist_list" | "history" => false,
+                    "stations_list" => matches!(key, "query" | "genre" | "country"),
+                    "station_add" => matches!(key, "id" | "name" | "url" | "genre" | "country"),
+                    "station_remove" | "schedule_remove" => matches!(key, "id" | "station_id"),
+                    "record_station" => matches!(
+                        key,
+                        "station_id"
+                            | "name"
+                            | "url"
+                            | "output_dir"
+                            | "output_format"
+                            | "duration_seconds"
+                            | "split_on_metadata"
+                            | "write_tags"
+                    ),
+                    "schedule_add" => matches!(
+                        key,
+                        "id"
+                            | "name"
+                            | "station_id"
+                            | "url"
+                            | "start_utc"
+                            | "duration_seconds"
+                            | "recurrence"
+                            | "output_dir"
+                            | "output_format"
+                            | "split_on_metadata"
+                            | "write_tags"
+                            | "enabled"
+                    ),
+                    "schedule_run_due" => matches!(key, "now_utc" | "duration_seconds"),
+                    "wishlist_add" => matches!(key, "id" | "query" | "artist" | "title"),
+                    _ => true,
+                }
+            });
+        } else if self.kind == "podcast_manager" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list_subscriptions" => false,
+                    "subscribe" => matches!(
+                        key,
+                        "feed_url"
+                            | "output_dir"
+                            | "output_format"
+                            | "poll_interval_minutes"
+                            | "auto_download"
+                            | "max_episodes_retained"
+                    ),
+                    "unsubscribe" | "refresh" => key == "subscription_id",
+                    "episodes" => matches!(key, "subscription_id" | "downloaded_only"),
+                    "download_episode" => matches!(
+                        key,
+                        "subscription_id"
+                            | "guid"
+                            | "episode_index"
+                            | "output_dir"
+                            | "output_format"
+                            | "write_tags"
+                    ),
+                    "schedule_set" => matches!(
+                        key,
+                        "subscription_id"
+                            | "poll_interval_minutes"
+                            | "auto_download"
+                            | "auto_download_limit"
+                            | "max_episodes_retained"
+                            | "output_format"
+                            | "schedule_enabled"
+                    ),
+                    "schedule_run_due" => matches!(key, "now_utc" | "write_tags"),
+                    _ => true,
+                }
+            });
         } else if self.kind == "output_projector" {
             // Every projector action carries its own field set, and the
             // engine refuses a request that names a field the action does
@@ -4773,6 +5163,8 @@ impl OperationPanel {
                 | "output_projector"
                 | "audio_track_splitter"
                 | "recording_recovery_prompt"
+                | "radio_recorder"
+                | "podcast_manager"
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
@@ -5542,6 +5934,8 @@ impl App {
                 || value == "library_catalog"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "radio_recorder"
+                || value == "podcast_manager"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
             {
@@ -6584,6 +6978,25 @@ impl App {
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
                 ("recording_recovery_prompt", "discard") => "Discard",
                 ("recording_recovery_prompt", "restore") => "Restore",
+                ("radio_recorder", "stations_list") => "Stations",
+                ("radio_recorder", "station_add") => "Add station",
+                ("radio_recorder", "station_remove") => "Remove",
+                ("radio_recorder", "record_station") => "Record",
+                ("radio_recorder", "schedule_list") => "Schedules",
+                ("radio_recorder", "schedule_add") => "Add sched",
+                ("radio_recorder", "schedule_remove") => "Del sched",
+                ("radio_recorder", "schedule_run_due") => "Run due",
+                ("radio_recorder", "wishlist_list") => "Wishlist",
+                ("radio_recorder", "wishlist_add") => "Add wish",
+                ("radio_recorder", "history") => "History",
+                ("podcast_manager", "list_subscriptions") => "Feeds",
+                ("podcast_manager", "subscribe") => "Subscribe",
+                ("podcast_manager", "unsubscribe") => "Unsub",
+                ("podcast_manager", "refresh") => "Refresh",
+                ("podcast_manager", "episodes") => "Episodes",
+                ("podcast_manager", "download_episode") => "Download",
+                ("podcast_manager", "schedule_set") => "Schedule",
+                ("podcast_manager", "schedule_run_due") => "Run due",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -12704,5 +13117,91 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn radio_recorder_and_podcast_manager_operations_ui_render_and_execute_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-podcast-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. Radio recorder: select kind, add station, check status, render panel & verify hits.
+        app.action("op:kind:radio_recorder").unwrap();
+        assert_eq!(app.operation.kind, "radio_recorder");
+        app.action("op:action:station_add").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("ui-jazz-fm");
+        app.action("op:field:name").unwrap();
+        app.input("UI Jazz Horizon");
+        app.action("op:field:url").unwrap();
+        app.input("http://127.0.0.1:9/stream");
+        app.action("op:field:genre").unwrap();
+        app.input("Jazz");
+        execute(&mut app, &mut canvas);
+        let add_resp = app.operation.last_response.as_ref().expect("station_add response");
+        assert_eq!(add_resp["station"]["id"], "ui-jazz-fm", "{}", app.operation.result);
+        let (add_lines, _) = operation_result_lines(
+            "radio_recorder",
+            Some(add_resp),
+            &app.operation.result,
+        )
+        .expect("radio_recorder station_add formatted lines");
+        assert!(add_lines.iter().any(|l| l.contains("UI Jazz Horizon")), "{add_lines:?}");
+        assert!(add_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{add_lines:?}");
+
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status_resp = app.operation.last_response.as_ref().expect("radio status response");
+        assert_eq!(status_resp["stations_count"], 1, "{status_resp}");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:station_add"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:record_station"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_add"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:wishlist_add"));
+        assert!(canvas.data().iter().any(|&b| b != 0), "radio canvas must not be blank");
+        if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("radio-recorder-panel.png"),
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+
+        // 2. Podcast manager: select kind, run status, render panel & verify hits and lines.
+        app.action("op:kind:podcast_manager").unwrap();
+        assert_eq!(app.operation.kind, "podcast_manager");
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let pod_resp = app.operation.last_response.as_ref().expect("podcast status response");
+        assert_eq!(pod_resp["subscriptions_count"], 0, "{pod_resp}");
+        let (pod_lines, _) = operation_result_lines(
+            "podcast_manager",
+            Some(pod_resp),
+            &app.operation.result,
+        )
+        .expect("podcast_manager status formatted lines");
+        assert!(pod_lines.iter().any(|l| l.contains("Podcast manager")), "{pod_lines:?}");
+        assert!(pod_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{pod_lines:?}");
+
+        app.action("op:action:subscribe").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:subscribe"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:download_episode"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_set"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:feed_url"));
+        assert!(canvas.data().iter().any(|&b| b != 0), "podcast canvas must not be blank");
+        if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("podcast-manager-panel.png"),
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
     }
 }

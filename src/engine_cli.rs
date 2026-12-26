@@ -4897,6 +4897,15 @@ pub fn help() -> String {
 --recording-recovery-prompt discard '{"path":"recording.mp4"}'
 --recording-recovery-prompt restore '{"path":"review/recording.mp4"}'
 Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_dirs, recording.recovery_review_dir.
+--radio-recorder status
+--radio-recorder station_add '{"name":"Jazz FM","url":"http://stream.example/jazz","genre":"Jazz"}'
+--radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
+--radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
+--radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--podcast-manager status
+--podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
+--podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
+--podcast-manager schedule_run_due '{"now_utc":"2026-12-27T09:00:00Z"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -4948,6 +4957,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "restore_presets"
             | "recording_pause"
             | "recording_recovery_prompt"
+            | "radio_recorder"
+            | "podcast_manager"
             | "captions"
             | "streaming_outputs"
             | "live_chapter_markers"
@@ -4957,7 +4968,10 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     ) {
         return Err("Expected a JSON object".into());
     }
-    if name == "recording_recovery_prompt" {
+    if matches!(
+        name,
+        "recording_recovery_prompt" | "radio_recorder" | "podcast_manager"
+    ) {
         reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
@@ -5648,7 +5662,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "recording_recovery_prompt"
+        "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+            | "recording_recovery_prompt"
+            | "radio_recorder"
+            | "podcast_manager"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5735,7 +5754,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if name == "scene_collections"
+            || name == "audio_track_splitter"
+            || name == "radio_recorder"
+            || name == "podcast_manager"
+        {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -5834,6 +5857,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "radio_recorder" => Some("radio."),
+        "podcast_manager" => Some("podcast."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -6318,6 +6343,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
+        "radio_recorder" => radio_podcast::radio_operation(&x),
+        "podcast_manager" => radio_podcast::podcast_operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }

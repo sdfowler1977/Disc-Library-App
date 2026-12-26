@@ -3806,6 +3806,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
+    (
+        "radio_recorder",
+        "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
+        "{}",
+    ),
+    (
+        "podcast_manager",
+        "Podcast feed subscriptions, RSS/Atom episode discovery, episode download/transcoding, and scheduled polling (status, list_subscriptions, subscribe, unsubscribe, refresh, episodes, download_episode, schedule_set, schedule_run_due)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -4129,6 +4139,108 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Boolean,
         BOTH_MODES,
         1,
+    ));
+    // Internet radio recording & scheduled capture defaults.
+    entries.push(descriptor(
+        "radio.output_dir",
+        "Default radio recording folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.output_format",
+        "Radio recording output audio format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&disc_library::radio_podcast::AUDIO_OUTPUT_FORMATS),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.split_on_metadata",
+        "Split radio streams automatically on ICY track metadata changes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.max_parallel_stations",
+        "Maximum simultaneous radio stations recorded in parallel",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.write_tags",
+        "Embed artist, title, and station tags in recorded radio tracks",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    // Podcast subscription, polling, and episode download defaults.
+    entries.push(descriptor(
+        "podcast.output_dir",
+        "Default podcast episode folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.output_format",
+        "Podcast episode output audio format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&disc_library::radio_podcast::AUDIO_OUTPUT_FORMATS),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.poll_interval_minutes",
+        "Default podcast feed polling interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.auto_download",
+        "Automatically download new podcast episodes during scheduled polls",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.max_episodes_retained",
+        "Maximum episodes tracked per podcast subscription",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(20),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
     ));
     // The restoration and upscale presets: the catalog entry the operations
     // pick when a request names none, the picture height they drive when a
@@ -4508,7 +4620,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
+            &["hybrid_mp4", "mp4", "mkv", "webm", "mov", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
@@ -4519,6 +4631,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "h264",
                 "hevc",
                 "av1",
+                "vp8",
                 "prores",
                 "prores_hq",
                 "prores_lt",
