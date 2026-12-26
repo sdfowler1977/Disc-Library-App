@@ -31,6 +31,29 @@ pub enum Mp4Brand {
     QuickTime,
 }
 
+/// The depth of uncompressed integer sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// The test harnesses that compile this module on their own do not write
+// uncompressed sound, so the depth is unused in a test build.
+#[cfg_attr(test, allow(dead_code))]
+pub enum PcmDepth {
+    /// Sixteen bit samples, written as `sowt`.
+    Bits16,
+    /// Twenty four bit samples, written as `in24`.
+    Bits24,
+}
+
+impl PcmDepth {
+    /// How many bits one sample of this depth holds.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn bits(self) -> u16 {
+        match self {
+            Self::Bits16 => 16,
+            Self::Bits24 => 24,
+        }
+    }
+}
+
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -40,6 +63,12 @@ pub enum AudioCodec {
     Ac3,
     /// Apple Lossless (ALAC) with the 24-byte `ALACSpecificConfig` magic cookie.
     Alac { magic_cookie: Vec<u8> },
+    /// Uncompressed integer PCM in a QuickTime sound sample entry.
+    ///
+    /// The mezzanine formats carry uncompressed sound, so the samples are
+    /// written exactly as they are decoded.
+    #[cfg_attr(test, allow(dead_code))]
+    Pcm { depth: PcmDepth },
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -99,6 +128,24 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Alac { magic_cookie },
+        }
+    }
+
+    /// Uncompressed integer sound, 16 or 24 bits per sample.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn pcm(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        depth: PcmDepth,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Pcm { depth },
         }
     }
 
@@ -216,6 +263,11 @@ pub struct Mp4Writer {
     video_config_fourcc: [u8; 4],
     color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
+    /// False when the visual sample entry carries no configuration box.
+    ///
+    /// The mezzanine codecs (ProRes, DNxHR) describe themselves inside the
+    /// frame itself, so their sample entry holds no child box at all.
+    video_has_config: bool,
     video: VideoState,
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
@@ -340,6 +392,7 @@ impl Mp4Writer {
             video_config_fourcc: *b"avcC",
             color_nclx: None,
             avcc_record: Vec::new(),
+            video_has_config: true,
             video: VideoState {
                 delay_ms: 0,
                 sizes: Vec::new(),
@@ -365,12 +418,16 @@ impl Mp4Writer {
 
     /// Supply a custom visual sample entry fourcc (`avc1` / `hvc1`), its
     /// configuration box fourcc (`avcC` / `hvcC`), and raw configuration bytes.
+    ///
+    /// An empty configuration record means the sample entry carries no
+    /// configuration box, which is how the mezzanine codecs are written.
     pub fn set_video_codec(
         &mut self,
         sample_fourcc: [u8; 4],
         config_fourcc: [u8; 4],
         config_record: Vec<u8>,
     ) {
+        self.video_has_config = !config_record.is_empty();
         self.video_fourcc = sample_fourcc;
         self.video_config_fourcc = config_fourcc;
         self.avcc_record = config_record;
@@ -1038,7 +1095,11 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = box_wrap(&self.video_config_fourcc, &self.avcc_record);
+        let cfg_box = if self.video_has_config {
+            box_wrap(&self.video_config_fourcc, &self.avcc_record)
+        } else {
+            Vec::new()
+        };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
         vis_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1200,6 +1261,10 @@ impl Mp4Writer {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
                 (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
             }
+            AudioCodec::Pcm { depth } => match depth {
+                PcmDepth::Bits16 => (b"sowt", 16u16, Vec::new()),
+                PcmDepth::Bits24 => (b"in24", 24u16, Vec::new()),
+            },
         };
 
         let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
@@ -2730,7 +2795,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         is_ac3,
         channels,
         sample_rate,
-    ) = read_stsd(stsd)?;
+    ) = read_stsd(stsd, &handler == b"vide")?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -2964,7 +3029,7 @@ type StsdInfo = (
     u32,
 );
 
-fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
+fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
     let entry = boxes(stsd.get(8..)?).into_iter().next()?;
     let (code, (start, end)) = entry;
     // The entry sits behind the version, the flags and the entry count, so
@@ -3102,6 +3167,13 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
                 }
             }
         }
+    } else if video {
+        // Every other visual sample entry, the ProRes and DNxHR entries
+        // among them, carries the picture size in the same place the AVC and
+        // HEVC entries do.
+        body.get(..28)?;
+        width = u32::from(u16::from_be_bytes([body[24], body[25]]));
+        height = u32::from(u16::from_be_bytes([body[26], body[27]]));
     }
     Some((
         codec,

@@ -3,6 +3,7 @@
 
 pub use disc_library::audio_track_splitter;
 pub use disc_library::media_hub;
+pub use disc_library::premiere_ingest;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:53cbaedc43dde9535dd2bf0e4b5779b9946cc9425f5a4ee513d8158852433e3c",
+  "content_digest": "sha256:e9bf12af306579affec9b6bea696ba9988a8f41c4ded4fa2978cb69691d0a82b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -136,6 +136,11 @@
       "label": "Audiobooks",
       "actions": ["status", "analyze_chapters", "split", "package_m4b"],
       "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
+    },
+    "premiere_ingest": {
+      "label": "Premiere ingest",
+      "actions": ["status", "analyze", "plan", "render", "split", "proxy"],
+      "fields": ["input:path", "output:path", "output_dir:path", "frame_rate:choice:23.976|24|25|29.97|30|48|50|59.94|60|120", "codec:choice:prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq|dnxhr_hqx|h264", "preset:choice:prores_422_master|prores_hq_master|prores_proxy_edit|dnxhr_lb_master|dnxhr_hq_master|dnxhr_sq_master|dnxhr_hqx_master|h264_vbr_1pass_1080p|h264_vbr_2pass_1080p|h264_vbr_1pass_4k|h264_vbr_2pass_4k|h264_crf_18", "rate_control:choice:vbr_1pass|vbr_2pass|crf|cqp", "target_bitrate:uint", "max_bitrate:uint", "crf:uint", "stem_layout:choice:track|channel", "proxy_scale:choice:half|quarter|eighth", "resource_mode:choice:standard|performance|yolo"]
     }
   }
 }

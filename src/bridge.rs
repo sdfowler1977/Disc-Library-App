@@ -6006,6 +6006,52 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "premiere_ingest" {
+                // The Premiere ingest pre-work is strict on the wire: the
+                // shipped DZV3 widget injects its typed field properties into
+                // this schema and the engine refuses fields and actions it
+                // does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::ACTIONS
+                    },
+                    "input": {"type": ["string", "object"], "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "frame_rate": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::FRAME_RATE_CHOICES
+                    },
+                    "codec": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::CODEC_CHOICES
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::PRESET_CHOICES
+                    },
+                    "rate_control": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::RATE_CONTROL_CHOICES
+                    },
+                    "target_bitrate": {"type": "integer", "minimum": 1},
+                    "max_bitrate": {"type": "integer", "minimum": 1},
+                    "crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "stem_layout": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::STEM_LAYOUT_CHOICES
+                    },
+                    "proxy_scale": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::PROXY_SCALE_CHOICES
+                    },
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": crate::premiere_ingest::RESOURCE_MODE_CHOICES
+                    }
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema

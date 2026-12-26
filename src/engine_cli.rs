@@ -1365,6 +1365,48 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "premiere_ingest" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(value) => value
+                    .as_str()
+                    .ok_or("The premiere ingest action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action", "resource_mode"],
+                "analyze" => &["action", "input"],
+                "plan" => &["action", "input", "frame_rate"],
+                "render" => &[
+                    "action",
+                    "input",
+                    "output",
+                    "frame_rate",
+                    "codec",
+                    "preset",
+                    "rate_control",
+                    "target_bitrate",
+                    "max_bitrate",
+                    "crf",
+                    "resource_mode",
+                ],
+                "split" => &["action", "input", "output_dir", "stem_layout", "frame_rate"],
+                "proxy" => &[
+                    "action",
+                    "input",
+                    "output",
+                    "codec",
+                    "proxy_scale",
+                    "frame_rate",
+                    "resource_mode",
+                ],
+                other => return Err(format!("Unknown premiere ingest action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown premiere_ingest field {key:?}"));
+                }
+            }
+        }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -4950,6 +4992,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "premiere_ingest"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5459,6 +5502,9 @@ fn operation_defaults_inner(
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
+    if name == "premiere_ingest" {
+        crate::premiere_ingest::validate_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -5478,6 +5524,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("premiere_ingest.") {
+        crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5657,6 +5706,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "premiere_ingest"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5687,11 +5737,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "premiere_ingest")
+    {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
     };
+    // The preset the caller named, kept for the same reason: a named preset
+    // fills the fields the caller left unset, and the GUI path consumes the
+    // request map before the settings merge.
+    let caller_preset: Option<String> = explicit
+        .get("preset")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let restore_presets_geometry_or_omitted = name == "restore_presets"
         && (explicit.get("action").is_none()
             || (explicit.get("action").and_then(Value::as_str) == Some("plan")
@@ -5781,6 +5839,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "premiere_ingest" {
+            crate::premiere_ingest::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
@@ -5804,6 +5865,26 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.extend(saved_map);
         }
     }
+    // The Premiere ingest presets are named combinations: a preset fills the
+    // fields the caller left unset, so the preset the caller named decides
+    // the codec and the rate control rather than a saved preference or a
+    // panel default for one of those fields.
+    if name == "premiere_ingest" {
+        if let Some(preset) = caller_preset.as_deref() {
+            if let Some(preset_fields) =
+                crate::premiere_ingest::presets::preset_request_fields(preset)
+            {
+                for (field, value) in preset_fields {
+                    if explicit.contains_key(field)
+                        || named_request_keys.iter().any(|named| named == field)
+                    {
+                        continue;
+                    }
+                    fields.insert(field.to_owned(), value);
+                }
+            }
+        }
+    }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
@@ -5820,6 +5901,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "premiere_ingest" => Some("premiere_ingest."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5885,6 +5967,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     && field == "bitrate_kbps"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
+                    continue
+                }
+                None if name == "premiere_ingest"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // The Premiere ingest panel sends the values its own
+                    // dropdowns hold. The built-in defaults of those settings
+                    // are where the panel starts, not a choice the caller
+                    // made, so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -6303,6 +6394,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
+        "premiere_ingest" => crate::premiere_ingest::operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),

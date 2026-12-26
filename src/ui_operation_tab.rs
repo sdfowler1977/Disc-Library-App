@@ -2089,6 +2089,134 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines the Premiere ingest panel shows after a run.
+fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            let codecs = response["codecs"].as_array().map_or(0, Vec::len);
+            let presets = response["presets"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Premiere ingest: {codecs} codec(s)  ·  {presets} preset(s)"),
+            );
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let workers = response["workers"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Resource mode: {mode}  ·  {workers} worker(s)"),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "analyze" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            let rate = if response["variable_frame_rate"].as_bool().unwrap_or(false) {
+                "variable frame rate"
+            } else {
+                "constant frame rate"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {} frames",
+                    response["container"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {:.1}s",
+                    rate,
+                    response["nominal_frame_rate"].as_str().unwrap_or(""),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+        }
+        "plan" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Planned: {input}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} output frames  ·  {} dropped  ·  {} duplicated",
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                    response["dropped_frames"].as_u64().unwrap_or(0),
+                    response["duplicated_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "render" | "proxy" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let label = if response["action"].as_str() == Some("proxy") {
+                "Proxy"
+            } else {
+                "Rendered"
+            };
+            push_wrapped(&mut lines, format!("{label}: {output}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {}  ·  {} frames",
+                    response["codec_label"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.1}s  ·  {} kbps  ·  {} bit  ·  {} bytes",
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    response["bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+            if response["action"].as_str() == Some("proxy") {
+                push_wrapped(
+                    &mut lines,
+                    format!("Scale: {}", response["proxy_scale"].as_str().unwrap_or("")),
+                );
+            }
+        }
+        "split" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Split: {input}"));
+            let files = response["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} track(s)  ·  {} file(s)",
+                    response["layout"].as_str().unwrap_or(""),
+                    response["tracks"].as_u64().unwrap_or(0),
+                    files,
+                ),
+            );
+            if let Some(list) = response["files"].as_array() {
+                for file in list {
+                    let name = file["file"].as_str().unwrap_or("");
+                    let channels = file["channels"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("  {name}  ·  {channels} channel(s)"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -3984,6 +4112,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "premiere_ingest" {
+            let lines = format_premiere_ingest_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -4104,6 +4238,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "premiere_ingest"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -4401,6 +4536,39 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "premiere_ingest" {
+            // Every ingest action carries its own field set, and the engine
+            // refuses a request that names a field the action does not
+            // accept. The panel shows and sends exactly one set.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => false,
+                    "analyze" => matches!(key, "input"),
+                    "plan" => matches!(key, "input" | "frame_rate"),
+                    "render" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "frame_rate"
+                            | "codec"
+                            | "preset"
+                            | "rate_control"
+                            | "target_bitrate"
+                            | "max_bitrate"
+                            | "crf"
+                            | "resource_mode"
+                    ),
+                    "split" => {
+                        matches!(key, "input" | "output_dir" | "stem_layout" | "frame_rate")
+                    }
+                    "proxy" => matches!(
+                        key,
+                        "input" | "output" | "codec" | "proxy_scale" | "frame_rate" | "resource_mode"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -4640,6 +4808,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "premiere_ingest"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5362,6 +5531,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "premiere_ingest"
             {
                 "status"
             } else if value == "captions" {

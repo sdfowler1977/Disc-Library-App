@@ -41,6 +41,7 @@ pub mod disc_filesystem;
 pub mod hevc_av1;
 pub mod overrides;
 pub mod pgs_subtitles;
+pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;

@@ -264,6 +264,18 @@ fn extract_mp4_audio(
                 samples: interleaved,
             })))
         }
+    } else if matches!(atrack.codec.as_str(), "sowt" | "twos" | "in24") {
+        let mut raw = Vec::new();
+        for idx in 0..atrack.sizes.len() {
+            raw.extend_from_slice(&mp4::read_sample(file, atrack, idx)?);
+        }
+        let channels = usize::from(atrack.channels.max(1));
+        Ok(Some(DecodedMp4Audio::Pcm(decode_pcm_samples(
+            &raw,
+            atrack.codec.as_str(),
+            channels,
+            atrack.sample_rate.max(1),
+        )?)))
     } else if atrack.codec == "mp4a" {
         let asc = atrack.aac_config();
         let (sr, ch) = if asc == [0, 0] {
@@ -320,9 +332,72 @@ fn extract_mp4_audio(
     }
 }
 
+/// Decode uncompressed sound samples into interleaved floating-point PCM.
+///
+/// The container names the width and the byte order: `sowt` is sixteen bit
+/// big endian, `twos` is sixteen bit little endian and `in24` is twenty four
+/// bit big endian.
+fn decode_pcm_samples(
+    raw: &[u8],
+    codec: &str,
+    channels: usize,
+    sample_rate: u32,
+) -> Result<DecodedPcm, String> {
+    let channels = channels.max(1);
+    let bytes_per_sample = match codec {
+        "in24" => 3usize,
+        _ => 2usize,
+    };
+    if raw.len() % (bytes_per_sample * channels) != 0 {
+        return Err(format!(
+            "Uncompressed sound holds {} bytes, which is not a whole number of {bytes_per_sample} byte frames",
+            raw.len()
+        ));
+    }
+    let mut samples = Vec::with_capacity(raw.len() / bytes_per_sample);
+    let mut offset = 0usize;
+    while offset + bytes_per_sample <= raw.len() {
+        let value = match bytes_per_sample {
+            2 => {
+                let pair = [raw[offset], raw[offset + 1]];
+                let bits = if codec == "twos" {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                };
+                f32::from(i16::from_le_bytes(bits.to_le_bytes())) / 32_768.0
+            }
+            _ => {
+                let raw_value = i32::from_be_bytes([0, raw[offset], raw[offset + 1], raw[offset + 2]]);
+                (raw_value as f32) / 8_388_608.0
+            }
+        };
+        samples.push(value);
+        offset += bytes_per_sample;
+    }
+    Ok(DecodedPcm {
+        sample_rate: sample_rate.max(1),
+        channels,
+        samples,
+    })
+}
+
 /// Open an MP4 container as an O(DPB) streaming presentation-ordered YUV420p decoder
 /// plus decoded/passthrough audio.
 pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
+    open_mp4_stream(path, true)
+}
+
+/// Open an MP4 container as an O(DPB) streaming picture-only decoder.
+///
+/// The sound track is not read at all, so a caller that takes the sound
+/// another way does not pay for a second decode of the whole sound track.
+pub fn open_mp4_video_stream(path: &Path) -> Result<Mp4MediaStream, String> {
+    open_mp4_stream(path, false)
+}
+
+/// Open an MP4 container as a streaming decoder, with or without the sound.
+fn open_mp4_stream(path: &Path, with_audio: bool) -> Result<Mp4MediaStream, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
@@ -404,7 +479,11 @@ pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
         }
     };
 
-    let audio = extract_mp4_audio(&mut file, &tracks, path)?;
+    let audio = if with_audio {
+        extract_mp4_audio(&mut file, &tracks, path)?
+    } else {
+        None
+    };
 
     let mut stream = Mp4MediaStream {
         file,
