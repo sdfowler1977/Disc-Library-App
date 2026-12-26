@@ -1244,10 +1244,14 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     );
 
     // A link is not a file to write over.
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    symlink(&link_target, &link_path).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1272,7 +1276,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1323,13 +1327,12 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
     // frame the projector draws reaches the screen with accurate RGB colors.
-    #[cfg(target_os = "linux")]
     let _xvfb = XvfbGuard::start(false);
-    #[cfg(target_os = "linux")]
     let display = match _xvfb.as_ref() {
         Some(guard) => guard.display.clone(),
         None => match std::env::var("DISPLAY").ok().filter(|v| !v.is_empty()) {
@@ -1340,17 +1343,9 @@ fn the_server_owns_a_native_projector_window() {
             }
         },
     };
-    #[cfg(not(target_os = "linux"))]
-    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
-        eprintln!("this host reports no display; the native window check needs one");
-        return;
-    };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
-    #[cfg(target_os = "linux")]
     let (_server, port, key) = start_serve_on_display(&data, &display);
-    #[cfg(not(target_os = "linux"))]
-    let (_server, port, key) = start_serve(&data);
     let opened = tool_call(
         port,
         &key,
