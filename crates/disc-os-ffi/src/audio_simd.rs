@@ -3,9 +3,10 @@
 //!
 //! All `unsafe` architecture intrinsics stay isolated in `disc-os-ffi` so the
 //! audio mixer executes at full hardware SIMD throughput on both x86-64
-//! (`AVX-512F`, `AVX2+FMA`, `SSE2`) and Arm64 (`NEON`, plus runtime discovery
-//! of `FP16`, `DotProd`, `I8MM`, `SVE`, `SVE2`) with bit-deterministic scalar
-//! fallback and zero `unsafe` blocks in `src/`.
+//! (`AVX-512F`, `AVX2+FMA`, `SSE2`) and Arm64 (`SVE2`, `SVE`, `NEON`, plus
+//! runtime discovery of `FP16`, `DotProd`, `I8MM`) with bit-deterministic
+//! scalar fallback and exact per-operation kernel reporting (zero overstatement
+//! of global ISA when an operation runs a narrower kernel).
 
 /// Discovered CPU vector and matrix ISA capabilities on the current host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +23,8 @@ pub struct CpuVectorIsaReport {
     pub matrix_extensions: Vec<&'static str>,
 }
 
-/// Active runtime-dispatched SIMD kernel backend name for the current processor.
-pub fn simd_backend_name() -> &'static str {
+/// Exact runtime-dispatched kernel tag for `dot25` on the current processor.
+pub fn dot25_kernel() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
@@ -41,16 +42,59 @@ pub fn simd_backend_name() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("sve2") {
-            return "neon+sve2";
+            return "sve2";
         }
         if std::arch::is_aarch64_feature_detected!("sve") {
-            return "neon+sve";
+            return "sve";
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
             return "neon";
         }
     }
     "scalar"
+}
+
+/// Exact runtime-dispatched kernel tag for `dot_f64` on the current processor.
+pub fn dot_f64_kernel() -> &'static str {
+    dot25_kernel()
+}
+
+/// Exact runtime-dispatched kernel tag for `scale_accumulate` on the current processor.
+pub fn scale_accumulate_kernel() -> &'static str {
+    dot25_kernel()
+}
+
+/// Exact runtime-dispatched kernel tag for `biquad_process_channels` given `channels`.
+pub fn biquad_kernel(channels: usize) -> &'static str {
+    if channels < 2 {
+        return "scalar";
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if channels >= 8 && std::arch::is_x86_feature_detected!("avx512f") {
+            return "avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "avx2+fma";
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            return "sse2";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "neon";
+        }
+    }
+    "scalar"
+}
+
+/// Active runtime-dispatched primary SIMD kernel backend name for the current processor.
+pub fn simd_backend_name() -> &'static str {
+    dot_f64_kernel()
 }
 
 /// Discover the runtime-enabled CPU vector and matrix ISA extensions.
@@ -105,6 +149,9 @@ pub fn detect_cpu_isa() -> CpuVectorIsaReport {
         }
         if std::arch::is_aarch64_feature_detected!("sve") {
             vector_extensions.push("sve");
+            // SAFETY: SVE runtime check succeeded; `cntb` returns the active SVE vector length in bytes.
+            let vl_bits = unsafe { sve_vector_bits() };
+            vector_width_bits = vector_width_bits.max(vl_bits);
         }
         if std::arch::is_aarch64_feature_detected!("sve2") {
             vector_extensions.push("sve2");
@@ -118,6 +165,18 @@ pub fn detect_cpu_isa() -> CpuVectorIsaReport {
         vector_extensions,
         matrix_extensions,
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+unsafe fn sve_vector_bits() -> u32 {
+    let bytes: u64;
+    core::arch::asm!(
+        "cntb {out}",
+        out = out(reg) bytes,
+        options(pure, nomem, nostack),
+    );
+    (bytes as u32).saturating_mul(8).max(128)
 }
 
 // ============================================================================
@@ -187,6 +246,39 @@ unsafe fn dot25_sse2(samples: &[f64; 25], kernel: &[f64; 25]) -> f64 {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+unsafe fn dot_f64_sve(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut result: f64;
+    core::arch::asm!(
+        "mov z0.d, #0",
+        "2:",
+        "whilelt p0.d, {i}, {n}",
+        "b.none 3f",
+        "ld1d {{z1.d}}, p0/z, [{a}, {i}, lsl #3]",
+        "ld1d {{z2.d}}, p0/z, [{b}, {i}, lsl #3]",
+        "fmla z0.d, p0/m, z1.d, z2.d",
+        "incd {i}",
+        "b 2b",
+        "3:",
+        "ptrue p1.d",
+        "faddv d0, p1, z0.d",
+        a = in(reg) a.as_ptr(),
+        b = in(reg) b.as_ptr(),
+        n = in(reg) n,
+        i = inout(reg) 0usize => _,
+        out("v0") result,
+        out("v1") _,
+        out("v2") _,
+        options(readonly, nostack),
+    );
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn dot25_neon(samples: &[f64; 25], kernel: &[f64; 25]) -> f64 {
     use std::arch::aarch64::*;
@@ -223,6 +315,10 @@ pub fn dot25(samples: &[f64; 25], kernel: &[f64; 25]) -> f64 {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            // SAFETY: SVE runtime feature check succeeded; arrays have exact length 25.
+            return unsafe { dot_f64_sve(samples, kernel) };
+        }
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON runtime feature check succeeded; arrays have exact length 25.
             return unsafe { dot25_neon(samples, kernel) };
@@ -234,6 +330,30 @@ pub fn dot25(samples: &[f64; 25], kernel: &[f64; 25]) -> f64 {
 // ============================================================================
 // General-length f64 dot product (Linear Phase FIR convolution & correlation)
 // ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_f64_avx512f(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm512_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va = _mm512_loadu_pd(a.as_ptr().add(i));
+        let vb = _mm512_loadu_pd(b.as_ptr().add(i));
+        acc = _mm512_fmadd_pd(va, vb, acc);
+        i += 8;
+    }
+    let mut lanes = [0.0f64; 8];
+    _mm512_storeu_pd(lanes.as_mut_ptr(), acc);
+    let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    while i < n {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -251,6 +371,29 @@ unsafe fn dot_f64_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
     let mut lanes = [0.0f64; 4];
     _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
     let mut sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    while i < n {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot_f64_sse2(a: &[f64], b: &[f64]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm_setzero_pd();
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let va = _mm_loadu_pd(a.as_ptr().add(i));
+        let vb = _mm_loadu_pd(b.as_ptr().add(i));
+        acc = _mm_add_pd(acc, _mm_mul_pd(va, vb));
+        i += 2;
+    }
+    let mut lanes = [0.0f64; 2];
+    _mm_storeu_pd(lanes.as_mut_ptr(), acc);
+    let mut sum = lanes[0] + lanes[1];
     while i < n {
         sum += *a.get_unchecked(i) * *b.get_unchecked(i);
         i += 1;
@@ -284,15 +427,27 @@ unsafe fn dot_f64_neon(a: &[f64], b: &[f64]) -> f64 {
 pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F runtime feature check succeeded.
+            return unsafe { dot_f64_avx512f(a, b) };
+        }
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA runtime feature check succeeded.
             return unsafe { dot_f64_avx2_fma(a, b) };
         }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 runtime feature check succeeded.
+            return unsafe { dot_f64_sse2(a, b) };
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            // SAFETY: SVE runtime feature check succeeded.
+            return unsafe { dot_f64_sve(a, b) };
+        }
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON runtime feature check succeeded.
             return unsafe { dot_f64_neon(a, b) };
@@ -309,6 +464,26 @@ pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
 // ============================================================================
 // Vectorized scale-and-accumulate (`dst[i] += src[i] * gain`)
 // ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scale_acc_avx512f(dst: &mut [f64], src: &[f64], gain: f64) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let vg = _mm512_set1_pd(gain);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vd = _mm512_loadu_pd(dst.as_ptr().add(i));
+        let vs = _mm512_loadu_pd(src.as_ptr().add(i));
+        let res = _mm512_fmadd_pd(vs, vg, vd);
+        _mm512_storeu_pd(dst.as_mut_ptr().add(i), res);
+        i += 8;
+    }
+    while i < n {
+        *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * gain;
+        i += 1;
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -328,6 +503,56 @@ unsafe fn scale_acc_avx2_fma(dst: &mut [f64], src: &[f64], gain: f64) {
         *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * gain;
         i += 1;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scale_acc_sse2(dst: &mut [f64], src: &[f64], gain: f64) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let vg = _mm_set1_pd(gain);
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let vd = _mm_loadu_pd(dst.as_ptr().add(i));
+        let vs = _mm_loadu_pd(src.as_ptr().add(i));
+        let res = _mm_add_pd(vd, _mm_mul_pd(vs, vg));
+        _mm_storeu_pd(dst.as_mut_ptr().add(i), res);
+        i += 2;
+    }
+    while i < n {
+        *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * gain;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+unsafe fn scale_acc_sve(dst: &mut [f64], src: &[f64], gain: f64) {
+    let n = dst.len().min(src.len());
+    if n == 0 {
+        return;
+    }
+    core::arch::asm!(
+        "dup z3.d, z3.d[0]",
+        "2:",
+        "whilelt p0.d, {i}, {n}",
+        "b.none 3f",
+        "ld1d {{z0.d}}, p0/z, [{dst}, {i}, lsl #3]",
+        "ld1d {{z1.d}}, p0/z, [{src}, {i}, lsl #3]",
+        "fmla z0.d, p0/m, z1.d, z3.d",
+        "st1d {{z0.d}}, p0, [{dst}, {i}, lsl #3]",
+        "incd {i}",
+        "b 2b",
+        "3:",
+        dst = in(reg) dst.as_mut_ptr(),
+        src = in(reg) src.as_ptr(),
+        n = in(reg) n,
+        i = inout(reg) 0usize => _,
+        in("v3") gain,
+        out("v0") _,
+        out("v1") _,
+        options(nostack),
+    );
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -358,6 +583,11 @@ pub fn scale_accumulate(dst: &mut [f64], src: &[f64], gain: f64) {
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F runtime check succeeded.
+            unsafe { scale_acc_avx512f(dst, src, gain) };
+            return;
+        }
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
@@ -365,9 +595,19 @@ pub fn scale_accumulate(dst: &mut [f64], src: &[f64], gain: f64) {
             unsafe { scale_acc_avx2_fma(dst, src, gain) };
             return;
         }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 runtime check succeeded.
+            unsafe { scale_acc_sse2(dst, src, gain) };
+            return;
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            // SAFETY: SVE runtime check succeeded.
+            unsafe { scale_acc_sve(dst, src, gain) };
+            return;
+        }
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON runtime check succeeded.
             unsafe { scale_acc_neon(dst, src, gain) };
@@ -383,6 +623,63 @@ pub fn scale_accumulate(dst: &mut [f64], src: &[f64], gain: f64) {
 // ============================================================================
 // Multi-channel SIMD transposed direct-form-II biquad filter
 // ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn biquad_process_oct_avx512f(
+    b0_s: f64,
+    b1_s: f64,
+    b2_s: f64,
+    a1_s: f64,
+    a2_s: f64,
+    z1: &mut [f64; 8],
+    z2: &mut [f64; 8],
+    chs: &mut [&mut [f64]; 8],
+) {
+    use std::arch::x86_64::*;
+    let n = chs.iter().map(|s| s.len()).min().unwrap_or(0);
+    let b0 = _mm512_set1_pd(b0_s);
+    let b1 = _mm512_set1_pd(b1_s);
+    let b2 = _mm512_set1_pd(b2_s);
+    let na1 = _mm512_set1_pd(-a1_s);
+    let na2 = _mm512_set1_pd(-a2_s);
+    let mut s1 = _mm512_loadu_pd(z1.as_ptr());
+    let mut s2 = _mm512_loadu_pd(z2.as_ptr());
+    let ptrs: [*mut f64; 8] = [
+        chs[0].as_mut_ptr(),
+        chs[1].as_mut_ptr(),
+        chs[2].as_mut_ptr(),
+        chs[3].as_mut_ptr(),
+        chs[4].as_mut_ptr(),
+        chs[5].as_mut_ptr(),
+        chs[6].as_mut_ptr(),
+        chs[7].as_mut_ptr(),
+    ];
+    for i in 0..n {
+        let inp_arr = [
+            *ptrs[0].add(i),
+            *ptrs[1].add(i),
+            *ptrs[2].add(i),
+            *ptrs[3].add(i),
+            *ptrs[4].add(i),
+            *ptrs[5].add(i),
+            *ptrs[6].add(i),
+            *ptrs[7].add(i),
+        ];
+        let inp = _mm512_loadu_pd(inp_arr.as_ptr());
+        let out = _mm512_fmadd_pd(b0, inp, s1);
+        s1 = _mm512_fmadd_pd(b1, inp, _mm512_fmadd_pd(na1, out, s2));
+        s2 = _mm512_fmadd_pd(b2, inp, _mm512_mul_pd(na2, out));
+        let mut tmp = [0.0f64; 8];
+        _mm512_storeu_pd(tmp.as_mut_ptr(), out);
+        for c in 0..8 {
+            *ptrs[c].add(i) = tmp[c];
+        }
+    }
+    _mm512_storeu_pd(z1.as_mut_ptr(), s1);
+    _mm512_storeu_pd(z2.as_mut_ptr(), s2);
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -413,6 +710,44 @@ unsafe fn biquad_process_stereo_avx2_fma(
         let out = _mm_fmadd_pd(b0, inp, s1);
         s1 = _mm_fmadd_pd(b1, inp, _mm_fmadd_pd(na1, out, s2));
         s2 = _mm_fmadd_pd(b2, inp, _mm_mul_pd(na2, out));
+        let mut tmp = [0.0f64; 2];
+        _mm_storeu_pd(tmp.as_mut_ptr(), out);
+        *lp.add(i) = tmp[0];
+        *rp.add(i) = tmp[1];
+    }
+    _mm_storeu_pd(z1.as_mut_ptr(), s1);
+    _mm_storeu_pd(z2.as_mut_ptr(), s2);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn biquad_process_stereo_sse2(
+    b0_s: f64,
+    b1_s: f64,
+    b2_s: f64,
+    a1_s: f64,
+    a2_s: f64,
+    z1: &mut [f64; 2],
+    z2: &mut [f64; 2],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let n = left.len().min(right.len());
+    let b0 = _mm_set1_pd(b0_s);
+    let b1 = _mm_set1_pd(b1_s);
+    let b2 = _mm_set1_pd(b2_s);
+    let na1 = _mm_set1_pd(-a1_s);
+    let na2 = _mm_set1_pd(-a2_s);
+    let mut s1 = _mm_loadu_pd(z1.as_ptr());
+    let mut s2 = _mm_loadu_pd(z2.as_ptr());
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    for i in 0..n {
+        let inp = _mm_set_pd(*rp.add(i), *lp.add(i));
+        let out = _mm_add_pd(_mm_mul_pd(b0, inp), s1);
+        s1 = _mm_add_pd(_mm_mul_pd(b1, inp), _mm_add_pd(_mm_mul_pd(na1, out), s2));
+        s2 = _mm_add_pd(_mm_mul_pd(b2, inp), _mm_mul_pd(na2, out));
         let mut tmp = [0.0f64; 2];
         _mm_storeu_pd(tmp.as_mut_ptr(), out);
         *lp.add(i) = tmp[0];
@@ -522,6 +857,32 @@ pub fn biquad_process_channels(
 
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            while ch + 8 <= channels {
+                let mut z1_o = [0.0f64; 8];
+                let mut z2_o = [0.0f64; 8];
+                z1_o.copy_from_slice(&z1[ch..ch + 8]);
+                z2_o.copy_from_slice(&z2[ch..ch + 8]);
+                let (s0, rest) = signal[ch..ch + 8].split_at_mut(1);
+                let (s1, rest) = rest.split_at_mut(1);
+                let (s2, rest) = rest.split_at_mut(1);
+                let (s3, rest) = rest.split_at_mut(1);
+                let (s4, rest) = rest.split_at_mut(1);
+                let (s5, rest) = rest.split_at_mut(1);
+                let (s6, s7) = rest.split_at_mut(1);
+                let mut arr: [&mut [f64]; 8] = [
+                    &mut s0[0], &mut s1[0], &mut s2[0], &mut s3[0],
+                    &mut s4[0], &mut s5[0], &mut s6[0], &mut s7[0],
+                ];
+                // SAFETY: AVX-512F runtime check succeeded; 8 disjoint channel slices.
+                unsafe {
+                    biquad_process_oct_avx512f(b0, b1, b2, a1, a2, &mut z1_o, &mut z2_o, &mut arr);
+                }
+                z1[ch..ch + 8].copy_from_slice(&z1_o);
+                z2[ch..ch + 8].copy_from_slice(&z2_o);
+                ch += 8;
+            }
+        }
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
@@ -549,6 +910,21 @@ pub fn biquad_process_channels(
                 // SAFETY: AVX2+FMA runtime check succeeded; 2 disjoint channel slices.
                 unsafe {
                     biquad_process_stereo_avx2_fma(
+                        b0, b1, b2, a1, a2, &mut z1_p, &mut z2_p, &mut s0[0], &mut s1[0],
+                    );
+                }
+                z1[ch..ch + 2].copy_from_slice(&z1_p);
+                z2[ch..ch + 2].copy_from_slice(&z2_p);
+                ch += 2;
+            }
+        } else if std::arch::is_x86_feature_detected!("sse2") {
+            while ch + 2 <= channels {
+                let mut z1_p = [z1[ch], z1[ch + 1]];
+                let mut z2_p = [z2[ch], z2[ch + 1]];
+                let (s0, s1) = signal[ch..ch + 2].split_at_mut(1);
+                // SAFETY: SSE2 runtime check succeeded; 2 disjoint channel slices.
+                unsafe {
+                    biquad_process_stereo_sse2(
                         b0, b1, b2, a1, a2, &mut z1_p, &mut z2_p, &mut s0[0], &mut s1[0],
                     );
                 }
@@ -591,5 +967,40 @@ pub fn biquad_process_channels(
         }
         z1[channel] = s1;
         z2[channel] = s2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_kernels_match_scalar_reference_and_report_truthful_kernel_tags() {
+        let mut s25 = [0.0f64; 25];
+        let mut k25 = [0.0f64; 25];
+        for i in 0..25 {
+            s25[i] = ((i as f64) * 0.23).sin();
+            k25[i] = ((i as f64) * 0.17).cos();
+        }
+        assert!((dot25(&s25, &k25) - dot25_scalar(&s25, &k25)).abs() < 1e-12);
+
+        let a: Vec<f64> = (0..131).map(|i| ((i as f64) * 0.11).sin()).collect();
+        let b: Vec<f64> = (0..131).map(|i| ((i as f64) * 0.07).cos()).collect();
+        let ref_dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        assert!((dot_f64(&a, &b) - ref_dot).abs() < 1e-12);
+
+        let mut dst = a.clone();
+        scale_accumulate(&mut dst, &b, 0.375);
+        for i in 0..a.len() {
+            assert!((dst[i] - (a[i] + b[i] * 0.375)).abs() < 1e-12);
+        }
+
+        // Per-operation kernel tags must never overstate global ISA.
+        assert_eq!(biquad_kernel(1), "scalar");
+        assert!(!dot25_kernel().contains("neon+sve"));
+        assert!(!dot_f64_kernel().contains("neon+sve"));
+        assert!(!scale_accumulate_kernel().contains("neon+sve"));
+        let report = detect_cpu_isa();
+        assert_eq!(report.active_backend, dot_f64_kernel());
     }
 }

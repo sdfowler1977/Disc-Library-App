@@ -1126,12 +1126,14 @@ impl App {
         self.btn(c, ix + iw - 24, fy, 24, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
 
         let gap2 = 4;
-        let bw1 = ((iw - gap2 * 2) * 34) / 100;
-        let bw2 = ((iw - gap2 * 2) * 34) / 100;
-        let bw3 = iw - bw1 - bw2 - gap2 * 2;
+        let bw1 = ((iw - gap2 * 3) * 26) / 100;
+        let bw2 = ((iw - gap2 * 3) * 24) / 100;
+        let bw3 = ((iw - gap2 * 3) * 24) / 100;
+        let bw4 = iw - bw1 - bw2 - bw3 - gap2 * 3;
         self.btn(c, ix, fy2, bw1, 24, "pro:cycle_mixer_preset", preset_lbl, if preset != "none" { 2 } else { 0 });
         self.btn(c, ix + bw1 + gap2, fy2, bw2, 24, "pro:cycle_audio_restore", ar_lbl, if ar != "off" { 2 } else { 0 });
-        self.btn(c, ix + bw1 + bw2 + gap2 * 2, fy2, bw3, 24, "cfg:open_audio", "Audio", 0);
+        self.btn(c, ix + bw1 + bw2 + gap2 * 2, fy2, bw3, 24, "pro:open_radio_podcast", "Radio/Pod", 0);
+        self.btn(c, ix + bw1 + bw2 + bw3 + gap2 * 3, fy2, bw4, 24, "cfg:open_audio", "Audio", 0);
     }
 
     fn draw_pro_controls_dock(
@@ -1898,6 +1900,63 @@ impl App {
                     _ => "off",
                 };
                 Some(self.apply_studio_json_setting("audio.restoration_preset", next))
+            }
+            "pro:cycle_desktop_device" => {
+                let mut choices = vec!["Default".to_owned()];
+                for dev in crate::screen_capture::studio::sources::list_audio_capture_devices() {
+                    if dev.kind == crate::screen_capture::studio::sources::SourceKind::AudioOutput
+                        && !choices.iter().any(|c| c.eq_ignore_ascii_case(&dev.name))
+                    {
+                        choices.push(dev.name);
+                    }
+                }
+                choices.push("Disabled".to_owned());
+                let cur = self
+                    .studio_settings
+                    .get_text("audio.desktop_device_1")
+                    .unwrap_or_else(|_| "Default".into());
+                let idx = choices
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&cur))
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                let next = choices[idx].clone();
+                let res = self.apply_studio_json_setting("audio.desktop_device_1", &next);
+                if res.is_ok() {
+                    self.status = format!("Desktop audio input 1 set to {next}.");
+                }
+                Some(res)
+            }
+            "pro:cycle_mic_device" => {
+                let mut choices = vec!["Default".to_owned()];
+                for dev in crate::screen_capture::studio::sources::list_audio_capture_devices() {
+                    if dev.kind == crate::screen_capture::studio::sources::SourceKind::AudioInput
+                        && !choices.iter().any(|c| c.eq_ignore_ascii_case(&dev.name))
+                    {
+                        choices.push(dev.name);
+                    }
+                }
+                choices.push("Disabled".to_owned());
+                let cur = self
+                    .studio_settings
+                    .get_text("audio.mic_device_1")
+                    .unwrap_or_else(|_| "Default".into());
+                let idx = choices
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&cur))
+                    .map(|i| (i + 1) % choices.len())
+                    .unwrap_or(0);
+                let next = choices[idx].clone();
+                let res = self.apply_studio_json_setting("audio.mic_device_1", &next);
+                if res.is_ok() {
+                    self.status = format!("Microphone input 1 set to {next}.");
+                }
+                Some(res)
+            }
+            "pro:open_radio_podcast" => {
+                self.page = Page::Operations;
+                let res = self.operation_action("op:kind:radio_podcast");
+                Some(res)
             }
             "pro:toggle_lower_third" => {
                 let cur = self

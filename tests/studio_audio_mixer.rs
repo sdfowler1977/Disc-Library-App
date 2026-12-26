@@ -2168,7 +2168,27 @@ fn heterogeneous_compute_and_unified_memory_topology_receipt() {
     let rep = mixer.mix(&[tone.clone()]).unwrap();
     let receipt = &rep.compute_receipt;
     assert_eq!(receipt.requested_backend, "auto");
-    assert!(receipt.executed_device.starts_with("cpu"));
+    assert!(!receipt.operation_receipts.is_empty());
+    if disc_os_ffi::audio_gpu::is_available() {
+        assert!(
+            receipt.executed_device.contains("gpu_compute"),
+            "GPU compute should execute by default on GPU-capable host: {receipt:?}"
+        );
+        assert!(
+            receipt.transfer_bytes > 0,
+            "GPU compute dispatch must measure real transfer bytes"
+        );
+        assert!(
+            receipt
+                .operation_receipts
+                .iter()
+                .any(|op| op.operation == "bus_matrix_mix" && op.executed_device == "gpu_compute"),
+            "expected per-operation gpu_compute receipt for bus_matrix_mix: {:?}",
+            receipt.operation_receipts
+        );
+    } else {
+        assert_eq!(receipt.executed_device, "cpu_simd");
+    }
     assert!(!receipt.cpu_arch.is_empty());
     assert!(receipt.vector_width_bits >= 64);
     assert!(receipt.effective_memory_bytes > 0);
@@ -2180,12 +2200,33 @@ fn heterogeneous_compute_and_unified_memory_topology_receipt() {
         );
     }
 
-    // Explicitly disabling accelerators yields truthful fallback reason.
+    // Explicitly disabling accelerators yields deterministic CPU SIMD fallback with exact numerical match.
     mixer.set_compute_policy(ComputePolicy {
         preferred_backend: ComputeBackendPreference::Gpu,
         disabled_accelerators: vec!["all".into()],
     });
     let rep_disabled = mixer.mix(&[tone]).unwrap();
+    assert_eq!(rep_disabled.compute_receipt.executed_device, "cpu_simd");
+    assert_eq!(rep_disabled.compute_receipt.transfer_bytes, 0);
+    assert!(
+        rep_disabled
+            .compute_receipt
+            .operation_receipts
+            .iter()
+            .all(|op| op.executed_device == "cpu_simd"),
+        "disabled GPU must dispatch every operation to cpu_simd"
+    );
+    let max_diff = rep
+        .output
+        .samples()
+        .iter()
+        .zip(rep_disabled.output.samples().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "GPU and CPU SIMD outputs must agree within studio precision, got max_diff={max_diff}"
+    );
     assert!(
         rep_disabled
             .compute_receipt

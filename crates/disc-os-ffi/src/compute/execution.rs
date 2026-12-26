@@ -75,6 +75,7 @@ const BINDING_ID: Guid = Guid(
 );
 
 #[link(name = "kernel32")]
+#[allow(clashing_extern_declarations)]
 unsafe extern "system" {
     fn CreateEventW(attributes: Raw, manual: i32, initial: i32, name: *const u16) -> Raw;
     fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;

@@ -97,6 +97,7 @@ extern "system" {
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
 #[cfg_attr(windows, link(name = "ole32"))]
+#[allow(clashing_extern_declarations)]
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();

@@ -326,13 +326,18 @@ fn probe_io_and_peripherals() -> Value {
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
                 "Linux Wayland PipeWire Portal / XWayland"
             } else {
-                "Linux X11 / PipeWire"
+                "Linux X11 / Kernel DRM"
             },
             json!({
-                "backend": "Linux PipeWire / PulseAudio / ALSA",
-                "pipewire_runtime": probe.pipewire_runtime,
-                "pulse_simple_available": probe.pulse_simple_available,
-                "alsa_available": probe.alsa_available,
+                "backend": "Linux Direct Kernel ALSA PCM",
+                "kernel_pcm_available": probe.kernel_pcm_available,
+                "loopback_available": probe.loopback_available,
+                "capture_devices": probe.capture_devices.iter().map(|d| json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "device_node": d.device_node,
+                    "is_loopback": d.is_loopback,
+                })).collect::<Vec<_>>(),
                 "alsa_cards": probe.alsa_cards,
             }),
             json!({

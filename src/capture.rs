@@ -1155,6 +1155,219 @@ pub fn start_capture_with_container(
     start_capture_with_framing_and_container(source, out, video, audio, cfr, &framing, container, registry)
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_owned_container_capture_loop(
+    mut sink: crate::container_recording::ContainerMediaSink,
+    out_c: PathBuf,
+    backend: String,
+    hwnd: isize,
+    custom_grab: Option<disc_os_ffi::capture_devices::CaptureRect>,
+    grab_w: usize,
+    grab_h: usize,
+    w: usize,
+    h: usize,
+    use_live_vsr: bool,
+    upscale_target: Option<u32>,
+    cfr: bool,
+    fps_num: u128,
+    fps_den: u128,
+    stop_c: Arc<AtomicBool>,
+    frames_c: Arc<AtomicU64>,
+    pause_c: Arc<Mutex<PauseController>>,
+) -> R<CaptureSummary> {
+    use disc_os_ffi::capture_devices as cd;
+    use disc_os_ffi::capture_win as ffi;
+
+    let wasapi = ffi::WasapiLoopback::open();
+    let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
+    let mut bgra = vec![0u8; w * h * 4];
+    let mut live_vsr =
+        use_live_vsr.then(|| crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None));
+    let mut grab_into = |bgra_dst: &mut Vec<u8>, pts_ms: u64| -> R<()> {
+        let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
+        {
+            let target: &mut [u8] = if live_vsr.is_some() {
+                &mut raw_bgra
+            } else {
+                bgra_dst.as_mut_slice()
+            };
+            if let Some(grab) = custom_grab {
+                let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
+                let copy_w = tw.min(gw);
+                let copy_h = th.min(gh);
+                for row in 0..copy_h {
+                    let src_start = row * gw * 4;
+                    let dst_start = row * tw * 4;
+                    target[dst_start..dst_start + copy_w * 4]
+                        .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                }
+            } else {
+                ffi::capture_window_bgra(hwnd, tw as i32, th as i32, target)?;
+            }
+        }
+        if let Some(ref mut vsr) = live_vsr {
+            let frame = crate::screen_capture::frame::Frame::from_bgra(
+                grab_w as u32,
+                grab_h as u32,
+                pts_ms,
+                raw_bgra.clone(),
+            )?;
+            let up = vsr.upscale_frame(&frame, upscale_target)?;
+            if up.width as usize == w && up.height as usize == h {
+                *bgra_dst = up.bgra;
+            } else {
+                let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                *bgra_dst = fitted.bgra;
+            }
+        }
+        Ok(())
+    };
+    let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
+    let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
+    let start_time = Instant::now();
+    let mut v_idx = 0u64;
+    if cfr {
+        while !stop_c.load(Ordering::Relaxed) {
+            if v_idx > 0 {
+                let next_ns = cfr_slot_time_ns(v_idx, fps_num, fps_den);
+                if wait_until_active(&pause_c, next_ns, &stop_c, || {
+                    if let Some(ref wa) = wasapi {
+                        let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                    }
+                }) {
+                    break;
+                }
+            }
+            let (paused, resume_key, active) = pause_snapshot(&pause_c);
+            if paused {
+                if let Some(ref wa) = wasapi {
+                    let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if resume_key {
+                if let Some(ref wa) = wasapi {
+                    let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                }
+                sink.request_keyframe();
+            }
+            let capture_elapsed = active;
+            if v_idx > 0 {
+                let slots_before =
+                    cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
+                while v_idx < slots_before {
+                    sink.push_duplicate_frame()?;
+                    v_idx += 1;
+                    frames_c.store(v_idx, Ordering::Relaxed);
+                }
+            }
+            grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
+            sink.push_bgra(&bgra)?;
+            if let Some(ref wa) = wasapi {
+                let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                if !pcm.is_empty() {
+                    sink.push_audio_i16_le(&pcm)?;
+                }
+            }
+            v_idx += 1;
+            frames_c.store(v_idx, Ordering::Relaxed);
+        }
+        let final_elapsed = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration())
+            .unwrap_or_default();
+        if v_idx == 0 {
+            grab_into(&mut bgra, 0)?;
+            sink.push_bgra(&bgra)?;
+            v_idx = 1;
+            frames_c.store(1, Ordering::Relaxed);
+        }
+        let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
+        while v_idx < final_target {
+            sink.push_duplicate_frame()?;
+            v_idx += 1;
+            frames_c.store(v_idx, Ordering::Relaxed);
+        }
+    } else {
+        let mut pending: Option<(Vec<u8>, u64)> = None;
+        let mut last_capture_ns: u128 = 0;
+        while !stop_c.load(Ordering::Relaxed) {
+            if pending.is_some()
+                && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c, || {
+                    if let Some(ref wa) = wasapi {
+                        let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                    }
+                })
+            {
+                break;
+            }
+            let (paused, resume_key, active) = pause_snapshot(&pause_c);
+            if paused {
+                if let Some(ref wa) = wasapi {
+                    let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if resume_key {
+                if let Some(ref wa) = wasapi {
+                    let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                }
+                sink.request_keyframe();
+            }
+            let elapsed = active;
+            let capture_pts_us = if pending.is_none() {
+                0
+            } else {
+                elapsed.as_micros() as u64
+            };
+            last_capture_ns = elapsed.as_nanos();
+            grab_into(&mut bgra, capture_pts_us / 1_000)?;
+            if let Some(ref wa) = wasapi {
+                let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                if !pcm.is_empty() {
+                    sink.push_audio_i16_le(&pcm)?;
+                }
+            }
+            if let Some((prev_bgra, prev_pts_us)) =
+                pending.replace((bgra.clone(), capture_pts_us))
+            {
+                let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                v_idx += 1;
+                frames_c.store(v_idx, Ordering::Relaxed);
+            }
+        }
+        let end_us = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_micros() as u64)
+            .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
+        if pending.is_none() {
+            grab_into(&mut bgra, 0)?;
+            pending = Some((bgra.clone(), 0));
+        }
+        if let Some((last_bgra, last_pts_us)) = pending {
+            let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            v_idx += 1;
+            frames_c.store(v_idx, Ordering::Relaxed);
+        }
+    }
+    sink.finish()?;
+    let duration_ms = pause_c
+        .lock()
+        .map(|controller| controller.recorded_duration().as_millis() as u64)
+        .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+    Ok(CaptureSummary {
+        output: out_c,
+        frames: v_idx,
+        duration_ms,
+        backend,
+    })
+}
+
 /// Start a direct capture of one source using explicit `CaptureFraming`
 /// (resolved from `capture.source`, `capture.region`, `capture.region_mode`,
 /// and `capture.dpi_framing`) and target container.
@@ -1222,7 +1435,7 @@ pub fn start_capture_with_framing_and_container(
     };
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    if container != crate::container_recording::RecordingContainer::Mp4 {
+    let owned_opts = {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1241,8 +1454,21 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
-        let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        opts.video_bitrate_kbps = kbps;
+        opts.rate_control = video.rate_control.as_str().to_owned();
+        opts.bframes = video.bframes.min(u8::MAX as u32) as u8;
+        if video.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = video.keyframe_interval_frames;
+        }
+        opts
+    };
+
+    if container != crate::container_recording::RecordingContainer::Mp4 {
+        let (fps_num, fps_den) = (
+            u128::from(owned_opts.fps.0.max(1)),
+            u128::from(owned_opts.fps.1.max(1)),
+        );
+        let sink = crate::container_recording::ContainerMediaSink::create(&out, owned_opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let pause = Arc::new(Mutex::new(PauseController::new()));
@@ -1251,194 +1477,25 @@ pub fn start_capture_with_framing_and_container(
         let pause_c = pause.clone();
         let out_c = out.clone();
         let worker = thread::spawn(move || -> R<CaptureSummary> {
-            let wasapi = ffi::WasapiLoopback::open();
-            let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
-            let mut bgra = vec![0u8; w * h * 4];
-            let mut live_vsr = use_live_vsr.then(|| {
-                crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
-            });
-            let mut grab_into = |bgra_dst: &mut Vec<u8>, pts_ms: u64| -> R<()> {
-                let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
-                {
-                    let target: &mut [u8] = if live_vsr.is_some() {
-                        &mut raw_bgra
-                    } else {
-                        bgra_dst.as_mut_slice()
-                    };
-                    if let Some(grab) = custom_grab {
-                        let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                        let copy_w = tw.min(gw);
-                        let copy_h = th.min(gh);
-                        for row in 0..copy_h {
-                            let src_start = row * gw * 4;
-                            let dst_start = row * tw * 4;
-                            target[dst_start..dst_start + copy_w * 4]
-                                .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
-                        }
-                    } else {
-                        ffi::capture_window_bgra(hwnd, tw as i32, th as i32, target)?;
-                    }
-                }
-                if let Some(ref mut vsr) = live_vsr {
-                    let frame = crate::screen_capture::frame::Frame::from_bgra(
-                        grab_w as u32,
-                        grab_h as u32,
-                        pts_ms,
-                        raw_bgra.clone(),
-                    )?;
-                    let up = vsr.upscale_frame(&frame, upscale_target)?;
-                    if up.width as usize == w && up.height as usize == h {
-                        *bgra_dst = up.bgra;
-                    } else {
-                        let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                        *bgra_dst = fitted.bgra;
-                    }
-                }
-                Ok(())
-            };
-            let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
-            let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
-            let start_time = Instant::now();
-            let mut v_idx = 0u64;
-            if cfr {
-                while !stop_c.load(Ordering::Relaxed) {
-                    if v_idx > 0 {
-                        let next_ns = cfr_slot_time_ns(v_idx, fps_num, fps_den);
-                        if wait_until_active(&pause_c, next_ns, &stop_c, || {
-                            if let Some(ref wa) = wasapi {
-                                let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                            }
-                        }) {
-                            break;
-                        }
-                    }
-                    let (paused, resume_key, active) = pause_snapshot(&pause_c);
-                    if paused {
-                        if let Some(ref wa) = wasapi {
-                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    if resume_key {
-                        if let Some(ref wa) = wasapi {
-                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        }
-                        sink.request_keyframe();
-                    }
-                    let capture_elapsed = active;
-                    if v_idx > 0 {
-                        let slots_before =
-                            cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
-                        while v_idx < slots_before {
-                            sink.push_duplicate_frame()?;
-                            v_idx += 1;
-                            frames_c.store(v_idx, Ordering::Relaxed);
-                        }
-                    }
-                    grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
-                    sink.push_bgra(&bgra)?;
-                    if let Some(ref wa) = wasapi {
-                        let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        if !pcm.is_empty() {
-                            sink.push_audio_i16_le(&pcm)?;
-                        }
-                    }
-                    v_idx += 1;
-                    frames_c.store(v_idx, Ordering::Relaxed);
-                }
-                let final_elapsed = pause_c
-                    .lock()
-                    .map(|controller| controller.recorded_duration())
-                    .unwrap_or_default();
-                if v_idx == 0 {
-                    grab_into(&mut bgra, 0)?;
-                    sink.push_bgra(&bgra)?;
-                    v_idx = 1;
-                    frames_c.store(1, Ordering::Relaxed);
-                }
-                let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
-                while v_idx < final_target {
-                    sink.push_duplicate_frame()?;
-                    v_idx += 1;
-                    frames_c.store(v_idx, Ordering::Relaxed);
-                }
-            } else {
-                let mut pending: Option<(Vec<u8>, u64)> = None;
-                let mut last_capture_ns: u128 = 0;
-                while !stop_c.load(Ordering::Relaxed) {
-                    if pending.is_some()
-                        && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c, || {
-                            if let Some(ref wa) = wasapi {
-                                let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                            }
-                        })
-                    {
-                        break;
-                    }
-                    let (paused, resume_key, active) = pause_snapshot(&pause_c);
-                    if paused {
-                        if let Some(ref wa) = wasapi {
-                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    if resume_key {
-                        if let Some(ref wa) = wasapi {
-                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        }
-                        sink.request_keyframe();
-                    }
-                    let elapsed = active;
-                    let capture_pts_us = if pending.is_none() {
-                        0
-                    } else {
-                        elapsed.as_micros() as u64
-                    };
-                    last_capture_ns = elapsed.as_nanos();
-                    grab_into(&mut bgra, capture_pts_us / 1_000)?;
-                    if let Some(ref wa) = wasapi {
-                        let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                        if !pcm.is_empty() {
-                            sink.push_audio_i16_le(&pcm)?;
-                        }
-                    }
-                    if let Some((prev_bgra, prev_pts_us)) =
-                        pending.replace((bgra.clone(), capture_pts_us))
-                    {
-                        let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
-                        sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
-                        v_idx += 1;
-                        frames_c.store(v_idx, Ordering::Relaxed);
-                    }
-                }
-                let end_us = pause_c
-                    .lock()
-                    .map(|controller| controller.recorded_duration().as_micros() as u64)
-                    .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
-                if pending.is_none() {
-                    grab_into(&mut bgra, 0)?;
-                    pending = Some((bgra.clone(), 0));
-                }
-                if let Some((last_bgra, last_pts_us)) = pending {
-                    let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
-                    sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
-                    v_idx += 1;
-                    frames_c.store(v_idx, Ordering::Relaxed);
-                }
-            }
-            sink.finish()?;
-            let duration_ms = pause_c
-                .lock()
-                .map(|controller| controller.recorded_duration().as_millis() as u64)
-                .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
-            Ok(CaptureSummary {
-                output: out_c,
-                frames: v_idx,
-                duration_ms,
-                backend: format!("Win32 Capture + WASAPI + Owned Rust {}", container.label()),
-            })
+            run_owned_container_capture_loop(
+                sink,
+                out_c,
+                format!("Win32 Capture + WASAPI + Owned Rust {}", container.label()),
+                hwnd,
+                custom_grab,
+                grab_w,
+                grab_h,
+                w,
+                h,
+                use_live_vsr,
+                upscale_target,
+                cfr,
+                fps_num,
+                fps_den,
+                stop_c,
+                frames_c,
+                pause_c,
+            )
         });
         let handle = CaptureHandle {
             stop,
@@ -1465,67 +1522,126 @@ pub fn start_capture_with_framing_and_container(
     let out_c = out.clone();
 
     let inner = thread::spawn(move || -> R<ffi::CaptureSummary> {
-        let _mf = ffi::MfSession::start()?;
+        let mf_setup = (|| -> R<(
+            ffi::MfSession,
+            ffi::Mp4SinkWriter,
+            Option<ffi::WgcZeroCopyPipeline>,
+            Option<ffi::DxgiDuplicator>,
+            &'static str,
+        )> {
+            let mf = ffi::MfSession::start()?;
 
-        // Create Media Foundation MP4 SinkWriter early so a zero-copy WGC + D3D11
-        // GPU VideoProcessor pipeline can bind IMFDXGIDeviceManager BEFORE open_url.
-        let mut sink = ffi::Mp4SinkWriter::create()?;
-        sink.enable_hardware_transforms()?;
+            // Create Media Foundation MP4 SinkWriter early so a zero-copy WGC + D3D11
+            // GPU VideoProcessor pipeline can bind IMFDXGIDeviceManager BEFORE open_url.
+            let mut sink = ffi::Mp4SinkWriter::create()?;
+            sink.enable_hardware_transforms()?;
 
-        // Prefer true zero-copy WGC -> GPU ID3D11VideoProcessor (BGRA->NV12/P010)
-        // -> Hardware Media Foundation MFT whenever no CPU crop or live VSR is active.
-        let mf_pix = match video.pixel_format {
-            disc_os_ffi::encode_settings::EncodePixelFormat::P010 => {
-                disc_os_ffi::media_mf::PixelFormat::P010
-            }
-            disc_os_ffi::encode_settings::EncodePixelFormat::Nv12 => {
-                disc_os_ffi::media_mf::PixelFormat::Nv12
-            }
-        };
-        let mut wgc_zerocopy = if custom_grab.is_none() && !use_live_vsr {
-            ffi::WgcZeroCopyPipeline::open_for_sink_writer(
-                hwnd,
-                &mut sink,
-                w as u32,
-                h as u32,
-                fps,
-                mf_pix,
-            )
-            .ok()
-        } else {
-            None
-        };
+            // Prefer true zero-copy WGC -> GPU ID3D11VideoProcessor (BGRA->NV12/P010)
+            // -> Hardware Media Foundation MFT whenever no CPU crop or live VSR is active.
+            let mf_pix = match video.pixel_format {
+                disc_os_ffi::encode_settings::EncodePixelFormat::P010 => {
+                    disc_os_ffi::media_mf::PixelFormat::P010
+                }
+                disc_os_ffi::encode_settings::EncodePixelFormat::Nv12 => {
+                    disc_os_ffi::media_mf::PixelFormat::Nv12
+                }
+            };
+            let wgc_zerocopy = if custom_grab.is_none() && !use_live_vsr {
+                ffi::WgcZeroCopyPipeline::open_for_sink_writer(
+                    hwnd,
+                    &mut sink,
+                    w as u32,
+                    h as u32,
+                    fps,
+                    mf_pix,
+                )
+                .ok()
+            } else {
+                None
+            };
 
-        // Fallback to DXGI Desktop Duplication / Region Capture / PrintWindow when
-        // WGC zero-copy isn't active.
-        let mut dxgi = if wgc_zerocopy.is_none() {
-            match dxgi_display_index {
-                Some(0) => ffi::DxgiDuplicator::open().ok(),
-                Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
-                None => None,
+            // Fallback to DXGI Desktop Duplication / Region Capture / PrintWindow when
+            // WGC zero-copy isn't active.
+            let dxgi = if wgc_zerocopy.is_none() {
+                match dxgi_display_index {
+                    Some(0) => ffi::DxgiDuplicator::open().ok(),
+                    Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let backend = if wgc_zerocopy.is_some() {
+                "WGC Zero-Copy D3D11 GPU VideoProcessor -> Hardware Media Foundation"
+            } else if custom_grab.is_some() {
+                "Win32 Region Capture (DPI/Crop Framed) + WASAPI Loopback + Media Foundation H.264/AAC"
+            } else if dxgi.is_some() {
+                "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
+            } else if hwnd > 0 {
+                "Win32 Window Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+            } else {
+                "Win32 Display Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+            };
+
+            sink.open_url(&out_c)?;
+            sink.configure_video(&video)?;
+            sink.configure_audio_tracks(&audio)?;
+            sink.begin_writing()?;
+            Ok((mf, sink, wgc_zerocopy, dxgi, backend))
+        })();
+
+        let (_mf, sink, mut wgc_zerocopy, mut dxgi, backend) = match mf_setup {
+            Ok(ready) => ready,
+            Err(mf_err) => {
+                // Remove any empty partial file left by Media Foundation setup
+                // before attempting the deterministic owned-Rust encoder fallback.
+                let _ = std::fs::remove_file(&out_c);
+                let fallback_codec =
+                    match crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())
+                    {
+                        Ok(codec) => codec,
+                        Err(codec_err) => return Err(format!("{mf_err}; {codec_err}")),
+                    };
+                let mut fallback_opts = owned_opts;
+                fallback_opts.video_codec = fallback_codec;
+                let (fps_num, fps_den) = (
+                    u128::from(fallback_opts.fps.0.max(1)),
+                    u128::from(fallback_opts.fps.1.max(1)),
+                );
+                let owned_sink =
+                    crate::container_recording::ContainerMediaSink::create(&out_c, fallback_opts)?;
+                let summary = run_owned_container_capture_loop(
+                    owned_sink,
+                    out_c,
+                    format!(
+                        "Win32 Capture + WASAPI + Owned Rust {} (Media Foundation fallback)",
+                        container.label()
+                    ),
+                    hwnd,
+                    custom_grab,
+                    grab_w,
+                    grab_h,
+                    w,
+                    h,
+                    use_live_vsr,
+                    upscale_target,
+                    cfr,
+                    fps_num,
+                    fps_den,
+                    stop_c,
+                    frames_c,
+                    pause_c,
+                )?;
+                return Ok(ffi::CaptureSummary {
+                    output: summary.output,
+                    frames: summary.frames,
+                    duration_ms: summary.duration_ms,
+                    backend: summary.backend,
+                });
             }
-        } else {
-            None
-        };
-        let backend = if wgc_zerocopy.is_some() {
-            "WGC Zero-Copy D3D11 GPU VideoProcessor -> Hardware Media Foundation"
-        } else if custom_grab.is_some() {
-            "Win32 Region Capture (DPI/Crop Framed) + WASAPI Loopback + Media Foundation H.264/AAC"
-        } else if dxgi.is_some() {
-            "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
-        } else if hwnd > 0 {
-            "Win32 Window Capture + WASAPI Loopback + Media Foundation H.264/AAC"
-        } else {
-            "Win32 Display Capture + WASAPI Loopback + Media Foundation H.264/AAC"
         };
 
         let wasapi = ffi::WasapiLoopback::open();
-
-        sink.open_url(&out_c)?;
-
-        sink.configure_video(&video)?;
-        sink.configure_audio_tracks(&audio)?;
-        sink.begin_writing()?;
 
         let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
         let mut bgra = vec![0u8; w * h * 4];

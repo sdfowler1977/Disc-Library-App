@@ -1722,7 +1722,10 @@ pub struct RateController {
     peak_window_bits: VecDeque<u64>,
     peak_window_sum: u64,
     two_pass_qps: Vec<u8>,
+    two_pass_target_bits: Vec<u64>,
     two_pass_cursor: usize,
+    two_pass_planned_cum: u64,
+    two_pass_actual_cum: u64,
 }
 
 impl RateController {
@@ -1783,14 +1786,29 @@ impl RateController {
             peak_window_bits: VecDeque::with_capacity(f as usize + 1),
             peak_window_sum: 0,
             two_pass_qps: Vec::new(),
+            two_pass_target_bits: Vec::new(),
             two_pass_cursor: 0,
+            two_pass_planned_cum: 0,
+            two_pass_actual_cum: 0,
         }
     }
 
     /// Install a Pass-1-derived per-frame QP schedule for Pass-2 VBR encoding.
     pub fn set_two_pass_schedule(&mut self, qps: Vec<u8>) {
         self.two_pass_qps = qps;
+        self.two_pass_target_bits.clear();
         self.two_pass_cursor = 0;
+        self.two_pass_planned_cum = 0;
+        self.two_pass_actual_cum = 0;
+    }
+
+    /// Install a full-clip Pass-1 -> Pass-2 rate plan (per-frame QPs and bit budgets).
+    pub fn set_two_pass_plan(&mut self, plan: &TwoPassPlan) {
+        self.two_pass_qps = plan.frame_qps.clone();
+        self.two_pass_target_bits = plan.frame_target_bits.clone();
+        self.two_pass_cursor = 0;
+        self.two_pass_planned_cum = 0;
+        self.two_pass_actual_cum = 0;
     }
 
     pub fn select_qp(&self, is_idr: bool) -> u8 {
@@ -1812,17 +1830,25 @@ impl RateController {
             }
             RateControlMode::VbrTwoPass => {
                 if let Some(&planned) = self.two_pass_qps.get(self.two_pass_cursor) {
-                    // Blend Pass-2 planned QP with closed-loop VBV/max-bitrate guard.
-                    let base = planned.clamp(self.qp_min, self.qp_max);
-                    let guard = if self.is_over_peak_ceiling() {
-                        base.saturating_add(3).min(self.qp_max)
-                    } else {
-                        base
-                    };
+                    // Blend Pass-2 planned QP with closed-loop cumulative budget & VBV peak guard.
+                    let mut qp = i32::from(planned.clamp(self.qp_min, self.qp_max));
+                    if self.two_pass_planned_cum > 0 {
+                        let ratio =
+                            self.two_pass_actual_cum as f64 / self.two_pass_planned_cum as f64;
+                        if ratio > 1.15 {
+                            qp += ((ratio - 1.0) * 10.0).ceil().min(8.0) as i32;
+                        } else if ratio < 0.85 {
+                            qp -= ((1.0 - ratio) * 8.0).ceil().min(4.0) as i32;
+                        }
+                    }
+                    if self.is_over_peak_ceiling() {
+                        qp += 4;
+                    }
+                    let clamped = qp.clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8;
                     if is_idr {
-                        guard.saturating_sub(1).max(self.qp_min)
+                        clamped.saturating_sub(1).max(self.qp_min)
                     } else {
-                        guard
+                        clamped
                     }
                 } else if is_idr {
                     self.current_qp.saturating_sub(2).max(self.qp_min)
@@ -1857,6 +1883,10 @@ impl RateController {
         self.total_bits += frame_bits;
         self.total_frames += 1;
         if self.mode == RateControlMode::VbrTwoPass && self.two_pass_cursor < self.two_pass_qps.len() {
+            if let Some(&planned_bits) = self.two_pass_target_bits.get(self.two_pass_cursor) {
+                self.two_pass_planned_cum = self.two_pass_planned_cum.saturating_add(planned_bits);
+                self.two_pass_actual_cum = self.two_pass_actual_cum.saturating_add(frame_bits);
+            }
             self.two_pass_cursor += 1;
         }
         let win_cap = self.fps.max(1) as usize;
@@ -2252,6 +2282,21 @@ impl RealH264Encoder {
         self.rate_ctrl.set_two_pass_schedule(qps);
     }
 
+    /// Compute and install a full-clip Pass-1 -> Pass-2 rate control plan from
+    /// whole-clip Pass-1 frame complexity records without window truncation.
+    pub fn plan_and_install_two_pass(&mut self, stats: &[TwoPassFrameStat]) -> TwoPassPlan {
+        let plan = plan_two_pass_rate_control(
+            stats,
+            self.config.bitrate_kbps,
+            self.config.max_bitrate_kbps,
+            self.fps,
+            self.config.qp_min,
+            self.config.qp_max,
+        );
+        self.rate_ctrl.set_two_pass_plan(&plan);
+        plan
+    }
+
     /// Execute a full two-pass VBR encode over a sequence of YUV420p frames:
     /// Pass 1 measures per-frame spatial variance, temporal motion, and scene cuts;
     /// Pass 2 plans target/max-bitrate-bounded QPs and encodes every frame.
@@ -2272,15 +2317,7 @@ impl RealH264Encoder {
             ));
             prev_y = Some(y);
         }
-        let plan = plan_two_pass_rate_control(
-            &stats,
-            self.config.bitrate_kbps,
-            self.config.max_bitrate_kbps,
-            self.fps,
-            self.config.qp_min,
-            self.config.qp_max,
-        );
-        self.rate_ctrl.set_two_pass_schedule(plan.frame_qps.clone());
+        let plan = self.plan_and_install_two_pass(&stats);
         let mut encoded = Vec::with_capacity(frames.len());
         for (idx, &(y, u, v, pts_us, force_key)) in frames.iter().enumerate() {
             let scene_idr = stats.get(idx).is_some_and(|s| s.scene_cut);

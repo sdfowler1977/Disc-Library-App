@@ -1993,6 +1993,15 @@ fn compute_receipt_json(r: &crate::studio_audio_mixer::ComputeExecutionReceipt) 
             "ml_engine_count": a.ml_engine_count,
             "enabled": a.enabled,
         })).collect::<Vec<_>>(),
+        "operation_receipts": r.operation_receipts.iter().map(|op| json!({
+            "operation": op.operation,
+            "executed_device": op.executed_device,
+            "executed_engine": op.executed_engine,
+            "precision": op.precision,
+            "bytes_processed": op.bytes_processed,
+            "transfer_bytes": op.transfer_bytes,
+            "execution_time_us": op.execution_time_us,
+        })).collect::<Vec<_>>(),
         "fallback_reason": r.fallback_reason,
     })
 }

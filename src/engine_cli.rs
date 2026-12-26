@@ -193,7 +193,6 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -721,7 +720,6 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -2346,6 +2344,77 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     return Err("Invalid yolo: the WHEP resource mode must be true or false".into());
                 }
             }
+        }
+        "radio_podcast" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The radio_podcast action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            if !crate::radio_podcast::RADIO_PODCAST_ACTIONS.contains(&action.as_str()) {
+                return Err(format!(
+                    "Unknown radio_podcast action {action:?}; expected one of: {}",
+                    crate::radio_podcast::RADIO_PODCAST_ACTIONS.join(", ")
+                ));
+            }
+            const ALLOWED: &[&str] = &[
+                "action",
+                "id",
+                "name",
+                "url",
+                "feed_url",
+                "genre",
+                "bitrate_kbps",
+                "auto_split_songs",
+                "min_song_seconds",
+                "max_parallel",
+                "duration_seconds",
+                "blocking",
+                "output_dir",
+                "stations",
+                "auto_download",
+                "max_episodes_per_sync",
+                "target_kind",
+                "target",
+                "recurrence",
+                "interval_minutes",
+                "run_at_epoch_secs",
+                "next_run_epoch_secs",
+                "now_epoch_secs",
+                "enabled",
+            ];
+            reject_unknown_fields(&Value::Object(fields.clone()), "radio_podcast", ALLOWED)?;
+        }
+        "audio_inputs" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "list".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The audio_inputs action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            if !matches!(action.as_str(), "list" | "status" | "configure") {
+                return Err(format!(
+                    "Unknown audio_inputs action {action:?}; expected list, status, or configure"
+                ));
+            }
+            const ALLOWED: &[&str] = &[
+                "action",
+                "desktop_device_1",
+                "desktop_device_2",
+                "mic_device_1",
+                "mic_device_2",
+                "monitoring_device",
+                "record_audio_tracks",
+                "source_track_routing",
+            ];
+            reject_unknown_fields(&Value::Object(fields.clone()), "audio_inputs", ALLOWED)?;
         }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[
@@ -5591,6 +5660,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "radio_podcast"
+            | "audio_inputs"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -6292,6 +6363,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "radio_podcast"
+            | "audio_inputs"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -6960,12 +7033,14 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "radio_podcast" => radio_podcast_operation(&x),
+        "audio_inputs" => audio_inputs_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "codec_widgets" => {
-            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+            crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
@@ -7015,6 +7090,126 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+fn radio_podcast_operation(input: &Value) -> R<Value> {
+    let settings = runtime_settings().unwrap_or_default();
+    let mut merged = input.clone();
+    if let Some(map) = merged.as_object_mut() {
+        let action = map
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
+            .to_ascii_lowercase();
+        let is_podcast = action.contains("podcast");
+        if !map.contains_key("output_dir") {
+            let dir = if is_podcast {
+                settings.get_text("podcast.output_dir").unwrap_or_default()
+            } else {
+                settings.get_text("radio.output_dir").unwrap_or_default()
+            };
+            if !dir.trim().is_empty() {
+                map.insert("output_dir".into(), json!(dir));
+            }
+        }
+        if !map.contains_key("auto_split_songs") {
+            let v = settings.get_bool("radio.auto_split_songs").unwrap_or(true);
+            map.insert("auto_split_songs".into(), json!(v));
+        }
+        if !map.contains_key("min_song_seconds") {
+            let v = settings.get_int("radio.min_song_seconds").unwrap_or(15).max(0);
+            map.insert("min_song_seconds".into(), json!(v));
+        }
+        if !map.contains_key("max_parallel") {
+            let v = settings
+                .get_int("radio.max_parallel_stations")
+                .unwrap_or(4)
+                .max(1);
+            map.insert("max_parallel".into(), json!(v));
+        }
+        if !map.contains_key("auto_download") {
+            let v = settings.get_bool("podcast.auto_download").unwrap_or(true);
+            map.insert("auto_download".into(), json!(v));
+        }
+        if !map.contains_key("max_episodes_per_sync") {
+            let v = settings
+                .get_int("podcast.max_episodes_per_sync")
+                .unwrap_or(5)
+                .max(1);
+            map.insert("max_episodes_per_sync".into(), json!(v));
+        }
+        if action == "schedule_run_due" && !settings.get_bool("schedule.enabled").unwrap_or(true) {
+            return Ok(json!({
+                "operation": "radio_podcast",
+                "action": "schedule_run_due",
+                "schedule_enabled": false,
+                "executed_count": 0,
+                "receipts": [],
+                "daemon_mode": false,
+            }));
+        }
+    }
+    crate::radio_podcast::operation(&merged, &crate::queue::home())
+}
+
+fn audio_inputs_operation(input: &Value) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list")
+        .to_ascii_lowercase();
+    if action == "configure" {
+        let mappings = [
+            ("desktop_device_1", "audio.desktop_device_1"),
+            ("desktop_device_2", "audio.desktop_device_2"),
+            ("mic_device_1", "audio.mic_device_1"),
+            ("mic_device_2", "audio.mic_device_2"),
+            ("monitoring_device", "audio.monitoring_device"),
+            ("record_audio_tracks", "output.record_audio_tracks"),
+            ("source_track_routing", "audio.source_track_routing"),
+        ];
+        for (field, key) in mappings {
+            if let Some(val) = input.get(field).and_then(Value::as_str) {
+                let _ = settings_command(&["--settings-set".into(), format!("{key}={val}")])?;
+            }
+        }
+    }
+    let settings = runtime_settings().unwrap_or_default();
+    let devices: Vec<Value> = crate::screen_capture::studio::sources::list_audio_capture_devices()
+        .into_iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "kind": d.kind.name(),
+                "default": d.default,
+                "channels": d.channels,
+                "sample_rate": d.sample_rate,
+            })
+        })
+        .collect();
+    let routing_raw = settings
+        .get_text("audio.source_track_routing")
+        .unwrap_or_else(|_| "desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5;scene=1,6".into());
+    let parsed_matrix =
+        crate::screen_capture::studio::recorder::parse_source_track_routing(&routing_raw);
+    Ok(json!({
+        "operation": "audio_inputs",
+        "action": action,
+        "devices": devices,
+        "configured": {
+            "desktop_device_1": settings.get_text("audio.desktop_device_1").unwrap_or_else(|_| "Default".into()),
+            "desktop_device_2": settings.get_text("audio.desktop_device_2").unwrap_or_else(|_| "Disabled".into()),
+            "mic_device_1": settings.get_text("audio.mic_device_1").unwrap_or_else(|_| "Default".into()),
+            "mic_device_2": settings.get_text("audio.mic_device_2").unwrap_or_else(|_| "Disabled".into()),
+            "monitoring_device": settings.get_text("audio.monitoring_device").unwrap_or_else(|_| "Default".into()),
+            "record_audio_tracks": settings.get_text("output.record_audio_tracks").unwrap_or_else(|_| "1,2,3,4,5,6".into()),
+            "source_track_routing": routing_raw,
+            "parsed_matrix": parsed_matrix,
+        },
+    }))
 }
 
 /// The configuration the local media library catalog runs with: the

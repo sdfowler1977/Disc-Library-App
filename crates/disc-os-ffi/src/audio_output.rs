@@ -1233,21 +1233,21 @@ pub fn resolve_alsa_playback_node(device_id: &str) -> Result<String, String> {
 #[cfg(target_os = "linux")]
 mod linux_audio {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_int, c_ulong, c_void};
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
 
     extern "C" {
-        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
 
-    const IOC_NONE: usize = 0;
-    const IOC_WRITE: usize = 1;
-    const IOC_READ: usize = 2;
+    const IOC_NONE: c_ulong = 0;
+    const IOC_WRITE: c_ulong = 1;
+    const IOC_READ: c_ulong = 2;
 
-    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
-        (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
+    const fn ioc(dir: c_ulong, ty: u8, nr: u8, size: usize) -> c_ulong {
+        (dir << 30) | ((size as c_ulong) << 16) | ((ty as c_ulong) << 8) | (nr as c_ulong)
     }
 
     const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
@@ -1367,22 +1367,22 @@ mod linux_audio {
         assert!(std::mem::size_of::<SndXferi>() == 24);
     };
 
-    const SNDRV_PCM_IOCTL_HW_PARAMS: usize = ioc(
+    const SNDRV_PCM_IOCTL_HW_PARAMS: c_ulong = ioc(
         IOC_READ | IOC_WRITE,
         b'A',
         0x11,
         std::mem::size_of::<SndPcmHwParams>(),
     );
-    const SNDRV_PCM_IOCTL_SW_PARAMS: usize = ioc(
+    const SNDRV_PCM_IOCTL_SW_PARAMS: c_ulong = ioc(
         IOC_READ | IOC_WRITE,
         b'A',
         0x13,
         std::mem::size_of::<SndPcmSwParams>(),
     );
-    const SNDRV_PCM_IOCTL_PREPARE: usize = ioc(IOC_NONE, b'A', 0x40, 0);
-    const SNDRV_PCM_IOCTL_DROP: usize = ioc(IOC_NONE, b'A', 0x43, 0);
-    const SNDRV_PCM_IOCTL_DRAIN: usize = ioc(IOC_NONE, b'A', 0x44, 0);
-    const SNDRV_PCM_IOCTL_WRITEI_FRAMES: usize = ioc(
+    const SNDRV_PCM_IOCTL_PREPARE: c_ulong = ioc(IOC_NONE, b'A', 0x40, 0);
+    const SNDRV_PCM_IOCTL_DROP: c_ulong = ioc(IOC_NONE, b'A', 0x43, 0);
+    const SNDRV_PCM_IOCTL_DRAIN: c_ulong = ioc(IOC_NONE, b'A', 0x44, 0);
+    const SNDRV_PCM_IOCTL_WRITEI_FRAMES: c_ulong = ioc(
         IOC_WRITE,
         b'A',
         0x50,

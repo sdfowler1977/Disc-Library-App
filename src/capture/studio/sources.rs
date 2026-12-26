@@ -36,6 +36,10 @@ pub enum SourceKind {
     Camera,
     /// A microphone at this device index.
     Microphone,
+    /// A dedicated OS audio input capture device (microphone, line-in, or audio interface).
+    AudioInput,
+    /// A dedicated OS audio output loopback device (desktop or application audio).
+    AudioOutput,
     /// A media file played through the engine.
     MediaFile,
     /// An SDI input, key or fill included.
@@ -58,6 +62,8 @@ impl SourceKind {
             SourceKind::Window => "window",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
+            SourceKind::AudioInput => "audio_input",
+            SourceKind::AudioOutput => "audio_output",
             SourceKind::MediaFile => "media",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
@@ -73,6 +79,8 @@ impl SourceKind {
             "window" => SourceKind::Window,
             "camera" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
+            "audio_input" => SourceKind::AudioInput,
+            "audio_output" => SourceKind::AudioOutput,
             "media" => SourceKind::MediaFile,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
@@ -81,6 +89,61 @@ impl SourceKind {
             "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
+    }
+}
+
+/// One live OS audio capture endpoint (loopback output or microphone/line-in input).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAudioCaptureDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: SourceKind,
+    pub default: bool,
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+/// Enumerate all live OS desktop loopback (`AudioOutput`) and microphone/line-in
+/// (`AudioInput`) audio capture endpoints available on this host.
+pub fn list_audio_capture_devices() -> Vec<LiveAudioCaptureDevice> {
+    #[cfg(windows)]
+    {
+        disc_os_ffi::capture_win::enumerate_audio_capture_devices()
+            .into_iter()
+            .map(|d| LiveAudioCaptureDevice {
+                id: d.id,
+                name: d.name,
+                kind: match d.kind {
+                    disc_os_ffi::capture_win::AudioCaptureKind::Loopback => SourceKind::AudioOutput,
+                    disc_os_ffi::capture_win::AudioCaptureKind::Input => SourceKind::AudioInput,
+                },
+                default: d.default,
+                channels: d.channels,
+                sample_rate: d.sample_rate,
+            })
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        disc_os_ffi::audio_linux::enumerate_capture_devices()
+            .into_iter()
+            .map(|d| LiveAudioCaptureDevice {
+                id: d.id,
+                name: d.name,
+                kind: if d.is_loopback {
+                    SourceKind::AudioOutput
+                } else {
+                    SourceKind::AudioInput
+                },
+                default: d.default,
+                channels: 2,
+                sample_rate: 48_000,
+            })
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
     }
 }
 
@@ -122,6 +185,17 @@ pub fn list_sources() -> Vec<SourceInfo> {
             id: format!("sdi:{}", sdi.vendor),
             kind: SourceKind::Sdi,
             name: format!("{} {}", sdi.vendor, sdi.model),
+        });
+    }
+    for dev in list_audio_capture_devices() {
+        let prefix = match dev.kind {
+            SourceKind::AudioOutput => "audio_output",
+            _ => "audio_input",
+        };
+        out.push(SourceInfo {
+            id: format!("{prefix}:{}", dev.id),
+            kind: dev.kind,
+            name: dev.name,
         });
     }
     for (endpoint, resource) in super::whep::established_sessions() {
@@ -467,6 +541,8 @@ mod tests {
             SourceKind::Color,
             SourceKind::Srt,
             SourceKind::NetworkStream,
+            SourceKind::AudioInput,
+            SourceKind::AudioOutput,
             SourceKind::WhepStream,
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));

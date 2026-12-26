@@ -131,25 +131,41 @@ pub fn declared_commands(declaration: &Declaration) -> Vec<(String, String)> {
 /// Check both drive widget declarations against the identities, data
 /// contracts and command tables pinned in this module.
 ///
-/// Every operation that reaches a drive widget runs this first, so a
-/// declaration that drifted away from its binding refuses the operation
-/// instead of silently answering from a stale contract.
+/// Retained as a test and declaration verification helper; ordinary CLI
+/// operations validate only their own runtime inputs and outputs and must
+/// never fail because a separate widget declaration drifted.
 pub fn validate_declarations() -> R<()> {
+    validate_drive_health_declaration(DRIVE_HEALTH_SOURCE)?;
+    validate_network_delivery_declaration(NETWORK_DELIVERY_SOURCE)
+}
+
+/// Validate only the drive-health widget declaration source in isolation.
+pub fn validate_drive_health_declaration(source: &str) -> R<()> {
+    let declaration = crate::design_widgets::parse(source, &WIDGET, WIDGET_CATALOG, "widget")
+        .map_err(|error| format!("{DRIVE_HEALTH_WIDGET_FILE}: unreadable declaration: {error}"))?;
     validate_declaration(
         DRIVE_HEALTH_WIDGET_FILE,
-        DRIVE_HEALTH_SOURCE,
+        source,
         DRIVE_HEALTH_ID,
         DRIVE_HEALTH_DATA_CONTRACT,
         &DRIVE_HEALTH_COMMANDS,
-        drive_health_declaration(),
-    )?;
+        &declaration,
+    )
+}
+
+/// Validate only the network-delivery widget declaration source in isolation.
+pub fn validate_network_delivery_declaration(source: &str) -> R<()> {
+    let declaration = crate::design_widgets::parse(source, &WIDGET, WIDGET_CATALOG, "widget")
+        .map_err(|error| {
+            format!("{NETWORK_DELIVERY_WIDGET_FILE}: unreadable declaration: {error}")
+        })?;
     validate_declaration(
         NETWORK_DELIVERY_WIDGET_FILE,
-        NETWORK_DELIVERY_SOURCE,
+        source,
         NETWORK_DELIVERY_ID,
         NETWORK_DELIVERY_DATA_CONTRACT,
         &NETWORK_DELIVERY_COMMANDS,
-        network_delivery_declaration(),
+        &declaration,
     )
 }
 
@@ -1506,5 +1522,43 @@ mod tests {
         );
         assert!(render_lines(&json!({"widget": {"id": DRIVE_HEALTH_ID}})).is_empty());
         assert!(render_lines(&json!({"jobs": []})).is_empty());
+    }
+
+    #[test]
+    fn scoped_declaration_failure_does_not_block_other_widget_or_ordinary_operations() {
+        // Scoped drive-health declaration failure rejects only the drive-health check,
+        // while network delivery validation and ordinary delivery execution remain available.
+        let drifted_drive = DRIVE_HEALTH_SOURCE.replace(DRIVE_HEALTH_ID, "widget.disc-library.drifted");
+        assert!(validate_drive_health_declaration(&drifted_drive).is_err());
+        assert!(validate_network_delivery_declaration(NETWORK_DELIVERY_SOURCE).is_ok());
+
+        let root = scratch_dir("scoped-isolation");
+        let src_file = root.join("clip.bin");
+        let dest_dir = root.join("dest");
+        std::fs::create_dir_all(&dest_dir).expect("create dest");
+        std::fs::write(&src_file, vec![0x5Au8; 4096]).expect("write source");
+
+        let delivery_json = crate::engine_cli::verify_delivery(&[
+            src_file.display().to_string(),
+            dest_dir.display().to_string(),
+        ])
+        .expect("ordinary verify_delivery succeeds without cross-operation preflight");
+        assert!(delivery_json.contains("clip.bin"), "{delivery_json}");
+
+        // Scoped network-delivery declaration failure rejects only the network-delivery check,
+        // while drive-health validation and ordinary drive_health_operation execution remain available.
+        let drifted_delivery =
+            NETWORK_DELIVERY_SOURCE.replace(NETWORK_DELIVERY_ID, "widget.disc-library.drifted");
+        assert!(validate_network_delivery_declaration(&drifted_delivery).is_err());
+        assert!(validate_drive_health_declaration(DRIVE_HEALTH_SOURCE).is_ok());
+
+        let health_doc = crate::engine_cli::drive_health_operation(&json!({
+            "path": src_file.display().to_string(),
+            "attempts": 1
+        }))
+        .expect("ordinary drive_health_operation succeeds without cross-operation preflight");
+        assert_eq!(health_doc["condition"].as_str(), Some("sound"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

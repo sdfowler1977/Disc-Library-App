@@ -3806,6 +3806,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
+    (
+        "radio_podcast",
+        "Internet radio capture, parallel multi-station recording, ICY song splitting, RSS/Atom podcast subscriptions & automatic download, and capture scheduling",
+        r#"{"auto_split_songs":true,"min_song_seconds":15,"max_parallel":4,"auto_download":true,"max_episodes_per_sync":5}"#,
+    ),
+    (
+        "audio_inputs",
+        "Live OS audio capture device enumeration, per-source desktop/microphone selection, and 6-track recording matrix routing",
+        r#"{"action":"list"}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -4867,6 +4877,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("radio.auto_split_songs", "Automatically split internet radio streams on ICY song changes", true),
+        ("podcast.auto_download", "Automatically download new podcast episodes on sync", true),
+        ("schedule.enabled", "Enable scheduled radio, podcast, and stream captures while running", true),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -4919,6 +4932,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("radio.min_song_seconds", "Minimum saved radio song duration", 15, Unit::Seconds, Rule::NonNegative),
+        ("radio.max_parallel_stations", "Maximum concurrent parallel radio recordings", 4, Unit::Count, Rule::Positive),
+        ("podcast.max_episodes_per_sync", "Maximum new podcast episodes downloaded per sync", 5, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -4977,6 +4993,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        (
+            "audio.source_track_routing",
+            "Per-source 6-track audio routing matrix (source=tracks;...)",
+            "desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5;scene=1,6",
+        ),
+        ("radio.output_dir", "Internet radio recordings folder (empty for library captures)", ""),
+        ("podcast.output_dir", "Podcast episode downloads folder (empty for library captures)", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),

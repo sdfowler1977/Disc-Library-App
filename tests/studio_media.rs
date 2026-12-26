@@ -22,7 +22,8 @@ impl Work {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
+            .join("bloat")
+            .join("tmp")
             .join(format!("studio-media-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
@@ -156,9 +157,15 @@ fn served_watch_keeps_scanning_until_stopped() {
     fs::copy(work.video(), folder.join("scene.m2v")).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut finished = false;
+    let expected_folder = fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
     while std::time::Instant::now() < deadline {
         let status = server.tool("render_queue", json!({"action":"watch_status"}));
-        assert_eq!(status["directory"], json!(folder), "{status}");
+        let reported_dir = PathBuf::from(status["directory"].as_str().unwrap_or_default());
+        assert_eq!(
+            fs::canonicalize(&reported_dir).unwrap_or(reported_dir),
+            expected_folder,
+            "{status}"
+        );
         if status["queue"]["completed"].as_u64().unwrap_or(0) == 2 {
             finished = true;
             break;
@@ -189,7 +196,14 @@ fn encrypted_live_packet_crosses_cli_and_served_transport() {
             server.tool("transport_srt", json!({"action":"live-receive","role":"listener","bind":address,"passphrase":passphrase,"count":1,"timeout_ms":8000}))
         });
         ready_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(150));
+        let wait_start = std::time::Instant::now();
+        while UdpSocket::bind(&address).is_ok() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "SRT live-receive listener did not bind {address}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let sent = work.cli("transport_srt", json!({"action":"live-send","role":"caller","bind":"127.0.0.1:0","peer":address,"passphrase":passphrase,"timeout_ms":8000,"packets":[{"kind":1,"pts_ms":40,"payload_base64":base64::engine::general_purpose::STANDARD.encode(&encoded)}]}));
         assert_eq!(sent["packets"], 1, "{sent}");
         let received = receiver.join().unwrap();
@@ -316,13 +330,27 @@ fn scene_listener_records_the_live_program_with_sound() {
         std::thread::sleep(Duration::from_millis(10));
     }
     sender.call("capture_start", json!({"name":"outgoing"}));
+    let last_receiver;
+    let last_sender;
     let started = std::time::Instant::now();
     loop {
         let status = receiver.call("studio_status", json!({}));
-        if status["replay"]["packet_count"].as_u64().unwrap() > 45 {
+        let replay_packets = status["replay"]["packet_count"].as_u64().unwrap_or(0);
+        let receiver_frames = status["capture"]["frames"].as_u64().unwrap_or(0);
+        let sender_status = sender.call("studio_status", json!({}));
+        let sender_frames = sender_status["capture"]["frames"].as_u64().unwrap_or(0);
+        let receiver_has_audio = status["audio_tracks"]
+            .as_array()
+            .is_some_and(|tracks| tracks.iter().any(|t| t["peak"].as_f64().unwrap_or(0.0) > 0.0));
+        if replay_packets > 45 && receiver_frames >= 45 && sender_frames >= 45 && receiver_has_audio {
+            last_receiver = status;
+            last_sender = sender_status;
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(40), "{status}");
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "receiver={status}\nsender={sender_status}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     sender.call("capture_stop", json!({}));
@@ -345,7 +373,11 @@ fn scene_listener_records_the_live_program_with_sound() {
             "action":"render","source":clip["saved"],"output":returned,"max_attempts":1
         }),
     );
-    assert!(wave_samples(&returned).1, "The returned track is silent");
+    let (sample_bytes, nonzero) = wave_samples(&returned);
+    assert!(
+        nonzero,
+        "The returned track is silent (sample_bytes={sample_bytes}, clip={clip}, receiver={last_receiver}, sender={last_sender})"
+    );
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -1474,7 +1506,15 @@ fn studio_audio_mixer_widget_actions_hardware_monitoring_workers_spatial_and_com
     assert_eq!(spatial["detail"]["plugin_reports"][0]["id"], "builtin:tape_saturator");
     assert_eq!(spatial["detail"]["plugin_reports"][0]["abi"], "builtin");
     let cr = &spatial["detail"]["compute_receipt"];
-    assert!(cr["executed_device"].as_str().unwrap_or("").starts_with("cpu"));
+    let exec_dev = cr["executed_device"].as_str().unwrap_or("");
+    assert!(
+        exec_dev.contains("gpu_compute") || exec_dev.starts_with("cpu"),
+        "unexpected executed_device in compute_receipt: {cr}"
+    );
+    assert!(
+        !cr["operation_receipts"].as_array().unwrap_or(&Vec::new()).is_empty(),
+        "compute_receipt must carry per-operation receipts: {cr}"
+    );
     assert!(cr["vector_width_bits"].as_u64().unwrap_or(0) >= 64);
     assert!(cr["effective_memory_bytes"].as_u64().unwrap_or(0) > 0);
     if cr["unified_memory"].as_bool() == Some(true) {

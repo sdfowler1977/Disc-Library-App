@@ -36,6 +36,7 @@ mod imp {
 
     const HEADER_LEN: usize = 24;
 
+    #[allow(clashing_extern_declarations)]
     extern "system" {
         fn CreateFileW(
             name: *const u16,

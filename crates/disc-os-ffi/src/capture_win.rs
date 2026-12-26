@@ -96,6 +96,11 @@ const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+const PKEY_DEVICE_FRIENDLY_NAME_FMTID: G = g(0xa45c254e_df1c_4efd_8020_67d146a850e0);
+const PKEY_DEVICE_FRIENDLY_NAME_PID: u32 = 14;
+const DEVICE_STATE_ACTIVE: u32 = 0x0000_0001;
+const STGM_READ: u32 = 0;
+const VT_LPWSTR: u16 = 31;
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
@@ -156,6 +161,22 @@ struct WaveFormatEx {
     block_align: u16,
     bits_per_sample: u16,
     cb_size: u16,
+}
+
+#[repr(C)]
+struct CapturePropertyKey {
+    fmtid: G,
+    pid: u32,
+}
+
+#[repr(C)]
+struct CapturePropVariant {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    ptr: P,
+    extra: usize,
 }
 
 #[repr(C)]
@@ -308,11 +329,13 @@ extern "system" {
     fn GetDpiForMonitor(monitor: H, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
 }
 #[link(name = "ole32")]
+#[allow(clashing_extern_declarations)]
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
     fn CoTaskMemFree(p: *mut u16);
+    fn PropVariantClear(pvar: *mut CapturePropVariant) -> i32;
 }
 #[link(name = "mfplat")]
 extern "system" {
@@ -1218,6 +1241,304 @@ fn close_iclosable(c: &Com) {
     }
 }
 
+/// Classification of a Windows WASAPI live audio capture endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCaptureKind {
+    /// Render endpoint captured via WASAPI loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
+    Loopback,
+    /// Direct capture endpoint (microphone, headset, line-in, or audio interface).
+    Input,
+}
+
+/// Discovered Windows WASAPI audio capture endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioCaptureDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioCaptureKind,
+    pub default: bool,
+    pub channels: u16,
+    pub sample_rate: u32,
+}
+
+fn is_disabled_audio_spec(spec: &str) -> bool {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "disabled" | "none" | "off"
+    )
+}
+
+fn is_default_audio_spec(spec: &str) -> bool {
+    let t = spec.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("default") || t.eq_ignore_ascii_case("auto")
+}
+
+unsafe fn ptr_wide_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 && len < 4096 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+fn wasapi_device_id(device: &Com) -> Option<String> {
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // IMMDevice::GetId is vtable slot 5.
+    let hr = vcall!(device, 5, *mut *mut u16 => &mut raw);
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a CoTaskMemAlloc'd NUL-terminated UTF-16 string.
+    let text = unsafe {
+        let s = ptr_wide_to_string(raw);
+        CoTaskMemFree(raw);
+        s
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn wasapi_device_name(device: &Com) -> Option<String> {
+    let mut store = Com::default();
+    // IMMDevice::OpenPropertyStore is vtable slot 4.
+    if vcall!(device, 4, u32 => STGM_READ, *mut P => &mut store.0) < 0 || store.0.is_null() {
+        return None;
+    }
+    let key = CapturePropertyKey {
+        fmtid: PKEY_DEVICE_FRIENDLY_NAME_FMTID,
+        pid: PKEY_DEVICE_FRIENDLY_NAME_PID,
+    };
+    let mut pv = CapturePropVariant {
+        vt: 0,
+        reserved1: 0,
+        reserved2: 0,
+        reserved3: 0,
+        ptr: nil(),
+        extra: 0,
+    };
+    // IPropertyStore::GetValue is vtable slot 5.
+    let ghr = vcall!(
+        store,
+        5,
+        *const CapturePropertyKey => &key,
+        *mut CapturePropVariant => &mut pv
+    );
+    let name = if ghr >= 0 && pv.vt == VT_LPWSTR && !pv.ptr.is_null() {
+        // SAFETY: VT_LPWSTR holds a NUL-terminated UTF-16 string pointer.
+        Some(unsafe { ptr_wide_to_string(pv.ptr.cast()) })
+    } else {
+        None
+    };
+    // SAFETY: `pv` was initialized and populated by `GetValue`.
+    unsafe { PropVariantClear(&mut pv) };
+    name.filter(|s| !s.trim().is_empty())
+}
+
+fn wasapi_device_mix_format(device: &Com) -> Option<(u16, u32)> {
+    let mut client = Com::default();
+    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0
+        || client.0.is_null()
+    {
+        return None;
+    }
+    let mut fmt_ptr: P = nil();
+    if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `fmt_ptr` is a CoTaskMemAlloc'd WAVEFORMATEX freed immediately after copy.
+    let pair = unsafe {
+        let w = &*(fmt_ptr as *const WaveFormatEx);
+        let res = (w.channels.max(1), w.samples_per_sec.max(1));
+        CoTaskMemFree(fmt_ptr as *mut u16);
+        res
+    };
+    Some(pair)
+}
+
+fn create_mmdevice_enumerator() -> Option<(Com, bool)> {
+    // SAFETY: Initialize COM MTA on the calling thread if not already initialized.
+    let com_hr = unsafe { CoInitializeEx(nil(), 0) };
+    let should_uninit = com_hr == 0 || com_hr == 1;
+    let mut enumerator = Com::default();
+    // SAFETY: Valid CLSID/IID pointers and writable out pointer.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+            0,
+            23,
+            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+            &mut enumerator.0 as *mut P as *mut H,
+        )
+    };
+    if hr < 0 || enumerator.0.is_null() {
+        if should_uninit {
+            // SAFETY: Matches successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        }
+        return None;
+    }
+    Some((enumerator, should_uninit))
+}
+
+fn enumerate_wasapi_flow(enumerator: &Com, flow: u32, kind: AudioCaptureKind) -> Vec<AudioCaptureDevice> {
+    let mut default_id = None;
+    let mut def_dev = Com::default();
+    let role = if flow == 1 { 2u32 } else { 0u32 };
+    if vcall!(enumerator, 4, u32 => flow, u32 => role, *mut P => &mut def_dev.0) < 0 || def_dev.0.is_null() {
+        def_dev = Com::default();
+        let _ = vcall!(enumerator, 4, u32 => flow, u32 => 0u32, *mut P => &mut def_dev.0);
+    }
+    if !def_dev.0.is_null() {
+        default_id = wasapi_device_id(&def_dev);
+    }
+
+    let mut collection = Com::default();
+    // IMMDeviceEnumerator::EnumAudioEndpoints is vtable slot 3.
+    if vcall!(enumerator, 3, u32 => flow, u32 => DEVICE_STATE_ACTIVE, *mut P => &mut collection.0) < 0
+        || collection.0.is_null()
+    {
+        if let Some(id) = default_id {
+            let name = wasapi_device_name(&def_dev).unwrap_or_else(|| match kind {
+                AudioCaptureKind::Loopback => "Default Desktop Audio".into(),
+                AudioCaptureKind::Input => "Default Microphone".into(),
+            });
+            let (channels, sample_rate) = wasapi_device_mix_format(&def_dev).unwrap_or((2, 48_000));
+            return vec![AudioCaptureDevice {
+                id,
+                name,
+                kind,
+                default: true,
+                channels,
+                sample_rate,
+            }];
+        }
+        return Vec::new();
+    }
+
+    let mut count = 0u32;
+    if vcall!(collection, 3, *mut u32 => &mut count) < 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let mut item = Com::default();
+        if vcall!(collection, 4, u32 => i, *mut P => &mut item.0) < 0 || item.0.is_null() {
+            continue;
+        }
+        let Some(id) = wasapi_device_id(&item) else {
+            continue;
+        };
+        let fallback = match kind {
+            AudioCaptureKind::Loopback => format!("Desktop Audio {}", i + 1),
+            AudioCaptureKind::Input => format!("Audio Input {}", i + 1),
+        };
+        let name = wasapi_device_name(&item).unwrap_or(fallback);
+        let (channels, sample_rate) = wasapi_device_mix_format(&item).unwrap_or((2, 48_000));
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        out.push(AudioCaptureDevice {
+            id,
+            name,
+            kind,
+            default: is_default,
+            channels,
+            sample_rate,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|d| d.default) {
+        out[0].default = true;
+    }
+    out
+}
+
+/// Enumerate every active Windows WASAPI loopback (desktop output) and
+/// direct input (microphone/line-in) endpoint.
+pub fn enumerate_audio_capture_devices() -> Vec<AudioCaptureDevice> {
+    let Some((enumerator, should_uninit)) = create_mmdevice_enumerator() else {
+        return Vec::new();
+    };
+    let mut out = enumerate_wasapi_flow(&enumerator, 0, AudioCaptureKind::Loopback);
+    out.extend(enumerate_wasapi_flow(&enumerator, 1, AudioCaptureKind::Input));
+    drop(enumerator);
+    if should_uninit {
+        // SAFETY: Pairs CoInitializeEx in `create_mmdevice_enumerator`.
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
+fn resolve_wasapi_device(enumerator: &Com, flow: u32, spec: Option<&str>) -> Option<(Com, String)> {
+    if let Some(raw) = spec {
+        if is_disabled_audio_spec(raw) {
+            return None;
+        }
+        if !is_default_audio_spec(raw) {
+            let trimmed = raw.trim();
+            let query = trimmed.to_ascii_lowercase();
+            // Try direct IMMDeviceEnumerator::GetDevice (slot 5) for exact endpoint IDs.
+            let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut exact = Com::default();
+            if vcall!(enumerator, 5, *const u16 => wide.as_ptr(), *mut P => &mut exact.0) >= 0
+                && !exact.0.is_null()
+            {
+                let label = wasapi_device_name(&exact).unwrap_or_else(|| trimmed.to_owned());
+                return Some((exact, label));
+            }
+            // Otherwise match against active endpoints in this data flow by ID or friendly name.
+            let mut collection = Com::default();
+            if vcall!(enumerator, 3, u32 => flow, u32 => DEVICE_STATE_ACTIVE, *mut P => &mut collection.0) >= 0
+                && !collection.0.is_null()
+            {
+                let mut count = 0u32;
+                if vcall!(collection, 3, *mut u32 => &mut count) >= 0 {
+                    let mut substring_match: Option<(Com, String)> = None;
+                    for i in 0..count {
+                        let mut item = Com::default();
+                        if vcall!(collection, 4, u32 => i, *mut P => &mut item.0) < 0 || item.0.is_null() {
+                            continue;
+                        }
+                        let id = wasapi_device_id(&item).unwrap_or_default();
+                        let name = wasapi_device_name(&item).unwrap_or_else(|| id.clone());
+                        if id.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(trimmed) {
+                            return Some((item, name));
+                        }
+                        if substring_match.is_none()
+                            && (name.to_ascii_lowercase().contains(&query)
+                                || id.to_ascii_lowercase().contains(&query))
+                        {
+                            substring_match = Some((item, name));
+                        }
+                    }
+                    if let Some(found) = substring_match {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    let mut device = Com::default();
+    if flow == 1 {
+        if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0 || device.0.is_null() {
+            device = Com::default();
+            if vcall!(enumerator, 4, u32 => 1, u32 => 0, *mut P => &mut device.0) < 0 || device.0.is_null() {
+                return None;
+            }
+        }
+    } else if vcall!(enumerator, 4, u32 => 0, u32 => 0, *mut P => &mut device.0) < 0 || device.0.is_null() {
+        return None;
+    }
+    let label = wasapi_device_name(&device).unwrap_or_else(|| {
+        if flow == 1 {
+            "Default Microphone".into()
+        } else {
+            "Default Desktop Audio".into()
+        }
+    });
+    Some((device, label))
+}
+
 pub struct WasapiLoopback {
     client: Com,
     capture: Com,
@@ -1225,10 +1546,21 @@ pub struct WasapiLoopback {
     sample_rate: u32,
     bits: u16,
     is_float: bool,
+    device_label: String,
 }
 
 impl WasapiLoopback {
     pub fn open() -> Option<Self> {
+        Self::open_device(None)
+    }
+
+    /// Open a specific Windows WASAPI desktop loopback endpoint by ID or friendly
+    /// name (`None` / `"Default"` opens the system default render endpoint;
+    /// `"Disabled"` / `"None"` / `"Off"` returns `None`).
+    pub fn open_device(spec: Option<&str>) -> Option<Self> {
+        if spec.is_some_and(is_disabled_audio_spec) {
+            return None;
+        }
         let mut enumerator = Com::default();
         // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
         // an interface GUID and an out pointer for the new object.
@@ -1244,10 +1576,7 @@ impl WasapiLoopback {
         if hr < 0 || enumerator.0.is_null() {
             return None;
         }
-        let mut device = Com::default();
-        if vcall!(enumerator, 4, u32 => 0, u32 => 0, *mut P => &mut device.0) < 0 {
-            return None;
-        }
+        let (device, device_label) = resolve_wasapi_device(&enumerator, 0, spec)?;
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0 {
             return None;
@@ -1293,7 +1622,12 @@ impl WasapiLoopback {
             sample_rate,
             bits,
             is_float,
+            device_label,
         })
+    }
+
+    pub fn device_label(&self) -> &str {
+        &self.device_label
     }
 
     /// Drain available WASAPI loopback audio and return stereo 16-bit PCM resampled to 48 kHz.
@@ -1370,7 +1704,7 @@ impl Drop for WasapiLoopback {
     }
 }
 
-/// Real Windows WASAPI default microphone capture (`eCapture` endpoint, shared mode,
+/// Real Windows WASAPI microphone / audio-input capture (`eCapture` endpoint, shared mode,
 /// resampled to 48 kHz stereo i16 PCM with automatic mono-to-stereo duplication).
 pub struct WasapiMicCapture {
     client: Com,
@@ -1379,6 +1713,7 @@ pub struct WasapiMicCapture {
     sample_rate: u32,
     bits: u16,
     is_float: bool,
+    device_label: String,
 }
 
 impl WasapiMicCapture {
@@ -1386,6 +1721,16 @@ impl WasapiMicCapture {
     /// first and falling back to `eConsole`. Returns `None` cleanly if no microphone
     /// hardware is attached or permissions are denied.
     pub fn open() -> Option<Self> {
+        Self::open_device(None)
+    }
+
+    /// Open a specific Windows WASAPI input (microphone/line-in) endpoint by ID or
+    /// friendly name (`None` / `"Default"` opens the system default capture device;
+    /// `"Disabled"` / `"None"` / `"Off"` returns `None`).
+    pub fn open_device(spec: Option<&str>) -> Option<Self> {
+        if spec.is_some_and(is_disabled_audio_spec) {
+            return None;
+        }
         let mut enumerator = Com::default();
         // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
         let hr = unsafe {
@@ -1400,18 +1745,7 @@ impl WasapiMicCapture {
         if hr < 0 || enumerator.0.is_null() {
             return None;
         }
-        // EDataFlow::eCapture = 1; try ERole::eCommunications (2) then ERole::eConsole (0).
-        let mut device = Com::default();
-        if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0
-            || device.0.is_null()
-        {
-            device = Com::default();
-            if vcall!(enumerator, 4, u32 => 1, u32 => 0, *mut P => &mut device.0) < 0
-                || device.0.is_null()
-            {
-                return None;
-            }
-        }
+        let (device, device_label) = resolve_wasapi_device(&enumerator, 1, spec)?;
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
             < 0
@@ -1459,7 +1793,12 @@ impl WasapiMicCapture {
             sample_rate,
             bits,
             is_float,
+            device_label,
         })
+    }
+
+    pub fn device_label(&self) -> &str {
+        &self.device_label
     }
 
     /// Drain available WASAPI microphone audio and return stereo 16-bit PCM resampled to 48 kHz.
@@ -2132,5 +2471,19 @@ mod tests {
         assert_eq!(round(1919), 1920);
         assert_eq!(round(1920), 1920);
         assert_eq!(round(1), 2);
+    }
+
+    #[test]
+    fn wasapi_capture_device_enumeration_and_disabled_spec_behave_cleanly() {
+        assert!(WasapiLoopback::open_device(Some("Disabled")).is_none());
+        assert!(WasapiMicCapture::open_device(Some("Off")).is_none());
+        assert!(WasapiLoopback::open_device(Some("__nonexistent_wasapi_endpoint_xyz__")).is_none());
+        let devices = enumerate_audio_capture_devices();
+        for d in &devices {
+            assert!(!d.id.is_empty());
+            assert!(!d.name.is_empty());
+            assert!(d.channels >= 1);
+            assert!(d.sample_rate >= 8_000);
+        }
     }
 }

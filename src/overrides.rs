@@ -1727,8 +1727,27 @@ mod tests {
 
     #[test]
     fn env_read_guards_allow_concurrent_readers() {
-        let _first = super::test_env_read_lock();
-        let _second = super::test_env_read_lock();
+        // Windows SRWLOCK (`std::sync::RwLock`) is non-reentrant when a writer
+        // queues between two `read()` calls on the same thread, which can
+        // deadlock under parallel test execution. Prove concurrent readers
+        // across two threads instead, yielding if a sibling writer queues.
+        let mut observed_concurrent = false;
+        for _ in 0..16 {
+            let first = super::test_env_read_lock();
+            let second_acquired = std::thread::spawn(|| super::TEST_ENV_LOCK.try_read().is_ok())
+                .join()
+                .expect("concurrent reader thread");
+            drop(first);
+            if second_acquired {
+                observed_concurrent = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            observed_concurrent,
+            "concurrent read guards on TEST_ENV_LOCK must both acquire without blocking each other"
+        );
     }
 
     #[test]

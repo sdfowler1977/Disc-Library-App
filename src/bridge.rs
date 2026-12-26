@@ -6782,6 +6782,51 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "radio_podcast" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": disc_library::radio_podcast::RADIO_PODCAST_ACTIONS
+                    },
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16},
+                    "auto_split_songs": {"type": "boolean"},
+                    "min_song_seconds": {"type": "integer", "minimum": 0},
+                    "max_parallel": {"type": "integer", "minimum": 1},
+                    "duration_seconds": {"type": "integer", "minimum": 0},
+                    "blocking": {"type": "boolean"},
+                    "output_dir": {"type": "string"},
+                    "stations": {"type": "array"},
+                    "auto_download": {"type": "boolean"},
+                    "max_episodes_per_sync": {"type": "integer", "minimum": 1},
+                    "target_kind": {"type": "string", "enum": ["radio", "podcast_sync", "stream_capture"]},
+                    "target": {"type": "string"},
+                    "recurrence": {"type": "string", "enum": ["once", "daily", "weekly", "interval"]},
+                    "interval_minutes": {"type": "integer", "minimum": 1},
+                    "run_at_epoch_secs": {"type": "integer", "minimum": 0},
+                    "next_run_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "enabled": {"type": "boolean"}
+                });
+            } else if name == "audio_inputs" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list", "status", "configure"]},
+                    "desktop_device_1": {"type": "string"},
+                    "desktop_device_2": {"type": "string"},
+                    "mic_device_1": {"type": "string"},
+                    "mic_device_2": {"type": "string"},
+                    "monitoring_device": {"type": "string"},
+                    "record_audio_tracks": {"type": "string"},
+                    "source_track_routing": {"type": "string"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -6981,6 +7026,8 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "radio_podcast"
+                            | "audio_inputs"
                             | "studio_audio_mixer"
                             | "mixer_widgets"
                             | "mixer_presets"

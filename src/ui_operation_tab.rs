@@ -875,6 +875,124 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    push_wrapped(&mut lines, format!("Radio & Podcasts: {action}"));
+    if let Some(cnt) = response["station_count"].as_u64() {
+        let pods = response["podcast_count"].as_u64().unwrap_or(0);
+        let scheds = response["schedule_count"].as_u64().unwrap_or(0);
+        let eps = response["downloaded_episodes_count"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Stations: {cnt}  ·  Podcasts: {pods} ({eps} saved)  ·  Schedules: {scheds}"),
+        );
+    }
+    if let Some(note) = response["scheduler_note"].as_str() {
+        push_wrapped(&mut lines, note);
+    }
+    if let Some(stations) = response["stations"].as_array() {
+        for s in stations.iter().take(12) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Station [{}]: {} ({})",
+                    s["id"].as_str().unwrap_or(""),
+                    s["name"].as_str().unwrap_or(""),
+                    s["url"].as_str().unwrap_or("")
+                ),
+            );
+        }
+    }
+    if let Some(subs) = response["subscriptions"].as_array() {
+        for s in subs.iter().take(12) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Podcast [{}]: {} ({})",
+                    s["id"].as_str().unwrap_or(""),
+                    s["name"].as_str().unwrap_or(""),
+                    s["feed_url"].as_str().unwrap_or("")
+                ),
+            );
+        }
+    }
+    if let Some(scheds) = response["schedules"].as_array() {
+        for s in scheds.iter().take(12) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Schedule [{}]: {} ({}, enabled={})",
+                    s["id"].as_str().unwrap_or(""),
+                    s["name"].as_str().unwrap_or(""),
+                    s["target"].as_str().unwrap_or(""),
+                    s["enabled"].as_bool().unwrap_or(false)
+                ),
+            );
+        }
+    }
+    if let Some(receipt) = response.get("receipt").filter(|v| v.is_object()) {
+        let songs = receipt["songs_saved"].as_array().map(Vec::len).unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Station {}: {} bytes  ·  {} song(s) saved",
+                receipt["station_name"].as_str().unwrap_or(""),
+                receipt["bytes_received"].as_u64().unwrap_or(0),
+                songs
+            ),
+        );
+    }
+    if let Some(receipts) = response["receipts"].as_array() {
+        push_wrapped(&mut lines, format!("Completed {} batch task(s)", receipts.len()));
+    }
+    lines
+}
+
+fn format_audio_inputs_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    push_wrapped(&mut lines, format!("Audio inputs & 6-track routing: {action}"));
+    if let Some(cfg) = response.get("configured").filter(|v| v.is_object()) {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Desktop 1: {}  ·  Desktop 2: {}",
+                cfg["desktop_device_1"].as_str().unwrap_or("Default"),
+                cfg["desktop_device_2"].as_str().unwrap_or("Disabled")
+            ),
+        );
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Mic 1: {}  ·  Mic 2: {}  ·  Tracks: {}",
+                cfg["mic_device_1"].as_str().unwrap_or("Default"),
+                cfg["mic_device_2"].as_str().unwrap_or("Disabled"),
+                cfg["record_audio_tracks"].as_str().unwrap_or("1,2,3,4,5,6")
+            ),
+        );
+        if let Some(r) = cfg["source_track_routing"].as_str() {
+            push_wrapped(&mut lines, format!("Matrix: {r}"));
+        }
+    }
+    if let Some(devs) = response["devices"].as_array() {
+        for d in devs.iter().take(12) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "[{}] {} ({} Hz, {} ch{})",
+                    d["kind"].as_str().unwrap_or(""),
+                    d["name"].as_str().unwrap_or(""),
+                    d["sample_rate"].as_u64().unwrap_or(48_000),
+                    d["channels"].as_u64().unwrap_or(2),
+                    if d["default"].as_bool().unwrap_or(false) { ", default" } else { "" }
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -4221,6 +4339,18 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" {
+            let lines = format_radio_podcast_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "audio_inputs" {
+            let lines = format_audio_inputs_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -4916,6 +5046,8 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "radio_podcast"
+                | "audio_inputs"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5635,11 +5767,16 @@ impl App {
                 || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "radio_podcast"
             {
                 "status"
             } else if value == "captions" {
                 "report"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if value == "streaming_outputs"
+                || value == "restore_presets"
+                || value == "scene_collections"
+                || value == "audio_inputs"
+            {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
@@ -7231,6 +7368,8 @@ impl App {
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
+                                    | "radio_podcast"
+                                    | "audio_inputs"
                                     | "audio_loudness"
                                     | "audio_mastering"
                                     | "audio_route"

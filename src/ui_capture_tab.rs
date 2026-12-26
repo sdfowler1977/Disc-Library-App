@@ -1091,19 +1091,41 @@ impl App {
             ],
         );
 
-        // Row 3: Audio tracks + Quick Pro Workspace hint
+        // Row 3: Audio tracks + Quick Audio Device / Radio & Podcast Controls (Standard Mode)
         let r3 = rbody_y + 106;
         c.txt(rix, r3, riw, "Audio tracks", 11, true, SOFT);
         let tracks = self.edit.extra.capture_audio_tracks.clone();
         self.cap_field(c, rix, r3 + 16, riw, 26, "capedit:audio_tracks", &tracks, "aac:48000:2:16:192");
-        c.txt(
-            rix,
-            r3 + 50,
-            riw,
-            "Hands-free MP4 capture. Switch to Professional Mode in the top bar for multi-pane studio controls.",
-            11,
-            false,
-            MUTED,
+        let d1_lbl: String = format!(
+            "Desk: {}",
+            self.studio_settings
+                .get_text("audio.desktop_device_1")
+                .unwrap_or_else(|_| "Default".into())
+        )
+        .chars()
+        .take(18)
+        .collect();
+        let m1_lbl: String = format!(
+            "Mic: {}",
+            self.studio_settings
+                .get_text("audio.mic_device_1")
+                .unwrap_or_else(|_| "Default".into())
+        )
+        .chars()
+        .take(18)
+        .collect();
+        let qw = (riw - 12) / 3;
+        self.cap_btn(c, rix, r3 + 47, qw, 20, "pro:cycle_desktop_device", &d1_lbl, 0);
+        self.cap_btn(c, rix + qw + 6, r3 + 47, qw, 20, "pro:cycle_mic_device", &m1_lbl, 0);
+        self.cap_btn(
+            c,
+            rix + (qw + 6) * 2,
+            r3 + 47,
+            riw - (qw + 6) * 2,
+            20,
+            "pro:open_radio_podcast",
+            "Radio & Podcast",
+            2,
         );
 
         // Middle row: Capture Studio, Audio Mastering, and Macro Pad dock panes.

@@ -1604,8 +1604,22 @@ pub struct DiscoveredAccelerator {
     pub enabled: bool,
 }
 
+/// Per-operation measured compute execution receipt reporting the exact device,
+/// kernel/engine, precision, bytes processed, transfer bytes, and wall time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OperationComputeReceipt {
+    pub operation: &'static str,
+    pub executed_device: String,
+    pub executed_engine: String,
+    pub precision: &'static str,
+    pub bytes_processed: u64,
+    pub transfer_bytes: u64,
+    pub execution_time_us: u64,
+}
+
 /// Measured execution receipt reporting the actual compute device, memory
-/// residency, zero-copy/transfer bytes, timing, precision, and any fallback.
+/// residency, zero-copy/transfer bytes, timing, precision, per-operation kernel
+/// receipts, and any fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComputeExecutionReceipt {
     pub executed_device: String,
@@ -1627,6 +1641,7 @@ pub struct ComputeExecutionReceipt {
     pub vector_extensions: Vec<&'static str>,
     pub matrix_extensions: Vec<&'static str>,
     pub discovered_accelerators: Vec<DiscoveredAccelerator>,
+    pub operation_receipts: Vec<OperationComputeReceipt>,
     pub fallback_reason: Option<String>,
 }
 
@@ -2826,18 +2841,45 @@ impl EqState {
         }
     }
 
-    fn process(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
+    fn process(
+        &mut self,
+        signal: &mut [Vec<f64>],
+        already_ms: bool,
+        tracker: Option<&ComputeDispatchTracker>,
+    ) {
         if signal.is_empty() || signal[0].is_empty() {
             return;
         }
+        let channels = signal.len();
+        let frames = signal[0].len();
         match self.phase_mode {
-            EqPhaseMode::ZeroLatency => self.process_iir(signal, already_ms),
+            EqPhaseMode::ZeroLatency => {
+                let started = Instant::now();
+                let active = self.has_active_filters();
+                self.process_iir(signal, already_ms);
+                if active {
+                    if let Some(t) = tracker {
+                        t.record(OperationComputeReceipt {
+                            operation: "biquad_eq",
+                            executed_device: "cpu_simd".into(),
+                            executed_engine: format!(
+                                "multicore_cpu_{}",
+                                disc_os_ffi::audio_simd::biquad_kernel(channels)
+                            ),
+                            precision: "f64",
+                            bytes_processed: (channels * frames * std::mem::size_of::<f64>()) as u64,
+                            transfer_bytes: 0,
+                            execution_time_us: started.elapsed().as_micros().min(u128::from(u64::MAX))
+                                as u64,
+                        });
+                    }
+                }
+            }
             EqPhaseMode::NaturalPhase => {
                 if !self.has_active_filters() {
                     return;
                 }
-                let channels = signal.len();
-                let frames = signal[0].len();
+                let started = Instant::now();
                 if self.nat_up_hist.len() != channels {
                     self.nat_up_hist = vec![vec![0.0; 31]; channels];
                     self.nat_down_hist = vec![vec![0.0; 31]; channels];
@@ -2851,10 +2893,25 @@ impl EqState {
                 for ch in 0..channels {
                     downsample_2x_halfband(&over[ch], &mut self.nat_down_hist[ch], hb, &mut signal[ch]);
                 }
+                if let Some(t) = tracker {
+                    t.record(OperationComputeReceipt {
+                        operation: "natural_phase_eq",
+                        executed_device: "cpu_simd".into(),
+                        executed_engine: format!(
+                            "multicore_cpu_{}",
+                            disc_os_ffi::audio_simd::biquad_kernel(channels)
+                        ),
+                        precision: "f64",
+                        bytes_processed: (channels * frames * 2 * std::mem::size_of::<f64>()) as u64,
+                        transfer_bytes: 0,
+                        execution_time_us: started.elapsed().as_micros().min(u128::from(u64::MAX))
+                            as u64,
+                    });
+                }
             }
             EqPhaseMode::LinearPhase => {
                 for (target, kernel, history) in &mut self.linear_kernels {
-                    apply_fir_with_target(signal, *target, kernel, history, already_ms);
+                    apply_fir_with_target(signal, *target, kernel, history, already_ms, tracker);
                 }
             }
         }
@@ -3252,7 +3309,7 @@ impl RealTimeStrip {
         if already_ms {
             encode_mid_side(&mut self.scratch_signal);
         }
-        self.eq_state.process(&mut self.scratch_signal, already_ms);
+        self.eq_state.process(&mut self.scratch_signal, already_ms, None);
         for dyn_band in &mut self.dynamic_eq {
             dyn_band.process(&mut self.scratch_signal, already_ms);
         }
@@ -3565,6 +3622,7 @@ impl Mixer {
         }
 
         let mix_started = Instant::now();
+        let compute_tracker = ComputeDispatchTracker::new(is_gpu_dispatch_allowed(&self.compute_policy));
 
         // Compute topological layers for bus-to-bus submix and Aux FX routing,
         // rejecting any directed cycle cleanly.
@@ -3606,7 +3664,8 @@ impl Mixer {
 
         // Every track is processed on its own. The tracks are independent, so
         // they are spread over the admitted workers.
-        let (signals, track_workers_admitted) = self.process_tracks(sources, &keys, frames);
+        let (signals, track_workers_admitted) =
+            self.process_tracks(sources, &keys, frames, &compute_tracker);
 
         // Evaluate buses in topological layers so upstream submix and Aux FX
         // buses finish before downstream buses they feed, while parallelizing
@@ -3823,6 +3882,7 @@ impl Mixer {
             if workers > 0 {
                 let actual_spawned = layer_items.chunks_mut(chunk_size).len();
                 bus_workers_admitted = bus_workers_admitted.max(actual_spawned);
+                let tracker_ref = &compute_tracker;
                 thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(actual_spawned);
                     for chunk in layer_items.chunks_mut(chunk_size) {
@@ -3831,7 +3891,7 @@ impl Mixer {
                             for (b_idx, bus_slot, signal) in chunk.iter_mut() {
                                 let bus = bus_slot.as_mut().expect("bus present");
                                 let (level_report, pre_fader_sig) =
-                                    process_bus_dsp(bus, signal, frames, sample_rate);
+                                    process_bus_dsp(bus, signal, frames, sample_rate, Some(tracker_ref));
                                 out.push((*b_idx, level_report, pre_fader_sig));
                             }
                             out
@@ -3927,8 +3987,8 @@ impl Mixer {
             .map(|(idx, _)| bus_exit_latencies[idx])
             .max()
             .unwrap_or(0);
-        let mut monitor = vec![vec![0.0; frames]; monitor_channels];
-        let mut output = vec![vec![0.0; frames]; output_channels];
+        let mut monitor_inputs: Vec<Vec<Vec<f64>>> = Vec::new();
+        let mut output_inputs: Vec<Vec<Vec<f64>>> = Vec::new();
         for (index, bus) in self.buses.iter().enumerate() {
             match bus.settings.destination {
                 Destination::Monitor => {
@@ -3938,10 +3998,9 @@ impl Mixer {
                             .pdc_tails
                             .entry((2, index, 0))
                             .or_insert_with(|| vec![vec![0.0; pad]; bus.settings.channels]);
-                        let delayed = apply_pdc_delay(&bus_signals[index], tail, pad, frames);
-                        add_into(&mut monitor, &delayed, 1.0);
+                        monitor_inputs.push(apply_pdc_delay(&bus_signals[index], tail, pad, frames));
                     } else {
-                        add_into(&mut monitor, &bus_signals[index], 1.0);
+                        monitor_inputs.push(bus_signals[index].clone());
                     }
                 }
                 Destination::Output => {
@@ -3951,17 +4010,21 @@ impl Mixer {
                             .pdc_tails
                             .entry((3, index, 0))
                             .or_insert_with(|| vec![vec![0.0; pad]; bus.settings.channels]);
-                        let delayed = apply_pdc_delay(&bus_signals[index], tail, pad, frames);
-                        add_into(&mut output, &delayed, 1.0);
+                        output_inputs.push(apply_pdc_delay(&bus_signals[index], tail, pad, frames));
                     } else {
-                        add_into(&mut output, &bus_signals[index], 1.0);
+                        output_inputs.push(bus_signals[index].clone());
                     }
                 }
                 Destination::Submix | Destination::Aux => {}
             }
         }
+        let mut monitor =
+            sum_destination_buses(&monitor_inputs, monitor_channels, frames, &compute_tracker);
+        let mut output =
+            sum_destination_buses(&output_inputs, output_channels, frames, &compute_tracker);
 
         // Each mix carries its own limiter and its own meters.
+        let lim_started = Instant::now();
         let (monitor_gain_reduction_db, mon_lim_workers) =
             self.apply_limiter(Destination::Monitor, &mut monitor);
         let (output_gain_reduction_db, out_lim_workers) =
@@ -3972,6 +4035,23 @@ impl Mixer {
         self.output_meter.ensure(output_channels, self.sample_rate);
         self.monitor_meter.feed(&monitor);
         self.output_meter.feed(&output);
+        if frames > 0 && (monitor_channels > 0 || output_channels > 0) {
+            compute_tracker.record(OperationComputeReceipt {
+                operation: "true_peak_and_loudness",
+                executed_device: "cpu_simd".into(),
+                executed_engine: format!(
+                    "multicore_cpu_{}",
+                    disc_os_ffi::audio_simd::dot25_kernel()
+                ),
+                precision: "f64",
+                bytes_processed: ((monitor_channels + output_channels)
+                    * frames
+                    * std::mem::size_of::<f64>()) as u64,
+                transfer_bytes: 0,
+                execution_time_us: lim_started.elapsed().as_micros().min(u128::from(u64::MAX))
+                    as u64,
+            });
+        }
 
         let active_workers = track_workers_admitted
             .max(bus_workers_admitted)
@@ -3988,11 +4068,13 @@ impl Mixer {
                 .sum::<u64>();
         let bytes_processed = total_samples_processed.saturating_mul(std::mem::size_of::<f64>() as u64);
         let elapsed_us = mix_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let operation_receipts = compute_tracker.into_receipts();
         let compute_receipt = build_compute_receipt(
             &topology,
             &self.compute_policy,
             bytes_processed,
             elapsed_us,
+            operation_receipts,
         );
 
         Ok(MixReport {
@@ -4036,6 +4118,7 @@ impl Mixer {
         sources: &[Block],
         keys: &[Option<Vec<f64>>],
         frames: usize,
+        tracker: &ComputeDispatchTracker,
     ) -> (Vec<Vec<Vec<f64>>>, usize) {
         let sample_rate = self.sample_rate;
         let track_count = self.tracks.len();
@@ -4082,6 +4165,7 @@ impl Mixer {
                             keys.get(index).and_then(|entry| entry.as_ref()),
                             frames,
                             sample_rate,
+                            Some(tracker),
                         ));
                     }
                     produced
@@ -4248,6 +4332,7 @@ fn process_bus_dsp(
     signal: &mut [Vec<f64>],
     frames: usize,
     sample_rate: u32,
+    tracker: Option<&ComputeDispatchTracker>,
 ) -> (BusLevel, Option<Vec<Vec<f64>>>) {
     let channels = bus.settings.channels;
     apply_input_stage(signal, bus.settings.input_trim_db, bus.settings.polarity_invert);
@@ -4256,7 +4341,7 @@ fn process_bus_dsp(
         encode_mid_side(signal);
     }
     if let Some(eq_state) = &mut bus.eq_state {
-        eq_state.process(signal, already_ms);
+        eq_state.process(signal, already_ms, tracker);
     }
     for dyn_band in &mut bus.dynamic_eq {
         dyn_band.process(signal, already_ms);
@@ -4363,6 +4448,7 @@ fn process_track(
     key: Option<&Vec<f64>>,
     frames: usize,
     sample_rate: u32,
+    tracker: Option<&ComputeDispatchTracker>,
 ) -> Vec<Vec<f64>> {
     let channels = track.settings.channels;
     let mut signal = vec![vec![0.0; frames]; channels];
@@ -4379,7 +4465,7 @@ fn process_track(
     if already_ms {
         encode_mid_side(&mut signal);
     }
-    track.eq_state.process(&mut signal, already_ms);
+    track.eq_state.process(&mut signal, already_ms, tracker);
     for dyn_band in &mut track.dynamic_eq {
         dyn_band.process(&mut signal, already_ms);
     }
@@ -7473,13 +7559,15 @@ fn design_linear_phase_fir(
 }
 
 /// Apply a causal symmetric FIR kernel with persistent overlap history onto the
-/// selected channel target.
+/// selected channel target, dispatching to hardware GPU compute when enabled
+/// and falling back deterministically to multicore CPU SIMD (`dot_f64`).
 fn apply_fir_with_target(
     signal: &mut [Vec<f64>],
     target: EqChannelTarget,
     kernel: &[f64],
     history: &mut Vec<Vec<f64>>,
     already_ms: bool,
+    tracker: Option<&ComputeDispatchTracker>,
 ) {
     let channels = signal.len();
     let frames = signal.first().map(Vec::len).unwrap_or(0);
@@ -7505,8 +7593,55 @@ fn apply_fir_with_target(
     };
 
     if target == EqChannelTarget::Stereo {
+        if tracker.is_some_and(|t| t.gpu_allowed) && frames.saturating_mul(taps) >= 1024 {
+            let mut exts: Vec<Vec<f64>> = Vec::with_capacity(channels);
+            for ch in 0..channels {
+                let mut ext = Vec::with_capacity(hist_len + frames);
+                ext.extend_from_slice(&history[ch]);
+                ext.extend_from_slice(&signal[ch]);
+                exts.push(ext);
+            }
+            let ext_refs: Vec<&[f64]> = exts.iter().map(Vec::as_slice).collect();
+            if let Ok((gpu_out, rcpt)) =
+                disc_os_ffi::audio_gpu::gpu_fir_convolve(&ext_refs, &rev_kernel, frames)
+            {
+                for ch in 0..channels {
+                    signal[ch].copy_from_slice(&gpu_out[ch]);
+                    let ext_len = exts[ch].len();
+                    history[ch].copy_from_slice(&exts[ch][ext_len - hist_len..]);
+                }
+                if let Some(t) = tracker {
+                    t.record(OperationComputeReceipt {
+                        operation: "linear_phase_fir",
+                        executed_device: "gpu_compute".into(),
+                        executed_engine: format!("{} ({})", rcpt.engine, rcpt.adapter_name),
+                        precision: rcpt.precision,
+                        bytes_processed: rcpt.bytes_processed,
+                        transfer_bytes: rcpt.transfer_bytes,
+                        execution_time_us: rcpt.execution_time_us,
+                    });
+                }
+                return;
+            }
+        }
+        let started = Instant::now();
         for ch in 0..channels {
             convolve_slice(&mut signal[ch], &mut history[ch]);
+        }
+        if let Some(t) = tracker {
+            t.record(OperationComputeReceipt {
+                operation: "linear_phase_fir",
+                executed_device: "cpu_simd".into(),
+                executed_engine: format!(
+                    "multicore_cpu_{}",
+                    disc_os_ffi::audio_simd::dot_f64_kernel()
+                ),
+                precision: "f64",
+                bytes_processed: (channels * (frames + hist_len) * std::mem::size_of::<f64>())
+                    as u64,
+                transfer_bytes: 0,
+                execution_time_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            });
         }
         return;
     }
@@ -9041,14 +9176,136 @@ pub fn cpu_isa_report() -> disc_os_ffi::audio_simd::CpuVectorIsaReport {
     host_hardware_snapshot().isa.clone()
 }
 
-/// Build a truthful, measured compute execution receipt reflecting discovered
-/// devices, single-counted coherent/unified memory, user opt-out flags, and
-/// exact deterministic fallback rationale.
+struct ComputeDispatchTracker {
+    gpu_allowed: bool,
+    receipts: std::sync::Mutex<Vec<OperationComputeReceipt>>,
+}
+
+impl ComputeDispatchTracker {
+    fn new(gpu_allowed: bool) -> Self {
+        Self {
+            gpu_allowed,
+            receipts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, receipt: OperationComputeReceipt) {
+        if let Ok(mut g) = self.receipts.lock() {
+            g.push(receipt);
+        }
+    }
+
+    fn into_receipts(self) -> Vec<OperationComputeReceipt> {
+        self.receipts.into_inner().unwrap_or_default()
+    }
+}
+
+fn is_gpu_dispatch_allowed(policy: &ComputePolicy) -> bool {
+    if !matches!(
+        policy.preferred_backend,
+        ComputeBackendPreference::Auto | ComputeBackendPreference::Gpu
+    ) {
+        return false;
+    }
+    let disabled_lower: Vec<String> = policy
+        .disabled_accelerators
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    if disabled_lower.iter().any(|d| d == "all" || d == "gpu") {
+        return false;
+    }
+    let snap = host_hardware_snapshot();
+    let gpu_disabled_by_name = snap
+        .accelerators
+        .iter()
+        .filter(|a| a.kind == "gpu")
+        .any(|a| {
+            disabled_lower.iter().any(|d| {
+                a.name.to_ascii_lowercase().contains(d) || a.path.to_ascii_lowercase() == *d
+            })
+        });
+    if gpu_disabled_by_name {
+        return false;
+    }
+    disc_os_ffi::audio_gpu::is_available()
+}
+
+/// Sum destination buses into a final mix buffer, dispatching to the hardware
+/// GPU compute matrix mixer when enabled and falling back deterministically to
+/// multicore CPU SIMD (`scale_accumulate`).
+fn sum_destination_buses(
+    bus_inputs: &[Vec<Vec<f64>>],
+    out_channels: usize,
+    frames: usize,
+    tracker: &ComputeDispatchTracker,
+) -> Vec<Vec<f64>> {
+    if out_channels == 0 || frames == 0 || bus_inputs.is_empty() {
+        return vec![vec![0.0; frames]; out_channels];
+    }
+    if tracker.gpu_allowed && frames >= 64 {
+        let mut flat_refs: Vec<&[f64]> = Vec::new();
+        let mut channel_targets: Vec<usize> = Vec::new();
+        for bus_sig in bus_inputs {
+            for (c, ch_vec) in bus_sig.iter().enumerate() {
+                if c < out_channels && ch_vec.len() >= frames {
+                    flat_refs.push(&ch_vec[..frames]);
+                    channel_targets.push(c);
+                }
+            }
+        }
+        let in_ch = flat_refs.len();
+        if in_ch > 0 {
+            let mut gains = vec![0.0f64; out_channels * in_ch];
+            for (ic, &oc) in channel_targets.iter().enumerate() {
+                gains[oc * in_ch + ic] = 1.0;
+            }
+            if let Ok((gpu_mix, rcpt)) =
+                disc_os_ffi::audio_gpu::gpu_matrix_mix(&flat_refs, &gains, out_channels, frames)
+            {
+                tracker.record(OperationComputeReceipt {
+                    operation: "bus_matrix_mix",
+                    executed_device: "gpu_compute".into(),
+                    executed_engine: format!("{} ({})", rcpt.engine, rcpt.adapter_name),
+                    precision: rcpt.precision,
+                    bytes_processed: rcpt.bytes_processed,
+                    transfer_bytes: rcpt.transfer_bytes,
+                    execution_time_us: rcpt.execution_time_us,
+                });
+                return gpu_mix;
+            }
+        }
+    }
+    let started = Instant::now();
+    let mut out = vec![vec![0.0; frames]; out_channels];
+    let mut total_ch = 0usize;
+    for bus_sig in bus_inputs {
+        total_ch += bus_sig.len();
+        add_into(&mut out, bus_sig, 1.0);
+    }
+    tracker.record(OperationComputeReceipt {
+        operation: "bus_matrix_mix",
+        executed_device: "cpu_simd".into(),
+        executed_engine: format!(
+            "multicore_cpu_{}",
+            disc_os_ffi::audio_simd::scale_accumulate_kernel()
+        ),
+        precision: "f64",
+        bytes_processed: ((total_ch + out_channels) * frames * std::mem::size_of::<f64>()) as u64,
+        transfer_bytes: 0,
+        execution_time_us: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+    });
+    out
+}
+
+/// Build a truthful, measured compute execution receipt aggregated directly from
+/// the per-operation receipts actually executed during this mix pass.
 fn build_compute_receipt(
     _topology: &MixerTopology,
     policy: &ComputePolicy,
     bytes_processed: u64,
     execution_time_us: u64,
+    operation_receipts: Vec<OperationComputeReceipt>,
 ) -> ComputeExecutionReceipt {
     let snap = host_hardware_snapshot();
     let disabled_lower: Vec<String> = policy
@@ -9082,51 +9339,98 @@ fn build_compute_receipt(
         .map(|a| a.kind.as_str())
         .collect();
 
+    let any_gpu = operation_receipts
+        .iter()
+        .any(|o| o.executed_device == "gpu_compute");
+    let any_cpu = operation_receipts
+        .iter()
+        .any(|o| o.executed_device == "cpu_simd");
+    let transfer_bytes: u64 = operation_receipts
+        .iter()
+        .map(|o| o.transfer_bytes)
+        .fold(0u64, u64::saturating_add);
+
+    let executed_device = match (any_gpu, any_cpu) {
+        (true, true) => "gpu_compute+cpu_simd".to_owned(),
+        (true, false) => "gpu_compute".to_owned(),
+        _ => "cpu_simd".to_owned(),
+    };
+
+    let mut distinct_engines: Vec<String> = Vec::new();
+    for op in &operation_receipts {
+        if !distinct_engines.iter().any(|e| e == &op.executed_engine) {
+            distinct_engines.push(op.executed_engine.clone());
+        }
+    }
+    let executed_engine = if distinct_engines.is_empty() {
+        format!("multicore_cpu_{}", snap.isa.active_backend)
+    } else {
+        distinct_engines.join(" + ")
+    };
+
+    let precision = if operation_receipts
+        .iter()
+        .any(|o| o.precision == "double_float_48bit")
+    {
+        if any_cpu {
+            "f64+double_float_48bit"
+        } else {
+            "double_float_48bit"
+        }
+    } else {
+        "f64"
+    };
+
     let fallback_reason = match policy.preferred_backend {
         ComputeBackendPreference::Cpu => Some("CPU SIMD baseline explicitly requested".to_owned()),
         ComputeBackendPreference::Gpu => {
-            if enabled_kinds.contains(&"gpu") {
-                Some("Discovered GPU exposes graphics/ML kernels without f64 audio DSP operator; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            if any_gpu {
+                None
+            } else if enabled_kinds.contains(&"gpu") {
+                Some("Hardware GPU audio compute unavailable for this block; executed on deterministic multicore CPU SIMD baseline".to_owned())
             } else {
                 Some("No enabled GPU accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
             }
         }
         ComputeBackendPreference::Npu => {
             if enabled_kinds.contains(&"npu") {
-                Some("Discovered NPU supports quantized FP16/INT8 neural graphs rather than IEEE f64 audio DSP; executed on deterministic multicore CPU SIMD baseline".to_owned())
+                Some("Discovered NPU supports quantized FP16/INT8 neural graphs rather than studio audio DSP; executed on deterministic multicore CPU SIMD baseline".to_owned())
             } else {
                 Some("No enabled NPU accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
             }
         }
         ComputeBackendPreference::Dsp => {
             if enabled_kinds.contains(&"dsp") {
-                Some("CDSP transport does not expose f64 stereo/immersive audio mixer graph; executed on deterministic multicore CPU SIMD baseline".to_owned())
+                Some("CDSP transport does not expose studio audio mixer graph; executed on deterministic multicore CPU SIMD baseline".to_owned())
             } else {
                 Some("No enabled CDSP accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
             }
         }
         ComputeBackendPreference::Auto => {
-            if enabled_kinds.is_empty() {
+            if any_gpu {
+                None
+            } else if enabled_kinds.is_empty() {
                 if accelerators.is_empty() {
                     None
                 } else {
                     Some("All discovered accelerators disabled by user policy; executed on deterministic multicore CPU SIMD baseline".to_owned())
                 }
             } else {
-                Some("IEEE f64 precision audio DSP scheduled on deterministic multicore CPU SIMD baseline; discovered GPU/NPU/DSP hardware inventoried without false dispatch claims".to_owned())
+                Some("Block below GPU dispatch threshold or GPU compute unavailable on this host; executed on deterministic multicore CPU SIMD baseline".to_owned())
             }
         }
     };
 
-    let residency = if snap.unified_memory {
-        "coherent_unified_zero_copy"
-    } else {
-        "host_ram"
+    let residency = match (any_gpu, snap.unified_memory) {
+        (true, true) => "unified_shared_gpu_staging",
+        (true, false) => "host_and_device_staging",
+        (false, true) => "coherent_unified_zero_copy",
+        (false, false) => "host_ram",
     };
 
     ComputeExecutionReceipt {
-        executed_device: "cpu_simd".to_owned(),
-        executed_engine: format!("multicore_cpu_{}", snap.isa.active_backend),
+        executed_device,
+        executed_engine,
         requested_backend: policy.preferred_backend.key().to_owned(),
         memory_residency: residency.to_owned(),
         unified_memory: snap.unified_memory,
@@ -9135,15 +9439,16 @@ fn build_compute_receipt(
         accelerator_shared_bytes: snap.accelerator_shared_bytes,
         effective_memory_bytes: snap.effective_memory_bytes,
         bytes_processed,
-        transfer_bytes: 0,
+        transfer_bytes,
         execution_time_us,
-        precision: "f64",
+        precision,
         cpu_arch: snap.isa.arch,
         simd_backend: snap.isa.active_backend,
         vector_width_bits: snap.isa.vector_width_bits,
         vector_extensions: snap.isa.vector_extensions.clone(),
         matrix_extensions: snap.isa.matrix_extensions.clone(),
         discovered_accelerators: accelerators,
+        operation_receipts,
         fallback_reason,
     }
 }

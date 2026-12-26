@@ -243,11 +243,22 @@ pub struct LiveCaptureControl {
 }
 
 /// Track one is the program bus. Additional inputs follow the visible
-/// scene layer order, with one fader per distinct source.
+/// scene layer order, with one fader per distinct source (including per-scene
+/// OS audio input/loopback devices).
 pub fn audio_sources(scenes: &super::scene::SceneSet) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     scenes.active_scene().into_iter().flat_map(|scene| scene.layers.iter())
-        .filter(|layer| layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt))
+        .filter(|layer| {
+            layer.visible
+                && matches!(
+                    layer.source.kind,
+                    SourceKind::MediaFile
+                        | SourceKind::Srt
+                        | SourceKind::AudioInput
+                        | SourceKind::AudioOutput
+                        | SourceKind::Microphone
+                )
+        })
         .filter(|layer| seen.insert(&layer.source.id))
         .map(|layer| layer.source.id.clone()).collect()
 }
@@ -863,7 +874,7 @@ fn run(
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
-    let mut audio = AudioSource::open(!audio_dsp.mic_1_disabled);
+    let mut audio = AudioSource::open_configured(&audio_dsp);
     if let Some(note) = audio.backend_note() {
         backend.push_str("; ");
         backend.push_str(&note);
@@ -945,12 +956,14 @@ fn run(
                 session.begin_transition(prev_active, &tr_kind, tr_dur, Some(pts));
             }
         }
-        let (loopback_chunk, mic_chunk) = audio.read_inputs();
-        let mixed = mix_scene_audio(
+        let (loopback_chunk, loopback_2_chunk, mic_chunk, mic_2_chunk) = audio.read_all_inputs();
+        let mixed = mix_scene_audio_extended(
             &mut session,
             pts,
             loopback_chunk,
+            loopback_2_chunk,
             mic_chunk,
+            mic_2_chunk,
             &tracks,
             &solo_tracks,
             &audio_dsp,
@@ -1341,6 +1354,11 @@ fn redact_stream_url(url: &str) -> String {
 struct AudioMixDspConfig {
     enabled_tracks: Option<std::collections::BTreeSet<u64>>,
     desktop_capture_enabled: bool,
+    desktop_device_1: String,
+    desktop_device_2: String,
+    mic_device_1: String,
+    mic_device_2: String,
+    source_track_routing: std::collections::BTreeMap<String, Vec<u64>>,
     mic_1_disabled: bool,
     mic_2_disabled: bool,
     stream_audio_track: u64,
@@ -1383,6 +1401,13 @@ impl AudioMixDspConfig {
             return Self {
                 enabled_tracks: None,
                 desktop_capture_enabled: true,
+                desktop_device_1: "Default".into(),
+                desktop_device_2: "Disabled".into(),
+                mic_device_1: "Default".into(),
+                mic_device_2: "Disabled".into(),
+                source_track_routing: parse_source_track_routing(
+                    "desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5;scene=1,6",
+                ),
                 mic_1_disabled: false,
                 mic_2_disabled: false,
                 stream_audio_track: 1,
@@ -1437,13 +1462,19 @@ impl AudioMixDspConfig {
         let d2 = r
             .get_text("audio.desktop_device_2")
             .unwrap_or_else(|_| "Disabled".into());
+        let m1 = r
+            .get_text("audio.mic_device_1")
+            .unwrap_or_else(|_| "Default".into());
+        let m2 = r
+            .get_text("audio.mic_device_2")
+            .unwrap_or_else(|_| "Disabled".into());
+        let routing_raw = r
+            .get_text("audio.source_track_routing")
+            .unwrap_or_else(|_| "desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5;scene=1,6".into());
+        let source_track_routing = parse_source_track_routing(&routing_raw);
         let desktop_capture_enabled = !(is_disabled_label(&d1) && is_disabled_label(&d2));
-        let mic_1_disabled = is_explicit("audio.mic_device_1")
-            && r.get_text("audio.mic_device_1")
-                .is_ok_and(|v| is_disabled_label(&v));
-        let mic_2_disabled = is_explicit("audio.mic_device_2")
-            && r.get_text("audio.mic_device_2")
-                .is_ok_and(|v| is_disabled_label(&v));
+        let mic_1_disabled = is_explicit("audio.mic_device_1") && is_disabled_label(&m1);
+        let mic_2_disabled = is_disabled_label(&m2);
         let stream_audio_track = r.get_int("stream.audio_track").unwrap_or(1).max(1) as u64;
         let vod_track_enabled = r.get_bool("stream.vod_track_enabled").unwrap_or(false);
         let vod_track_index = r.get_int("stream.vod_track_index").unwrap_or(2).max(1) as u64;
@@ -1470,6 +1501,11 @@ impl AudioMixDspConfig {
         Self {
             enabled_tracks,
             desktop_capture_enabled,
+            desktop_device_1: d1,
+            desktop_device_2: d2,
+            mic_device_1: m1,
+            mic_device_2: m2,
+            source_track_routing,
             mic_1_disabled,
             mic_2_disabled,
             stream_audio_track,
@@ -1772,7 +1808,36 @@ struct MixedSceneAudio {
     isolated_mic: Option<AudioChunk>,
     isolated_desktop: Option<AudioChunk>,
     isolated_sources: Vec<AudioChunk>,
+    /// Per-track 6-track OBS-style audio matrix (`1..=6`), populated from per-source
+    /// track assignments (`audio.source_track_routing`).
+    track_mixes: std::collections::BTreeMap<u64, AudioChunk>,
     measured: std::collections::BTreeMap<u64, (f32, f32)>,
+}
+
+/// Parse semicolon-separated per-source 6-track routing assignments such as
+/// `"desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5;scene=1,6"`.
+pub fn parse_source_track_routing(raw: &str) -> std::collections::BTreeMap<String, Vec<u64>> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in raw.split(';') {
+        let Some((src, tracks_s)) = entry.split_once('=') else {
+            continue;
+        };
+        let key = src.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let mut tracks: Vec<u64> = tracks_s
+            .split(',')
+            .filter_map(|t| t.trim().parse::<u64>().ok())
+            .filter(|&t| (1..=6).contains(&t))
+            .collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        if !tracks.is_empty() {
+            map.insert(key, tracks);
+        }
+    }
+    map
 }
 
 fn scale_pcm_chunk(audio: &AudioChunk, level: f64) -> AudioChunk {
@@ -1798,12 +1863,36 @@ fn mix_scene_audio(
     dsp: &AudioMixDspConfig,
     dsp_state: &mut AudioMixDspState,
 ) -> R<MixedSceneAudio> {
+    mix_scene_audio_extended(
+        session,
+        pts_ms,
+        loopback,
+        None,
+        mic_input,
+        None,
+        tracks,
+        solo_tracks,
+        dsp,
+        dsp_state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_scene_audio_extended(
+    session: &mut StudioSession,
+    pts_ms: u64,
+    loopback: Option<AudioChunk>,
+    loopback_2: Option<AudioChunk>,
+    mic_input: Option<AudioChunk>,
+    mic_input_2: Option<AudioChunk>,
+    tracks: &std::collections::BTreeMap<u64, (bool, f64)>,
+    solo_tracks: &std::collections::BTreeSet<u64>,
+    dsp: &AudioMixDspConfig,
+    dsp_state: &mut AudioMixDspState,
+) -> R<MixedSceneAudio> {
     let any_solo = !solo_tracks.is_empty();
     let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
     let track_allowed = |track: u64| -> bool {
-        if (track == 2 && dsp.mic_1_disabled) || (track == 3 && dsp.mic_2_disabled) {
-            return false;
-        }
         if let Some(ref enabled) = dsp.enabled_tracks {
             if track >= 2 && !enabled.contains(&track) {
                 if !(dsp.vod_track_enabled && track == dsp.vod_track_index) {
@@ -1837,6 +1926,7 @@ fn mix_scene_audio(
     let mut samples = Vec::<f64>::new();
     let need_separate_stream = dsp.stream_audio_track > 1 || dsp.vod_track_enabled;
     let mut stream_samples = Vec::<f64>::new();
+    let mut track_buffers = std::collections::BTreeMap::<u64, Vec<f64>>::new();
     let mut isolated_desktop: Option<AudioChunk> = None;
     let mut isolated_mic: Option<AudioChunk> = None;
     let mut isolated_sources: Vec<AudioChunk> = Vec::new();
@@ -1860,6 +1950,34 @@ fn mix_scene_audio(
         }
         Ok(())
     };
+    let route_source_to_matrix = |buffers: &mut std::collections::BTreeMap<u64, Vec<f64>>,
+                                  key: &str,
+                                  default_tracks: &[u64],
+                                  audio: &AudioChunk,
+                                  level: f64| {
+        if level == 0.0 {
+            return;
+        }
+        let targets: &[u64] = dsp
+            .source_track_routing
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(default_tracks);
+        for &tid in targets {
+            if let Some(ref enabled) = dsp.enabled_tracks {
+                if !enabled.contains(&tid) {
+                    continue;
+                }
+            }
+            let buf = buffers.entry(tid).or_default();
+            if buf.len() < audio.samples.len() {
+                buf.resize(audio.samples.len(), 0.0);
+            }
+            for (dst, &s) in buf.iter_mut().zip(audio.samples.iter()) {
+                *dst += f64::from(s) * level;
+            }
+        }
+    };
     if let Some(audio) = loopback {
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1))
@@ -1869,6 +1987,7 @@ fn mix_scene_audio(
             1.0
         };
         add_to(&mut samples, &audio, loop_gain)?;
+        route_source_to_matrix(&mut track_buffers, "desktop_1", &[1, 2], &audio, loop_gain);
         if need_separate_stream && dsp.stream_audio_track == 1 {
             add_to(&mut stream_samples, &audio, loop_gain)?;
         }
@@ -1876,12 +1995,30 @@ fn mix_scene_audio(
             isolated_desktop = Some(scale_pcm_chunk(&audio, loop_gain));
         }
     }
-    // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
+    if let Some(audio) = loopback_2 {
+        let loop_gain = if !dsp.desktop_capture_enabled
+            || (any_input_solo && !solo_tracks.contains(&1))
+        {
+            0.0
+        } else {
+            1.0
+        };
+        add_to(&mut samples, &audio, loop_gain)?;
+        route_source_to_matrix(&mut track_buffers, "desktop_2", &[1, 3], &audio, loop_gain);
+        if need_separate_stream && dsp.stream_audio_track == 1 {
+            add_to(&mut stream_samples, &audio, loop_gain)?;
+        }
+        if loop_gain > 0.0 {
+            isolated_sources.push(scale_pcm_chunk(&audio, loop_gain));
+        }
+    }
+    // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, Kernel ALSA on Linux).
     let mut next_scene_track_id = 2u64;
     if let Some(mic_audio) = mic_input {
-        let mic_gain = gain(2);
+        let mic_gain = if dsp.mic_1_disabled { 0.0 } else { gain(2) };
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain)?;
+        route_source_to_matrix(&mut track_buffers, "mic_1", &[1, 4], &mic_audio, mic_gain);
         if mic_gain > 0.0 {
             isolated_mic = Some(scale_pcm_chunk(&mic_audio, mic_gain));
         }
@@ -1899,6 +2036,28 @@ fn mix_scene_audio(
         }
         next_scene_track_id = 3;
     }
+    if let Some(mic2_audio) = mic_input_2 {
+        let mic2_gain = if dsp.mic_2_disabled { 0.0 } else { gain(3) };
+        measured.insert(3, measure_pcm_meter(&mic2_audio.samples, mic2_gain, &dsp.meter_type));
+        add_to(&mut samples, &mic2_audio, mic2_gain)?;
+        route_source_to_matrix(&mut track_buffers, "mic_2", &[1, 5], &mic2_audio, mic2_gain);
+        if mic2_gain > 0.0 {
+            isolated_sources.push(scale_pcm_chunk(&mic2_audio, mic2_gain));
+        }
+        if need_separate_stream {
+            let include_in_stream = if dsp.stream_audio_track > 1 {
+                dsp.stream_audio_track == 3
+            } else {
+                !(dsp.vod_track_enabled && dsp.vod_track_index == 3)
+            };
+            if include_in_stream {
+                add_to(&mut stream_samples, &mic2_audio, mic2_gain)?;
+            } else if stream_samples.len() < mic2_audio.samples.len() {
+                stream_samples.resize(mic2_audio.samples.len(), 0.0);
+            }
+        }
+        next_scene_track_id = next_scene_track_id.max(4);
+    }
     for (index, id) in audio_sources(session.scenes()).into_iter().enumerate() {
         let track_id = index as u64 + next_scene_track_id;
         let Some(source) = session.registry_mut().get_mut(&id) else {
@@ -1910,6 +2069,7 @@ fn mix_scene_audio(
         let tr_gain = gain(track_id);
         measured.insert(track_id, measure_pcm_meter(&audio.samples, tr_gain, &dsp.meter_type));
         add_to(&mut samples, &audio, tr_gain)?;
+        route_source_to_matrix(&mut track_buffers, &id.to_ascii_lowercase(), &[1, track_id.clamp(1, 6)], &audio, tr_gain);
         if tr_gain > 0.0 {
             isolated_sources.push(scale_pcm_chunk(&audio, tr_gain));
         }
@@ -1933,6 +2093,7 @@ fn mix_scene_audio(
             isolated_mic,
             isolated_desktop,
             isolated_sources,
+            track_mixes: std::collections::BTreeMap::new(),
             measured,
         });
     }
@@ -2031,6 +2192,22 @@ fn mix_scene_audio(
             .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
             .collect(),
     });
+    let track_mixes: std::collections::BTreeMap<u64, AudioChunk> = track_buffers
+        .into_iter()
+        .map(|(tid, buf)| {
+            (
+                tid,
+                AudioChunk {
+                    sample_rate: mix_rate,
+                    channels: 2,
+                    samples: buf
+                        .into_iter()
+                        .map(|v| v.round().clamp(-ceiling, ceiling) as i16)
+                        .collect(),
+                },
+            )
+        })
+        .collect();
     measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
     Ok(MixedSceneAudio {
         program: Some(AudioChunk {
@@ -2042,6 +2219,7 @@ fn mix_scene_audio(
         isolated_mic,
         isolated_desktop,
         isolated_sources,
+        track_mixes,
         measured,
     })
 }
@@ -2245,6 +2423,27 @@ fn register_scene_sources(
                 session
                     .registry_mut()
                     .register_network_stream(&id, &id, stop.clone())?;
+            }
+            SourceKind::AudioInput | SourceKind::Microphone if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let dev_spec = id
+                    .strip_prefix("audio_input:")
+                    .or_else(|| id.strip_prefix("microphone:"))
+                    .unwrap_or(&id);
+                session
+                    .registry_mut()
+                    .register(&id, Box::new(SceneOsAudioSource::open_input(dev_spec)));
+            }
+            SourceKind::AudioOutput if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let dev_spec = id.strip_prefix("audio_output:").unwrap_or(&id);
+                session
+                    .registry_mut()
+                    .register(&id, Box::new(SceneOsAudioSource::open_loopback(dev_spec)));
             }
             SourceKind::WhepStream if is_active => {
                 if session.registry_mut().contains(&id) {
@@ -3399,83 +3598,255 @@ impl PacketSink for AdGateSink {
     }
 }
 
-/// The sound the studio records: the system desktop loopback (Track 1) AND live
-/// microphone input (Track 2) where the platform offers them (Windows WASAPI or
-/// Linux PipeWire / PulseAudio / ALSA).
-struct AudioSource {
+/// Live per-scene OS audio capture source (`AudioInput` / `AudioOutput` / `Microphone`).
+struct SceneOsAudioSource {
     #[cfg(windows)]
     loopback: Option<disc_os_ffi::capture_win::WasapiLoopback>,
     #[cfg(windows)]
     mic: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
     #[cfg(target_os = "linux")]
-    loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
-    #[cfg(target_os = "linux")]
-    mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    linux: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
 }
 
-impl AudioSource {
-    fn open(enable_mic: bool) -> Self {
+impl SceneOsAudioSource {
+    fn open_input(spec: &str) -> Self {
         #[cfg(windows)]
         {
             Self {
-                loopback: disc_os_ffi::capture_win::WasapiLoopback::open(),
-                mic: if enable_mic {
-                    disc_os_ffi::capture_win::WasapiMicCapture::open()
-                } else {
-                    None
-                },
+                loopback: None,
+                mic: disc_os_ffi::capture_win::WasapiMicCapture::open_device(Some(spec)),
             }
         }
         #[cfg(target_os = "linux")]
         {
             Self {
-                loopback: disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback(),
-                mic: if enable_mic {
-                    disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone()
-                } else {
-                    None
-                },
+                linux: disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_device(Some(spec)),
             }
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = enable_mic;
+            let _ = spec;
             Self {}
         }
     }
 
-    /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA).
-    fn backend_note(&self) -> Option<String> {
+    fn open_loopback(spec: &str) -> Self {
         #[cfg(windows)]
         {
-            match (self.loopback.is_some(), self.mic.is_some()) {
-                (true, true) => Some("WASAPI Desktop + Mic".into()),
-                (true, false) => Some("WASAPI Desktop".into()),
-                (false, true) => Some("WASAPI Mic".into()),
-                (false, false) => None,
+            Self {
+                loopback: disc_os_ffi::capture_win::WasapiLoopback::open_device(Some(spec)),
+                mic: None,
             }
         }
         #[cfg(target_os = "linux")]
         {
-            match (self.loopback.as_ref(), self.mic.as_ref()) {
-                (Some(l), Some(m)) => Some(format!(
-                    "{} Desktop + {} Mic",
-                    l.backend().label(),
-                    m.backend().label()
-                )),
-                (Some(l), None) => Some(format!("{} Desktop", l.backend().label())),
-                (None, Some(m)) => Some(format!("{} Mic", m.backend().label())),
-                (None, None) => None,
+            Self {
+                linux: disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_device(Some(spec)),
             }
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            None
+            let _ = spec;
+            Self {}
+        }
+    }
+}
+
+impl super::sources::FrameSource for SceneOsAudioSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        Ok(None)
+    }
+
+    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<AudioChunk>> {
+        #[cfg(windows)]
+        let bytes = if let Some(ref l) = self.loopback {
+            l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)
+        } else if let Some(ref m) = self.mic {
+            m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)
+        } else {
+            Vec::new()
+        };
+        #[cfg(target_os = "linux")]
+        let bytes = self
+            .linux
+            .as_ref()
+            .map(disc_os_ffi::audio_linux::LinuxAudioCapture::read_stereo_48k_pcm)
+            .unwrap_or_default();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let bytes: Vec<u8> = Vec::new();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let samples = bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(Some(AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples,
+        }))
+    }
+}
+
+/// The sound the studio records: independently selectable desktop loopback devices
+/// (`desktop_device_1`, `desktop_device_2`) AND microphone / line-in inputs
+/// (`mic_device_1`, `mic_device_2`) on Windows WASAPI or Linux direct kernel ALSA PCM.
+struct AudioSource {
+    #[cfg(windows)]
+    loopback: Option<disc_os_ffi::capture_win::WasapiLoopback>,
+    #[cfg(windows)]
+    loopback_2: Option<disc_os_ffi::capture_win::WasapiLoopback>,
+    #[cfg(windows)]
+    mic: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
+    #[cfg(windows)]
+    mic_2: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
+    #[cfg(target_os = "linux")]
+    loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    #[cfg(target_os = "linux")]
+    loopback_2: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    #[cfg(target_os = "linux")]
+    mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    #[cfg(target_os = "linux")]
+    mic_2: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+}
+
+impl AudioSource {
+    #[allow(dead_code)]
+    fn open(enable_mic: bool) -> Self {
+        let mut cfg = AudioMixDspConfig::from_registry(None);
+        cfg.mic_1_disabled = !enable_mic;
+        if !enable_mic {
+            cfg.mic_device_1 = "Disabled".into();
+        }
+        Self::open_configured(&cfg)
+    }
+
+    fn open_configured(dsp: &AudioMixDspConfig) -> Self {
+        let is_disabled = |s: &str| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "disabled" | "none" | "off"
+            )
+        };
+        #[cfg(windows)]
+        {
+            let loopback = if !is_disabled(&dsp.desktop_device_1) {
+                disc_os_ffi::capture_win::WasapiLoopback::open_device(Some(&dsp.desktop_device_1))
+            } else {
+                None
+            };
+            let loopback_2 = if !is_disabled(&dsp.desktop_device_2) {
+                disc_os_ffi::capture_win::WasapiLoopback::open_device(Some(&dsp.desktop_device_2))
+            } else {
+                None
+            };
+            let mic = if !dsp.mic_1_disabled && !is_disabled(&dsp.mic_device_1) {
+                disc_os_ffi::capture_win::WasapiMicCapture::open_device(Some(&dsp.mic_device_1))
+            } else {
+                None
+            };
+            let mic_2 = if !dsp.mic_2_disabled && !is_disabled(&dsp.mic_device_2) {
+                disc_os_ffi::capture_win::WasapiMicCapture::open_device(Some(&dsp.mic_device_2))
+            } else {
+                None
+            };
+            Self {
+                loopback,
+                loopback_2,
+                mic,
+                mic_2,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let loopback = if !is_disabled(&dsp.desktop_device_1) {
+                disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_device(Some(
+                    &dsp.desktop_device_1,
+                ))
+            } else {
+                None
+            };
+            let loopback_2 = if !is_disabled(&dsp.desktop_device_2) {
+                disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_device(Some(
+                    &dsp.desktop_device_2,
+                ))
+            } else {
+                None
+            };
+            let mic = if !dsp.mic_1_disabled && !is_disabled(&dsp.mic_device_1) {
+                disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_device(Some(
+                    &dsp.mic_device_1,
+                ))
+            } else {
+                None
+            };
+            let mic_2 = if !dsp.mic_2_disabled && !is_disabled(&dsp.mic_device_2) {
+                disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_device(Some(
+                    &dsp.mic_device_2,
+                ))
+            } else {
+                None
+            };
+            Self {
+                loopback,
+                loopback_2,
+                mic,
+                mic_2,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (dsp, is_disabled);
+            Self {}
         }
     }
 
-    /// Whatever desktop loopback and microphone audio were captured since the last read.
-    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
+    /// Describe which live OS audio capture channels opened (e.g. WASAPI or Kernel ALSA PCM).
+    fn backend_note(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        #[cfg(windows)]
+        {
+            if let Some(ref l) = self.loopback {
+                parts.push(format!("WASAPI Desktop 1 ({})", l.device_label()));
+            }
+            if let Some(ref l2) = self.loopback_2 {
+                parts.push(format!("WASAPI Desktop 2 ({})", l2.device_label()));
+            }
+            if let Some(ref m) = self.mic {
+                parts.push(format!("WASAPI Mic 1 ({})", m.device_label()));
+            }
+            if let Some(ref m2) = self.mic_2 {
+                parts.push(format!("WASAPI Mic 2 ({})", m2.device_label()));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref l) = self.loopback {
+                parts.push(format!("{} Desktop 1 ({})", l.backend().label(), l.device_label()));
+            }
+            if let Some(ref l2) = self.loopback_2 {
+                parts.push(format!("{} Desktop 2 ({})", l2.backend().label(), l2.device_label()));
+            }
+            if let Some(ref m) = self.mic {
+                parts.push(format!("{} Mic 1 ({})", m.backend().label(), m.device_label()));
+            }
+            if let Some(ref m2) = self.mic_2 {
+                parts.push(format!("{} Mic 2 ({})", m2.backend().label(), m2.device_label()));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" + "))
+    }
+
+    /// Whatever desktop loopback (1 & 2) and microphone (1 & 2) audio were captured since the last read.
+    fn read_all_inputs(
+        &mut self,
+    ) -> (
+        Option<AudioChunk>,
+        Option<AudioChunk>,
+        Option<AudioChunk>,
+        Option<AudioChunk>,
+    ) {
         #[cfg(any(windows, target_os = "linux"))]
         let decode_chunk = |bytes: Vec<u8>| -> Option<AudioChunk> {
             if bytes.is_empty() {
@@ -3493,31 +3864,47 @@ impl AudioSource {
         };
         #[cfg(windows)]
         {
-            let loop_chunk = self
+            let d1 = self
                 .loopback
                 .as_ref()
                 .and_then(|l| decode_chunk(l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
-            let mic_chunk = self
+            let d2 = self
+                .loopback_2
+                .as_ref()
+                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
+            let m1 = self
                 .mic
                 .as_ref()
                 .and_then(|m| decode_chunk(m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
-            (loop_chunk, mic_chunk)
+            let m2 = self
+                .mic_2
+                .as_ref()
+                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
+            (d1, d2, m1, m2)
         }
         #[cfg(target_os = "linux")]
         {
-            let loop_chunk = self
+            let d1 = self
                 .loopback
                 .as_ref()
                 .and_then(|l| decode_chunk(l.read_stereo_48k_pcm()));
-            let mic_chunk = self
+            let d2 = self
+                .loopback_2
+                .as_ref()
+                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm()));
+            let m1 = self
                 .mic
                 .as_ref()
                 .and_then(|m| decode_chunk(m.read_stereo_48k_pcm()));
-            (loop_chunk, mic_chunk)
+            let m2 = self
+                .mic_2
+                .as_ref()
+                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm()));
+            (d1, d2, m1, m2)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            (None, None)
+            (None, None, None, None)
         }
     }
 }
@@ -3684,35 +4071,49 @@ fn open_recording(
     );
     let needs_split = !live_settings.split_mode.trim().is_empty()
         && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    let open_owned_container_recording =
+        |container: crate::container_recording::RecordingContainer,
+         backend_label: String|
+         -> R<Recording> {
+            let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                container,
+                config.width as usize,
+                config.height as usize,
+                (settings.studio.fps.max(1), 1),
+                settings.studio.video_bitrate_kbps.max(64),
+                Some((48_000, 2)),
+            );
+            if let Some(reg) = registry.as_ref() {
+                opts.apply_registry(reg)?;
+            }
+            opts.container = container;
+            opts.rate_control = settings.studio.rate_control.clone();
+            opts.video_codec =
+                crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+            if settings.studio.keyframe_interval_frames > 0 {
+                opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+            }
+            let mut sink =
+                crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+            let markers = live_chapter_markers::LiveMarkerSession::start(
+                output.clone(),
+                live_settings.clone(),
+            )?;
+            live_chapter_markers::attach_pause_controller(&markers, pause);
+            sink.attach_markers(markers)?;
+            Ok(Recording {
+                sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
+                output: output.clone(),
+                backend: backend_label,
+                markers: None,
+            })
+        };
+
     if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
-        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        return open_owned_container_recording(
             parsed_container,
-            config.width as usize,
-            config.height as usize,
-            (settings.studio.fps.max(1), 1),
-            settings.studio.video_bitrate_kbps.max(64),
-            Some((48_000, 2)),
+            format!("Studio compositor + owned Rust {}", parsed_container.label()),
         );
-        if let Some(reg) = registry.as_ref() {
-            opts.apply_registry(reg)?;
-        }
-        opts.container = parsed_container;
-        opts.rate_control = settings.studio.rate_control.clone();
-        opts.video_codec =
-            crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
-        let markers = live_chapter_markers::LiveMarkerSession::start(
-            output.clone(),
-            live_settings,
-        )?;
-        live_chapter_markers::attach_pause_controller(&markers, pause);
-        sink.attach_markers(markers)?;
-        return Ok(Recording {
-            sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
-            output,
-            backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
-            markers: None,
-        });
     }
     let mut video = settings::video_settings(
         settings,
@@ -3723,11 +4124,12 @@ fn open_recording(
     );
     let audio = settings::audio_tracks(settings, EngineMode::Studio);
     let cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
-    let (writer, profile, change) = match open_writer(&output, config.preference, &video, &audio) {
-        Ok(writer) => (writer, config.profile, None),
+    let mf_result = match open_writer(&output, config.preference, &video, &audio) {
+        Ok(writer) => Ok((writer, config.profile, None)),
         Err(first) => {
             // The writer that refused already holds a stream it cannot use,
             // so a fresh one takes the baseline codec at eight bits.
+            let _ = std::fs::remove_file(&output);
             let fallback_profile = super::encoder::EncoderProfile {
                 codec: VideoCodec::H264,
                 pixel_format: PixelFormat::Nv12,
@@ -3739,18 +4141,36 @@ fn open_recording(
             };
             video.codec = EncodeVideoCodec::H264;
             video.pixel_format = EncodePixelFormat::Nv12;
-            let writer =
-                open_writer(&output, config.preference, &video, &audio).map_err(|_| first)?;
-            (
-                writer,
-                fallback_profile,
-                Some(CodecAdjustment::CarryPath {
-                    asked: config.profile.codec,
-                    allowed: VideoCodec::H264,
-                    asked_depth: config.profile.bit_depth,
-                    allowed_depth: 8,
-                }),
-            )
+            open_writer(&output, config.preference, &video, &audio)
+                .map(|writer| {
+                    (
+                        writer,
+                        fallback_profile,
+                        Some(CodecAdjustment::CarryPath {
+                            asked: config.profile.codec,
+                            allowed: VideoCodec::H264,
+                            asked_depth: config.profile.bit_depth,
+                            allowed_depth: 8,
+                        }),
+                    )
+                })
+                .map_err(|_| first)
+        }
+    };
+    let (writer, profile, change) = match mf_result {
+        Ok(ready) => ready,
+        Err(_mf_err) => {
+            // Deterministic owned pure-Rust MP4 fallback when the host Media Foundation
+            // MFT rejects the requested dimensions, bitrate, or codec (e.g. sub-64px
+            // canvases or missing MFT).
+            let _ = std::fs::remove_file(&output);
+            return open_owned_container_recording(
+                parsed_container,
+                format!(
+                    "Studio compositor + owned Rust {} (Media Foundation fallback)",
+                    parsed_container.label()
+                ),
+            );
         }
     };
     // The receipt names the codec and the picture format the writer really
@@ -4790,5 +5210,65 @@ mod tests {
                 assert!(e.contains("display"), "unexpected error: {e}");
             }
         }
+    }
+
+    #[test]
+    fn per_source_audio_devices_and_six_track_matrix_route_independently() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.desktop_device_1 = "Studio Speakers".into();
+        dsp.desktop_device_2 = "Voice Chat Output".into();
+        dsp.mic_device_1 = "Broadcast XLR Mic".into();
+        dsp.mic_device_2 = "Guest USB Mic".into();
+        dsp.mic_1_disabled = false;
+        dsp.mic_2_disabled = false;
+        dsp.limiter_enabled = false;
+        dsp.source_track_routing = parse_source_track_routing(
+            "desktop_1=1,2;desktop_2=1,3;mic_1=1,4;mic_2=1,5",
+        );
+
+        let d1 = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![1000, 1000, 1000, 1000],
+        };
+        let d2 = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![2000, 2000, 2000, 2000],
+        };
+        let m1 = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![4000, 4000, 4000, 4000],
+        };
+        let m2 = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![8000, 8000, 8000, 8000],
+        };
+        let mut dsp_state = AudioMixDspState::default();
+        let mixed = mix_scene_audio_extended(
+            &mut session,
+            0,
+            Some(d1),
+            Some(d2),
+            Some(m1),
+            Some(m2),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut dsp_state,
+        )
+        .expect("6-track matrix mix");
+
+        // Program Track 1 sums all four independent devices (1000+2000+4000+8000 = 15000).
+        assert_eq!(mixed.program.as_ref().unwrap().samples[0], 15_000);
+        // Independent isolated tracks 2..=5 receive strictly their routed device!
+        assert_eq!(mixed.track_mixes.get(&1).unwrap().samples[0], 15_000);
+        assert_eq!(mixed.track_mixes.get(&2).unwrap().samples[0], 1_000);
+        assert_eq!(mixed.track_mixes.get(&3).unwrap().samples[0], 2_000);
+        assert_eq!(mixed.track_mixes.get(&4).unwrap().samples[0], 4_000);
+        assert_eq!(mixed.track_mixes.get(&5).unwrap().samples[0], 8_000);
     }
 }

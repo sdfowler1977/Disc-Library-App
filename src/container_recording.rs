@@ -23,7 +23,7 @@
 //! - `flv`: Adobe Flash Video v1 (`FLV\x01`, `onMetaData`, AVC + AAC/PCM tags)
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, Track as FragTrack};
@@ -33,8 +33,9 @@ use crate::media_pipeline::{
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
     h264::{
-        EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig, RateControlMode,
-        RealH264Encoder, TextureCleanup,
+        analyze_yuv420p_frame_complexity, EncoderPreference as H264Pref, EnhancementMode,
+        H264EncoderConfig, RateControlMode, RealH264Encoder, TextureCleanup, TwoPassFrameStat,
+        TwoPassPlan,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
@@ -42,7 +43,7 @@ use crate::media_pipeline::{
     vp8::Vp8Encoder,
 };
 use disc_library::media_pipeline::mezzanine::{
-    Ffv1Encoder, ProResEncoder, ProResProfile, V210Encoder,
+    yuv420p10_to_yuv422p10, Ffv1Encoder, ProResEncoder, ProResProfile, V210Encoder,
 };
 
 type R<T> = Result<T, String>;
@@ -288,6 +289,11 @@ pub struct ContainerEncodeOptions {
     pub full_range: bool,
     pub par: (u32, u32),
     pub memory_budget_mb: u64,
+    /// Native video sample bit depth (`8`, `10`, `12`, or `16`).
+    /// ProRes and v210 operate natively at 10-bit; FFV1 honors `8`, `10`, `12`, or `16`.
+    pub video_bit_depth: u8,
+    /// True when carrying 4:2:2 chroma subsampling (native for ProRes/v210 and optional for FFV1).
+    pub video_chroma_422: bool,
 }
 
 impl ContainerEncodeOptions {
@@ -345,6 +351,8 @@ impl ContainerEncodeOptions {
             full_range: false,
             par: (1, 1),
             memory_budget_mb: 0,
+            video_bit_depth: 8,
+            video_chroma_422: false,
         }
     }
 
@@ -1228,16 +1236,202 @@ enum VideoCoder {
     V210(V210Encoder),
 }
 
-/// Bounded Pass-1 -> Pass-2 lookahead window for two-pass VBR H.264 encoding.
-const TWO_PASS_WINDOW_FRAMES: usize = 240;
+/// In-RAM threshold before full-clip two-pass VBR transparently spills Pass-1
+/// frames to a temporary spool file so clips of arbitrary length receive a
+/// single whole-clip Pass-1 complexity analysis under bounded RAM (R16).
+const TWO_PASS_RAM_SPILL_BYTES: usize = 64 * 1024 * 1024;
 
-struct TwoPassBufferedFrame {
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+#[derive(Clone, Copy)]
+struct TwoPassFrameMeta {
     pts_us: u64,
     duration_ticks: u32,
     force_idr: bool,
+    /// When true, reuse the immediately preceding frame's pixels (CFR duplicate).
+    duplicate_prev: bool,
+}
+
+/// Whole-clip Pass-1 frame spooler & complexity analyzer for true two-pass VBR.
+/// Never truncates analysis into short windows: Pass 1 analyzes every pushed
+/// frame across the entire clip/segment, spilling planar YUV420p frames to a
+/// temporary file on disk once RAM reaches the R16-bounded threshold, and
+/// streaming them back sequentially in Pass 2 before cleaning up the spool.
+struct TwoPassClipSpool {
+    width: usize,
+    height: usize,
+    y_len: usize,
+    c_len: usize,
+    ram_budget_bytes: usize,
+    ram_used_bytes: usize,
+    ram_frames: Vec<Vec<u8>>,
+    spool_path: Option<PathBuf>,
+    spool_file: Option<File>,
+    meta: Vec<TwoPassFrameMeta>,
+    stats: Vec<TwoPassFrameStat>,
+    prev_y: Option<Vec<u8>>,
+}
+
+impl TwoPassClipSpool {
+    fn new(width: usize, height: usize, ram_budget_bytes: usize) -> Self {
+        let y_len = width * height;
+        let c_len = (width / 2) * (height / 2);
+        Self {
+            width,
+            height,
+            y_len,
+            c_len,
+            ram_budget_bytes: ram_budget_bytes.max(1024 * 1024),
+            ram_used_bytes: 0,
+            ram_frames: Vec::new(),
+            spool_path: None,
+            spool_file: None,
+            meta: Vec::new(),
+            stats: Vec::new(),
+            prev_y: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.meta.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    fn frame_byte_size(&self) -> usize {
+        self.y_len + self.c_len * 2
+    }
+
+    fn ensure_disk_spool(&mut self, anchor_path: &Path) -> R<&mut File> {
+        if self.spool_file.is_none() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let stem = anchor_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip");
+            let name = format!(".{stem}-twopass-{}-{stamp}.spool", std::process::id());
+            let spool_path = anchor_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&name))
+                .unwrap_or_else(|| std::env::temp_dir().join(&name));
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&spool_path)
+                .map_err(|e| format!("Create two-pass spool {}: {e}", spool_path.display()))?;
+            for existing in self.ram_frames.drain(..) {
+                file.write_all(&existing)
+                    .map_err(|e| format!("Write two-pass spool: {e}"))?;
+            }
+            self.ram_used_bytes = 0;
+            self.spool_path = Some(spool_path);
+            self.spool_file = Some(file);
+        }
+        Ok(self.spool_file.as_mut().expect("spool file opened"))
+    }
+
+    fn push_frame(
+        &mut self,
+        anchor_path: &Path,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        duration_ticks: u32,
+        force_idr: bool,
+    ) -> R<()> {
+        let frame_idx = self.meta.len();
+        let stat = analyze_yuv420p_frame_complexity(
+            frame_idx,
+            &y[..self.y_len],
+            self.prev_y.as_deref(),
+            self.width,
+            self.height,
+        );
+        self.stats.push(stat);
+        match &mut self.prev_y {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(&y[..self.y_len]);
+            }
+            None => self.prev_y = Some(y[..self.y_len].to_vec()),
+        }
+        self.meta.push(TwoPassFrameMeta {
+            pts_us,
+            duration_ticks,
+            force_idr,
+            duplicate_prev: false,
+        });
+
+        let y_len = self.y_len;
+        let c_len = self.c_len;
+        let fbytes = self.frame_byte_size();
+        if self.spool_file.is_some() || self.ram_used_bytes.saturating_add(fbytes) > self.ram_budget_bytes {
+            let file = self.ensure_disk_spool(anchor_path)?;
+            file.write_all(&y[..y_len]).map_err(|e| e.to_string())?;
+            file.write_all(&u[..c_len]).map_err(|e| e.to_string())?;
+            file.write_all(&v[..c_len]).map_err(|e| e.to_string())?;
+        } else {
+            let mut packed = Vec::with_capacity(fbytes);
+            packed.extend_from_slice(&y[..y_len]);
+            packed.extend_from_slice(&u[..c_len]);
+            packed.extend_from_slice(&v[..c_len]);
+            self.ram_used_bytes += packed.len();
+            self.ram_frames.push(packed);
+        }
+        Ok(())
+    }
+
+    fn push_duplicate(&mut self, pts_us: u64, duration_ticks: u32) -> R<()> {
+        let prev = self
+            .prev_y
+            .as_deref()
+            .ok_or("Cannot duplicate frame before any frame has been pushed")?;
+        let frame_idx = self.meta.len();
+        // Exact duplicate has zero temporal MAD relative to previous frame.
+        let stat = analyze_yuv420p_frame_complexity(
+            frame_idx,
+            prev,
+            Some(prev),
+            self.width,
+            self.height,
+        );
+        self.stats.push(stat);
+        self.meta.push(TwoPassFrameMeta {
+            pts_us,
+            duration_ticks,
+            force_idr: false,
+            duplicate_prev: true,
+        });
+        Ok(())
+    }
+
+    fn cleanup_spool_file(&mut self) {
+        self.spool_file = None;
+        if let Some(path) = self.spool_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cleanup_spool_file();
+        self.ram_frames.clear();
+        self.ram_used_bytes = 0;
+        self.meta.clear();
+        self.stats.clear();
+        self.prev_y = None;
+    }
+}
+
+impl Drop for TwoPassClipSpool {
+    fn drop(&mut self) {
+        self.cleanup_spool_file();
+    }
 }
 
 enum AudioCoder {
@@ -1330,10 +1524,12 @@ pub struct ContainerMediaSink {
     segment_path: PathBuf,
     /// Cumulative chapter markers embedded across completed segments.
     chapters_written: usize,
-    /// Buffered frames awaiting Pass-1 complexity analysis and Pass-2 VBR encoding.
-    two_pass_buffer: Vec<TwoPassBufferedFrame>,
+    /// Whole-clip Pass-1 complexity analyzer & bounded-RAM/disk frame spooler for two-pass VBR.
+    two_pass_spool: TwoPassClipSpool,
     /// True when two-pass VBR H.264 encoding is active for this sink.
     two_pass_active: bool,
+    /// Most recent completed full-clip Pass-1 -> Pass-2 rate allocation plan.
+    last_two_pass_plan: Option<TwoPassPlan>,
 }
 
 fn reject_symlink_ancestors(path: &Path) -> R<()> {
@@ -1578,7 +1774,19 @@ impl ContainerMediaSink {
                     options.matrix_coefficients.min(255) as u8,
                 )?),
                 RecordingVideoCodec::Ffv1 => {
-                    VideoCoder::Ffv1(Ffv1Encoder::new(options.width, options.height)?)
+                    let bits = if matches!(options.video_bit_depth, 8 | 10 | 12 | 16) {
+                        options.video_bit_depth
+                    } else {
+                        8
+                    };
+                    let log2_v = if options.video_chroma_422 { 0 } else { 1 };
+                    VideoCoder::Ffv1(Ffv1Encoder::new_with_format(
+                        options.width,
+                        options.height,
+                        bits,
+                        1,
+                        log2_v,
+                    )?)
                 }
                 RecordingVideoCodec::V210 => {
                     VideoCoder::V210(V210Encoder::new(options.width, options.height)?)
@@ -1827,6 +2035,11 @@ impl ContainerMediaSink {
             accelerators_enabled,
         );
 
+        let spool_ram_cap = (shared_mem.system_ceiling() / 8)
+            .min(TWO_PASS_RAM_SPILL_BYTES as u64)
+            .max(4 * 1024 * 1024) as usize;
+        let two_pass_spool = TwoPassClipSpool::new(options.width, options.height, spool_ram_cap);
+
         Ok(Self {
             base_path: path.to_path_buf(),
             segment_index: 1,
@@ -1859,9 +2072,15 @@ impl ContainerMediaSink {
             segment_video_ms: 0,
             segment_path: path.to_path_buf(),
             chapters_written: 0,
-            two_pass_buffer: Vec::new(),
+            two_pass_spool,
             two_pass_active: two_pass_requested,
+            last_two_pass_plan: None,
         })
+    }
+
+    /// Return the completed clip-wide two-pass VBR plan once Pass 2 has executed.
+    pub fn last_two_pass_plan(&self) -> Option<&TwoPassPlan> {
+        self.last_two_pass_plan.as_ref()
     }
 
     /// Require the next encoded video picture to be a keyframe.
@@ -2047,7 +2266,7 @@ impl ContainerMediaSink {
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
             VideoCoder::ProRes(enc) => (enc.fourcc(), Vec::new()),
-            VideoCoder::Ffv1(enc) => (*b"FFV1", enc.vfw_codec_private()),
+            VideoCoder::Ffv1(enc) => (*b"FFV1", enc.configuration_record()),
             VideoCoder::V210(_) => (*b"v210", Vec::new()),
         };
 
@@ -2297,24 +2516,25 @@ impl ContainerMediaSink {
             self.rotate_segment()?;
         }
 
-        let effective_seg_frames = self.segment_frames + self.two_pass_buffer.len() as u64;
+        let effective_seg_frames = self.segment_frames + self.two_pass_spool.len() as u64;
         let seg_pts_us = (u128::from(effective_seg_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let force_idr = effective_seg_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
 
         if self.two_pass_active {
-            self.two_pass_buffer.push(TwoPassBufferedFrame {
-                y: y.to_vec(),
-                u: u.to_vec(),
-                v: v.to_vec(),
-                pts_us: seg_pts_us,
-                duration_ticks: self.options.fps.1,
+            // Whole-clip Pass 1: analyze every frame across the entire clip without
+            // splitting into short windows; Pass 2 runs once over the complete clip
+            // on segment rotation or `finish()`.
+            self.two_pass_spool.push_frame(
+                &self.segment_path,
+                y,
+                u,
+                v,
+                seg_pts_us,
+                self.options.fps.1,
                 force_idr,
-            });
-            if self.two_pass_buffer.len() >= TWO_PASS_WINDOW_FRAMES {
-                self.flush_two_pass_buffer()?;
-            }
+            )?;
             return Ok(());
         }
 
@@ -2337,46 +2557,247 @@ impl ContainerMediaSink {
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
 
-    /// Execute Pass-1 complexity analysis and Pass-2 target/max-bitrate VBR
-    /// encoding over all buffered frames and write them to the active container.
+    /// Normalize native high-bit-depth (`8`/`10`/`12`/`16`-bit) planar YCbCr
+/// (4:2:2 or 4:2:0) into native 10-bit YUV422p `[0..=1023]` without ever
+/// passing through an 8-bit representation.
+fn prepare_10bit_422_planes(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    chroma_422: bool,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    let cw = w / 2;
+    let ch = if chroma_422 { h } else { h / 2 };
+    let scale_sample = |s: u16| -> u16 {
+        match bit_depth {
+            10 => s.min(1023),
+            8 => (s.min(255) << 2).min(1023),
+            12 => ((u32::from(s.min(4095)) + 2) >> 2).min(1023) as u16,
+            16 => ((u32::from(s) + 32) >> 6).min(1023) as u16,
+            _ => s.min(1023),
+        }
+    };
+    let y10: Vec<u16> = y[..w * h].iter().map(|&s| scale_sample(s)).collect();
+    let u10_in: Vec<u16> = u[..cw * ch].iter().map(|&s| scale_sample(s)).collect();
+    let v10_in: Vec<u16> = v[..cw * ch].iter().map(|&s| scale_sample(s)).collect();
+    if chroma_422 {
+        Ok((y10, u10_in, v10_in))
+    } else {
+        yuv420p10_to_yuv422p10(&y10, &u10_in, &v10_in, w, h)
+    }
+}
+
+/// Encode and mux one native 10-bit planar YUV422p frame (`[0..=1023]`)
+    /// directly into 10-bit mezzanine codecs (`ProRes`, `v210`, `FFV1`) with
+    /// zero 8-bit quantization.
+    pub fn push_yuv422p10(&mut self, y10: &[u16], u10: &[u16], v10: &[u16]) -> R<()> {
+        self.push_yuv_planar16(y10, u10, v10, 10, true)
+    }
+
+    /// Encode and mux one native 10-bit planar YUV420p frame (`[0..=1023]`),
+    /// preserving full 10-bit precision directly into `FFV1` (10-bit 4:2:0) or
+    /// 10-bit vertical-chroma-interpolated `ProRes` / `v210` without 8-bit truncation.
+    pub fn push_yuv420p10(&mut self, y10: &[u16], u10: &[u16], v10: &[u16]) -> R<()> {
+        self.push_yuv_planar16(y10, u10, v10, 10, false)
+    }
+
+    /// Encode and mux native high-bit-depth planar YCbCr (`u16` LSB-aligned,
+    /// `bit_depth` in `8 | 10 | 12 | 16`, `chroma_422` for 4:2:2 vs 4:2:0)
+    /// preserving full sample precision end-to-end through encoder and container.
+    pub fn push_yuv_planar16(
+        &mut self,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        bit_depth: u8,
+        chroma_422: bool,
+    ) -> R<()> {
+        if !matches!(bit_depth, 8 | 10 | 12 | 16) {
+            return Err(format!("Unsupported planar bit depth {bit_depth} (expected 8, 10, 12, or 16)"));
+        }
+        let w = self.options.width;
+        let h = self.options.height;
+        let cw = w / 2;
+        let ch = if chroma_422 { h } else { h / 2 };
+        if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
+            return Err("High-bit-depth YUV input planes are shorter than dimensions require".into());
+        }
+        let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        let pts_ms = pts_us / 1_000;
+        let split_due = self.segment_frames > 0
+            && (self.split_requested()
+                || match self.options.split_mode.as_str() {
+                    "time" if self.options.split_minutes > 0 => {
+                        pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                    }
+                    "size" if self.options.split_megabytes > 0 => {
+                        self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                    }
+                    _ => false,
+                });
+        if split_due {
+            self.rotate_segment()?;
+        }
+
+        let effective_seg_frames = self.segment_frames + self.two_pass_spool.len() as u64;
+        let seg_pts_us = (u128::from(effective_seg_frames) * 1_000_000 * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        self.force_keyframe_next = false;
+
+        match &mut self.video_coder {
+            VideoCoder::ProRes(enc) => {
+                let (y10, u10, v10) = Self::prepare_10bit_422_planes(y, u, v, w, h, bit_depth, chroma_422)?;
+                let sample = enc.encode_yuv422_10bit(&y10, &u10, &v10)?;
+                self.write_video_sample_to_backend(&sample, true, seg_pts_us, self.options.fps.1)
+            }
+            VideoCoder::V210(enc) => {
+                let (y10, u10, v10) = Self::prepare_10bit_422_planes(y, u, v, w, h, bit_depth, chroma_422)?;
+                let sample = enc.encode_yuv422_10bit(&y10, &u10, &v10)?;
+                self.write_video_sample_to_backend(&sample, true, seg_pts_us, self.options.fps.1)
+            }
+            VideoCoder::Ffv1(enc) => {
+                let enc_bits = enc.bits_per_raw_sample();
+                let (_, log2_v) = enc.log2_chroma_subsample();
+                let enc_is_422 = log2_v == 0;
+                if enc_bits == bit_depth && enc_is_422 == chroma_422 {
+                    let sample = enc.encode_yuv_planar16(
+                        &y[..w * h],
+                        &u[..cw * ch],
+                        &v[..cw * ch],
+                    )?;
+                    self.write_video_sample_to_backend(&sample, true, seg_pts_us, self.options.fps.1)
+                } else if enc_bits == 10 && enc_is_422 && !chroma_422 && bit_depth == 10 {
+                    let (y10, u10, v10) = yuv420p10_to_yuv422p10(y, u, v, w, h)?;
+                    let sample = enc.encode_yuv_planar16(&y10, &u10, &v10)?;
+                    self.write_video_sample_to_backend(&sample, true, seg_pts_us, self.options.fps.1)
+                } else {
+                    Err(format!(
+                        "FFV1 sink configured for {enc_bits}-bit {} cannot accept {bit_depth}-bit {} without configuring video_bit_depth/video_chroma_422",
+                        if enc_is_422 { "4:2:2" } else { "4:2:0" },
+                        if chroma_422 { "4:2:2" } else { "4:2:0" }
+                    ))
+                }
+            }
+            _ => {
+                // 8-bit delivery codecs (H.264/HEVC/VP8): cleanly dither/round down to 8-bit YUV420p.
+                let shift = bit_depth.saturating_sub(8);
+                let round_add = if shift > 0 { 1u32 << (shift - 1) } else { 0 };
+                let y8: Vec<u8> = y[..w * h]
+                    .iter()
+                    .map(|&s| ((u32::from(s) + round_add) >> shift).min(255) as u8)
+                    .collect();
+                let (u8p, v8p) = if chroma_422 {
+                    let ch420 = h / 2;
+                    let mut u8_out = vec![128u8; cw * ch420];
+                    let mut v8_out = vec![128u8; cw * ch420];
+                    for r in 0..ch420 {
+                        let r0 = r * 2;
+                        let r1 = (r * 2 + 1).min(h - 1);
+                        for c in 0..cw {
+                            let u_avg = (u32::from(u[r0 * cw + c]) + u32::from(u[r1 * cw + c]) + 1) >> 1;
+                            let v_avg = (u32::from(v[r0 * cw + c]) + u32::from(v[r1 * cw + c]) + 1) >> 1;
+                            u8_out[r * cw + c] = ((u_avg + round_add) >> shift).min(255) as u8;
+                            v8_out[r * cw + c] = ((v_avg + round_add) >> shift).min(255) as u8;
+                        }
+                    }
+                    (u8_out, v8_out)
+                } else {
+                    (
+                        u[..cw * ch]
+                            .iter()
+                            .map(|&s| ((u32::from(s) + round_add) >> shift).min(255) as u8)
+                            .collect(),
+                        v[..cw * ch]
+                            .iter()
+                            .map(|&s| ((u32::from(s) + round_add) >> shift).min(255) as u8)
+                            .collect(),
+                    )
+                };
+                self.push_yuv420p(&y8, &u8p, &v8p)
+            }
+        }
+    }
+
+    /// Execute Pass-2 target/max-bitrate VBR encoding over the complete clip's
+    /// Pass-1 analysis (streaming frames back from RAM or disk spool) and write
+    /// every encoded sample to the active container.
     fn flush_two_pass_buffer(&mut self) -> R<()> {
-        if self.two_pass_buffer.is_empty() {
+        if self.two_pass_spool.is_empty() {
             return Ok(());
         }
-        let buffered = std::mem::take(&mut self.two_pass_buffer);
-        let samples_to_write: Vec<(Vec<u8>, bool, u64, u32)> = match &mut self.video_coder {
-            VideoCoder::H264(enc) => {
-                let refs: Vec<(&[u8], &[u8], &[u8], u64, bool)> = buffered
-                    .iter()
-                    .map(|f| {
-                        (
-                            f.y.as_slice(),
-                            f.u.as_slice(),
-                            f.v.as_slice(),
-                            f.pts_us,
-                            f.force_idr,
-                        )
-                    })
-                    .collect();
-                let (_plan, encoded) = enc.encode_two_pass_yuv420p(&self.topology, &refs);
-                encoded
-                    .into_iter()
-                    .zip(buffered.iter())
-                    .map(|((frame, _), src)| {
-                        (
-                            frame.avcc_sample,
-                            frame.keyframe,
-                            src.pts_us,
-                            src.duration_ticks,
-                        )
-                    })
-                    .collect()
+        let meta = std::mem::take(&mut self.two_pass_spool.meta);
+        let stats = std::mem::take(&mut self.two_pass_spool.stats);
+        let y_len = self.two_pass_spool.y_len;
+        let c_len = self.two_pass_spool.c_len;
+        let fbytes = self.two_pass_spool.frame_byte_size();
+
+        let plan = match &mut self.video_coder {
+            VideoCoder::H264(enc) => enc.plan_and_install_two_pass(&stats),
+            _ => {
+                self.two_pass_spool.reset();
+                return Ok(());
             }
-            _ => return Ok(()),
         };
-        for (bytes, keyframe, pts_us, dur) in samples_to_write {
-            self.write_video_sample_to_backend(&bytes, keyframe, pts_us, dur)?;
+        self.last_two_pass_plan = Some(plan);
+
+        let using_disk = self.two_pass_spool.spool_file.is_some();
+        if let Some(file) = self.two_pass_spool.spool_file.as_mut() {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         }
+        let mut ram_iter = std::mem::take(&mut self.two_pass_spool.ram_frames).into_iter();
+        let mut frame_buf = vec![0u8; fbytes];
+        let mut last_frame_buf: Option<Vec<u8>> = None;
+
+        for (idx, m) in meta.into_iter().enumerate() {
+            if !m.duplicate_prev {
+                if using_disk {
+                    let file = self
+                        .two_pass_spool
+                        .spool_file
+                        .as_mut()
+                        .ok_or("Two-pass spool file missing during Pass 2")?;
+                    file.read_exact(&mut frame_buf)
+                        .map_err(|e| format!("Read two-pass spool frame {idx}: {e}"))?;
+                } else {
+                    let packed = ram_iter
+                        .next()
+                        .ok_or("Two-pass RAM spool exhausted early during Pass 2")?;
+                    frame_buf.copy_from_slice(&packed);
+                }
+                match &mut last_frame_buf {
+                    Some(prev) => prev.copy_from_slice(&frame_buf),
+                    None => last_frame_buf = Some(frame_buf.clone()),
+                }
+            }
+            let active = last_frame_buf
+                .as_deref()
+                .ok_or("Two-pass Pass 2 encountered duplicate before first frame")?;
+            let y = &active[..y_len];
+            let u = &active[y_len..y_len + c_len];
+            let v = &active[y_len + c_len..fbytes];
+            let scene_idr = stats.get(idx).is_some_and(|s| s.scene_cut);
+            let (sample_bytes, keyframe) = match &mut self.video_coder {
+                VideoCoder::H264(enc) => {
+                    let (sample, _) = enc.encode_yuv420p(
+                        &self.topology,
+                        y,
+                        u,
+                        v,
+                        m.pts_us,
+                        m.force_idr || scene_idr,
+                    );
+                    (sample.avcc_sample, sample.keyframe)
+                }
+                _ => unreachable!(),
+            };
+            self.write_video_sample_to_backend(&sample_bytes, keyframe, m.pts_us, m.duration_ticks)?;
+        }
+
+        self.two_pass_spool.reset();
         Ok(())
     }
 
@@ -2424,25 +2845,13 @@ impl ContainerMediaSink {
     /// Repeat the most recently encoded video picture for one CFR frame slot
     /// without re-running color conversion or motion estimation.
     pub fn push_duplicate_frame(&mut self) -> R<()> {
-        if self.two_pass_active && !self.two_pass_buffer.is_empty() {
-            let last = self.two_pass_buffer.last().unwrap();
-            let effective_seg_frames = self.segment_frames + self.two_pass_buffer.len() as u64;
+        if self.two_pass_active && !self.two_pass_spool.is_empty() {
+            let effective_seg_frames = self.segment_frames + self.two_pass_spool.len() as u64;
             let seg_pts_us = (u128::from(effective_seg_frames)
                 * 1_000_000
                 * u128::from(self.options.fps.1)
                 / u128::from(self.options.fps.0)) as u64;
-            let dup = TwoPassBufferedFrame {
-                y: last.y.clone(),
-                u: last.u.clone(),
-                v: last.v.clone(),
-                pts_us: seg_pts_us,
-                duration_ticks: self.options.fps.1,
-                force_idr: false,
-            };
-            self.two_pass_buffer.push(dup);
-            if self.two_pass_buffer.len() >= TWO_PASS_WINDOW_FRAMES {
-                self.flush_two_pass_buffer()?;
-            }
+            self.two_pass_spool.push_duplicate(seg_pts_us, self.options.fps.1)?;
             return Ok(());
         }
         if self.frame_index == 0 {
@@ -3726,6 +4135,9 @@ impl QuickTimeWriter {
             Some(b"hvcC")
         } else if v_fourcc == *b"avc1" {
             Some(b"avcC")
+        } else if v_fourcc == *b"FFV1" {
+            // RFC 9043 §4.3.3.2: ISO BMFF / QuickTime carries FFV1 v3 ConfigurationRecord in `glbl`.
+            Some(b"glbl")
         } else {
             None
         };
@@ -4492,7 +4904,8 @@ impl MatroskaWriter {
         } else if v_fourcc == *b"hvc1" {
             (b"V_MPEGH/ISO/HEVC", v_config.to_vec())
         } else if v_fourcc == *b"FFV1" {
-            (b"V_MS/VFW/FOURCC", v_config.to_vec())
+            // RFC 9043 §4.3.3.4: Matroska MUST use `V_FFV1` with the FFV1 v3 ConfigurationRecord in CodecPrivate.
+            (b"V_FFV1", v_config.to_vec())
         } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"v210") {
             let mut qt_desc = Vec::with_capacity(86);
             qt_desc.extend_from_slice(&86u32.to_be_bytes());
@@ -4523,6 +4936,14 @@ impl MatroskaWriter {
         if options.write_colr_nclx {
             let mut colour = Vec::new();
             ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
+            let bits_per_ch = if options.video_bit_depth > 8 {
+                u64::from(options.video_bit_depth)
+            } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"v210") {
+                10
+            } else {
+                8
+            };
+            ebml_push_uint(&mut colour, 0x55B2, bits_per_ch); // BitsPerChannel
             ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
             ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
             ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
@@ -5820,17 +6241,55 @@ mod tests {
         opts.write_clean_aperture = true;
         opts.cfr = true;
         let mut sink = ContainerMediaSink::create(&mov_prores, opts).unwrap();
-        for f in 0..4 {
-            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+        // Feed native 10-bit YUV422p directly through ContainerMediaSink::push_yuv422p10
+        // (preserving smooth 10-bit gradients with non-8-bit LSBs).
+        let mut prores_y10 = vec![0u16; 64 * 48];
+        let mut prores_u10 = vec![512u16; 32 * 48];
+        let mut prores_v10 = vec![512u16; 32 * 48];
+        for r in 0..48 {
+            for c in 0..64 {
+                prores_y10[r * 64 + c] = (128 + r * 6 + c * 9 + 1).min(940) as u16;
+            }
+            for c in 0..32 {
+                prores_u10[r * 32 + c] = (256 + c * 11 + 2).min(940) as u16;
+                prores_v10[r * 32 + c] = (768usize.saturating_sub(r * 7 + 3)).max(64) as u16;
+            }
+        }
+        for _ in 0..4 {
+            sink.push_yuv422p10(&prores_y10, &prores_u10, &prores_v10).unwrap();
             sink.push_audio(&audio).unwrap();
         }
+        let last_prores_pkt = match &sink.video_coder {
+            VideoCoder::ProRes(enc) => enc.last_frame().unwrap().to_vec(),
+            _ => unreachable!(),
+        };
         sink.finish().unwrap();
+        let dec_prores =
+            disc_library::media_pipeline::mezzanine::decode_prores_frame(&last_prores_pkt).unwrap();
+        let prores_mse: f64 = prores_y10
+            .iter()
+            .zip(dec_prores.y.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / prores_y10.len() as f64;
+        let prores_psnr = if prores_mse <= 1e-12 {
+            99.0
+        } else {
+            10.0 * (1023.0 * 1023.0 / prores_mse).log10()
+        };
+        assert!(
+            prores_psnr >= 50.0,
+            "Native 10-bit ProRes HQ path must achieve >= 50 dB 10-bit PSNR (got {prores_psnr:.2} dB)"
+        );
         let bytes = std::fs::read(&mov_prores).unwrap();
         assert!(bytes.windows(4).any(|w| w == b"apch"), "QuickTime MOV must carry apch stsd entry");
         assert!(bytes.windows(4).any(|w| w == b"icpf"), "QuickTime MOV mdat must carry SMPTE RDD 36 icpf frames");
         assert!(bytes.windows(4).any(|w| w == b"in24"), "QuickTime MOV must carry 24-bit PCM audio");
 
-        // 2. FFV1 lossless intraframe Matroska .mkv
+        // 2. RFC 9043 FFV1 Version 3 lossless intraframe Matroska .mkv (native 10-bit 4:2:2)
         let mkv_ffv1 = dir.join("mezzanine_ffv1.mkv");
         let mut opts_ffv1 = ContainerEncodeOptions::basic_default(
             RecordingContainer::Matroska,
@@ -5841,18 +6300,66 @@ mod tests {
             Some((48_000, 2)),
         );
         opts_ffv1.video_codec = RecordingVideoCodec::Ffv1;
+        opts_ffv1.video_bit_depth = 10;
+        opts_ffv1.video_chroma_422 = true;
         opts_ffv1.audio_codec = RecordingAudioCodec::Flac;
         let mut sink_ffv1 = ContainerMediaSink::create(&mkv_ffv1, opts_ffv1).unwrap();
-        for f in 0..4 {
-            sink_ffv1.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+        // Construct a true 10-bit YUV422p ramp containing non-multiple-of-4 values (LSBs 1, 2, 3)
+        // proving zero 8-bit quantization through ContainerMediaSink -> RFC 9043 FFV1 -> Matroska.
+        let mut y10_ref = vec![0u16; 64 * 48];
+        let mut u10_ref = vec![0u16; 32 * 48];
+        let mut v10_ref = vec![0u16; 32 * 48];
+        for r in 0..48 {
+            for c in 0..64 {
+                y10_ref[r * 64 + c] = (64 + ((r * 13 + c * 9 + 1) % 876)) as u16;
+            }
+            for c in 0..32 {
+                u10_ref[r * 32 + c] = (64 + ((c * 17 + r * 5 + 2) % 896)) as u16;
+                v10_ref[r * 32 + c] = (960 - ((c * 11 + r * 7 + 3) % 896)) as u16;
+            }
+        }
+        assert!(y10_ref.iter().any(|&v| (v & 3) != 0), "fixture must carry non-8-bit LSBs");
+        for _ in 0..3 {
+            sink_ffv1.push_yuv422p10(&y10_ref, &u10_ref, &v10_ref).unwrap();
             sink_ffv1.push_audio(&audio).unwrap();
         }
+        let expected_ffv1_cfg = match &sink_ffv1.video_coder {
+            VideoCoder::Ffv1(enc) => enc.configuration_record(),
+            _ => unreachable!(),
+        };
+        let last_ffv1_pkt = match &sink_ffv1.video_coder {
+            VideoCoder::Ffv1(enc) => enc.last_frame().unwrap().to_vec(),
+            _ => unreachable!(),
+        };
         sink_ffv1.finish().unwrap();
         let mkv_bytes = std::fs::read(&mkv_ffv1).unwrap();
-        assert!(mkv_bytes.windows(15).any(|w| w == b"V_MS/VFW/FOURCC"));
-        assert!(mkv_bytes.windows(4).any(|w| w == b"FFV1"));
+        assert!(
+            mkv_bytes.windows(6).any(|w| w == b"V_FFV1"),
+            "Matroska FFV1 MUST use RFC 9043 CodecID V_FFV1"
+        );
+        assert!(
+            !mkv_bytes.windows(15).any(|w| w == b"V_MS/VFW/FOURCC"),
+            "Matroska FFV1 MUST NOT use legacy V_MS/VFW/FOURCC mapping"
+        );
+        assert!(
+            mkv_bytes
+                .windows(expected_ffv1_cfg.len())
+                .any(|w| w == expected_ffv1_cfg.as_slice()),
+            "Matroska CodecPrivate MUST embed the exact RFC 9043 ConfigurationRecord"
+        );
+        let decoded_ffv1 = disc_library::media_pipeline::mezzanine::decode_ffv1_frame_with_config(
+            &expected_ffv1_cfg,
+            &last_ffv1_pkt,
+            64,
+            48,
+        )
+        .unwrap();
+        assert_eq!(decoded_ffv1.bits_per_raw_sample, 10);
+        assert_eq!(decoded_ffv1.y, y10_ref, "10-bit FFV1 must preserve every 10-bit luma LSB");
+        assert_eq!(decoded_ffv1.u, u10_ref, "10-bit FFV1 must preserve every 10-bit Cb LSB");
+        assert_eq!(decoded_ffv1.v, v10_ref, "10-bit FFV1 must preserve every 10-bit Cr LSB");
 
-        // 3. v210 uncompressed 10-bit 4:2:2 QuickTime .mov
+        // 3. v210 uncompressed 10-bit 4:2:2 QuickTime .mov (native 10-bit bit-exact preservation)
         let mov_v210 = dir.join("mezzanine_v210.mov");
         let mut opts_v210 = ContainerEncodeOptions::basic_default(
             RecordingContainer::QuickTime,
@@ -5863,34 +6370,102 @@ mod tests {
             Some((48_000, 2)),
         );
         opts_v210.video_codec = RecordingVideoCodec::V210;
+        opts_v210.video_bit_depth = 10;
+        opts_v210.video_chroma_422 = true;
         opts_v210.audio_codec = RecordingAudioCodec::Pcm;
         let mut sink_v210 = ContainerMediaSink::create(&mov_v210, opts_v210).unwrap();
-        for f in 0..3 {
-            sink_v210.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+        for _ in 0..3 {
+            sink_v210.push_yuv422p10(&y10_ref, &u10_ref, &v10_ref).unwrap();
             sink_v210.push_audio(&audio).unwrap();
         }
+        let last_v210_pkt = match &sink_v210.video_coder {
+            VideoCoder::V210(enc) => enc.last_frame().unwrap().to_vec(),
+            _ => unreachable!(),
+        };
         sink_v210.finish().unwrap();
         let v210_bytes = std::fs::read(&mov_v210).unwrap();
         assert!(v210_bytes.windows(4).any(|w| w == b"v210"));
+        assert!(
+            v210_bytes
+                .windows(last_v210_pkt.len())
+                .any(|w| w == last_v210_pkt.as_slice()),
+            "QuickTime mdat must carry exact unmodified 10-bit v210 payload"
+        );
+        let decoded_v210 =
+            disc_library::media_pipeline::mezzanine::decode_v210_frame(&last_v210_pkt, 64, 48)
+                .unwrap();
+        assert_eq!(decoded_v210.y, y10_ref, "v210 must preserve native 10-bit luma without 8-bit quantization");
+        assert_eq!(decoded_v210.u, u10_ref);
+        assert_eq!(decoded_v210.v, v10_ref);
 
-        // 4. Independent Two-Pass VBR H.264 MP4 with target & max bitrate + CFR
-        let mp4_2pass = dir.join("premiere_vbr_2pass.mp4");
+        // 4. Full-clip Two-Pass VBR H.264 MP4 (> 240 frames: 300 frames = 10s @ 30fps)
+        // Verifies whole-clip Pass-1 complexity analysis across the entire clip
+        // (no 240-frame windowing!), global bit distribution, target/max bitrate, and CFR.
+        let mp4_2pass = dir.join("edit_ready_vbr_2pass.mp4");
         let mut opts_2p = ContainerEncodeOptions::basic_default(
             RecordingContainer::Mp4,
             64,
             48,
             (30, 1),
-            4_000,
+            1_200,
             Some((48_000, 2)),
         );
         opts_2p.rate_control = "vbr_2pass".into();
-        opts_2p.max_bitrate_kbps = Some(6_000);
+        opts_2p.max_bitrate_kbps = Some(1_800);
         opts_2p.cfr = true;
         let mut sink_2p = ContainerMediaSink::create(&mp4_2pass, opts_2p).unwrap();
         assert!(sink_2p.two_pass_active);
-        for f in 0..10 {
-            sink_2p.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
-            sink_2p.push_audio(&audio).unwrap();
+        let total_frames = 300usize;
+        let mut quiet_y = vec![128u8; 64 * 48];
+        let quiet_uv = vec![128u8; 32 * 24];
+        for r in 0..48 {
+            for c in 0..64 {
+                quiet_y[r * 64 + c] = 120 + ((c / 16) as u8) * 2;
+            }
+        }
+        for f in 0..total_frames {
+            if f < 250 {
+                // Quiet first 250 frames (past the old 240-frame window)
+                sink_2p.push_yuv420p(&quiet_y, &quiet_uv, &quiet_uv).unwrap();
+            } else {
+                // High-complexity motion burst in frames 250..300
+                let mut busy_y = vec![0u8; 64 * 48];
+                for r in 0..48 {
+                    for c in 0..64 {
+                        busy_y[r * 64 + c] =
+                            ((((r * 37 + c * 53 + f * 71) ^ (r * c + f * 19)) & 0xBF) + 32) as u8;
+                    }
+                }
+                sink_2p.push_yuv420p(&busy_y, &quiet_uv, &quiet_uv).unwrap();
+            }
+            if f % 10 == 0 {
+                sink_2p.push_audio(&audio).unwrap();
+            }
+        }
+        sink_2p.flush_two_pass_buffer().unwrap();
+        let plan = sink_2p
+            .last_two_pass_plan()
+            .expect("full-clip two-pass plan recorded")
+            .clone();
+        assert_eq!(
+            plan.stats.len(),
+            total_frames,
+            "Pass 1 MUST analyze all {total_frames} frames in one whole-clip plan"
+        );
+        let avg_quiet_bits: f64 =
+            plan.frame_target_bits[5..245].iter().sum::<u64>() as f64 / 240.0;
+        let avg_busy_bits: f64 =
+            plan.frame_target_bits[255..295].iter().sum::<u64>() as f64 / 40.0;
+        assert!(
+            avg_busy_bits > avg_quiet_bits * 1.4,
+            "Global whole-clip Pass-2 plan must allocate significantly more bits to high-motion frames past frame 240 ({avg_busy_bits:.1} vs {avg_quiet_bits:.1})"
+        );
+        for w in plan.frame_target_bits.windows(30) {
+            let win_sum: u64 = w.iter().sum();
+            assert!(
+                win_sum <= 1_800_000 + 30,
+                "Every 1-second Pass-2 sliding window must respect max_bitrate_kbps (got {win_sum})"
+            );
         }
         sink_2p.finish().unwrap();
         let info = crate::media_pipeline::source::probe(&mp4_2pass).unwrap();

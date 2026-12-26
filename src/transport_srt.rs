@@ -3561,7 +3561,7 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error) if wait_expired(&error) || udp_icmp_reset(&error) => {
                     if self.peer.is_some() {
                         action = self.handshake.on_timer(now_us());
                         if matches!(action, HandshakeAction::Wait) {
@@ -3629,7 +3629,7 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error) if wait_expired(&error) || udp_icmp_reset(&error) => {
                     action = self.handshake.on_timer(now_us());
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
@@ -3695,7 +3695,7 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error) if wait_expired(&error) || udp_icmp_reset(&error) => {}
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
@@ -3764,5 +3764,16 @@ fn now_us() -> u64 {
 /// failed.
 fn wait_expired(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// Asynchronous ICMP Port Unreachable delivered on UDP `recv_from` (`ECONNREFUSED`
+/// on Unix, `WSAECONNRESET` / os error 10054 on Windows Winsock) when a peer
+/// port is not yet bound or closed after its final packet; never fatal to the
+/// local UDP socket.
+fn udp_icmp_reset(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+    )
 }
 
