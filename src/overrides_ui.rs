@@ -84,6 +84,12 @@ impl App {
         let ex = self.edit.extra.clone();
         self.serve_controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] =
             self.edit.mcp;
+        self.serve_controls.enabled[crate::serve_controls::Endpoint::Acp as usize] =
+            self.edit.extra.serve_acp;
+        self.serve_controls.enabled[crate::serve_controls::Endpoint::A2a as usize] =
+            self.edit.extra.serve_a2a;
+        // The binding the user chose is kept across frames; only the endpoint
+        // that follows from the configuration is refreshed.
         self.serve_controls.binding = if self.edit.share {
             match self.serve_controls.binding {
                 crate::serve_controls::Binding::Overlay(ip) => {
@@ -150,6 +156,17 @@ impl App {
                 crate::serve_controls::Control::PortUp => "adv:serve:port_up".to_owned(),
                 crate::serve_controls::Control::Scan => "adv:serve:scan".to_owned(),
             };
+            // A discovery-only address names the machine for discovery and is
+            // never bound, so it carries no pointer target.
+            if let crate::serve_controls::Control::Binding(index) = control {
+                if options
+                    .get(*index)
+                    .map(|option| !option.bindable())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
             // The declaration gives every control a smallest pointer target;
             // honouring it keeps a small switch an easy click target.
             let w = rect.w.max(target);
@@ -230,6 +247,38 @@ impl App {
             self.status = error;
             return;
         }
+        // The daemon settings describe the endpoints the listener serves, so
+        // they follow the switches this commit accepted.
+        let _ = self.studio_settings.set_user(
+            "daemon.mcp",
+            crate::settings_registry::SettingValue::Bool(self.edit.mcp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.acp",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_acp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.a2a",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_a2a),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.share",
+            crate::settings_registry::SettingValue::Bool(self.edit.share),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.advertise",
+            crate::settings_registry::SettingValue::Bool(self.edit.advertise),
+        );
+        let effective_port = crate::overrides::resolve_serve_port(&self.edit.extra)
+            .value
+            .unwrap_or(crate::serve_controls::SERVE_PORT);
+        let _ = self.studio_settings.set_user(
+            "daemon.serve_port",
+            crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
+        );
+        if let Err(error) = crate::engine_cli::save_runtime_settings(&self.studio_settings) {
+            self.status = error;
+        }
         self.cfg = self.edit.clone();
         // Update the configuration held by the bridge without stopping the
         // listener first; apply updates endpoint masks in place or rebinds
@@ -250,12 +299,28 @@ impl App {
                 let endpoint = crate::serve_controls::Endpoint::ALL[index];
                 self.serve_change(move |controls| {
                     controls.toggle(endpoint);
+                    if !controls.enabled.iter().any(|on| *on) {
+                        controls.set_binding(crate::serve_controls::Binding::Loopback);
+                        let _ = controls.set_discovery(false);
+                    }
                     Ok(())
                 });
                 Ok(())
             }
             "discovery" => {
-                self.serve_change(|controls| controls.set_discovery(!controls.discovery.advertise));
+                self.serve_change(|controls| {
+                    let next = !controls.discovery.advertise;
+                    if next && controls.binding.listen_address().is_none() {
+                        if let Some(ip) = crate::serve_controls::Binding::overlay() {
+                            controls.set_binding(crate::serve_controls::Binding::Overlay(ip));
+                        }
+                    }
+                    controls.set_discovery(next)?;
+                    if next && !controls.enabled.iter().any(|on| *on) {
+                        controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] = true;
+                    }
+                    Ok(())
+                });
                 Ok(())
             }
             "port_down" => {
@@ -267,25 +332,26 @@ impl App {
                 Ok(())
             }
             "scan" => {
-                match self.serve_controls.scan() {
-                    Ok(peers) => {
-                        let mut text =
-                            format!("Discovery found {} serving peer(s).", peers.len());
-                        for peer in &self.serve_controls.discovery.peers {
-                            text.push_str(&format!(
-                                " {} {}{}.",
-                                peer.url(),
-                                peer.role,
-                                if peer.trusted { " trusted" } else { "" }
-                            ));
+                let tx = self.notice_tx.clone();
+                let mut controls = self.serve_controls.clone();
+                self.peer_status = "Scanning local network for serving peers…".into();
+                thread::spawn(move || {
+                    let result = match controls.scan() {
+                        Ok(peers) if peers.is_empty() => {
+                            ("No serving peers found on this network.".to_owned(), None)
                         }
-                        if self.serve_controls.paired() {
-                            text.push_str(" This machine is paired.");
-                        }
-                        self.status = text;
-                    }
-                    Err(error) => self.status = error,
-                }
+                        Ok(peers) => (
+                            peers
+                                .iter()
+                                .map(crate::serve_controls::Peer::url)
+                                .collect::<Vec<_>>()
+                                .join("   "),
+                            None,
+                        ),
+                        Err(err) => (err, None),
+                    };
+                    let _ = tx.send(result);
+                });
                 Ok(())
             }
             other => {
@@ -294,8 +360,17 @@ impl App {
                         let binding = self.serve_controls.binding_options().into_iter().nth(index);
                         return match binding {
                             Some(binding) => {
+                                if !binding.bindable() {
+                                    return Err(
+                                        "Local network address is discovery-only; bind This machine or Private network."
+                                            .into(),
+                                    );
+                                }
                                 self.serve_change(move |controls| {
                                     controls.set_binding(binding);
+                                    if binding.listen_address().is_none() {
+                                        let _ = controls.set_discovery(false);
+                                    }
                                     Ok(())
                                 });
                                 Ok(())
@@ -642,8 +717,8 @@ impl App {
                     serve_h,
                 );
                 c.panel(rx, top_y, col_w, serve_h + 12, 8, FIELD, LINE);
-                let address = self.mcp.address();
-                let controls = self.serve_controls.draw(c, serve_area, &address);
+                let live_addresses = self.mcp.addresses();
+                let controls = self.serve_controls.draw(c, serve_area, &live_addresses);
                 self.bind_serve_controls(c, serve_area, &controls, &mut tips, &mut control_tips);
                 let ry2 = top_y + serve_h + 12 + 10;
                 // Row 64b: Port provenance, auto port and the headless server.
