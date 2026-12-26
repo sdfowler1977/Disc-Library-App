@@ -6256,6 +6256,41 @@ impl Desktop {
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
+            } else if name == "audio_ducking" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["duck", "route", "status"]},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string", "minLength": 1},
+                                "role": {"type": "string", "enum": ["key", "ducked"]},
+                                "track": {"type": "integer", "minimum": 1, "maximum": 6},
+                                "monitor": {"type": "boolean"},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "mute": {"type": "boolean"},
+                                "audio_track": {"type": "integer", "minimum": 0}
+                            },
+                            "required": ["source"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "tracks_dir": {"type": "string", "minLength": 1},
+                    "monitor": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "threshold_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ratio": {"type": "number", "minimum": 1.0, "maximum": 20.0},
+                    "amount_db": {"type": "number", "minimum": 0.0, "maximum": 40.0},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "hold_ms": {"type": "number", "minimum": 0.0, "maximum": 5000.0}
+                });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

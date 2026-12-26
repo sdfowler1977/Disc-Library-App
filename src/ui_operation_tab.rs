@@ -2089,6 +2089,80 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let ducking = &response["ducking"];
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Ducking: threshold {:.1} dB  ·  ratio {}  ·  amount {:.1} dB  ·  attack {:.0} ms  ·  release {:.0} ms  ·  hold {:.0} ms",
+                    ducking["threshold_db"].as_f64().unwrap_or(0.0),
+                    ducking["ratio"].as_f64().unwrap_or(0.0),
+                    ducking["amount_db"].as_f64().unwrap_or(0.0),
+                    ducking["attack_ms"].as_f64().unwrap_or(0.0),
+                    ducking["release_ms"].as_f64().unwrap_or(0.0),
+                    ducking["hold_ms"].as_f64().unwrap_or(0.0),
+                ),
+            );
+            let tracks = response["max_output_tracks"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Recording tracks: 1..={tracks}  ·  roles: key, ducked"),
+            );
+        }
+        "duck" | "route" => {
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let preserved = if response["audio_preserved"].as_bool().unwrap_or(false) {
+                "  ·  audio preserved"
+            } else {
+                ""
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} ch @ {} Hz  ·  {:.1}s{preserved}",
+                    response["format"]
+                        .as_str()
+                        .unwrap_or("wav")
+                        .to_ascii_uppercase(),
+                    response["channels"].as_u64().unwrap_or(0),
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["track"].as_u64().unwrap_or(0);
+                    let sources = track["sources"].as_array().map(|s| s.len()).unwrap_or(0);
+                    let ducked = track["ducked_frames"].as_u64().unwrap_or(0);
+                    let reduction = track["max_reduction_db"].as_f64().unwrap_or(0.0);
+                    let lufs = track["loudness_lufs"].as_f64().unwrap_or(-70.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Track {number}: {sources} source(s)  ·  {lufs:.1} LUFS  ·  ducked {ducked} frames  ·  max reduction {reduction:.1} dB"
+                        ),
+                    );
+                }
+            }
+            if response["monitor"]["written"].as_bool() == Some(true) {
+                if let Some(path) = response["monitor"]["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Monitor: {path}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -3984,6 +4058,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_ducking" {
+            let lines = format_audio_ducking_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -4089,6 +4169,7 @@ fn operation_result_lines(
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "audio_ducking"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -4401,6 +4482,38 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "audio_ducking" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "action"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                    ),
+                    _ => matches!(
+                        key,
+                        "action"
+                            | "sources"
+                            | "output"
+                            | "tracks_dir"
+                            | "monitor"
+                            | "format"
+                            | "bitrate_kbps"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                    ),
+                }
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -4630,6 +4743,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "audio_ducking"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -5357,6 +5471,7 @@ impl App {
                 || value == "library_catalog"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "audio_ducking"
                 || value == "radio_hub"
                 || value == "podcast_hub"
                 || value == "audiobook_hub"
@@ -5482,6 +5597,33 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "audio_ducking" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in [
+                    "threshold_db",
+                    "ratio",
+                    "amount_db",
+                    "attack_ms",
+                    "release_ms",
+                    "hold_ms",
+                ] {
+                    let mut effective = configured[key].as_f64().unwrap_or(0.0);
+                    let dotted_key = format!("audio_ducking.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(number) = dotted_val.as_float() {
+                                effective = number;
+                            }
+                        }
+                    }
+                    self.operation
+                        .fields
+                        .insert(key.into(), format!("{effective}"));
                 }
             }
             if value == "vhs_calibration" {
@@ -6382,6 +6524,8 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("audio_ducking", "duck") => "Duck",
+                ("audio_ducking", "route") => "Route",
                 ("captions", "report") => "Report",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",

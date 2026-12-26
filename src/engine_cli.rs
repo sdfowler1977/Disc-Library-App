@@ -1818,6 +1818,65 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "audio_ducking" => {
+            const ALLOWED: &[&str] = &[
+                "action",
+                "sources",
+                "output",
+                "tracks_dir",
+                "monitor",
+                "format",
+                "bitrate_kbps",
+                "threshold_db",
+                "ratio",
+                "amount_db",
+                "attack_ms",
+                "release_ms",
+                "hold_ms",
+            ];
+            const ALLOWED_SOURCE: &[&str] = &[
+                "source",
+                "role",
+                "track",
+                "monitor",
+                "gain_db",
+                "mute",
+                "audio_track",
+            ];
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio_ducking action must be text")?,
+            };
+            if !matches!(action, "duck" | "route" | "status") {
+                return Err(format!(
+                    "Unknown audio_ducking action {action:?}: expected duck, route or status"
+                ));
+            }
+            for key in fields.keys() {
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_ducking field {key:?}"));
+                }
+            }
+            if let Some(sources) = fields.get("sources") {
+                let items = sources
+                    .as_array()
+                    .ok_or("audio_ducking sources must be an array")?;
+                for (index, item) in items.iter().enumerate() {
+                    let obj = item.as_object().ok_or_else(|| {
+                        format!("audio_ducking sources[{index}] must be a JSON object")
+                    })?;
+                    for key in obj.keys() {
+                        if !ALLOWED_SOURCE.contains(&key.as_str()) {
+                            return Err(format!(
+                                "Unknown audio_ducking sources[{index}] field {key:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4939,6 +4998,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_ducking"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -5380,6 +5440,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "audio_ducking" {
+        crate::audio_ducking::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5478,6 +5541,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_ducking.") {
+        crate::audio_ducking::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5657,6 +5723,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "audio_ducking"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5751,6 +5818,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "audio_ducking"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5768,6 +5836,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5777,6 +5846,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            } else if name == "audio_ducking" {
+                crate::audio_ducking::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5809,6 +5880,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "audio_ducking" => Some("audio_ducking."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
@@ -6276,7 +6348,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" | "audio_ducking" => sound::operation(name, &x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

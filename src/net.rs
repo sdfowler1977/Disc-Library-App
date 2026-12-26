@@ -248,6 +248,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "audio_ducking"
         ) {
             continue;
         }

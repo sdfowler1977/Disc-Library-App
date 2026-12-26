@@ -1328,6 +1328,7 @@ struct AudioMixDspConfig {
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+    duck: Option<disc_library::audio_ducking::DuckSettings>,
 }
 
 impl AudioMixDspConfig {
@@ -1352,6 +1353,7 @@ impl AudioMixDspConfig {
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
+                duck: None,
             };
         };
         use disc_library::settings_registry::Origin;
@@ -1402,6 +1404,32 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
+        let duck = r
+            .get_bool("audio_ducking.enabled")
+            .unwrap_or(false)
+            .then(|| {
+                let base = disc_library::audio_ducking::DuckSettings::default();
+                let settings = disc_library::audio_ducking::DuckSettings {
+                    threshold_db: r
+                        .get_float("audio_ducking.threshold_db")
+                        .unwrap_or(base.threshold_db),
+                    ratio: r.get_float("audio_ducking.ratio").unwrap_or(base.ratio),
+                    amount_db: r
+                        .get_float("audio_ducking.amount_db")
+                        .unwrap_or(base.amount_db),
+                    attack_ms: r
+                        .get_float("audio_ducking.attack_ms")
+                        .unwrap_or(base.attack_ms),
+                    release_ms: r
+                        .get_float("audio_ducking.release_ms")
+                        .unwrap_or(base.release_ms),
+                    hold_ms: r
+                        .get_float("audio_ducking.hold_ms")
+                        .unwrap_or(base.hold_ms),
+                };
+                settings.validate().is_ok().then_some(settings)
+            })
+            .flatten();
         Self {
             enabled_tracks,
             desktop_capture_enabled,
@@ -1423,6 +1451,7 @@ impl AudioMixDspConfig {
                 .unwrap_or_else(|_| "off".into()),
             meter_type: r.get_text("audio.meter_type").unwrap_or_else(|_| "true_peak".into()),
             meter_decay_factor: decay_factor,
+            duck,
         }
     }
 }
@@ -1432,6 +1461,30 @@ struct AudioMixDspState {
     gate_open: bool,
     hp_prev_in: [f64; 2],
     hp_prev_out: [f64; 2],
+    duck: Option<(disc_library::audio_ducking::DuckSettings, disc_library::audio_ducking::DuckEngine)>,
+}
+
+/// Duck one interleaved stereo chunk with the gains the last `advance`
+/// recorded. The detector runs over the microphone key once per block; the
+/// chunk carries the program the voice ducks.
+fn duck_audio_chunk(
+    audio: &AudioChunk,
+    engine: &mut disc_library::audio_ducking::DuckEngine,
+) -> AudioChunk {
+    let mut floats: Vec<f32> = audio
+        .samples
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    engine.apply(&mut floats, 2);
+    AudioChunk {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: floats
+            .iter()
+            .map(|&s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect(),
+    }
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -1678,7 +1731,39 @@ fn mix_scene_audio(
         }
         Ok(())
     };
+    // Broadcast sidechain ducking: the microphone is the key and every
+    // other source is ducked while the voice speaks. The detector runs once
+    // per block over the key; with no microphone the key is silence, so the
+    // hold runs down and the duck opens again.
+    if let Some(settings) = &dsp.duck {
+        let rebuild = dsp_state
+            .duck
+            .as_ref()
+            .map_or(true, |(current, _)| current != settings);
+        if rebuild {
+            dsp_state.duck =
+                Some((*settings, disc_library::audio_ducking::DuckEngine::new(settings, 48_000)));
+        }
+    } else {
+        dsp_state.duck = None;
+    }
+    if let Some((_, engine)) = dsp_state.duck.as_mut() {
+        let block_frames = loopback
+            .as_ref()
+            .map(|audio| audio.samples.len() / 2)
+            .unwrap_or(0);
+        let key: Vec<f32> = match &mic_input {
+            Some(mic) => mic.samples.iter().map(|&s| f32::from(s) / 32768.0).collect(),
+            None => vec![0.0; block_frames * 2],
+        };
+        engine.advance(&key, 2);
+    }
     if let Some(audio) = loopback {
+        let audio = if let Some((_, engine)) = dsp_state.duck.as_mut() {
+            duck_audio_chunk(&audio, engine)
+        } else {
+            audio
+        };
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1))
         {
@@ -1724,6 +1809,11 @@ fn mix_scene_audio(
         };
         let Some(audio) = source.take_audio(pts_ms)? else {
             continue;
+        };
+        let audio = if let Some((_, engine)) = dsp_state.duck.as_mut() {
+            duck_audio_chunk(&audio, engine)
+        } else {
+            audio
         };
         let tr_gain = gain(track_id);
         measured.insert(track_id, measure_pcm_meter(&audio.samples, tr_gain, &dsp.meter_type));
@@ -4149,6 +4239,111 @@ mod tests {
             samples: vec![0; 256],
         };
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
+    }
+
+    #[test]
+    fn the_live_sidechain_ducks_the_desktop_while_the_mic_speaks() {
+        let frames = 48_000;
+        let tone = |frequency_hz: f64| -> Vec<i16> {
+            (0..frames)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * frequency_hz * i as f64
+                        / 48_000.0)
+                        .sin()
+                        * 16_384.0;
+                    [v as i16, v as i16]
+                })
+                .collect()
+        };
+        let desktop = || AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: tone(1_000.0),
+        };
+        let voice = || AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: tone(440.0),
+        };
+        let level = |chunk: &AudioChunk| -> f64 {
+            let sum: f64 = chunk
+                .samples
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s) / 32768.0;
+                    v * v
+                })
+                .sum();
+            20.0 * (sum / chunk.samples.len() as f64)
+                .sqrt()
+                .max(1e-9)
+                .log10()
+        };
+
+        let mut duck_settings = disc_library::audio_ducking::DuckSettings::default();
+        duck_settings.threshold_db = -20.0;
+        duck_settings.ratio = 4.0;
+        duck_settings.amount_db = 18.0;
+        duck_settings.attack_ms = 1.0;
+        duck_settings.release_ms = 50.0;
+        duck_settings.hold_ms = 0.0;
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.duck = Some(duck_settings);
+
+        // The microphone speaks: the sidechain closes the duck on the
+        // desktop while the voice is up.
+        let mut speaking = AudioMixDspState::default();
+        let ducked = mix_scene_audio(
+            &mut session(),
+            0,
+            Some(desktop()),
+            Some(voice()),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut speaking,
+        )
+        .expect("a mix of desktop and voice");
+        let ducked_level = level(
+            ducked
+                .isolated_desktop
+                .as_ref()
+                .expect("the ducked desktop is captured"),
+        );
+
+        // The microphone is silent: the key never engages, so the desktop
+        // plays through at its own level.
+        let mut quiet = AudioMixDspState::default();
+        let plain = mix_scene_audio(
+            &mut session(),
+            0,
+            Some(desktop()),
+            Some(AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0; frames * 2],
+            }),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut quiet,
+        )
+        .expect("a mix of desktop and silence");
+        let plain_level = level(
+            plain
+                .isolated_desktop
+                .as_ref()
+                .expect("the plain desktop is captured"),
+        );
+
+        assert!(
+            plain_level < -3.0,
+            "a silent key leaves the desktop alone, found {plain_level} dB"
+        );
+        assert!(
+            ducked_level < plain_level - 5.0,
+            "a speaking key ducks the desktop: ducked {ducked_level} dB, plain {plain_level} dB"
+        );
     }
 
     #[test]
