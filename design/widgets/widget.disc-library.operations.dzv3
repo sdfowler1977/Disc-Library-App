@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3306f831f86c09ba22873e323f9ddd66c438737bf86fda1a1fa1919573284117",
+  "content_digest": "sha256:111a8a7663d62422ebc375c000706a66d920efe14fad21c9ef5527ee2458cfdb",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -62,6 +62,11 @@
       "label": "Network delivery",
       "actions": ["deliver", "verify", "recover"],
       "fields": ["source:path", "output:path", "file_name:text", "chunk_bytes:uint", "max_attempts:uint", "retry_backoff_ms:uint", "reserve_bytes:uint"]
+    },
+    "output_projector": {
+      "label": "Output projectors",
+      "actions": ["targets", "open", "render_frame", "configure", "close", "close_all", "status"],
+      "fields": ["mode:choice:fullscreen|windowed", "source:text", "monitor:text", "style:choice:borderless|exclusive", "x:int", "y:int", "width:uint", "height:uint", "always_on_top:bool", "hide_cursor:bool", "save_on_exit:bool", "resizable:bool", "aspect_locked:bool", "projector:text", "source_path:path", "output:path", "overwrite:bool", "safe_guides:bool", "badge:text", "default_mode:choice:fullscreen|windowed", "default_monitor:int", "default_window_width:uint", "default_window_height:uint", "save_projectors_on_exit:bool", "preserve_aspect_ratio:bool"]
     },
     "scene_collections": {
       "label": "Scene collections and profiles",
