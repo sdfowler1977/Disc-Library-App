@@ -3470,12 +3470,20 @@ fn open_recording(
     let parsed_container =
         crate::container_recording::RecordingContainer::parse(&settings.studio.container)
             .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
-    let output = super::super::basic::plan_output_path(
-        out_dir,
-        Some(name),
-        SystemTime::now(),
-        parsed_container.key(),
-    );
+    // The plain name is the first take's contract; a later take under a held
+    // name gets plan_output_path's stamped name, so the existing take is
+    // kept, not truncated.
+    let plain = out_dir.join(format!("{}.{}", name, parsed_container.extension()));
+    let output = if plain.exists() {
+        super::super::basic::plan_output_path(
+            out_dir,
+            Some(name),
+            SystemTime::now(),
+            parsed_container.key(),
+        )
+    } else {
+        plain
+    };
     let registry = crate::engine_cli::runtime_settings().ok();
     let live_settings = live_chapter_markers::LiveSettings::from_registry(
         registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
@@ -3645,14 +3653,20 @@ fn open_recording(
     let container = crate::container_recording::RecordingContainer::parse(&settings.studio.container)
         .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
     // One path policy on every platform: a take never lands on a file an
-    // earlier take already holds. plan_output_path stamps the name and
-    // suffixes collisions, so an existing take is kept, not truncated.
-    let output = super::super::basic::plan_output_path(
-        out_dir,
-        Some(name),
-        SystemTime::now(),
-        container.key(),
-    );
+    // earlier take already holds. The plain name is the first take's
+    // contract; a later take under a held name gets plan_output_path's
+    // stamped name, so the existing take is kept, not truncated.
+    let plain = out_dir.join(format!("{}.{}", name, container.extension()));
+    let output = if plain.exists() {
+        super::super::basic::plan_output_path(
+            out_dir,
+            Some(name),
+            SystemTime::now(),
+            container.key(),
+        )
+    } else {
+        plain
+    };
     let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
         container,
         config.width as usize,

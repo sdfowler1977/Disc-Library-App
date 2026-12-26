@@ -1437,7 +1437,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
     let controls = ops["controls"].as_object().unwrap();
     assert_eq!(
         controls.len(),
-        55,
+        56,
         "Every control the operations page has ever shipped, studio_compositor included"
     );
     for expected in [
@@ -1462,6 +1462,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         "live_chapter_markers",
         "recording_pause",
         "whep_studio",
+        "audio_track_splitter",
         "studio_compositor",
     ] {
         assert!(

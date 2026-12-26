@@ -24,8 +24,32 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
             _ => {}
         }
     }
+    if kind == "audio_track_splitter" && key == "fields" {
+        let mut expanded = Vec::with_capacity(items.len() + AUDIO_TRACK_SPLITTER_TAG_FIELDS.len());
+        for spec in items {
+            if spec == "tags:object" {
+                expanded.extend_from_slice(&AUDIO_TRACK_SPLITTER_TAG_FIELDS);
+            } else {
+                expanded.push(spec);
+            }
+        }
+        items = expanded;
+    }
     items
 }
+const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
+    "title:text",
+    "artist:text",
+    "album_artist:text",
+    "album:text",
+    "track_number:uint",
+    "track_total:uint",
+    "disc_number:uint",
+    "disc_total:uint",
+    "year:uint",
+    "genre:text",
+    "comment:text",
+];
 const MENU_FIELDS: [&str; 5] = [
     "state:choice:selected|activated|plain", "button:uint", "millis:uint",
     "menu_title:uint", "menu_number:uint",
@@ -1591,6 +1615,118 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
             }
         }
+    }
+    lines
+}
+
+fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            }
+            let summary = format!(
+                "{}  ·  {} track(s)  ·  {:.1}s  ·  {} Hz / {} ch / {} bit",
+                response["format"].as_str().unwrap_or("audio"),
+                response["track_count"].as_u64().unwrap_or(0),
+                response["duration_seconds"].as_f64().unwrap_or(0.0),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+                response["bit_depth"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let index = track["index"].as_u64().unwrap_or(0);
+                    let start = track["start_seconds"].as_f64().unwrap_or(0.0);
+                    let end = track["end_seconds"].as_f64().unwrap_or(0.0);
+                    let boundary = track["end_boundary"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {start:.1}s - {end:.1}s  ·  cut at {boundary}"),
+                    );
+                }
+            }
+        }
+        "split" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Split: {input}"));
+            }
+            let summary = format!(
+                "{} track(s) written as {}",
+                response["track_count"].as_u64().unwrap_or(0),
+                response["output_format"].as_str().unwrap_or("source"),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(files) = response["files"].as_array() {
+                for file in files {
+                    let index = file["index"].as_u64().unwrap_or(0);
+                    let name = file["file_name"].as_str().unwrap_or("");
+                    let duration = file["duration_seconds"].as_f64().unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {name}  ·  {duration:.1}s"),
+                    );
+                }
+            }
+            if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Track sheet: {sheet}"));
+            }
+        }
+        "tag" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Retagged: {input}"));
+            }
+            if response["tagged"].as_bool().unwrap_or(false) {
+                let output = response["output"].as_str().unwrap_or("the input");
+                let fields = response["fields_written"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{}  ·  {fields} field(s) written", output),
+                );
+            } else if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "status" => {
+            if let Some(formats) = response["output_formats"].as_array() {
+                let summary = formats
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Output formats: {summary}"));
+            }
+            if let Some(defaults) = response["defaults"].as_object() {
+                let summary = defaults
+                    .iter()
+                    .map(|(key, value)| {
+                        let text = if let Some(text) = value.as_str() {
+                            text.to_owned()
+                        } else if let Some(flag) = value.as_bool() {
+                            flag.to_string()
+                        } else if let Some(number) = value.as_f64() {
+                            format!("{number}")
+                        } else {
+                            value.to_string()
+                        };
+                        format!("{key}: {text}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Defaults: {summary}"));
+            }
+            if let Some(registry) = response["format_registry"].as_array() {
+                let summary = registry
+                    .iter()
+                    .filter_map(|entry| entry["format"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Codec formats: {summary}"));
+            }
+        }
+        _ => {}
     }
     lines
 }
@@ -3478,6 +3614,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "audio_track_splitter" {
+            let lines = format_audio_track_splitter_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -3581,6 +3723,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "audio_track_splitter"
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
@@ -3792,6 +3935,53 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     _ => key == "directory",
+                }
+            });
+        } else if self.kind == "audio_track_splitter" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
                 }
             });
         } else if self.kind == "captions" {
@@ -4015,6 +4205,7 @@ impl OperationPanel {
                 | "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
+                | "audio_track_splitter"
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
@@ -4161,6 +4352,54 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "audio_track_splitter" {
+                let keep = match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "streaming_outputs" {
                 if !crate::streaming_outputs::allowed_fields(self.action).contains(&key) {
                     continue;
@@ -4243,6 +4482,7 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
                 let keep_rows = match self.action {
                     "fanout" => key == "targets",
@@ -4401,6 +4641,26 @@ impl OperationPanel {
                             .collect(),
                     ),
                 );
+            }
+        }
+        if self.kind == "audio_track_splitter" && self.action == "tag" {
+            // The tag action carries one nested tag object: gather the flat
+            // tag fields into it and drop the ones left empty.
+            let mut tags = serde_json::Map::new();
+            for name in ["title", "artist", "album_artist", "album", "genre", "comment"] {
+                if let Some(OperationValue::String(v)) = values.remove(name) {
+                    if !v.is_empty() {
+                        tags.insert(name.into(), OperationValue::String(v));
+                    }
+                }
+            }
+            for name in ["track_number", "track_total", "disc_number", "disc_total", "year"] {
+                if let Some(value) = values.remove(name) {
+                    tags.insert(name.into(), value);
+                }
+            }
+            if !tags.is_empty() {
+                values.insert("tags".into(), OperationValue::Object(tags));
             }
         }
         if self.kind == "legacy_intake" {
@@ -4664,6 +4924,7 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "library_catalog"
+                || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
             {
@@ -4763,6 +5024,30 @@ impl App {
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
+            }
+            if value == "audio_track_splitter" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["write_tags", "detect_fades"] {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
             }
             if value == "vhs_calibration" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -4947,6 +5232,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "analyze" => "analyze",
+                "split" => "split",
+                "tag" => "tag",
                 // The captions operation's own actions: every one of them
                 // reads a real caption file or a real media file and, except
                 // for the report, writes a real caption file back.
@@ -5736,7 +6024,18 @@ impl App {
                 );
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
-                let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if key == "output_format" {
+                    // The format cycle presents the codec layer's canonical
+                    // order; identifiers the cycle does not name keep their
+                    // relative position at the end.
+                    choices.sort_by_key(|choice| {
+                        crate::audio_track_splitter::audio_codecs::FORMAT_CYCLE
+                            .iter()
+                            .position(|format| *format == *choice)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
                 let compact_segmented =
                     self.operation.kind == "streaming_outputs" && key == "protocol";
                 if choices.len() > 3 && !compact_segmented {
@@ -8340,6 +8639,315 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn audio_track_splitter_gui_filters_visible_fields_per_action() {
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+
+        // Default action is status: shows zero input fields.
+        assert_eq!(app.operation.action, "status");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "status action should show no fields: {:?}",
+            app.operation.visible_fields()
+        );
+
+        app.action("op:action:analyze").unwrap();
+        let analyze_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(analyze_keys.contains(&"input"));
+        assert!(analyze_keys.contains(&"silence_threshold_db"));
+        assert!(!analyze_keys.contains(&"output_dir"));
+        assert!(!analyze_keys.contains(&"title"));
+
+        app.action("op:action:split").unwrap();
+        let split_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(split_keys.contains(&"input"));
+        assert!(split_keys.contains(&"output_dir"));
+        assert!(split_keys.contains(&"output_format"));
+        assert!(!split_keys.contains(&"title"));
+
+        app.operation.field_page = 2;
+        app.action("op:action:tag").unwrap();
+        assert_eq!(app.operation.field_page, 0);
+        let tag_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(tag_keys.contains(&"input"));
+        assert!(tag_keys.contains(&"output"));
+        assert!(tag_keys.contains(&"title"));
+        assert!(!tag_keys.contains(&"output_dir"));
+        assert!(!tag_keys.contains(&"silence_threshold_db"));
+    }
+
+    #[test]
+    fn audio_track_splitter_settings_tab_validates_dotted_keys_and_preserves_studio_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-settings-tab-dotted");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Valid dotted settings persist cleanly through the Settings tab UI.
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-46.0")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:0.5")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.padding_ms:40")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.name_template:{index:03} - {title}")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = fs::read(&studio_path).expect("studio.json persisted by Settings tab");
+
+        // Invalid dotted settings via cfg:set: are refused without touching studio.json.
+        for bad_action in [
+            "cfg:set:audio_track_splitter.min_silence_seconds:50",
+            "cfg:set:audio_track_splitter.min_silence_seconds:0",
+            "cfg:set:audio_track_splitter.padding_ms:20000",
+            "cfg:set:audio_track_splitter.padding_ms:-5",
+            "cfg:set:audio_track_splitter.silence_threshold_db:-150",
+            "cfg:set:audio_track_splitter.silence_threshold_db:1",
+            "cfg:set:audio_track_splitter.output_format:mkv",
+            "cfg:set:audio_track_splitter.output_format:ac3",
+            "cfg:set:audio_track_splitter.name_template:{bad}",
+            "cfg:set:audio_track_splitter.name_template:{index",
+            "cfg:set:audio_track_splitter.name_template:{index:09}",
+        ] {
+            assert!(
+                app.action(bad_action).is_err(),
+                "Settings tab must refuse {bad_action}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "Settings tab refusal for {bad_action} must leave studio.json unchanged"
+            );
+        }
+
+        // Invalid dotted values typed into inline cfg:edit: are also refused without touching studio.json.
+        for (key, bad_value) in [
+            ("audio_track_splitter.min_silence_seconds", "50"),
+            ("audio_track_splitter.padding_ms", "20000"),
+            ("audio_track_splitter.silence_threshold_db", "-150"),
+            ("audio_track_splitter.output_format", "mkv"),
+            ("audio_track_splitter.name_template", "{bad}"),
+        ] {
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            app.settings_editing = Some((key.to_owned(), bad_value.to_owned()));
+            assert!(
+                app.action(&format!("cfg:edit:{key}")).is_err(),
+                "inline Settings tab edit must refuse {key}={bad_value}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "inline Settings tab refusal for {key}={bad_value} must leave studio.json unchanged"
+            );
+        }
+
+        // Cycling audio_track_splitter.output_format only visits valid OutputFormat options.
+        for _ in 0..crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES.len() {
+            app.action("cfg:cycle:audio_track_splitter.output_format")
+                .unwrap();
+            let current = app
+                .studio_settings
+                .get_text("audio_track_splitter.output_format")
+                .unwrap();
+            crate::audio_track_splitter::stream::OutputFormat::from_option(&current)
+                .unwrap_or_else(|e| panic!("cycled output_format {current:?} invalid: {e}"));
+        }
+
+        // Stepper buttons clamp cleanly at the validate_defaults boundaries.
+        app.action("cfg:set:audio_track_splitter.padding_ms:10000")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.padding_ms")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("audio_track_splitter.padding_ms")
+                .unwrap(),
+            10_000
+        );
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:30")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.min_silence_seconds")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.min_silence_seconds")
+                .unwrap(),
+            30.0
+        );
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-120")
+            .unwrap();
+        app.action("cfg:dec:audio_track_splitter.silence_threshold_db")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.silence_threshold_db")
+                .unwrap(),
+            -120.0
+        );
+
+        // Operations tab reflects dotted detect_fades=false and executes status cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        assert!(!app.operation.effective_bool("detect_fades"));
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("audio_track_splitter status must succeed after Settings tab updates");
+        assert_eq!(resp["action"], serde_json::json!("status"));
+        assert_eq!(resp["defaults"]["padding_ms"], serde_json::json!(10_000));
+        assert_eq!(resp["defaults"]["min_silence_seconds"], serde_json::json!(30.0));
+        assert_eq!(
+            resp["defaults"]["silence_threshold_db"],
+            serde_json::json!(-120.0)
+        );
+        assert_eq!(resp["defaults"]["detect_fades"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn audio_track_splitter_gui_explicit_inputs_override_saved_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-gui-explicit-precedence");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Persist conflicting saved defaults (both whole-JSON and dotted keys).
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+
+        // Synthesize a faded-pair WAV (2 tracks with detect_fades=true, 1 with false).
+        let rate = 44_100.0f64;
+        let mut samples = Vec::new();
+        for i in 0..44_100usize {
+            let v = (std::f64::consts::TAU * 440.0 * (i as f64 / rate)).sin() * 0.6;
+            samples.push(v as f32);
+        }
+        let ramp = (0.2 * rate).round() as usize;
+        let floor = (0.1 * rate).round() as usize;
+        for i in 0..ramp {
+            let amp = 0.6 - (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..floor {
+            let amp = 0.025 - 0.005 * (i as f64 / (floor - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..ramp {
+            let amp = 0.025 + (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for _ in 0..44_100usize {
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * 0.6) as f32);
+        }
+        let mut pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(44_100, 1, samples);
+        pcm.bit_depth = 16;
+        let wav_path = data.path.join("faded_gui.wav");
+        fs::write(
+            &wav_path,
+            crate::audio_track_splitter::stream::write_wav(&pcm).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Analyze with explicit GUI detect_fades=true must beat persisted detect_fades=false.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI analyze response");
+        assert_eq!(resp["action"], serde_json::json!("analyze"));
+        assert_eq!(
+            resp["track_count"],
+            serde_json::json!(2),
+            "explicit GUI detect_fades=true must override saved detect_fades=false: {resp}"
+        );
+
+        // 2. Split with explicit GUI output_format=ogg must beat persisted output_format=flac.
+        let ogg_dir = data.path.join("gui-explicit-ogg");
+        app.action("op:action:split").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("output_dir".into(), ogg_dir.display().to_string());
+        app.operation
+            .fields
+            .insert("output_format".into(), "ogg".into());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let split_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI split response");
+        assert_eq!(split_resp["action"], serde_json::json!("split"));
+        assert_eq!(
+            split_resp["output_format"],
+            serde_json::json!("ogg"),
+            "explicit GUI output_format=ogg must override saved output_format=flac: {split_resp}"
+        );
+        assert_eq!(split_resp["track_count"], serde_json::json!(2));
+
+        // 3. Leaving output_format unset in GUI still inherits saved output_format=flac.
+        let flac_dir = data.path.join("gui-saved-flac");
+        app.operation.fields.remove("output_format");
+        app.operation
+            .fields
+            .insert("output_dir".into(), flac_dir.display().to_string());
+        execute(&mut app, &mut canvas);
+        let default_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI default split response");
+        assert_eq!(
+            default_resp["output_format"],
+            serde_json::json!("flac"),
+            "omitted GUI output_format should inherit saved default: {default_resp}"
+        );
     }
 
     #[test]

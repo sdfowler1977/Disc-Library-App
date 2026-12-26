@@ -1439,8 +1439,8 @@ fn operations_ui_formatter_and_widget_control() {
     let controls = widget["controls"].as_object().unwrap();
     assert_eq!(
         controls.len(),
-        55,
-        "all 54 controls master shipped plus studio_compositor"
+        56,
+        "all 55 controls master shipped plus studio_compositor"
     );
     assert!(controls.contains_key("library_catalog"));
     for kept in [
@@ -1455,6 +1455,7 @@ fn operations_ui_formatter_and_widget_control() {
         "disc_mastering",
         "live_chapter_markers",
         "whep_studio",
+        "audio_track_splitter",
         "studio_compositor",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
