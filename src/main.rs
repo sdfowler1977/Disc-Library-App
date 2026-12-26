@@ -45,6 +45,7 @@ mod dvd_reader;
 pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
+mod per_app_audio;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
@@ -154,7 +155,9 @@ fn main() {
             overrides::set_cli_override("serve_port", "--serve", &p.to_string());
         }
         let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
-        if let Err(e) = bridge::headless(port.map(u64::from)) {
+        let served = bridge::headless(port.map(u64::from));
+        let recordings = per_app_audio::shutdown();
+        if let Err(e) = served.and(recordings) {
             eprintln!("{e}");
             std::process::exit(1)
         }

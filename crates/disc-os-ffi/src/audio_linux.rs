@@ -389,6 +389,16 @@ mod linux_impl {
             Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"])
         }
 
+        /// A named microphone is an explicit choice. Never substitute the
+        /// default device if the requested source is absent or invalid.
+        pub fn open_named_microphone(name: &str) -> Option<Self> {
+            let name = name.trim();
+            if name.is_empty() || name.contains('\0') {
+                return None;
+            }
+            Self::open_pulse("Microphone", &[Some(name)])
+        }
+
         fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
             let api = load_pulse_simple()?;
             let app_name = CString::new("Disc Library").ok()?;
