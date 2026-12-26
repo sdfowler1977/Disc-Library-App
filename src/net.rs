@@ -283,6 +283,40 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         match name.as_str() {
+            "nle_export" => {
+                // Local list editors flatten sound tracks. The wire format
+                // nests them under their reel and also accepts a keyed map.
+                props.as_object_mut().unwrap().remove("reel_audio");
+                props["timebase"] = json!({"type":"string","examples":["30000/1001","25","23.976"]});
+                props["reel_prefix"] = json!({"type":"string","minLength":0});
+                props["title"] = json!({"type":"string","minLength":0});
+                let positive = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                let text = json!({"type":"string"});
+                let audio = json!({"type":"object","required":["channels","sample_rate"],
+                    "properties":{"channels":positive,"sample_rate":positive,"bit_depth":positive}});
+                let reel = json!({"type":"object","properties":{
+                    "path":text,"width":positive,"height":positive,
+                    "frame_rate":text,"duration":text,"audio":{"type":"array","items":audio}
+                },"anyOf":[{"required":["path"]},{"required":["width","height","frame_rate","duration"]}]});
+                let mut named_reel = reel.clone();
+                named_reel["properties"]["reel"] = text.clone();
+                named_reel["required"] = json!(["reel"]);
+                props["reels"] = json!({"type":["object","array"],
+                    "additionalProperties":reel,"items":named_reel});
+                props["clips"] = json!({"type":"array","minItems":1,"items":{
+                    "type":"object","required":["name","reel","source_in","source_out","record_in"],
+                    "allOf":[{"anyOf":[{"required":["video_track"]},{"required":["audio_track"]}]}],
+                    "properties":{"name":text,"reel":text,"video_track":positive,"audio_track":positive,
+                        "channels":{"type":"array","items":positive},"source_in":text,"source_out":text,
+                        "record_in":text,"record_out":text}
+                }});
+                props["markers"] = json!({"type":"array","items":{
+                    "type":"object","required":["name","time"],"properties":{
+                        "name":text,"time":text,"kind":{"type":"string","enum":["chapter","cue"]},
+                        "duration":text,"comment":{"type":"string","minLength":0}
+                    }
+                }});
+            }
             "dvd_nav" => {
                 props["action"] = json!({"type":"string","enum":[
                     "play","menu_picture","subpicture_png","next_chapter","previous_chapter",

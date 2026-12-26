@@ -193,6 +193,72 @@ fn call(port: u16, key: &str, path: &str, method: &str, params: Value) -> Value 
 }
 
 #[test]
+fn nle_export_is_consistent_across_relocated_endpoints_after_a_refusal() {
+    let (reloc, _server, port, key, _) = start_relocated_serve("interchange", [true; 3]);
+    let rpc = |path, method, params| call(port, &key, path, method, params);
+    let mcp = |name: &str, arguments: Value| {
+        rpc("/mcp", "tools/call", json!({"name": name, "arguments": arguments}))["result"].clone()
+    };
+    let listed = rpc("/mcp", "tools/list", json!({}));
+    let tool = listed["result"]["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "nle_export").unwrap();
+    let fields = &tool["inputSchema"]["properties"];
+    assert_eq!(fields["action"]["enum"], json!(["export","validate","status","formats"]));
+    assert_eq!(fields["reels"]["type"], json!(["object","array"]));
+    assert_eq!(fields["clips"]["items"]["properties"]["channels"]["type"], "array");
+    assert!(fields.get("reel_audio").is_none());
+    assert_eq!(mcp("settings_set", json!({"key":"nle_export.format","value":"fcpxml"}))["isError"], false);
+    assert_eq!(mcp("settings_set", json!({"key":"nle_export.timebase","value":"25"}))["isError"], false);
+    assert_eq!(mcp("settings_set", json!({"key":"nle_export.timebase","value":"0/0"}))["isError"], true);
+    assert_eq!(mcp("settings_get", json!({"key":"nle_export.timebase"}))["structuredContent"]["value"], "25");
+    let mut request = json!({
+        "action":"export","reel_prefix":"","reels":{"Take":{"frame_rate":"25","duration":"9","width":720,"height":576}},
+        "clips":[{"name":"Intro","reel":"Take","video_track":1,"source_in":"00:00:00:00",
+            "source_out":"00:00:01:00","record_in":"00:00:00:00"}],
+        "markers":[{"name":"First frame","time":"00:00:00:00"}]
+    });
+    let command = |body: &Value| json!({"operation":"nle_export","arguments":body}).to_string();
+    let project = |name: &str| reloc.0.join(format!("{name}.fcpxml"));
+    request["output"] = json!(project("mcp"));
+    let reply = mcp("nle_export", request.clone());
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(reply["structuredContent"]["timecode"]["frames"], 25);
+    let expected = std::fs::read(project("mcp")).unwrap();
+    assert!(std::str::from_utf8(&expected).unwrap().contains("<fcpxml "));
+
+    let mut bad = request.clone();
+    bad["clips"][0]["reel"] = json!("Missing");
+    assert_eq!(mcp("nle_export", json!({"input":bad}))["isError"], true);
+    assert_eq!(std::fs::read(project("mcp")).unwrap(), expected);
+    assert_eq!(rpc("/mcp", "ping", json!({}))["result"], json!({}));
+    assert_eq!(mcp("get_capabilities", json!({}))["isError"], false);
+    let session = rpc("/acp", "session/new", json!({"cwd":reloc.0}));
+    let acp = |body: &Value| rpc("/acp", "session/prompt", json!({
+        "sessionId":session["result"]["sessionId"],"prompt":[{"type":"text","text":command(body)}]
+    }));
+    assert!(acp(&bad).get("error").is_some());
+    request["output"] = json!(project("acp"));
+    let reply = acp(&request);
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    assert_eq!(std::fs::read(project("acp")).unwrap(), expected);
+    let a2a = |id: &str, body: &Value| rpc("/a2a", "message/send", json!({
+        "message":{"kind":"message","role":"user","messageId":id,
+            "parts":[{"kind":"text","text":command(body)}]}
+    }));
+    let failed = a2a("bad", &bad);
+    assert!(failed.get("error").is_some() || failed["result"]["status"]["state"] == "failed", "{failed}");
+    request["output"] = json!(project("a2a"));
+    let reply = a2a("export", &request);
+    assert_eq!(reply["result"]["status"]["state"], "completed", "{reply}");
+    assert_eq!(std::fs::read(project("a2a")).unwrap(), expected);
+    request["action"] = json!("validate");
+    request["output"] = json!(project("unused"));
+    let check = mcp("nle_export", json!({"input":request.to_string()}));
+    assert_eq!(check["structuredContent"]["action"], "validate", "{check}");
+    assert!(!project("unused").exists());
+}
+
+#[test]
 fn relocated_binary_serves_mcp_acp_and_a2a_together() {
     let (reloc, _serve, port, key, advertised) =
         start_relocated_serve("all-three", [true, true, true]);

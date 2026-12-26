@@ -19,6 +19,7 @@ pub mod dazzle_studio_mixer_widgets;
 pub mod dazzle_studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod nle_export;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;

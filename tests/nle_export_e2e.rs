@@ -4,62 +4,16 @@
 //! line and the `--serve` RPC surface, both of which reach the same operation
 //! through the same settings merge. Nothing in this file re-implements the
 //! module under test. The one exception is the media behind a reel, which is
-//! built with the real media pipeline pulled in by path so the export can be
+//! built with the real media pipeline from the library so the export can be
 //! proved to measure a file rather than trust a stated number.
 //!
 //! The frame arithmetic is checked against the SMPTE rule worked out here,
 //! independently of the module: a dropping clock skips two frame numbers at
 //! the start of every minute except every tenth minute.
 
-#[path = "../src/media_pipeline/types.rs"]
-pub mod types;
-#[path = "../src/overrides.rs"]
-pub mod overrides;
-#[path = "../src/media_pipeline/metadata.rs"]
-mod metadata;
-#[path = "../src/media_pipeline/compute.rs"]
-mod compute;
-#[path = "../src/media_pipeline/h264_cabac.rs"]
-mod h264_cabac;
-#[path = "../src/media_pipeline/h264_deblock.rs"]
-mod h264_deblock;
-#[path = "../src/media_pipeline/h264.rs"]
-mod h264;
-#[path = "../src/media_pipeline/mp4.rs"]
-mod mp4;
-#[path = "../src/media_pipeline/mp2.rs"]
-mod mp2;
-#[path = "../src/media_pipeline/ac3.rs"]
-mod ac3;
-#[path = "../src/media_pipeline/mpeg2.rs"]
-mod mpeg2;
-#[path = "../src/media_pipeline/legacy.rs"]
-mod legacy;
-#[path = "../src/media_pipeline/transport.rs"]
-mod transport;
-#[path = "../src/media_pipeline/source.rs"]
-mod source;
-#[path = "../src/media_pipeline/profile.rs"]
-mod profile;
-#[path = "../src/media_pipeline/containers.rs"]
-mod containers;
-#[path = "../src/media_pipeline/ps.rs"]
-mod ps;
-
-mod media_pipeline {
-    pub(crate) use crate::{ac3, compute, h264, mp4, mpeg2, types};
-    #[cfg(test)]
-    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
-            .join(format!("{prefix}-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-}
-
 use ac3::{generate_ac3_stream, split_syncframes, Ac3Role};
 use compute::ComputeTopology;
+use disc_library::media_pipeline::{ac3, compute, h264, mp4, types};
 use h264::RealH264Encoder;
 use mp4::{AudioTrackSpec, Mp4Writer};
 use serde_json::{json, Value};
@@ -86,8 +40,7 @@ fn workspace(name: &str) -> PathBuf {
         .expect("the clock is after the epoch")
         .as_nanos();
     let ordinal = SCRATCH.fetch_add(1, Ordering::SeqCst);
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("bloat/tmp/nle-export-{name}-{stamp}-{ordinal}"));
+    let path = std::env::temp_dir().join(format!("nle-export-{name}-{stamp}-{ordinal}"));
     fs::create_dir_all(&path).expect("the scratch directory is created");
     path
 }
@@ -149,7 +102,7 @@ impl Serve {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is bound");
         let port = listener.local_addr().expect("the port is known").port();
         drop(listener);
-        let mut child = Command::new(binary())
+        let child = Command::new(binary())
             .arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
@@ -157,16 +110,27 @@ impl Serve {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the RPC server starts");
+        let mut server = Self {
+            child,
+            port,
+            key: String::new(),
+        };
         let mut address = String::new();
-        BufReader::new(child.stdout.take().expect("the server prints its address"))
-            .read_line(&mut address)
-            .expect("the address line is read");
+        BufReader::new(
+            server
+                .child
+                .stdout
+                .take()
+                .expect("the server prints its address"),
+        )
+        .read_line(&mut address)
+        .expect("the address line is read");
         assert!(
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
-        let key = fs::read_to_string(data.join("harness-v2.key")).expect("the harness key exists");
-        Self { child, port, key }
+        server.key = fs::read_to_string(data.join("server.key")).expect("the server key exists");
+        server
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
@@ -191,7 +155,9 @@ impl Serve {
         )
         .expect("the request is written");
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).expect("the reply is read");
+        stream
+            .read_to_end(&mut response)
+            .expect("the reply is read");
         let split = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -238,8 +204,7 @@ fn frame_index(rate: &str, hours: u32, minutes: u32, seconds: u32, frames: u32) 
     } else {
         0
     };
-    total_minutes * frames_per_second * 60
-        - skipped
+    total_minutes * frames_per_second * 60 - skipped
         + i64::from(seconds) * frames_per_second
         + i64::from(frames)
 }
@@ -348,12 +313,12 @@ fn every_format_writes_a_real_document() {
     assert!(edl.starts_with("TITLE: Lane Demo\n"), "{edl}");
     assert!(edl.contains("FCM: DROP FRAME\n"), "{edl}");
     assert!(
-        edl.contains("001  A         AA/V  00:00:10;00 00:00:15;00 00:00:00;00 00:00:05;00\n"),
+        edl.contains("001  A         AA/V  C  00:00:10;00 00:00:15;00 00:00:00;00 00:00:05;00\n"),
         "{edl}"
     );
     assert!(edl.contains("* FROM CLIP NAME: Open\n"), "{edl}");
 
-    // The Premiere document is an XMEML version 5 sequence whose clip items
+    // The XMEML document is an XMEML version 5 sequence whose clip items
     // carry record and source frames and point at the real media.
     let mut request = sequence(clip.clone());
     request["format"] = json!("xmeml");
@@ -365,6 +330,9 @@ fn every_format_writes_a_real_document() {
     assert!(xmeml.contains("<xmeml version=\"5\">"), "{xmeml}");
     assert!(xmeml.contains("<name>Lane Demo</name>"), "{xmeml}");
     assert!(xmeml.contains("<name>Open</name>"), "{xmeml}");
+    assert!(xmeml.contains("<timebase>30</timebase>"));
+    assert!(xmeml.contains("<ntsc>TRUE</ntsc>"));
+    assert!(xmeml.contains("<displayformat>DF</displayformat>"));
     assert!(xmeml.contains("<pathurl>file://A.mp4</pathurl>"), "{xmeml}");
     assert!(xmeml.contains("<clipitem id=\"clipitem-1\">"), "{xmeml}");
     assert!(xmeml.contains("<clipitem id=\"clipitem-2\">"), "{xmeml}");
@@ -373,7 +341,7 @@ fn every_format_writes_a_real_document() {
     assert!(xmeml.contains("<channelgroup>"), "{xmeml}");
     assert!(xmeml.contains("<name>1,2</name>"), "{xmeml}");
 
-    // The Final Cut document is FCPXML 1.11 with a resource per reel and one
+    // The project document is FCPXML 1.11 with a resource per reel and one
     // story element per cut.
     let mut request = sequence(clip);
     request["format"] = json!("fcpxml");
@@ -385,6 +353,10 @@ fn every_format_writes_a_real_document() {
     assert!(fcpxml.contains("<fcpxml version=\"1.11\">"), "{fcpxml}");
     assert!(fcpxml.contains("<format id=\"r1\""), "{fcpxml}");
     assert!(fcpxml.contains("<asset id=\"a1\" name=\"A\""), "{fcpxml}");
+    assert_eq!(
+        attribute_of(&fcpxml, "asset", "duration").as_deref(),
+        Some("60s")
+    );
     assert!(fcpxml.contains("<asset-clip ref=\"a1\""), "{fcpxml}");
     assert!(fcpxml.contains("<spine>"), "{fcpxml}");
 }
@@ -393,7 +365,13 @@ fn every_format_writes_a_real_document() {
 fn the_command_line_and_the_served_surface_agree() {
     let work = workspace("parity");
     let data = work.join("data");
-    let request = sequence(cut("Open", "A", "00:00:10:00", "00:00:15:00", "00:00:00:00"));
+    let request = sequence(cut(
+        "Open",
+        "A",
+        "00:00:10:00",
+        "00:00:15:00",
+        "00:00:00:00",
+    ));
 
     let mut via_cli = request.clone();
     via_cli["format"] = json!("fcpxml");
@@ -420,7 +398,9 @@ fn the_command_line_and_the_served_surface_agree() {
 
     // The served surface answers the other sub-actions too.
     let formats = server.structured("nle_export", json!({"action": "formats"}));
-    let listed = formats["formats"].as_array().expect("the formats are listed");
+    let listed = formats["formats"]
+        .as_array()
+        .expect("the formats are listed");
     assert_eq!(listed.len(), 3);
     let names: Vec<&str> = listed
         .iter()
@@ -432,6 +412,117 @@ fn the_command_line_and_the_served_surface_agree() {
     assert_eq!(status["action"], "status");
     assert_eq!(status["timebase"], "30000/1001");
     assert_eq!(status["drop_frame"], true);
+
+    let connection = work.join("connection");
+    fs::write(
+        &connection,
+        format!("127.0.0.1:{}\n{}", server.port, server.key),
+    )
+    .unwrap();
+    let remote = run_cli(
+        &data,
+        &[
+            "--studio".into(),
+            connection.display().to_string(),
+            "nle_export".into(),
+            json!({"action":"status"}).to_string(),
+        ],
+    );
+    assert!(
+        remote.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&remote.stdout).unwrap(),
+        status
+    );
+}
+
+#[test]
+fn positional_actions_validate_preferences_and_protect_existing_projects() {
+    let work = workspace("actions");
+    let data = work.join("data");
+    let run = |args: &[&str]| {
+        run_cli(
+            &data,
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    for config in [
+        "nle_export.timebase=0/0",
+        "nle_export.timebase=123",
+        "nle_export.timebase=18446744073709551615",
+        r#"nle_export={"output":"wrong.edl"}"#,
+        r#"nle_export={"clips":[]}"#,
+        r#"nle_export={"pretty_print":"true"}"#,
+    ] {
+        assert!(
+            !run(&["--settings-set", config]).status.success(),
+            "{config}"
+        );
+    }
+    let defaults = r#"nle_export={"format":"edl","drop_frame":true,"pretty_print":false,"reel_prefix":"Tape"}"#;
+    assert!(run(&["--settings-set", defaults]).status.success());
+    assert!(run(&["--settings-set", "nle_export.timebase=25"])
+        .status
+        .success());
+    let status = run(&["--nle-export", "status"]);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["format"], "edl");
+    assert_eq!(status["drop_frame"], false);
+    assert_eq!(status["pretty_print"], false);
+    assert!(!run(&["--nle-export", "status", r#"{"action":"export"}"#])
+        .status
+        .success());
+    assert!(!run(&[
+        "--nle-export",
+        "status",
+        r#"{"format":"edl","format":"fcpxml"}"#
+    ])
+    .status
+    .success());
+    assert!(run(&["--nle-export", "formats"]).status.success());
+    let mut body = sequence(cut(
+        "Opening",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:00:00:00",
+    ));
+    body["reels"] = json!([{"reel":"A","width":1920,"height":1080,"frame_rate":"25","duration":"5",
+        "audio":[{"channels":2,"sample_rate":48000}]}]);
+    let output = work.join("project.edl");
+    fs::write(&output, b"original").unwrap();
+    body["output"] = json!(output);
+    let validation = run(&["--nle-export", "validate", &body.to_string()]);
+    assert!(
+        validation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validation.stderr)
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+    let mut duplicate = body.clone();
+    duplicate["reels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"reel":"A"}));
+    assert!(refuses(&data, &duplicate).contains("Duplicate reel"));
+    let mut invalid = body.clone();
+    invalid["clips"][0]["name"] = json!("Opening\nInvalid event");
+    assert!(!run(&["--nle-export", "export", &invalid.to_string()])
+        .status
+        .success());
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+    assert!(run(&["--nle-export", "export", &body.to_string()])
+        .status
+        .success());
+    assert!(xml_text(&output).contains("TapeA"));
+    assert!(fs::read_dir(&work).unwrap().all(|entry| entry
+        .unwrap()
+        .path()
+        .extension()
+        .is_none_or(|ext| ext != "tmp")));
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +540,13 @@ fn the_smpte_clocks_place_a_cut_where_smpte_puts_it() {
     // than the 1798 a reading of 00:01:00;00 would name. The receipt carries
     // the clock and the FCPXML carries the exact seconds, which is where the
     // difference shows.
-    let mut dropping = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:01:00;02"));
+    let mut dropping = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:01:00;02",
+    ));
     dropping["format"] = json!("fcpxml");
     dropping["output"] = json!(work.join("drop.fcpxml").display().to_string());
     let receipt = export(&data, &dropping);
@@ -460,7 +557,10 @@ fn the_smpte_clocks_place_a_cut_where_smpte_puts_it() {
     // frame index 1800, written as exact seconds.
     assert_eq!(
         attribute_of(&document, "sequence", "tcStart"),
-        Some(seconds_of(frame_index("30000/1001", 0, 1, 0, 2), "30000/1001")),
+        Some(seconds_of(
+            frame_index("30000/1001", 0, 1, 0, 2),
+            "30000/1001"
+        )),
         "{document}"
     );
     // The SMPTE rule itself: 1798 frames into the first dropping minute, and
@@ -472,13 +572,25 @@ fn the_smpte_clocks_place_a_cut_where_smpte_puts_it() {
     // A reading the skipping clock never reaches is refused rather than
     // silently repaired: 00:01:00;00 and 00:01:00;01 do not exist on the
     // dropping clock.
-    let mut unreachable = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:01:00:00"));
+    let mut unreachable = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:01:00:00",
+    ));
     unreachable["format"] = json!("fcpxml");
     unreachable["output"] = json!(work.join("unreachable.fcpxml").display().to_string());
     let reason = refuses(&data, &unreachable);
     assert!(reason.contains("never reaches"), "{reason}");
 
-    let mut steady = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:01:00:00"));
+    let mut steady = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:01:00:00",
+    ));
     steady["timebase"] = json!("30000/1001");
     steady["drop_frame"] = json!(false);
     steady["format"] = json!("fcpxml");
@@ -500,7 +612,13 @@ fn the_smpte_clocks_place_a_cut_where_smpte_puts_it() {
 
     // A 25 grid has no dropping clock, so a request that asks for one is
     // answered with the only clock the grid carries.
-    let mut fixed = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:00:00:00"));
+    let mut fixed = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:00:00:00",
+    ));
     fixed["timebase"] = json!("25");
     fixed["drop_frame"] = json!(true);
     fixed["format"] = json!("fcpxml");
@@ -524,7 +642,13 @@ fn fcpxml_carries_exact_rational_durations() {
     // A cut that takes three seconds of a 29.97 reel and a cut that takes two
     // seconds of another, with a gap between them. Every duration is the exact
     // number of seconds the frame count runs, never a decimal approximation.
-    let mut request = sequence(cut("Open", "A", "00:00:10:00", "00:00:13:00", "00:00:00:00"));
+    let mut request = sequence(cut(
+        "Open",
+        "A",
+        "00:00:10:00",
+        "00:00:13:00",
+        "00:00:00:00",
+    ));
     request["reels"]["B"] = reel(1920, 1080);
     request["clips"].as_array_mut().expect("the cuts").push(cut(
         "Middle",
@@ -561,30 +685,28 @@ fn fcpxml_carries_exact_rational_durations() {
             })
             .collect()
     };
-    assert_eq!(spine("offset"), vec![
-        seconds_of(0, "30000/1001"),
-        seconds_of(frame_index("30000/1001", 0, 0, 5, 0), "30000/1001"),
-    ], "{document}");
+    assert_eq!(
+        spine("offset"),
+        vec![
+            seconds_of(0, "30000/1001"),
+            seconds_of(frame_index("30000/1001", 0, 0, 5, 0), "30000/1001"),
+        ],
+        "{document}"
+    );
     assert_eq!(
         spine("duration"),
-        vec![
-            seconds_of(90, "30000/1001"),
-            seconds_of(60, "30000/1001"),
-        ],
+        vec![seconds_of(90, "30000/1001"), seconds_of(60, "30000/1001"),],
         "{document}"
     );
     // A gap fills the space between the two cuts.
     assert!(document.contains("<gap "), "{document}");
     // The whole sequence runs from the first record frame to the end of the
     // last cut: the second cut starts at five seconds and runs sixty frames.
-    let sequence_duration = attribute_of(&document, "sequence", "duration")
-        .expect("the sequence carries a duration");
+    let sequence_duration =
+        attribute_of(&document, "sequence", "duration").expect("the sequence carries a duration");
     assert_eq!(
         sequence_duration,
-        seconds_of(
-            frame_index("30000/1001", 0, 0, 5, 0) + 60,
-            "30000/1001"
-        ),
+        seconds_of(frame_index("30000/1001", 0, 0, 5, 0) + 60, "30000/1001"),
         "{document}"
     );
 }
@@ -603,13 +725,20 @@ fn mp4_fixture(path: &Path) -> PathBuf {
     let sound = writer.add_audio(AudioTrackSpec::ac3("Sound", *b"eng", 48_000, 2));
     writer.set_audio_frame_samples(sound, 1536);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let (y, u, v) = (vec![96; 640 * 360], vec![128; 360 * 180], vec![128; 360 * 180]);
+    let (y, u, v) = (
+        vec![96; 640 * 360],
+        vec![128; 360 * 180],
+        vec![128; 360 * 180],
+    );
     // Thirty sound frames make the picture track run past one second, so the
     // cut below fits inside the file.
     let packets = split_syncframes(&generate_ac3_stream(30, Ac3Role::Main)).frames;
     for (index, packet) in packets.iter().enumerate() {
-        let (video, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, index as u64 * 40_000, index == 0);
-        writer.write_video_sample(&video.avcc_sample, video.keyframe).unwrap();
+        let (video, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, index as u64 * 40_000, index == 0);
+        writer
+            .write_video_sample(&video.avcc_sample, video.keyframe)
+            .unwrap();
         writer.write_audio_sample(sound, packet).unwrap();
     }
     writer.finish().expect("the file is closed");
@@ -638,10 +767,19 @@ fn a_real_mp4_is_measured_and_a_contradiction_is_refused() {
     assert_eq!(reels[0]["width"], 640);
     assert_eq!(reels[0]["height"], 360);
     assert_eq!(reels[0]["frame_rate"], "25");
-    let audio = reels[0]["audio_tracks"].as_array().expect("the sound tracks");
+    let audio = reels[0]["audio_tracks"]
+        .as_array()
+        .expect("the sound tracks");
     assert_eq!(audio.len(), 1);
     assert_eq!(audio[0]["channels"], 2);
     assert_eq!(audio[0]["sample_rate"], 48000);
+    #[cfg(windows)]
+    assert!(xml_text(&work.join("probed.fcpxml")).contains("src=\"file:///"));
+    let mut same = request.clone();
+    same["output"] = json!(media);
+    let original = fs::read(&media).unwrap();
+    assert!(refuses(&data, &same).contains("overwrite reel"));
+    assert_eq!(fs::read(&media).unwrap(), original);
 
     // A stated number that contradicts the file is refused rather than
     // reconciled, because the document would otherwise lie about the media.
@@ -685,13 +823,22 @@ fn saved_settings_move_the_default() {
     assert_eq!(export(&data, &request)["format"], "xmeml");
 
     // A saved preference reaches the export without the request naming one.
-    let output = run_cli(&data, &["--settings-set".to_owned(), "nle_export.format=edl".to_owned()]);
+    let output = run_cli(
+        &data,
+        &[
+            "--settings-set".to_owned(),
+            "nle_export.format=edl".to_owned(),
+        ],
+    );
     assert!(
         output.status.success(),
         "the setting was refused: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let described = run_cli(&data, &["--settings-get".to_owned(), "nle_export.format".to_owned()]);
+    let described = run_cli(
+        &data,
+        &["--settings-get".to_owned(), "nle_export.format".to_owned()],
+    );
     let described: Value = serde_json::from_slice(&described.stdout).expect("the setting reads");
     assert_eq!(described["value"], "edl");
     assert_eq!(described["origin"], "user override");
@@ -703,7 +850,13 @@ fn saved_settings_move_the_default() {
     // A saved frame rate reaches the export too, and the document it writes
     // carries that grid. The request names no timebase, so the saved one
     // answers; the reel is described on the same grid.
-    let output = run_cli(&data, &["--settings-set".to_owned(), "nle_export.timebase=25".to_owned()]);
+    let output = run_cli(
+        &data,
+        &[
+            "--settings-set".to_owned(),
+            "nle_export.timebase=25".to_owned(),
+        ],
+    );
     assert!(
         output.status.success(),
         "the setting was refused: {}",
@@ -732,7 +885,13 @@ fn saved_settings_move_the_default() {
     );
 
     // A value the descriptor does not carry is refused at the door.
-    let refused = run_cli(&data, &["--settings-set".to_owned(), "nle_export.format=quicktime".to_owned()]);
+    let refused = run_cli(
+        &data,
+        &[
+            "--settings-set".to_owned(),
+            "nle_export.format=quicktime".to_owned(),
+        ],
+    );
     assert!(!refused.status.success());
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("edl, xmeml, fcpxml"),
@@ -750,7 +909,13 @@ fn a_refusal_names_what_was_wrong() {
     let work = workspace("refusals");
     let data = work.join("data");
 
-    let mut request = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:00:00:00"));
+    let mut request = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:00:00:00",
+    ));
     request["format"] = json!("quicktime");
     request["output"] = json!(work.join("none.edl").display().to_string());
     let reason = refuses(&data, &request);
@@ -758,32 +923,62 @@ fn a_refusal_names_what_was_wrong() {
     assert!(reason.contains("edl, xmeml, fcpxml"), "{reason}");
 
     // A cut that names a reel the request does not describe.
-    let mut orphan = sequence(cut("Open", "Z", "00:00:00:00", "00:00:01:00", "00:00:00:00"));
+    let mut orphan = sequence(cut(
+        "Open",
+        "Z",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:00:00:00",
+    ));
     orphan["format"] = json!("edl");
     orphan["output"] = json!(work.join("orphan.edl").display().to_string());
     let reason = refuses(&data, &orphan);
     assert!(reason.contains("does not describe"), "{reason}");
 
     // A cut that takes its source out before its source in.
-    let mut reversed = sequence(cut("Open", "A", "00:00:05:00", "00:00:02:00", "00:00:00:00"));
+    let mut reversed = sequence(cut(
+        "Open",
+        "A",
+        "00:00:05:00",
+        "00:00:02:00",
+        "00:00:00:00",
+    ));
     reversed["format"] = json!("edl");
     reversed["output"] = json!(work.join("reversed.edl").display().to_string());
     let reason = refuses(&data, &reversed);
     assert!(reason.contains("not above zero"), "{reason}");
 
     // Two cuts on one track that overlap.
-    let mut overlapping = sequence(cut("Open", "A", "00:00:00:00", "00:00:05:00", "00:00:00:00"));
+    let mut overlapping = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:05:00",
+        "00:00:00:00",
+    ));
     overlapping["clips"]
         .as_array_mut()
         .expect("the cuts")
-        .push(cut("Second", "A", "00:00:00:00", "00:00:05:00", "00:00:03:00"));
+        .push(cut(
+            "Second",
+            "A",
+            "00:00:00:00",
+            "00:00:05:00",
+            "00:00:03:00",
+        ));
     overlapping["format"] = json!("edl");
     overlapping["output"] = json!(work.join("overlap.edl").display().to_string());
     let reason = refuses(&data, &overlapping);
     assert!(reason.contains("overlap"), "{reason}");
 
     // A clock reading the grid cannot name.
-    let mut impossible = sequence(cut("Open", "A", "00:00:00:00", "00:00:01:00", "00:99:00:00"));
+    let mut impossible = sequence(cut(
+        "Open",
+        "A",
+        "00:00:00:00",
+        "00:00:01:00",
+        "00:99:00:00",
+    ));
     impossible["format"] = json!("edl");
     impossible["output"] = json!(work.join("impossible.edl").display().to_string());
     let reason = refuses(&data, &impossible);
@@ -804,7 +999,10 @@ fn a_refusal_names_what_was_wrong() {
     // An action the module does not carry.
     let reason = refuses(&data, &json!({"action": "import"}));
     assert!(reason.contains("import"), "{reason}");
-    assert!(reason.contains("export, validate, status or formats"), "{reason}");
+    assert!(
+        reason.contains("export, validate, status or formats"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -851,7 +1049,10 @@ fn the_operations_widget_binds_the_operation() {
     body.remove("content_digest");
     let canonical = serde_json::to_string(&body).expect("the body serialises");
     let computed = canonical_digest(&canonical);
-    assert_eq!(stored, computed, "the declared digest does not bind the body");
+    assert_eq!(
+        stored, computed,
+        "the declared digest does not bind the body"
+    );
 }
 
 /// The canonical digest of a declaration body: compact JSON with sorted

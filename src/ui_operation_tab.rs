@@ -3885,12 +3885,58 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn interchange_lines(result: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let format = result["format"].as_str().unwrap_or_default().to_ascii_uppercase();
+    match result["action"].as_str() {
+        Some("formats") => {
+            for entry in result["formats"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("{}  (.{})",
+                    entry["description"].as_str().unwrap_or_default(),
+                    entry["extension"].as_str().unwrap_or_default()));
+            }
+        }
+        Some("status") => {
+            lines.push(format!("{format}   {} fps   {}",
+                result["timebase"].as_str().unwrap_or_default(),
+                if result["drop_frame"] == true { "Drop frame" } else { "Non-drop frame" }));
+            lines.push(format!("Markers {}   Indentation {}",
+                result["include_markers"], result["pretty_print"]));
+            if let Some(prefix) = result["reel_prefix"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Reel prefix   {prefix}"));
+            }
+        }
+        Some("export" | "validate") => {
+            let clock = &result["timecode"];
+            let action = if result["action"] == "export" { "Export" } else { "Validation" };
+            let count = |key: &str, noun: &str| {
+                let n = result[key].as_u64().unwrap_or(0);
+                format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+            };
+            lines.push(format!("{action}   {format}   {}   {}   {}",
+                count("clips", "clip"), count("markers", "marker"),
+                format_byte_count(result["bytes"].as_u64().unwrap_or(0))));
+            lines.push(format!("{} to {}   {} frames at {} fps",
+                clock["start"].as_str().unwrap_or_default(), clock["end"].as_str().unwrap_or_default(),
+                clock["frames"], clock["timebase"].as_str().unwrap_or_default()));
+            if let Some(path) = result["output"].as_str() {
+                push_wrapped(&mut lines, path);
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "nle_export" {
+            return Some((interchange_lines(resp), "Details"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4078,6 +4124,7 @@ fn operation_result_lines(
         if matches!(
             kind,
             "disc_identify"
+                | "nle_export"
                 | "drive_watch"
                 | "replay_save"
                 | "crash_safe_recover"
@@ -4290,7 +4337,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
-        if self.kind == "dvd_nav" {
+        if self.kind == "nle_export" {
+            fields.retain(|field| match self.action {
+                "formats" => false,
+                "status" => !field.contains(":list:") && !matches!(*field, "output:path" | "title:text"),
+                "validate" => *field != "output:path",
+                _ => true,
+            });
+        } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         } else if self.kind == "library_catalog" {
@@ -4563,6 +4617,11 @@ impl OperationPanel {
         }
     }
     fn effective_bool(&self, key: &str) -> bool {
+        if self.kind == "nle_export" && key == "drop_frame"
+            && crate::nle_export::parse_timebase(self.field("timebase")).is_ok_and(|grid| !grid.drop_frame())
+        {
+            return false;
+        }
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
     }
@@ -4621,6 +4680,7 @@ impl OperationPanel {
             self.kind,
             "transport_srt"
                 | "render_queue"
+                | "nle_export"
                 | "dvd_nav"
                 | "network_delivery"
                 | "memory_budget"
@@ -4661,7 +4721,7 @@ impl OperationPanel {
                 }
             }
             let raw = self.field(key);
-            if raw.is_empty() {
+            if raw.is_empty() && !(self.kind == "nle_export" && key == "reel_prefix") {
                 continue;
             }
             let value = match kind {
@@ -4689,7 +4749,10 @@ impl OperationPanel {
                 },
                 "choice" => {
                     let options = parts.next().unwrap_or("");
-                    if !options.is_empty() && !options.split('|').any(|option| option == raw) {
+                    if self.kind == "nle_export" && key == "timebase" {
+                        // A saved rate can also be an exact fraction or decimal label.
+                        crate::nle_export::parse_timebase(raw)?;
+                    } else if !options.is_empty() && !options.split('|').any(|option| option == raw) {
                         return Err(format!(
                             "{key} must be one of {}",
                             options.split('|').collect::<Vec<_>>().join(", ")
@@ -4901,6 +4964,10 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
+            if self.kind == "nle_export" && (matches!(self.action, "status" | "formats")
+                || matches!(key.as_str(), "reels" | "reel_audio")) {
+                continue;
+            }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
@@ -4950,6 +5017,27 @@ impl OperationPanel {
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
+        }
+        if self.kind == "nle_export" && matches!(self.action, "export" | "validate") {
+            let mut reels = serde_json::Map::new();
+            for row in self.rows.get("reels").into_iter().flatten() {
+                let mut reel = row.as_object().ok_or("Enter reel details")?.clone();
+                let name = reel.remove("reel").ok_or("Enter a reel name")?;
+                let name = name.as_str().ok_or("Enter a reel name")?;
+                if reels.insert(name.to_owned(), OperationValue::Object(reel)).is_some() {
+                    return Err(format!("Duplicate reel {name:?}"));
+                }
+            }
+            for row in self.rows.get("reel_audio").into_iter().flatten() {
+                let mut audio = row.as_object().ok_or("Enter audio details")?.clone();
+                let name = audio.remove("reel").ok_or("Enter the audio reel")?;
+                let name = name.as_str().ok_or("Enter the audio reel")?;
+                let reel = reels.get_mut(name).and_then(OperationValue::as_object_mut)
+                    .ok_or_else(|| format!("Unknown audio reel {name:?}"))?;
+                reel.entry("audio").or_insert_with(|| OperationValue::Array(Vec::new()))
+                    .as_array_mut().ok_or("Invalid sound tracks")?.push(OperationValue::Object(audio));
+            }
+            values.insert("reels".into(), OperationValue::Object(reels));
         }
         if self.kind == "interchange_atoms" {
             if let Some(rate) = values.remove("timecode_rate") {
@@ -5256,6 +5344,13 @@ impl App {
                         continue;
                     }
                     let value = match kind {
+                        "text" if self.operation.kind == "nle_export" && name == "channels" => {
+                            let channels = raw.split(',').map(|channel| {
+                                channel.trim().parse::<u32>().ok().filter(|&n| n > 0)
+                                    .map(OperationValue::from).ok_or("Enter channel numbers separated by commas")
+                            }).collect::<Result<Vec<_>, _>>()?;
+                            OperationValue::Array(channels)
+                        }
                         "uint" => OperationValue::from(
                             raw.parse::<u64>().map_err(|_| format!("Invalid {name}"))?,
                         ),
@@ -5337,6 +5432,9 @@ impl App {
                 // must not reach another operation's source field.
                 self.operation.source.clear();
             }
+            if self.operation.kind == "nle_export" || selected == "nle_export" {
+                self.operation.output.clear();
+            }
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
@@ -5347,6 +5445,8 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
+            } else if value == "nle_export" {
+                "export"
             } else if value == "memory_budget"
                 || value == "library_catalog"
                 || value == "output_projector"
@@ -5367,6 +5467,19 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "nle_export" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for field in ["format", "timebase", "reel_prefix"] {
+                    if let Some(text) = defaults[field].as_str() {
+                        self.operation.fields.insert(field.into(), text.to_owned());
+                    }
+                }
+                for field in ["drop_frame", "include_markers", "pretty_print"] {
+                    if let Some(flag) = defaults[field].as_bool() {
+                        self.operation.bool_defaults.insert(field.into(), flag);
+                    }
+                }
+            }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
@@ -5775,6 +5888,10 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            if self.operation.kind == "nle_export" {
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -5990,7 +6107,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "layout_scaling" {
+                        if self.operation.kind == "nle_export" {
+                            interchange_lines(&v).join("\n")
+                        } else if self.operation.kind == "layout_scaling" {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
                             format_captions_lines(&v).join("\n")
@@ -6179,7 +6298,14 @@ impl App {
                 let top = 170 + (i / 3) as i32 * 76;
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
-                c.txt(left, top, col, &name.replace('_', " "), 14, true, SOFT);
+                let label = match (self.operation.kind, field.as_str(), *name) {
+                    ("nle_export", "clips", "channels") => "channels (comma separated)".into(),
+                    ("nle_export", "reels", "duration") => "duration (seconds)".into(),
+                    ("nle_export", "clips" | "markers", "source_in" | "source_out" | "record_in" | "record_out" | "time" | "duration") =>
+                        format!("{} (HH:MM:SS:FF)", name.replace('_', " ")),
+                    _ => name.replace('_', " "),
+                };
+                c.txt(left, top, col, &label, 14, true, SOFT);
                 if let Some(opts) = kind.strip_prefix("choice:") {
                     let choices: Vec<&str> = opts.split(',').collect();
                     let shown = if value.is_empty() {
@@ -6357,6 +6483,9 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("nle_export", "export") => "Export",
+                ("nle_export", "validate") => "Validate",
+                ("nle_export", "formats") => "Formats",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -6509,10 +6638,16 @@ impl App {
                     col,
                     35,
                     &format!("op:list:{key}"),
-                    &format!("Edit list   ·   {rows} rows"),
+                    &format!("Edit list   ·   {rows} row{}", if rows == 1 { "" } else { "s" }),
                     0,
                 );
             } else if kind == "bool" {
+                if self.operation.kind == "nle_export" && key == "drop_frame"
+                    && crate::nle_export::parse_timebase(self.operation.field("timebase")).is_ok_and(|grid| !grid.drop_frame())
+                {
+                    self.btn(c, fx, fy + 22, col, 35, "", "Non-drop frame", 0);
+                    continue;
+                }
                 self.btn(
                     c,
                     fx,
@@ -6598,7 +6733,14 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "scene_collections"
+                    let choice_label = if self.operation.kind == "nle_export" && key == "format" {
+                        match *choice {
+                            "edl" => "EDL",
+                            "xmeml" => "XMEML",
+                            "fcpxml" => "FCPXML",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
                         match *choice {
@@ -7919,6 +8061,82 @@ mod operation_tests {
             app.draw(canvas);
         }
     }
+    #[test]
+    fn nle_export_controls_run_the_sequence_and_keep_queries_read_only() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("interchange");
+        for setting in ["nle_export.format=edl", "nle_export.include_markers=false",
+            "nle_export.timebase=25", "nle_export.reel_prefix=Source"] {
+            crate::engine_cli::settings_command(&["--settings-set".into(), setting.into()]).unwrap();
+        }
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nle_export").unwrap();
+        app.draw(&mut canvas);
+        for action in ["export", "validate", "formats", "status"] {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{action}")));
+        }
+        assert_eq!(app.operation.action, "export");
+        assert_eq!(app.operation.field("format"), "edl");
+        assert_eq!(app.operation.field("timebase"), "25");
+        assert!(!app.operation.effective_bool("drop_frame"));
+        assert!(!app.operation.effective_bool("include_markers"));
+        assert!(app.operation.effective_bool("pretty_print"));
+        app.action("op:choice:format:fcpxml").unwrap();
+        app.action("op:toggle:include_markers").unwrap();
+        let project = data.path.join("timeline.fcpxml");
+        app.action("op:field:output").unwrap();
+        app.input(project.to_str().unwrap());
+        app.action("op:action:validate").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("clips"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert!(!project.exists());
+        let mut add = |list: &str, entries: &[(&str, &str)]| {
+            app.action(&format!("op:list:{list}")).unwrap();
+            for (key, text) in entries {
+                app.action(&format!("op:cell:{key}")).unwrap();
+                app.input(text);
+            }
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        };
+        add("reels", &[("reel", "A"), ("width", "1920"), ("height", "1080"),
+            ("frame_rate", "25"), ("duration", "10")]);
+        add("reel_audio", &[("reel", "A"), ("channels", "2"), ("sample_rate", "48000")]);
+        add("clips", &[("name", "Opening"), ("reel", "A"), ("video_track", "1"),
+            ("audio_track", "1"), ("channels", "1, 2"), ("source_in", "00:00:00:00"),
+            ("source_out", "00:00:02:00"), ("record_in", "00:00:00:00"), ("record_out", "00:00:02:00")]);
+        add("markers", &[("name", "Cue"), ("time", "00:00:01:00")]);
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["reels"]["A"]["audio"][0]["sample_rate"], 48000);
+        assert_eq!(payload["clips"][0]["channels"], serde_json::json!([1, 2]));
+        assert!(payload.get("output").is_none());
+        for action in ["validate", "status", "formats", "export"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let body: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            if matches!(action, "status" | "formats") {
+                assert!(body.get("clips").is_none() && body.get("reels").is_none());
+            }
+            execute(&mut app, &mut canvas);
+            let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(result["action"], action);
+            assert_eq!(project.exists(), action == "export");
+            if action == "status" {
+                assert_eq!(result["drop_frame"], false);
+                assert_eq!(result["format"], "fcpxml");
+            }
+            assert!(!interchange_lines(result).is_empty());
+        }
+        let text = std::fs::read_to_string(&project).unwrap();
+        assert!(text.contains("name=\"SourceA\"") && text.contains("value=\"Cue\""), "{text}");
+        assert!(app.operation.result.contains("50 frames"));
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_INTERCHANGE_SNAPSHOT") {
+            std::fs::write(path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        }
+    }
+
     #[test]
     fn media_step_editor_pages_saves_and_reopens() {
         let _lock = crate::overrides::test_env_lock();

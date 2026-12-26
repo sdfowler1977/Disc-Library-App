@@ -87,7 +87,7 @@ mod reliability;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod network_delivery;
-mod nle_export;
+use disc_library::nle_export;
 mod output_projector;
 mod projector_feed;
 mod projector_window;

@@ -3377,6 +3377,11 @@ pub fn validate_persisted_descriptor_value(
     descriptor: &SettingDescriptor,
     value: &SettingValue,
 ) -> Result<(), String> {
+    // Earlier releases stored these as free text. Report a bad sequence
+    // preference when it is consumed, without disabling unrelated operations.
+    if matches!(descriptor.key, "nle_export" | "nle_export.timebase") {
+        return descriptor.rule.check(descriptor.kind, value);
+    }
     if descriptor.key == "restore_presets.default_preset" {
         if descriptor.rule.check(descriptor.kind, value).is_ok() {
             return Ok(());
@@ -3411,6 +3416,13 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "nle_export" {
+        let defaults = serde_json::from_str(value.as_text().ok_or("Expected NLE settings")?)
+            .map_err(|e| format!("Invalid NLE settings: {e}"))?;
+        disc_library::nle_export::validate_defaults(&defaults)?;
+    } else if descriptor.key == "nle_export.timebase" {
+        disc_library::nle_export::parse_timebase(value.as_text().ok_or("Expected a frame rate")?)?;
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
@@ -3656,7 +3668,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "nle_export",
-        "NLE interchange export to a CMX 3600 list, a Premiere XMEML sequence or an FCPXML project (action, format, output, timebase, drop_frame, include_markers, reel_prefix, pretty_print, clips, reels, markers)",
+        "NLE project interchange (export, validate, status, formats) for CMX 3600 EDL, XMEML and FCPXML. Export needs output, reels and clips. Validation checks the same sequence without writing a file.",
         r#"{"format":"xmeml","timebase":"30000/1001","drop_frame":true,"include_markers":true,"reel_prefix":"","pretty_print":true}"#,
     ),
     (

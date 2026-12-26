@@ -24,6 +24,32 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn nle_export_preferences_remain_editable_in_both_modes() {
+    let mut registry = SettingsRegistry::new();
+    for mode in [Mode::Basic, Mode::Professional] {
+        registry.set_mode(mode);
+        for (field, value) in [
+            ("format", SettingValue::Text("fcpxml".into())),
+            ("timebase", SettingValue::Text("23.976".into())),
+            ("drop_frame", SettingValue::Bool(false)),
+            ("include_markers", SettingValue::Bool(false)),
+            ("reel_prefix", SettingValue::Text("Tape".into())),
+            ("pretty_print", SettingValue::Bool(false)),
+        ] {
+            let key = format!("nle_export.{field}");
+            assert_eq!(settings_registry::setting_category(&key), "nle_color");
+            registry.set_user(&key, value.clone()).unwrap();
+            assert_eq!(registry.get(&key).unwrap(), value);
+        }
+        assert!(registry.set_user("nle_export.timebase", SettingValue::Text("25/0".into())).is_err());
+        assert_eq!(registry.get_text("nle_export.timebase").unwrap(), "23.976");
+        for invalid in [json!({"action":"export"}), json!({"reels":{}}), json!({"format":"bad"})] {
+            assert!(registry.set_user("nle_export", SettingValue::Text(invalid.to_string())).is_err());
+        }
+    }
+}
+
+#[test]
 fn the_layers_are_walked_from_the_highest_to_the_lowest() {
     let mut registry = SettingsRegistry::new();
 

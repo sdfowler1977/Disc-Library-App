@@ -148,6 +148,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
+            | "nle_export"
             | "vhs_calibration" | "vhs_restore"
             | "legacy_intake" | "restore_presets" | "streaming_outputs" | "disc_mastering") {
             return Err("Unknown studio action".into());

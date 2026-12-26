@@ -4858,6 +4858,7 @@ pub fn help() -> String {
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --studio CONNECTION_FILE nle_export JSON      NLE project interchange\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
@@ -4891,6 +4892,11 @@ pub fn help() -> String {
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
+--nle-export formats
+--nle-export status
+--nle-export validate   '{"reels":{"A":{"path":"source.mp4"}},"clips":[{"name":"Opening","reel":"A","video_track":1,"source_in":"00:00:00:00","source_out":"00:00:01:00","record_in":"00:00:00:00"}]}'
+--nle-export export     '{"format":"xmeml","output":"sequence.xml","reels":{"A":{"path":"source.mp4"}},"clips":[{"name":"Opening","reel":"A","video_track":1,"source_in":"00:00:00:00","source_out":"00:00:01:00","record_in":"00:00:00:00"}]}'
+NLE settings: nle_export.format, nle_export.timebase, nle_export.drop_frame, nle_export.include_markers, nle_export.reel_prefix, nle_export.pretty_print.
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -4935,6 +4941,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         name,
         "transport_srt"
             | "render_queue"
+            | "nle_export"
             | "network_delivery"
             | "memory_budget"
             | "output_projector"
@@ -4949,6 +4956,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
+    }
+    if name == "nle_export" {
+        reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5377,6 +5387,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "nle_export" {
+        crate::nle_export::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5628,12 +5641,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "nle_export"
     ) {
         reject_duplicate_json_keys(input)?;
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    if name == "nle_export" && explicit.get("action").is_some_and(|v| v == "formats") {
+        // Discovery is independent of the selected sequence and its preferences.
+        return Ok(Value::Object(explicit));
+    }
     if matches!(
         name,
         "network_delivery"
@@ -5705,7 +5722,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "nle_export") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
