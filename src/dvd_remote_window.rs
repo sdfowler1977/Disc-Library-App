@@ -393,6 +393,7 @@ impl Remote {
 /// [`crate::dvd_remote`] playback engine on its owning event-loop thread.
 pub struct RemoteSession {
     pub remote: Remote,
+    pub audio_sink: disc_os_ffi::audio_out::AudioOutputSink,
     pub source: PathBuf,
     pub data_dir: PathBuf,
     pub hidden: bool,
@@ -410,8 +411,10 @@ impl RemoteSession {
         )?;
         let mut remote = Remote::open(title, hidden)?;
         remote.render_report(&report, frame.as_ref());
-        Ok(Self {
+        let audio_sink = disc_os_ffi::audio_out::AudioOutputSink::open(48_000, !hidden);
+        let mut session = Self {
             remote,
+            audio_sink,
             source: source.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             hidden,
@@ -419,7 +422,25 @@ impl RemoteSession {
             last_frame: frame,
             actions_dispatched: 0,
             last_refresh: Instant::now(),
-        })
+        };
+        session.pump_audio();
+        Ok(session)
+    }
+
+    /// Deliver any newly decoded PCM audio chunks from the live playback engine
+    /// to the native OS audio sink while playing unpaused title media, or flush
+    /// the audio device immediately when paused/in-menu.
+    pub fn pump_audio(&mut self) {
+        let in_title = self.last_report["in_title"].as_bool().unwrap_or(false);
+        let paused = self.last_report["paused"].as_bool().unwrap_or(false);
+        if in_title && !paused {
+            for chunk in crate::dvd_remote::drain_live_audio(&self.data_dir, &self.source) {
+                self.audio_sink
+                    .write_pcm_i16(&chunk.pcm_i16, chunk.sample_rate, chunk.channels);
+            }
+        } else {
+            self.audio_sink.pause_and_flush();
+        }
     }
 
     pub fn sync_external(
@@ -430,6 +451,7 @@ impl RemoteSession {
         self.last_report = report.clone();
         self.last_frame = frame.cloned();
         self.remote.render_report(report, frame);
+        self.pump_audio();
         self.last_refresh = Instant::now();
     }
 
@@ -440,6 +462,7 @@ impl RemoteSession {
         let mut changed = false;
         while let Some(action) = self.remote.poll() {
             if action == Cancel {
+                self.audio_sink.pause_and_flush();
                 return Ok(None);
             }
             self.dispatch_action(action)?;
@@ -466,6 +489,7 @@ impl RemoteSession {
                     changed = true;
                 }
             }
+            self.pump_audio();
         }
         Ok(Some(changed))
     }
@@ -483,6 +507,7 @@ impl RemoteSession {
         self.last_frame = frame;
         self.remote
             .render_report(&self.last_report, self.last_frame.as_ref());
+        self.pump_audio();
         self.last_refresh = Instant::now();
         Ok(())
     }
@@ -761,6 +786,7 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
 }
 
 fn window_status_json(session: &RemoteSession, contract_version: u64) -> Value {
+    let audio = session.audio_sink.stats();
     json!({
         "operation": "dvd_remote",
         "contract": crate::dvd_remote::CONTRACT_NAME,
@@ -781,6 +807,17 @@ fn window_status_json(session: &RemoteSession, contract_version: u64) -> Value {
         "paused": session.last_report["paused"],
         "position_ms": session.last_report["position_ms"],
         "playback": session.last_report["playback"],
+        "audio_output": {
+            "backend": audio.backend,
+            "hardware_active": audio.hardware_active,
+            "sample_rate": audio.sample_rate,
+            "channels": audio.channels,
+            "chunks_written": audio.chunks_written,
+            "samples_written": audio.samples_written,
+            "last_peak_dbfs": audio.last_peak_dbfs,
+            "paused": audio.paused,
+            "muted": audio.muted,
+        },
     })
 }
 

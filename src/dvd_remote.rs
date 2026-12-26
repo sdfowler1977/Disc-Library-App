@@ -24,7 +24,10 @@ use crate::disc_optical::ifo::{
 };
 use crate::settings_registry::SettingsRegistry;
 
-pub use playback_engine::{live_frame, unload_all_players, unload_player, DecodedFrame};
+pub use playback_engine::{
+    drain_live_audio, live_frame, unload_all_players, unload_player, DecodedAudioChunk,
+    DecodedFrame,
+};
 pub(crate) use playback_engine::active_player_count;
 
 use disc_io::DiscMedium;

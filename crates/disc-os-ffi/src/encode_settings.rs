@@ -98,13 +98,13 @@ pub enum EncodeVideoCodec {
     Hevc,
     /// The newest codec.
     Av1,
-    /// Apple ProRes 422 Proxy (10-bit 4:2:2 intraframe mezzanine, `apco`).
+    /// SMPTE RDD 36 422 Proxy (10-bit 4:2:2 intraframe mezzanine, `apco`).
     ProResProxy,
-    /// Apple ProRes 422 LT (10-bit 4:2:2 intraframe mezzanine, `apcs`).
+    /// SMPTE RDD 36 422 LT (10-bit 4:2:2 intraframe mezzanine, `apcs`).
     ProResLt,
-    /// Apple ProRes 422 (10-bit 4:2:2 intraframe mezzanine, `apcn`).
+    /// SMPTE RDD 36 422 (10-bit 4:2:2 intraframe mezzanine, `apcn`).
     ProRes422,
-    /// Apple ProRes 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
+    /// SMPTE RDD 36 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
     ProRes422Hq,
 }
 
@@ -129,10 +129,10 @@ impl EncodeVideoCodec {
             Self::H264Intra => "H.264 All-Intra",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
-            Self::ProResProxy => "Apple ProRes 422 Proxy",
-            Self::ProResLt => "Apple ProRes 422 LT",
-            Self::ProRes422 => "Apple ProRes 422",
-            Self::ProRes422Hq => "Apple ProRes 422 HQ",
+            Self::ProResProxy => "SMPTE RDD 36 422 Proxy",
+            Self::ProResLt => "SMPTE RDD 36 422 LT",
+            Self::ProRes422 => "SMPTE RDD 36 422",
+            Self::ProRes422Hq => "SMPTE RDD 36 422 HQ",
         }
     }
 

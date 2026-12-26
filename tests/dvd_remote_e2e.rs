@@ -1233,7 +1233,8 @@ fn live_playback_decodes_real_video_audio_subtitles_and_advances_real_clock() {
     let png_bytes = fs::read(&frame_png).expect("exported frame PNG");
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-    // 5. Native remote window lifecycle (`open` -> `status` -> `close`) runs live over RPC.
+    // 5. Native remote window lifecycle (`open` -> `status` -> `pause` -> `close`) runs live over RPC
+    //    and delivers real decoded PCM audio samples into the native OS AudioOutputSink.
     let win_open = server.structured(
         "dvd_remote",
         json!({"source": disc, "action": "window", "window": "open", "hidden": true}),
@@ -1241,11 +1242,35 @@ fn live_playback_decodes_real_video_audio_subtitles_and_advances_real_clock() {
     assert_eq!(win_open["window_open"], true, "{win_open}");
     assert_eq!(win_open["frame_width"], 64);
     assert_eq!(win_open["frame_height"], 48);
+    assert_eq!(win_open["audio_output"]["backend"], "headless_monitor");
+    assert_eq!(win_open["audio_output"]["sample_rate"], 48000);
+    assert_eq!(win_open["audio_output"]["channels"], 2);
+    assert!(
+        win_open["audio_output"]["samples_written"].as_u64().unwrap_or(0) > 0,
+        "live DVD remote window must write real decoded PCM samples to AudioOutputSink: {win_open}"
+    );
+    assert!(
+        win_open["audio_output"]["chunks_written"].as_u64().unwrap_or(0) >= 1,
+        "live DVD remote window must deliver at least one PCM chunk: {win_open}"
+    );
     let win_status = server.structured(
         "dvd_remote",
         json!({"action": "window", "window": "status"}),
     );
     assert_eq!(win_status["window_open"], true, "{win_status}");
+    assert_eq!(win_status["audio_output"]["paused"], false);
+
+    // Pausing playback immediately pauses and flushes the native audio sink.
+    let _ = server.structured(
+        "dvd_remote",
+        json!({"source": disc, "action": "press", "button": "pause"}),
+    );
+    let win_paused = server.structured(
+        "dvd_remote",
+        json!({"action": "window", "window": "status"}),
+    );
+    assert_eq!(win_paused["audio_output"]["paused"], true, "{win_paused}");
+
     let win_close = server.structured(
         "dvd_remote",
         json!({"action": "window", "window": "close"}),

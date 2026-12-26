@@ -163,6 +163,16 @@ pub struct DecodedFrame {
     pub mean_luma: u8,
 }
 
+/// One decoded interleaved 16-bit PCM audio chunk ready for real-time OS playback.
+#[derive(Clone, Debug)]
+pub struct DecodedAudioChunk {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm_i16: Vec<i16>,
+    pub codec: &'static str,
+    pub pts_ms: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct AudioDecodeResult {
     codec: Option<&'static str>,
@@ -178,6 +188,7 @@ struct AudioDecodeResult {
     stream_channels: usize,
     stream_bit_depth: u16,
     note: Option<String>,
+    pcm_i16: Vec<i16>,
 }
 
 impl AudioDecodeResult {
@@ -187,6 +198,41 @@ impl AudioDecodeResult {
             ..Self::default()
         }
     }
+
+    fn to_chunk(&self, pts_ms: u64) -> Option<DecodedAudioChunk> {
+        if !self.decoded || self.pcm_i16.is_empty() || self.sample_rate == 0 || self.channels == 0 {
+            return None;
+        }
+        Some(DecodedAudioChunk {
+            sample_rate: self.sample_rate,
+            channels: self.channels.min(usize::from(u16::MAX)) as u16,
+            pcm_i16: self.pcm_i16.clone(),
+            codec: self.codec.unwrap_or("pcm"),
+            pts_ms,
+        })
+    }
+}
+
+fn interleave_planar_i16(planes: &[Vec<i16>]) -> Vec<i16> {
+    let ch = planes.len();
+    if ch == 0 {
+        return Vec::new();
+    }
+    let frames = planes.iter().map(Vec::len).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(frames.saturating_mul(ch));
+    for i in 0..frames {
+        for plane in planes {
+            out.push(plane[i]);
+        }
+    }
+    out
+}
+
+fn f32_to_i16_pcm(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -850,6 +896,7 @@ pub(crate) struct LivePlayer {
     stream_source: MediaStreamSource,
     frames: Vec<DecodedFrame>,
     frame_origins: Vec<FrameOrigin>,
+    pending_audio: VecDeque<DecodedAudioChunk>,
     window_index: u64,
     window_start_frame: u64,
     total_frames_decoded: u64,
@@ -876,6 +923,7 @@ impl LivePlayer {
             stream_source: MediaStreamSource::None,
             frames: Vec::new(),
             frame_origins: Vec::new(),
+            pending_audio: VecDeque::new(),
             window_index: 0,
             window_start_frame: 0,
             total_frames_decoded: 0,
@@ -964,7 +1012,23 @@ impl LivePlayer {
                 .sum(),
             MediaStreamSource::None => 0,
         };
-        (frame_bytes.saturating_add(pending_bytes)) as u64
+        let audio_bytes: usize = self
+            .pending_audio
+            .iter()
+            .map(|c| c.pcm_i16.len().saturating_mul(2))
+            .sum();
+        (frame_bytes
+            .saturating_add(pending_bytes)
+            .saturating_add(audio_bytes)) as u64
+    }
+
+    fn enqueue_audio(&mut self, audio: &AudioDecodeResult, pts_ms: u64) {
+        if let Some(chunk) = audio.to_chunk(pts_ms) {
+            while self.pending_audio.len() >= 8 {
+                self.pending_audio.pop_front();
+            }
+            self.pending_audio.push_back(chunk);
+        }
     }
 
     fn sync_origin_to_snapshot(&mut self, local_idx: usize) {
@@ -986,6 +1050,7 @@ impl LivePlayer {
         }
         let budget = PlaybackBudget::active();
         let next_start = self.window_start_frame.saturating_add(self.frames.len() as u64);
+        let window_audio: Option<AudioDecodeResult>;
         let (decoded, origins) = match &mut self.stream_source {
             MediaStreamSource::DvdTitle(st) => {
                 let res = st.decode_window(&budget, next_start, None);
@@ -994,6 +1059,7 @@ impl LivePlayer {
                         self.eos = st.eos && st.pending_pics.is_empty();
                         self.snapshot.subtitle_cues_decoded = st.subtitle_cues_decoded;
                         apply_audio_result_to_snapshot(&mut self.snapshot, &st.last_audio);
+                        window_audio = Some(st.last_audio.clone());
                         pair
                     }
                     Err(_) => {
@@ -1012,6 +1078,7 @@ impl LivePlayer {
                             self.snapshot.audio_substream = st.audio_substream.clone();
                         }
                         apply_audio_result_to_snapshot(&mut self.snapshot, &st.last_audio);
+                        window_audio = Some(st.last_audio.clone());
                         pair
                     }
                     Err(_) => {
@@ -1029,6 +1096,11 @@ impl LivePlayer {
         if decoded.is_empty() {
             self.eos = true;
             return false;
+        }
+
+        if let Some(audio) = window_audio {
+            let pts_ms = decoded.first().map_or(self.snapshot.live_position_ms, |f| f.pts_ms);
+            self.enqueue_audio(&audio, pts_ms);
         }
 
         self.window_start_frame = next_start;
@@ -1290,6 +1362,29 @@ pub fn live_frame(dir: &Path, source: &Path) -> Option<(DecodedFrame, Value)> {
     Some((frame, snap))
 }
 
+/// Drain any newly decoded PCM audio chunks queued for real-time OS playback
+/// from the active disc session.
+pub fn drain_live_audio(dir: &Path, source: &Path) -> Vec<DecodedAudioChunk> {
+    let key = canonical_key(dir, source);
+    let Some(player) = ({
+        let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).map(|e| e.player.clone())
+    }) else {
+        return Vec::new();
+    };
+    let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
+    guard.tick();
+    if !guard.in_title || guard.paused {
+        return Vec::new();
+    }
+    let chunks: Vec<DecodedAudioChunk> = guard.pending_audio.drain(..).collect();
+    if !chunks.is_empty() {
+        guard.resident_bytes = guard.measured_resident_bytes();
+        guard.snapshot.resident_bytes = guard.resident_bytes;
+    }
+    chunks
+}
+
 /// Inputs describing the exact playback target after a remote command or status poll.
 pub(crate) struct PlaybackRequest<'a> {
     pub(crate) medium: &'a DiscMedium,
@@ -1364,6 +1459,15 @@ pub(crate) fn sync_live_playback(
         guard.stream_source = decoded.stream_source;
         guard.frames = decoded.frames;
         guard.frame_origins = decoded.frame_origins;
+        guard.pending_audio.clear();
+        let initial_ms = if req.reset_clock {
+            req.chapter_anchor_ms
+        } else {
+            req.session_position_ms.max(req.chapter_anchor_ms)
+        };
+        if req.in_title && decoded.media_backed {
+            guard.enqueue_audio(&decoded.audio, initial_ms);
+        }
         guard.window_index = 0;
         guard.window_start_frame = 0;
         guard.total_frames_decoded = guard.frames.len() as u64;
@@ -1375,11 +1479,6 @@ pub(crate) fn sync_live_playback(
         guard.menu_domain = req.menu_domain;
         guard.current_frame_idx = 0;
         guard.frames_presented = if guard.frames.is_empty() { 0 } else { 1 };
-        let initial_ms = if req.reset_clock {
-            req.chapter_anchor_ms
-        } else {
-            req.session_position_ms.max(req.chapter_anchor_ms)
-        };
         guard.anchor_ms = initial_ms;
         guard.started_at = if req.in_title && !req.paused && decoded.media_backed {
             Some(Instant::now())
@@ -2296,6 +2395,11 @@ fn decode_dvd_audio(
                             peak = peak.max(i32::from(s).unsigned_abs());
                         }
                     }
+                    let pcm_i16 = if samples > 0 {
+                        interleave_planar_i16(&pcm.planes)
+                    } else {
+                        Vec::new()
+                    };
                     AudioDecodeResult {
                         codec: Some("ac3"),
                         decoded: samples > 0,
@@ -2310,6 +2414,7 @@ fn decode_dvd_audio(
                         stream_channels: pcm.channels,
                         stream_bit_depth: 16,
                         note: None,
+                        pcm_i16,
                     }
                 }
                 Err(ac3_err) => {
@@ -2317,6 +2422,7 @@ fn decode_dvd_audio(
                         let peak = pcm.samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
                         let frames = pcm.samples.len() / pcm.channels.max(1);
                         if frames > 0 {
+                            let pcm_i16 = f32_to_i16_pcm(&pcm.samples);
                             return AudioDecodeResult {
                                 codec: Some("mp2"),
                                 decoded: true,
@@ -2331,6 +2437,7 @@ fn decode_dvd_audio(
                                 stream_channels: pcm.channels,
                                 stream_bit_depth: 16,
                                 note: None,
+                                pcm_i16,
                             };
                         }
                     }
@@ -2348,6 +2455,7 @@ fn decode_dvd_audio(
                         stream_channels: 0,
                         stream_bit_depth: 0,
                         note: Some(format!("AC-3 decode failed: {ac3_err}")),
+                        pcm_i16: Vec::new(),
                     }
                 }
             }
@@ -2360,6 +2468,11 @@ fn decode_dvd_audio(
                 Ok(pcm) => {
                     let peak = pcm.samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
                     let frames = pcm.samples.len() / pcm.channels.max(1);
+                    let pcm_i16 = if frames > 0 {
+                        f32_to_i16_pcm(&pcm.samples)
+                    } else {
+                        Vec::new()
+                    };
                     AudioDecodeResult {
                         codec: Some("mp2"),
                         decoded: frames > 0,
@@ -2374,6 +2487,7 @@ fn decode_dvd_audio(
                         stream_channels: pcm.channels,
                         stream_bit_depth: 16,
                         note: None,
+                        pcm_i16,
                     }
                 }
                 Err(err) => AudioDecodeResult {
@@ -2390,6 +2504,7 @@ fn decode_dvd_audio(
                     stream_channels: 0,
                     stream_bit_depth: 0,
                     note: Some(format!("MP2 decode failed: {err}")),
+                    pcm_i16: Vec::new(),
                 },
             }
         }
@@ -2414,6 +2529,7 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
     let sample_rate = first_hdr.sample_rate;
     let mut total_sample_frames = 0usize;
     let mut peak_norm = 0.0f32;
+    let mut pcm_i16 = Vec::new();
 
     for (hdr, payload) in packets {
         let ch = hdr.channels.max(1);
@@ -2424,14 +2540,12 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
                     for s in frame.chunks_exact(2) {
                         let v = i16::from_be_bytes([s[0], s[1]]);
                         peak_norm = peak_norm.max((f32::from(v) / 32768.0).abs());
+                        pcm_i16.push(v);
                     }
                     total_sample_frames += 1;
                 }
             }
             20 => {
-                // DVD 20-bit LPCM packs 2 sample frames of `ch` channels into `5 * ch` bytes:
-                // first `4 * ch` bytes hold the 16 MSBs (2 samples × ch × 2B BE),
-                // trailing `ch` bytes hold two 4-bit low nibbles per channel.
                 let group_bytes = ch * 5;
                 let hi_bytes = ch * 4;
                 for grp in payload.chunks_exact(group_bytes) {
@@ -2447,14 +2561,13 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
                             };
                             let val20 = (i32::from(hi) << 4) | i32::from(lo_nib);
                             peak_norm = peak_norm.max((val20 as f32 / 524_288.0).abs());
+                            pcm_i16.push(hi);
                         }
                         total_sample_frames += 1;
                     }
                 }
             }
             24 => {
-                // DVD 24-bit LPCM packs 2 sample frames of `ch` channels into `6 * ch` bytes:
-                // first `4 * ch` bytes hold the 16 MSBs, trailing `2 * ch` bytes hold the 8 LSBs.
                 let group_bytes = ch * 6;
                 let hi_bytes = ch * 4;
                 for grp in payload.chunks_exact(group_bytes) {
@@ -2465,6 +2578,7 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
                             let lo = grp[hi_bytes + sample_idx * ch + c];
                             let val24 = (i32::from(hi) << 8) | i32::from(lo);
                             peak_norm = peak_norm.max((val24 as f32 / 8_388_608.0).abs());
+                            pcm_i16.push(hi);
                         }
                         total_sample_frames += 1;
                     }
@@ -2489,6 +2603,7 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
             stream_channels: channels,
             stream_bit_depth: bit_depth,
             note: Some("DVD LPCM packet carried zero complete sample frames".into()),
+            pcm_i16: Vec::new(),
         };
     }
 
@@ -2506,6 +2621,7 @@ fn decode_dvd_lpcm_packets(packets: &[(DvdLpcmHeader, Vec<u8>)]) -> AudioDecodeR
         stream_channels: channels,
         stream_bit_depth: bit_depth,
         note: None,
+        pcm_i16,
     }
 }
 
@@ -2520,6 +2636,7 @@ fn decode_bluray_lpcm(bytes: &[u8]) -> AudioDecodeResult {
     let mut parsed_channels = 0usize;
     let mut parsed_depth = 0u16;
     let mut packet_count = 0usize;
+    let mut pcm_i16 = Vec::new();
 
     while pos + 4 <= bytes.len() {
         let payload_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
@@ -2575,27 +2692,28 @@ fn decode_bluray_lpcm(bytes: &[u8]) -> AudioDecodeResult {
         for frame in payload.chunks_exact(frame_bytes) {
             for c in 0..channels {
                 let off = c * bytes_per_sample;
-                let norm = match depth {
+                let (norm, sample16) = match depth {
                     16 => {
                         let v = i16::from_be_bytes([frame[off], frame[off + 1]]);
-                        (f32::from(v) / 32768.0).abs()
+                        ((f32::from(v) / 32768.0).abs(), v)
                     }
                     20 => {
                         let raw = ((i32::from(frame[off] as i8)) << 16)
                             | (i32::from(frame[off + 1]) << 8)
                             | i32::from(frame[off + 2]);
                         let v20 = raw >> 4;
-                        (v20 as f32 / 524_288.0).abs()
+                        ((v20 as f32 / 524_288.0).abs(), (v20 >> 4) as i16)
                     }
                     24 => {
                         let v24 = ((i32::from(frame[off] as i8)) << 16)
                             | (i32::from(frame[off + 1]) << 8)
                             | i32::from(frame[off + 2]);
-                        (v24 as f32 / 8_388_608.0).abs()
+                        ((v24 as f32 / 8_388_608.0).abs(), (v24 >> 8) as i16)
                     }
-                    _ => 0.0,
+                    _ => (0.0, 0),
                 };
                 peak_norm = peak_norm.max(norm);
+                pcm_i16.push(sample16);
             }
             total_frames += 1;
         }
@@ -2616,6 +2734,7 @@ fn decode_bluray_lpcm(bytes: &[u8]) -> AudioDecodeResult {
             stream_channels: parsed_channels,
             stream_bit_depth: parsed_depth,
             note: Some("Blu-ray HDMV LPCM header invalid or contained zero sample frames".into()),
+            pcm_i16: Vec::new(),
         };
     }
 
@@ -2633,6 +2752,7 @@ fn decode_bluray_lpcm(bytes: &[u8]) -> AudioDecodeResult {
         stream_channels: parsed_channels,
         stream_bit_depth: parsed_depth,
         note: None,
+        pcm_i16,
     }
 }
 
@@ -2734,6 +2854,7 @@ fn inspect_dts_bitstream_honestly(bytes: &[u8]) -> AudioDecodeResult {
         } else {
             "no valid DTS core syncframes found; PCM not decoded".into()
         }),
+        pcm_i16: Vec::new(),
     }
 }
 
@@ -2806,6 +2927,7 @@ fn decode_bluray_eac3(bytes: &[u8]) -> AudioDecodeResult {
                         peak = peak.max(i32::from(s).unsigned_abs());
                     }
                 }
+                let pcm_i16 = interleave_planar_i16(&pcm.planes);
                 return AudioDecodeResult {
                     codec: Some("eac3"),
                     decoded: true,
@@ -2820,6 +2942,7 @@ fn decode_bluray_eac3(bytes: &[u8]) -> AudioDecodeResult {
                     stream_channels: if eac3_ch > 0 { eac3_ch } else { pcm.channels },
                     stream_bit_depth: 16,
                     note: None,
+                    pcm_i16,
                 };
             }
         }
@@ -2847,6 +2970,7 @@ fn decode_bluray_eac3(bytes: &[u8]) -> AudioDecodeResult {
         } else {
             "E-AC3 track contained no valid syncframes; PCM not decoded".into()
         }),
+        pcm_i16: Vec::new(),
     }
 }
 
@@ -2861,6 +2985,11 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                         peak = peak.max(i32::from(s).unsigned_abs());
                     }
                 }
+                let pcm_i16 = if samples > 0 {
+                    interleave_planar_i16(&pcm.planes)
+                } else {
+                    Vec::new()
+                };
                 AudioDecodeResult {
                     codec: Some("ac3"),
                     decoded: samples > 0,
@@ -2875,6 +3004,7 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                     stream_channels: pcm.channels,
                     stream_bit_depth: 16,
                     note: None,
+                    pcm_i16,
                 }
             }
             Err(err) => AudioDecodeResult {
@@ -2891,6 +3021,7 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                 stream_channels: 0,
                 stream_bit_depth: 0,
                 note: Some(format!("AC-3 decode failed: {err}")),
+                pcm_i16: Vec::new(),
             },
         },
         transport::Codec::Eac3 => decode_bluray_eac3(&track.bytes),
@@ -2899,6 +3030,11 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
             Ok(pcm) => {
                 let peak = pcm.samples.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
                 let frames = pcm.samples.len() / pcm.channels.max(1);
+                let pcm_i16 = if frames > 0 {
+                    f32_to_i16_pcm(&pcm.samples)
+                } else {
+                    Vec::new()
+                };
                 AudioDecodeResult {
                     codec: Some("mp2"),
                     decoded: frames > 0,
@@ -2913,6 +3049,7 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                     stream_channels: pcm.channels,
                     stream_bit_depth: 16,
                     note: None,
+                    pcm_i16,
                 }
             }
             Err(err) => AudioDecodeResult {
@@ -2929,6 +3066,7 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                 stream_channels: 0,
                 stream_bit_depth: 0,
                 note: Some(format!("MP2 decode failed: {err}")),
+                pcm_i16: Vec::new(),
             },
         },
         transport::Codec::Dts => inspect_dts_bitstream_honestly(&track.bytes),

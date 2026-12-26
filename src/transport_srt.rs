@@ -3024,6 +3024,7 @@ pub struct Link {
     receiver: ReceiveBuffer,
     correction: FecDecoder,
     key: Option<KeyMaterial>,
+    encrypted_since_seq: Option<u32>,
     next_message_number: u32,
     acknowledged: Option<u32>,
     last_nak_us: u64,
@@ -3049,6 +3050,7 @@ impl Link {
             receiver,
             correction: FecDecoder::new(),
             key,
+            encrypted_since_seq: None,
             next_message_number: 0,
             acknowledged: None,
             last_nak_us: 0,
@@ -3267,8 +3269,13 @@ impl Link {
         );
         packet.retransmission = sent.sends.saturating_sub(1).min(7) as u8;
         if let Some(key) = &self.key {
-            packet.encrypted = true;
-            packet.payload = key.seal(sent.sequence, &sent.payload)?;
+            if self
+                .encrypted_since_seq
+                .is_none_or(|start| sent.sequence >= start)
+            {
+                packet.encrypted = true;
+                packet.payload = key.seal(sent.sequence, &sent.payload)?;
+            }
         }
         Ok(packet)
     }
@@ -3380,12 +3387,21 @@ impl SocketLink {
         getrandom::fill(&mut local).map_err(|e| format!("random nonce: {e}"))?;
         let deadline = Instant::now().checked_add(timeout).ok_or("timeout is too large")?;
         self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
+        let mut deferred_proof: Option<Vec<u8>> = None;
         let peer = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
-            if let Some(message) = self.receive(left.min(Duration::from_millis(20)))?
-                .into_iter().find(|m| m.payload.len() == 17 && m.payload[0] == b'N') {
-                let mut nonce = [0u8; 16]; nonce.copy_from_slice(&message.payload[1..]);
+            let mut found = None;
+            for message in self.receive_step(left.min(Duration::from_millis(20)))? {
+                if found.is_none() && message.payload.len() == 17 && message.payload[0] == b'N' {
+                    let mut nonce = [0u8; 16];
+                    nonce.copy_from_slice(&message.payload[1..]);
+                    found = Some(nonce);
+                } else if deferred_proof.is_none() && message.payload.first() == Some(&b'P') {
+                    deferred_proof = Some(message.payload);
+                }
+            }
+            if let Some(nonce) = found {
                 break nonce;
             }
         };
@@ -3396,6 +3412,7 @@ impl SocketLink {
         let mut salt = [0u8; 16]; salt.copy_from_slice(&digest[..16]);
         let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
         let proof_key = derive_key(&config, 5)?;
+        let established_key = KeyMaterial::establish(&config)?;
         let mut own_input = Vec::from(local); own_input.extend_from_slice(&peer);
         let own_proof = hmac_sha256(&proof_key, &own_input);
         self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
@@ -3405,15 +3422,26 @@ impl SocketLink {
             .checked_add(timeout)
             .ok_or("timeout is too large")?;
         loop {
-            let left = proof_deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() { return Err("passphrase proof timed out".into()); }
-            for message in self.receive(left.min(Duration::from_millis(20)))? {
+            let batch = if let Some(payload) = deferred_proof.take() {
+                vec![ReassembledMessage {
+                    message_number: 0,
+                    timestamp_us: now_us() as u32,
+                    payload,
+                }]
+            } else {
+                let left = proof_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Err("passphrase proof timed out".into()); }
+                self.receive_step(left.min(Duration::from_millis(20)))?
+            };
+            for message in batch {
                 if message.payload.first() == Some(&b'P') {
                     if message.payload.len() != 33 { return Err("invalid passphrase proof".into()); }
                     let mut diff = 0u8;
                     for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
                     if diff != 0 { return Err("passphrase proof failed".into()); }
-                    self.link.key = Some(KeyMaterial::establish(&config)?);
+                    self.link.encrypted_since_seq = Some(self.link.sender.next_sequence);
+                    self.link.key = Some(established_key);
+                    self.flush()?;
                     return Ok(());
                 }
             }
@@ -3615,7 +3643,7 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error) if transient_udp_error(&error) => {
                     if self.peer.is_some() {
                         action = self.handshake.on_timer(now_us());
                         if matches!(action, HandshakeAction::Wait) {
@@ -3683,7 +3711,7 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error) if transient_udp_error(&error) => {
                     action = self.handshake.on_timer(now_us());
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
@@ -3709,6 +3737,56 @@ impl SocketLink {
         Ok(count)
     }
 
+    /// Drain all datagrams currently queued in the OS UDP receive buffer
+    /// without blocking, then flush any resulting acknowledgements, loss
+    /// reports, or retransmissions.
+    pub fn pump_nonblocking(&mut self) -> R<Vec<ReassembledMessage>> {
+        self.socket
+            .set_nonblocking(true)
+            .map_err(|error| format!("set nonblocking mode on socket: {error}"))?;
+        let mut messages = Vec::new();
+        let mut buffer = [0u8; 65_536];
+        let mut drained = 0usize;
+        let read_res: R<()> = loop {
+            if drained >= 256 {
+                break Ok(());
+            }
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    drained += 1;
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) => messages.extend(whole),
+                        Ok(LinkEvent::Control(_)) => {}
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error) if wait_expired(&error) => break Ok(()),
+                Err(error) if transient_udp_error(&error) => {
+                    drained += 1;
+                    continue;
+                }
+                Err(error) => break Err(format!("read from the socket: {error}")),
+            }
+        };
+        let restore_res = self
+            .socket
+            .set_nonblocking(false)
+            .map_err(|error| format!("restore blocking mode on socket: {error}"));
+        read_res?;
+        restore_res?;
+        self.flush()?;
+        Ok(messages)
+    }
+
     /// Read from the socket until the time is up, and hand back the messages
     /// that came whole.
     ///
@@ -3717,8 +3795,8 @@ impl SocketLink {
     /// they are produced. The wait ends when the timeout the caller states
     /// has passed; the messages that arrived before then are returned.
     pub fn receive(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        let mut messages = self.pump_nonblocking()?;
         let deadline = Instant::now() + timeout;
-        let mut messages = Vec::new();
         loop {
             self.flush()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3749,7 +3827,52 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error) if transient_udp_error(&error) => {}
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+        self.flush()?;
+        Ok(messages)
+    }
+
+    /// Read from the socket until at least one complete message is reassembled
+    /// or `timeout` elapses. Used during passphrase negotiation so subsequent
+    /// encrypted data packets stay untouched in the OS socket buffer until the
+    /// session key is installed.
+    fn receive_step(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        let deadline = Instant::now() + timeout;
+        let mut messages = Vec::new();
+        loop {
+            self.flush()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.read_slice())))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) if !whole.is_empty() => {
+                            messages.extend(whole);
+                            break;
+                        }
+                        Ok(LinkEvent::Data(_)) | Ok(LinkEvent::Control(_)) => {}
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error) if transient_udp_error(&error) => {}
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
@@ -3818,5 +3941,16 @@ fn now_us() -> u64 {
 /// failed.
 fn wait_expired(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// Whether a UDP `recv_from` error is transient (timeout or an ICMP
+/// Port Unreachable reset delivered asynchronously as `ConnectionReset` on
+/// Windows or `ConnectionRefused` on Unix).
+fn transient_udp_error(error: &std::io::Error) -> bool {
+    wait_expired(error)
+        || matches!(
+            error.kind(),
+            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+        )
 }
 

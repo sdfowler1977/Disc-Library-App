@@ -1,6 +1,5 @@
-//! Owned pure-Rust SMPTE RDD 36 (Apple ProRes 422) 10-bit 4:2:2 intraframe
-//! mezzanine encoder and decoder for edit-ready NLE ingest (Premiere Pro,
-//! DaVinci Resolve, Final Cut Pro).
+//! Owned pure-Rust SMPTE RDD 36 10-bit 4:2:2 intraframe mezzanine encoder
+//! and decoder for edit-ready NLE ingest.
 //!
 //! Supports all four standard 4:2:2 profiles (`apco` Proxy, `apcs` LT, `apcn`
 //! Standard, `apch` HQ), writes spec-compliant `icpf` frame containers with
@@ -12,16 +11,16 @@ use std::f64::consts::PI;
 
 pub type R<T> = Result<T, String>;
 
-/// SMPTE RDD 36 Apple ProRes 422 mezzanine profile.
+/// SMPTE RDD 36 4:2:2 intraframe mezzanine profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProResProfile {
-    /// Apple ProRes 422 Proxy (`apco`) — lightweight offline proxy editing.
+    /// SMPTE RDD 36 422 Proxy (`apco`) — lightweight offline proxy editing.
     Proxy,
-    /// Apple ProRes 422 LT (`apcs`) — broadcast / compact mezzanine.
+    /// SMPTE RDD 36 422 LT (`apcs`) — broadcast / compact mezzanine.
     Lt,
-    /// Apple ProRes 422 (`apcn`) — standard edit-ready mezzanine.
+    /// SMPTE RDD 36 422 (`apcn`) — standard edit-ready mezzanine.
     Standard,
-    /// Apple ProRes 422 HQ (`apch`) — high-bitrate mastering mezzanine.
+    /// SMPTE RDD 36 422 HQ (`apch`) — high-bitrate mastering mezzanine.
     Hq,
 }
 
@@ -49,10 +48,10 @@ impl ProResProfile {
     /// QuickTime `stsd` 32-byte Pascal compressor name.
     pub fn compressor_name(self) -> [u8; 32] {
         let text = match self {
-            Self::Proxy => "Apple ProRes 422 Proxy",
-            Self::Lt => "Apple ProRes 422 LT",
-            Self::Standard => "Apple ProRes 422",
-            Self::Hq => "Apple ProRes 422 HQ",
+            Self::Proxy => "SMPTE RDD 36 422 Proxy",
+            Self::Lt => "SMPTE RDD 36 422 LT",
+            Self::Standard => "SMPTE RDD 36 422",
+            Self::Hq => "SMPTE RDD 36 422 HQ",
         };
         let mut out = [0u8; 32];
         let len = text.len().min(31);
@@ -229,7 +228,7 @@ pub struct DecodedProResFrame {
     pub cr10: Vec<u16>,
 }
 
-/// SMPTE RDD 36 Apple ProRes 422 encoder.
+/// SMPTE RDD 36 4:2:2 intraframe mezzanine encoder.
 #[derive(Clone, Debug)]
 pub struct ProResEncoder {
     pub width: usize,
@@ -372,7 +371,7 @@ impl ProResEncoder {
         out.extend_from_slice(&frame_header_size.to_be_bytes());
         out.push(0); // reserved
         out.push(0); // bitstream_version = 0 (4:2:2)
-        out.extend_from_slice(b"dl42"); // encoder identifier
+        out.extend_from_slice(b"    "); // neutral creator placeholder (no creator/tool tag)
         out.extend_from_slice(&(w as u16).to_be_bytes());
         out.extend_from_slice(&(h as u16).to_be_bytes());
         out.push(0x80); // chroma_format=2 (4:2:2), progressive=0
@@ -402,7 +401,7 @@ impl ProResEncoder {
     }
 }
 
-/// Decode a complete SMPTE RDD 36 `icpf` Apple ProRes 422 frame back into
+/// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 intraframe back into
 /// 10-bit planar YUV 4:2:2 samples.
 pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if frame.len() < 16 || &frame[4..8] != b"icpf" {
@@ -506,14 +505,23 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
                 .ok_or("ProRes slice data truncated")?;
             data_pos += sl_len;
             if sl.len() < 6 {
-                return Err("ProRes slice header truncated".into());
+                return Err("SMPTE RDD 36 slice header truncated".into());
             }
             let sl_hdr_size = usize::from(sl[0] >> 3);
+            if sl_hdr_size < 6 || sl_hdr_size > sl.len() {
+                return Err(format!(
+                    "SMPTE RDD 36 invalid slice header size {sl_hdr_size} (slice {} bytes)",
+                    sl.len()
+                ));
+            }
+            if sl[1] == 0 {
+                return Err("SMPTE RDD 36 invalid zero quantization scale".into());
+            }
             let qscale = decode_qscale(sl[1]);
             let y_bytes = u16::from_be_bytes([sl[2], sl[3]]) as usize;
             let cb_bytes = u16::from_be_bytes([sl[4], sl[5]]) as usize;
             if sl_hdr_size + y_bytes + cb_bytes > sl.len() {
-                return Err("ProRes slice component lengths exceed slice size".into());
+                return Err("SMPTE RDD 36 slice component lengths exceed slice size".into());
             }
             let y_stream = &sl[sl_hdr_size..sl_hdr_size + y_bytes];
             let cb_stream = &sl[sl_hdr_size + y_bytes..sl_hdr_size + y_bytes + cb_bytes];
@@ -541,6 +549,11 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
             mb_x += mb_count;
         }
     }
+    if data_pos != pic_size {
+        return Err(format!(
+            "SMPTE RDD 36 picture size mismatch: consumed {data_pos} bytes, header declares {pic_size}"
+        ));
+    }
 
     Ok(DecodedProResFrame {
         width,
@@ -555,21 +568,21 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
 
 fn fps_to_prores_code(fps: (u32, u32)) -> u8 {
     let rate = f64::from(fps.0) / f64::from(fps.1.max(1));
-    if (rate - 23.976).abs() < 0.05 {
+    if (rate - (24_000.0 / 1001.0)).abs() < 0.01 {
         1
-    } else if (rate - 24.0).abs() < 0.05 {
+    } else if (rate - 24.0).abs() < 0.01 {
         2
-    } else if (rate - 25.0).abs() < 0.05 {
+    } else if (rate - 25.0).abs() < 0.01 {
         3
-    } else if (rate - 29.97).abs() < 0.05 {
+    } else if (rate - (30_000.0 / 1001.0)).abs() < 0.01 {
         4
-    } else if (rate - 30.0).abs() < 0.05 {
+    } else if (rate - 30.0).abs() < 0.01 {
         5
-    } else if (rate - 50.0).abs() < 0.05 {
+    } else if (rate - 50.0).abs() < 0.01 {
         6
-    } else if (rate - 59.94).abs() < 0.05 {
+    } else if (rate - (60_000.0 / 1001.0)).abs() < 0.01 {
         7
-    } else if (rate - 60.0).abs() < 0.05 {
+    } else if (rate - 60.0).abs() < 0.01 {
         8
     } else {
         0
@@ -889,6 +902,19 @@ impl<'a> BitReader<'a> {
         self.buf.len().saturating_mul(8).saturating_sub(self.bit_pos)
     }
 
+    fn remaining_bits_all_zero(&self) -> bool {
+        let mut p = self.bit_pos;
+        let total = self.buf.len().saturating_mul(8);
+        while p < total {
+            let bit = (self.buf[p / 8] >> (7 - (p % 8))) & 1;
+            if bit != 0 {
+                return false;
+            }
+            p += 1;
+        }
+        true
+    }
+
     fn get_bit(&mut self) -> Option<u8> {
         let byte_idx = self.bit_pos / 8;
         if byte_idx >= self.buf.len() {
@@ -1067,22 +1093,31 @@ fn decode_component(
     let mut prev_level = 2u32;
     let total_ac = 63 * num_blocks;
     let mut pos = 0usize;
-    while pos < total_ac && br.remaining_bits() >= 2 {
-        let run_cb = RUN_CODEBOOK[(prev_run as usize).min(RUN_CODEBOOK.len() - 1)];
-        let Some(run) = decode_codeword(&mut br, run_cb) else {
-            break;
-        };
-        pos = pos.saturating_add(run as usize);
-        if pos >= total_ac {
+    while pos < total_ac {
+        let rem = br.remaining_bits();
+        if rem == 0 {
             break;
         }
+        // Standard SMPTE RDD 36 byte-alignment padding after the final non-zero
+        // AC coefficient consists exclusively of 1..=7 trailing zero bits.
+        if rem < 8 && br.remaining_bits_all_zero() {
+            break;
+        }
+        let run_cb = RUN_CODEBOOK[(prev_run as usize).min(RUN_CODEBOOK.len() - 1)];
+        let run = decode_codeword(&mut br, run_cb)
+            .ok_or("SMPTE RDD 36 truncated or malformed AC run codeword")?;
+        pos = pos.saturating_add(run as usize);
+        if pos >= total_ac {
+            return Err(format!(
+                "SMPTE RDD 36 AC run overflow (pos={pos} >= total_ac={total_ac})"
+            ));
+        }
         let lev_cb = LEVEL_CODEBOOK[(prev_level as usize).min(LEVEL_CODEBOOK.len() - 1)];
-        let Some(level_minus_1) = decode_codeword(&mut br, lev_cb) else {
-            break;
-        };
-        let Some(sign_bit) = br.get_bit() else {
-            break;
-        };
+        let level_minus_1 = decode_codeword(&mut br, lev_cb)
+            .ok_or("SMPTE RDD 36 truncated AC level codeword")?;
+        let sign_bit = br
+            .get_bit()
+            .ok_or("SMPTE RDD 36 truncated AC sign bit")?;
         let abs_lv = level_minus_1 + 1;
         let signed = if sign_bit != 0 {
             -(abs_lv as i32)
@@ -1095,6 +1130,10 @@ fn decode_component(
         prev_run = run;
         prev_level = abs_lv;
         pos += 1;
+    }
+    let trailing = br.remaining_bits();
+    if trailing >= 8 || (trailing > 0 && !br.remaining_bits_all_zero()) {
+        return Err("SMPTE RDD 36 unexpected trailing bits after AC coefficient stream".into());
     }
 
     let mut out = Vec::with_capacity(num_blocks);
@@ -1160,9 +1199,309 @@ mod tests {
             };
             assert!(
                 psnr_y >= 34.0,
-                "ProRes {:?} Y PSNR too low: {psnr_y:.2} dB",
+                "SMPTE RDD 36 {:?} Y PSNR too low: {psnr_y:.2} dB",
                 profile
             );
         }
+    }
+
+    #[test]
+    fn smpte_rdd36_known_answer_handcrafted_bitstream_decodes_to_exact_reference() {
+        // Construct a byte-exact 16x16 SMPTE RDD 36 `icpf` frame directly from
+        // the specification without calling `ProResEncoder`:
+        // - Flat quantization matrix qmat[k] = 4, qscale = 1 (dequant step = 4).
+        // - Luma (4 blocks):
+        //   * Block 0 DC = +16 (dequant = 64 -> spatial DC offset = 64 * 0.25 / 8 = +2 => 514),
+        //     plus AC at scan_idx=1 (u=1, v=0) = +20 (dequant = 80).
+        //   * Blocks 1..3 DC = +16 (delta = 0), all AC = 0 -> uniform spatial value 514.
+        // - Cb (2 blocks): DC = -16 (spatial DC = 510), all AC = 0.
+        // - Cr (2 blocks): DC = +32 (spatial DC = 516), all AC = 0.
+        let qmat = [4u8; 64];
+
+        // Hand-pack Luma component bits per SMPTE RDD 36 §7.1.1.1:
+        // FIRST_DC_CODEBOOK = 0xB8 -> rice_order=5, exp_order=6, switch_bits=0, first_exp=32.
+        // DC0 = +16 -> unsigned = 32 == first_exp -> exp-Golomb:
+        //   adjusted = 32 - 32 + 64 = 64 (k=6), zeros = 6 - 6 + 0 + 1 = 1 -> bits: 0, 1, 000000 (8 bits = 0x40).
+        // Delta DC1..DC3 = 0 -> unsigned = 0:
+        //   * DC1: prev_delta=3 -> DC_CODEBOOK[3]=0x4D (rice=2, exp=3, switch=1): val=0 -> q=0 -> 1, 00 (3 bits)
+        //   * DC2: prev_delta=0 -> DC_CODEBOOK[0]=0x04 (rice=0, exp=1, switch=0): val=0 -> q=0 -> 1 (1 bit)
+        //   * DC3: prev_delta=0 -> DC_CODEBOOK[0]=0x04: val=0 -> 1 (1 bit)
+        // AC: first coefficient at pos=0 (block 0, scan_idx=1 -> u=1, v=0), run=0, level=+20:
+        //   * run=0 with prev_run=4 -> RUN_CODEBOOK[4]=0x04 (rice=0, exp=1, switch=0): val=0 -> 1 (1 bit)
+        //   * level-1 = 19 with prev_level=2 -> LEVEL_CODEBOOK[2]=0x05 (rice=0, exp=1, switch=1, first_exp=2):
+        //     adjusted = 19 - 2 + 2 = 19 (k=4, 0b10011), zeros = 4 - 1 + 1 + 1 = 5 -> 00000, 1, 0011 (10 bits)
+        //   * sign = 0 (positive, 1 bit)
+        // Total bits = 8 + 3 + 1 + 1 + 1 + 10 + 1 = 25 bits -> 4 bytes padded with 7 zero bits:
+        //   Byte 0: 0100_0000 = 0x40
+        //   Byte 1: 100_1_1_1_00 = 0x9C
+        //   Byte 2: 000_1_0011 = 0x13
+        //   Byte 3: 0_0000000 = 0x00
+        let y_stream: [u8; 4] = [0x40, 0x9C, 0x13, 0x00];
+
+        // Cb (2 blocks): DC0 = -16 -> unsigned = 31 (< 32, q=0, rem=31=0b11111) -> 1_11111 (6 bits)
+        // DC1 delta = 0 (prev_delta=3 -> 0x4D, rice=2) -> 1_00 (3 bits). Total 9 bits -> 0xFC, 0x80?
+        // Wait: bit0..5 = 111111, bit6..8 = 100 -> Byte0 = 1111_1110 = 0xFE, Byte1 = 0_0000000 = 0x00.
+        let cb_stream: [u8; 2] = [0xFE, 0x00];
+
+        // Cr (2 blocks): DC0 = +32 -> unsigned = 64 -> adjusted = 64 - 32 + 64 = 96 (k=6, rem=32=0b100000),
+        //   zeros = 1 -> 0_1_100000 (8 bits = 0x60).
+        // DC1 delta = 0 (prev_delta=3 -> 0x4D, rice=2) -> 1_00 (3 bits) -> Byte1 = 100_00000 = 0x80.
+        let cr_stream: [u8; 2] = [0x60, 0x80];
+
+        // Build 1 slice (header 6 bytes + y + cb + cr = 14 bytes).
+        let mut slice = Vec::new();
+        slice.push(6u8 << 3); // sl_hdr_size = 6
+        slice.push(1u8); // qscale = 1
+        slice.extend_from_slice(&(y_stream.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&(cb_stream.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&y_stream);
+        slice.extend_from_slice(&cb_stream);
+        slice.extend_from_slice(&cr_stream);
+        assert_eq!(slice.len(), 14);
+
+        let pic_size = 8 + 2 + slice.len();
+        let frame_hdr_size = 20 + 64 + 64;
+        let total_size = 8 + frame_hdr_size + pic_size;
+
+        let mut frame = Vec::with_capacity(total_size);
+        frame.extend_from_slice(&(total_size as u32).to_be_bytes());
+        frame.extend_from_slice(b"icpf");
+        frame.extend_from_slice(&(frame_hdr_size as u16).to_be_bytes());
+        frame.push(0); // reserved
+        frame.push(0); // version 0
+        frame.extend_from_slice(b"    "); // neutral creator
+        frame.extend_from_slice(&16u16.to_be_bytes()); // width
+        frame.extend_from_slice(&16u16.to_be_bytes()); // height
+        frame.push(0x80); // 4:2:2 progressive
+        frame.push(0x12); // frame_rate_code = 2 (24 fps)
+        frame.extend_from_slice(&[1, 1, 1]); // BT.709 primaries/transfer/matrix
+        frame.extend_from_slice(&[0, 0, 0x03]); // qmat_flags = load luma + chroma
+        frame.extend_from_slice(&qmat);
+        frame.extend_from_slice(&qmat);
+        // Picture header
+        frame.push(8u8 << 3);
+        frame.extend_from_slice(&(pic_size as u32).to_be_bytes());
+        frame.extend_from_slice(&1u16.to_be_bytes()); // 1 slice
+        frame.push(0x00); // log2_slice_mb_w = 0 (1 MB wide)
+        frame.extend_from_slice(&(slice.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&slice);
+
+        let dec = decode_prores_frame(&frame).expect("handcrafted SMPTE RDD 36 vector must decode");
+        assert_eq!(dec.width, 16);
+        assert_eq!(dec.height, 16);
+        assert_eq!(dec.frame_rate_code, 2);
+        assert_eq!(dec.color, ProResColor::default());
+
+        // Exact analytical reference for Block 0 (x in 0..8, y in 0..8):
+        // DC = 64 * 0.25 * (1/sqrt(8))^2 = 2.0
+        // AC(u=1,v=0) = 80 * 0.25 * sqrt(2/8) * cos((2x+1)*pi/16) * sqrt(1/8)
+        //             = 20 * (sqrt(2)/8) * cos((2x+1)*pi/16)
+        for y in 0..8 {
+            for x in 0..8 {
+                let dc_term = 2.0;
+                let ac_term = 20.0 * (2.0f64.sqrt() / 8.0) * (((2 * x + 1) as f64) * PI / 16.0).cos();
+                let expected = (512.0 + dc_term + ac_term).round() as u16;
+                let actual = dec.y10[y * 16 + x];
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "pixel ({x},{y}): expected {expected}, got {actual}"
+                );
+            }
+        }
+        // Blocks 1, 2, 3 have DC = +16 (offset +2 -> 514) and zero AC.
+        assert_eq!(dec.y10[0 * 16 + 8], 514);
+        assert_eq!(dec.y10[8 * 16 + 0], 514);
+        assert_eq!(dec.y10[8 * 16 + 8], 514);
+        // Cb = 512 - 2 = 510, Cr = 512 + 4 = 516 across every pixel.
+        assert!(dec.cb10.iter().all(|&v| v == 510));
+        assert!(dec.cr10.iter().all(|&v| v == 516));
+    }
+
+    #[test]
+    fn smpte_rdd36_encoder_output_conforms_to_independent_spec_header_parser() {
+        let w = 48usize;
+        let h = 32usize;
+        let y10: Vec<u16> = (0..w * h).map(|i| (128 + (i * 7) % 700) as u16).collect();
+        let cb10 = vec![512u16; (w / 2) * h];
+        let cr10 = vec![512u16; (w / 2) * h];
+
+        for profile in [
+            ProResProfile::Proxy,
+            ProResProfile::Lt,
+            ProResProfile::Standard,
+            ProResProfile::Hq,
+        ] {
+            let cname = profile.compressor_name();
+            let clen = usize::from(cname[0]);
+            let label = std::str::from_utf8(&cname[1..1 + clen]).unwrap();
+            assert!(
+                !label.contains("Apple"),
+                "R15 neutral naming violated in compressor_name: {label:?}"
+            );
+
+            let enc = ProResEncoder::new(w, h, (30, 1), profile, ProResColor::default());
+            let frame = enc.encode_yuv422p10(&y10, &cb10, &cr10).unwrap();
+            assert_eq!(u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize, frame.len());
+            assert_eq!(&frame[4..8], b"icpf");
+            let hdr_size = u16::from_be_bytes([frame[8], frame[9]]) as usize;
+            assert_eq!(hdr_size, 148);
+            assert_eq!(&frame[12..16], b"    ", "no creator/tool tag allowed in frame header");
+            assert_eq!(u16::from_be_bytes([frame[16], frame[17]]) as usize, w);
+            assert_eq!(u16::from_be_bytes([frame[18], frame[19]]) as usize, h);
+            assert_eq!((frame[20] >> 6) & 0x03, 2, "must signal 4:2:2 chroma");
+            assert_eq!(frame[21] & 0x0F, 5, "30 fps must signal frame_rate_code=5");
+            assert_eq!(frame[27], 0x03, "must load both luma and chroma qmats");
+            assert_eq!(&frame[28..92], &profile.luma_qmat());
+            assert_eq!(&frame[92..156], &profile.chroma_qmat());
+
+            let pic = &frame[8 + hdr_size..];
+            let pic_hdr_size = usize::from(pic[0] >> 3);
+            let pic_size = u32::from_be_bytes(pic[1..5].try_into().unwrap()) as usize;
+            let slice_count = u16::from_be_bytes([pic[5], pic[6]]) as usize;
+            assert_eq!(pic_hdr_size, 8);
+            assert_eq!(pic_size, pic.len());
+            let mut sum_slices = 0usize;
+            for i in 0..slice_count {
+                sum_slices += u16::from_be_bytes([pic[8 + i * 2], pic[9 + i * 2]]) as usize;
+            }
+            assert_eq!(8 + slice_count * 2 + sum_slices, pic_size);
+        }
+        // Verify all 8 standard SMPTE RDD 36 frame rate codes distinguish NTSC drop vs integer rates.
+        for &(fps, expected_code) in &[
+            ((24_000, 1001), 1u8),
+            ((24, 1), 2),
+            ((25, 1), 3),
+            ((30_000, 1001), 4),
+            ((30, 1), 5),
+            ((50, 1), 6),
+            ((60_000, 1001), 7),
+            ((60, 1), 8),
+        ] {
+            assert_eq!(fps_to_prores_code(fps), expected_code, "fps={fps:?}");
+        }
+    }
+
+    #[test]
+    fn smpte_rdd36_decoder_rejects_truncated_and_malformed_ac_streams() {
+        let dct_cos = build_dct_cos_table();
+        let qmat = [4u8; 64];
+
+        // 1. Valid 1-block component with DC=10 and two non-zero AC coefficients.
+        let mut blk = [0i32; 64];
+        blk[0] = 10;
+        blk[PROGRESSIVE_SCAN[1]] = 15;
+        blk[PROGRESSIVE_SCAN[5]] = -9;
+        let full = encode_component(&[blk]);
+        assert!(decode_component(&full, 1, &qmat, 1, &dct_cos).is_ok());
+
+        // 2. Truncating the AC stream byte-by-byte before completion must fail (never silently Ok).
+        assert!(full.len() >= 3);
+        let mut bw_trunc_level = BitWriter::new();
+        encode_codeword(&mut bw_trunc_level, to_unsigned(10), FIRST_DC_CODEBOOK);
+        // Write only a valid AC run=0, omitting level and sign completely.
+        encode_codeword(&mut bw_trunc_level, 0, RUN_CODEBOOK[4]);
+        let trunc_after_run = bw_trunc_level.finish();
+        assert!(
+            decode_component(&trunc_after_run, 1, &qmat, 1, &dct_cos).is_err(),
+            "AC stream truncated after run (missing level) must return Err"
+        );
+
+        // 3. Truncated right after level (missing sign bit) must return Err.
+        let mut bw_trunc_sign = BitWriter::new();
+        encode_codeword(&mut bw_trunc_sign, to_unsigned(10), FIRST_DC_CODEBOOK);
+        encode_codeword(&mut bw_trunc_sign, 0, RUN_CODEBOOK[4]);
+        encode_codeword(&mut bw_trunc_sign, 14, LEVEL_CODEBOOK[2]);
+        // Omitting sign bit, force trailing byte boundary by packing a partial stream without sign.
+        // Build exact bits without sign and check when bit length leaves no sign bit:
+        let no_sign_exact_len_bits = {
+            let mut bits = Vec::new();
+            let mut push_cw = |val: u32, cb: u8| {
+                let mut tmp = BitWriter::new();
+                encode_codeword(&mut tmp, val, cb);
+                for b in 0..((tmp.buf.len() * 8) + usize::from(tmp.bits)) {
+                    let byte = if b / 8 < tmp.buf.len() {
+                        tmp.buf[b / 8]
+                    } else {
+                        tmp.cur << (8 - tmp.bits)
+                    };
+                    bits.push((byte >> (7 - (b % 8))) & 1);
+                }
+            };
+            push_cw(to_unsigned(10), FIRST_DC_CODEBOOK);
+            push_cw(0, RUN_CODEBOOK[4]);
+            // Choose level_minus_1 so total bits == multiple of 8 (0 bits left for sign!).
+            let mut chosen = 0u32;
+            for cand in 0..64u32 {
+                let mut probe = bits.clone();
+                let mut tmp = BitWriter::new();
+                encode_codeword(&mut tmp, cand, LEVEL_CODEBOOK[2]);
+                let len = tmp.buf.len() * 8 + usize::from(tmp.bits);
+                if (probe.len() + len) % 8 == 0 {
+                    chosen = cand;
+                    for b in 0..len {
+                        let byte = if b / 8 < tmp.buf.len() {
+                            tmp.buf[b / 8]
+                        } else {
+                            tmp.cur << (8 - tmp.bits)
+                        };
+                        probe.push((byte >> (7 - (b % 8))) & 1);
+                    }
+                    bits = probe;
+                    break;
+                }
+            }
+            let _ = chosen;
+            let mut out = vec![0u8; bits.len() / 8];
+            for (i, &bit) in bits.iter().enumerate() {
+                out[i / 8] |= bit << (7 - (i % 8));
+            }
+            out
+        };
+        assert!(
+            decode_component(&no_sign_exact_len_bits, 1, &qmat, 1, &dct_cos).is_err(),
+            "AC stream truncated right before sign bit must return Err"
+        );
+
+        // 4. Out-of-bounds AC run (pos >= 63 * num_blocks) must return Err.
+        let mut bw_overflow = BitWriter::new();
+        encode_codeword(&mut bw_overflow, to_unsigned(10), FIRST_DC_CODEBOOK);
+        encode_codeword(&mut bw_overflow, 80, RUN_CODEBOOK[4]);
+        encode_codeword(&mut bw_overflow, 0, LEVEL_CODEBOOK[2]);
+        bw_overflow.put_bit(0);
+        let overflow_stream = bw_overflow.finish();
+        assert!(
+            decode_component(&overflow_stream, 1, &qmat, 1, &dct_cos).is_err(),
+            "AC run overflowing 63 AC positions must return Err"
+        );
+
+        // 5. Trailing lone non-zero bit (1 bit left == 1) must return Err.
+        let mut bw_lone_bit = BitWriter::new();
+        encode_codeword(&mut bw_lone_bit, to_unsigned(0), FIRST_DC_CODEBOOK); // 1 bit (1) -> rem 7 bits
+        bw_lone_bit.put_bits(0, 6); // 6 zero bits, then 1 stray '1' bit at LSB of byte
+        bw_lone_bit.put_bit(1);
+        let lone_bit = bw_lone_bit.finish();
+        assert!(
+            decode_component(&lone_bit, 1, &qmat, 1, &dct_cos).is_err(),
+            "stray trailing 1 bit after DC/AC must return Err"
+        );
+
+        // 6. Full frame with zero qscale or truncated frame tail must return Err.
+        let enc = ProResEncoder::new(16, 16, (24, 1), ProResProfile::Standard, ProResColor::default());
+        let y10: Vec<u16> = (0..256).map(|i| (200 + (i * 3) % 500) as u16).collect();
+        let cb10 = vec![512u16; 128];
+        let cr10 = vec![512u16; 128];
+        let valid_frame = enc.encode_yuv422p10(&y10, &cb10, &cr10).unwrap();
+        assert!(decode_prores_frame(&valid_frame).is_ok());
+        assert!(
+            decode_prores_frame(&valid_frame[..valid_frame.len() - 1]).is_err(),
+            "truncated frame must return Err"
+        );
+        let mut bad_qscale = valid_frame.clone();
+        // Slice begins at 8 (atom) + 148 (frame hdr) + 8 (pic hdr) + 2 (1 slice size entry) = 166; byte 167 is qscale.
+        bad_qscale[167] = 0;
+        assert!(
+            decode_prores_frame(&bad_qscale).is_err(),
+            "zero qscale in slice header must return Err"
+        );
     }
 }

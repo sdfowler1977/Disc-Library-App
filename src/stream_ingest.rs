@@ -568,7 +568,7 @@ fn fetch_http_plain(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryStreamIngest/1.0\r\nConnection: close\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryStreamIngest\r\nConnection: close\r\n",
         parsed.path, parsed.host, parsed.port
     );
     for (k, v) in headers {
@@ -1737,7 +1737,7 @@ fn ingest_rtsp(
 
     let mut cseq = 1u32;
     let send_req = |s: &mut TcpStream, method: &str, target: &str, extra: &str, seq: &mut u32| -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
-        let req = format!("{method} {target} RTSP/1.0\r\nCSeq: {seq}\r\nUser-Agent: DiscLibraryRTSP/1.0\r\n{extra}\r\n");
+        let req = format!("{method} {target} RTSP/1.0\r\nCSeq: {seq}\r\nUser-Agent: DiscLibraryRTSP\r\n{extra}\r\n");
         *seq += 1;
         s.write_all(req.as_bytes())
             .map_err(|e| format!("RTSP {method} write failed: {e}"))?;
@@ -2079,7 +2079,7 @@ pub fn capture_radio_stream(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let mut req = format!(
-        "GET {} HTTP/1.0\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryRadio/1.0\r\nIcy-MetaData: 1\r\nConnection: close\r\n",
+        "GET {} HTTP/1.0\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryRadio\r\nIcy-MetaData: 1\r\nConnection: close\r\n",
         parsed.path, parsed.host, parsed.port
     );
     for (k, v) in headers {
@@ -2717,6 +2717,867 @@ impl RecordingSchedule {
         }
         results
     }
+
+    /// Recover any entries left in `Running` by an interrupted process so the
+    /// scheduler resumes them cleanly on restart.
+    pub fn recover_stale_running(&mut self) -> usize {
+        let mut recovered = 0usize;
+        for entry in &mut self.entries {
+            if entry.status == ScheduleStatus::Running {
+                entry.status = ScheduleStatus::Pending;
+                recovered += 1;
+            }
+        }
+        recovered
+    }
+
+    /// Load, execute every due pending schedule entry with persisted `Running`
+    /// transitions and atomic disk commit, and return per-entry outcomes.
+    pub fn execute_due_persisted(
+        path: &Path,
+        now_epoch_secs: u64,
+        timeout: Duration,
+        stop_signal: &AtomicBool,
+    ) -> R<Vec<(String, R<Vec<PathBuf>>)>> {
+        let mut sched = Self::load(path)?;
+        let due_ids: Vec<String> = sched
+            .entries
+            .iter()
+            .filter(|e| e.status == ScheduleStatus::Pending && e.start_epoch_secs <= now_epoch_secs)
+            .map(|e| e.id.clone())
+            .collect();
+        if due_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        for id in due_ids {
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
+            let (url, lib_root, name, dur_secs, recurrence) = {
+                let Some(entry) = sched.entries.iter_mut().find(|e| e.id == id) else {
+                    continue;
+                };
+                entry.status = ScheduleStatus::Running;
+                (
+                    entry.url.clone(),
+                    entry.library_root.clone(),
+                    entry.name.clone(),
+                    entry.duration_secs.max(1),
+                    entry.recurrence,
+                )
+            };
+            let _ = sched.save(path);
+
+            let job_stop = std::sync::Arc::new(AtomicBool::new(false));
+            let timer_stop = job_stop.clone();
+            let dur = Duration::from_secs(dur_secs);
+            let _timer = std::thread::spawn(move || {
+                let deadline = Instant::now() + dur;
+                while Instant::now() < deadline && !timer_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                timer_stop.store(true, Ordering::Relaxed);
+            });
+
+            let mut cfg = StreamIngestConfig::new(lib_root, name);
+            cfg.timeout = timeout;
+            let outcome = capture_stream(&url, &cfg, &job_stop);
+            job_stop.store(true, Ordering::Relaxed);
+
+            // Reload latest schedule from disk before committing so concurrent
+            // adds/cancels performed while capturing are preserved.
+            let mut latest = Self::load(path).unwrap_or(sched);
+            if let Some(entry) = latest.entries.iter_mut().find(|e| e.id == id) {
+                entry.last_run_epoch_secs = Some(now_epoch_secs);
+                match outcome {
+                    Ok(summary) => {
+                        entry.output_files = summary.output_files.clone();
+                        entry.last_error = None;
+                        if entry.status != ScheduleStatus::Cancelled {
+                            match recurrence {
+                                ScheduleRecurrence::Once => {
+                                    entry.status = ScheduleStatus::Completed;
+                                }
+                                ScheduleRecurrence::Daily => {
+                                    entry.start_epoch_secs =
+                                        entry.start_epoch_secs.saturating_add(86_400);
+                                    entry.status = ScheduleStatus::Pending;
+                                }
+                                ScheduleRecurrence::Weekly => {
+                                    entry.start_epoch_secs =
+                                        entry.start_epoch_secs.saturating_add(604_800);
+                                    entry.status = ScheduleStatus::Pending;
+                                }
+                            }
+                        }
+                        results.push((id, Ok(summary.output_files)));
+                    }
+                    Err(err) => {
+                        entry.last_error = Some(err.clone());
+                        if entry.status != ScheduleStatus::Cancelled {
+                            entry.status = ScheduleStatus::Failed;
+                        }
+                        results.push((id, Err(err)));
+                    }
+                }
+            }
+            let _ = latest.save(path);
+            sched = latest;
+        }
+        Ok(results)
+    }
+}
+
+/// Current wall-clock UNIX epoch time in seconds.
+pub fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Canonical persisted paths inside the product data directory.
+pub fn default_schedule_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("stream_schedules.json")
+}
+pub fn default_catalog_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("radio_catalog.json")
+}
+pub fn default_wishlist_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("capture_wishlist.json")
+}
+pub fn default_subscriptions_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("podcast_subscriptions.json")
+}
+
+/// Bounded expiring cross-process lease guard for `stream_schedules.json` (R21).
+struct ScheduleLeaseGuard {
+    lock_path: PathBuf,
+}
+
+impl ScheduleLeaseGuard {
+    fn try_acquire(data_dir: &Path, ttl_secs: u64) -> Option<Self> {
+        let _ = fs::create_dir_all(data_dir);
+        let lock_path = data_dir.join("stream_schedules.lock");
+        let now = now_epoch_secs();
+        let lease_body = serde_json::json!({
+            "pid": std::process::id(),
+            "acquired_epoch_secs": now,
+            "expires_epoch_secs": now.saturating_add(ttl_secs.max(10)),
+        })
+        .to_string();
+
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = f.write_all(lease_body.as_bytes());
+                    return Some(Self { lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let expired = fs::read_to_string(&lock_path)
+                        .ok()
+                        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                        .and_then(|v| v["expires_epoch_secs"].as_u64())
+                        .is_none_or(|exp| now >= exp);
+                    if expired {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ScheduleLeaseGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Live status snapshot of the background [`StreamSchedulerWorker`].
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SchedulerStatus {
+    pub running: bool,
+    pub pending_count: usize,
+    pub completed_count: usize,
+    pub failed_count: usize,
+    pub last_tick_epoch_secs: u64,
+    pub last_note: String,
+}
+
+/// Production background worker executing persisted [`RecordingSchedule`] entries
+/// and recurring [`PodcastSubscriptions`] across GUI, `--serve`, and CLI daemon modes.
+pub struct StreamSchedulerWorker {
+    stop: std::sync::Arc<AtomicBool>,
+    wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    status: std::sync::Arc<std::sync::Mutex<SchedulerStatus>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamSchedulerWorker {
+    pub fn start(data_dir: PathBuf, poll_interval: Duration) -> Self {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let wake = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+        let status = std::sync::Arc::new(std::sync::Mutex::new(SchedulerStatus {
+            running: true,
+            last_note: "Scheduler active".into(),
+            ..SchedulerStatus::default()
+        }));
+
+        let stop_bg = stop.clone();
+        let wake_bg = wake.clone();
+        let status_bg = status.clone();
+        let interval = poll_interval.max(Duration::from_millis(50));
+
+        let handle = std::thread::Builder::new()
+            .name("stream-scheduler".into())
+            .spawn(move || {
+                let sched_path = default_schedule_path(&data_dir);
+                let subs_path = default_subscriptions_path(&data_dir);
+                let wishlist_path = default_wishlist_path(&data_dir);
+                if let Some(_lease) = ScheduleLeaseGuard::try_acquire(&data_dir, 60) {
+                    if let Ok(mut s) = RecordingSchedule::load(&sched_path) {
+                        if s.recover_stale_running() > 0 {
+                            let _ = s.save(&sched_path);
+                        }
+                    }
+                }
+                let mut seen_seq = 0u64;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let now = now_epoch_secs();
+                    let mut note = String::from("Idle");
+                    if let Some(_lease) = ScheduleLeaseGuard::try_acquire(&data_dir, 300) {
+                        if let Ok(outcomes) = RecordingSchedule::execute_due_persisted(
+                            &sched_path,
+                            now,
+                            Duration::from_secs(15),
+                            &stop_bg,
+                        ) {
+                            if !outcomes.is_empty() {
+                                let ok_n = outcomes.iter().filter(|(_, r)| r.is_ok()).count();
+                                let err_n = outcomes.len().saturating_sub(ok_n);
+                                note = format!(
+                                    "Executed {} scheduled capture(s) ({ok_n} ok, {err_n} failed)",
+                                    outcomes.len()
+                                );
+                            }
+                        }
+                        if !stop_bg.load(Ordering::Relaxed) && subs_path.is_file() {
+                            if let Ok(mut subs) = PodcastSubscriptions::load(&subs_path) {
+                                let synced = subs.sync_due(
+                                    now,
+                                    Duration::from_secs(15),
+                                    &stop_bg,
+                                    Some(&wishlist_path),
+                                );
+                                if !synced.is_empty() {
+                                    let _ = subs.save(&subs_path);
+                                }
+                            }
+                        }
+                    }
+
+                    let (pending_count, completed_count, failed_count) =
+                        RecordingSchedule::load(&sched_path)
+                            .map(|s| {
+                                let p = s
+                                    .entries
+                                    .iter()
+                                    .filter(|e| e.status == ScheduleStatus::Pending)
+                                    .count();
+                                let c = s
+                                    .entries
+                                    .iter()
+                                    .filter(|e| e.status == ScheduleStatus::Completed)
+                                    .count();
+                                let f = s
+                                    .entries
+                                    .iter()
+                                    .filter(|e| e.status == ScheduleStatus::Failed)
+                                    .count();
+                                (p, c, f)
+                            })
+                            .unwrap_or((0, 0, 0));
+
+                    if let Ok(mut st) = status_bg.lock() {
+                        st.running = true;
+                        st.pending_count = pending_count;
+                        st.completed_count = completed_count;
+                        st.failed_count = failed_count;
+                        st.last_tick_epoch_secs = now;
+                        if note != "Idle" || st.last_note.is_empty() {
+                            st.last_note = note;
+                        }
+                    }
+
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (lock, cvar) = &*wake_bg;
+                    if let Ok(mut guard) = lock.lock() {
+                        if *guard == seen_seq {
+                            let (g, _) = cvar
+                                .wait_timeout(guard, interval)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                        }
+                        seen_seq = *guard;
+                    }
+                }
+                if let Ok(mut st) = status_bg.lock() {
+                    st.running = false;
+                }
+            })
+            .ok();
+
+        Self {
+            stop,
+            wake,
+            status,
+            handle,
+        }
+    }
+
+    /// Wake the background scheduler immediately to process newly added or due entries.
+    pub fn trigger_now(&self) {
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    pub fn status(&self) -> SchedulerStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.trigger_now();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StreamSchedulerWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Radio Station Catalog, Capture Wishlist & Podcast Subscriptions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RadioStation {
+    pub id: String,
+    pub name: String,
+    pub stream_url: String,
+    pub genre: String,
+    pub bitrate_kbps: u32,
+    pub format: String,
+    pub country: String,
+    pub favorite: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RadioCatalog {
+    pub stations: Vec<RadioStation>,
+}
+
+impl RadioCatalog {
+    /// Curated open-access live internet radio stations across genres and bitrates.
+    pub fn builtin_stations() -> Vec<RadioStation> {
+        vec![
+            RadioStation {
+                id: "somafm-groove-salad".into(),
+                name: "SomaFM Groove Salad".into(),
+                stream_url: "https://ice1.somafm.com/groovesalad-256-mp3".into(),
+                genre: "Ambient / Chillout".into(),
+                bitrate_kbps: 256,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: true,
+            },
+            RadioStation {
+                id: "somafm-drone-zone".into(),
+                name: "SomaFM Drone Zone".into(),
+                stream_url: "https://ice1.somafm.com/dronezone-256-mp3".into(),
+                genre: "Ambient".into(),
+                bitrate_kbps: 256,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+            RadioStation {
+                id: "somafm-defcon".into(),
+                name: "SomaFM DEF CON Radio".into(),
+                stream_url: "https://ice1.somafm.com/defcon-256-mp3".into(),
+                genre: "Electronic".into(),
+                bitrate_kbps: 256,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+            RadioStation {
+                id: "radio-paradise-main".into(),
+                name: "Radio Paradise Main Mix".into(),
+                stream_url: "https://stream.radioparadise.com/aac-320".into(),
+                genre: "Eclectic Rock".into(),
+                bitrate_kbps: 320,
+                format: "aac".into(),
+                country: "US".into(),
+                favorite: true,
+            },
+            RadioStation {
+                id: "kexp-seattle".into(),
+                name: "KEXP 90.3 FM Seattle".into(),
+                stream_url: "https://kexp-mp3-128.streamguys1.com/kexp128.mp3".into(),
+                genre: "Indie / Alternative".into(),
+                bitrate_kbps: 128,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+            RadioStation {
+                id: "wqxr-classical".into(),
+                name: "WQXR Classical New York".into(),
+                stream_url: "https://stream.wqxr.org/wqxr".into(),
+                genre: "Classical".into(),
+                bitrate_kbps: 128,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+            RadioStation {
+                id: "wbgo-jazz".into(),
+                name: "WBGO Jazz 88.3 FM".into(),
+                stream_url: "https://wbgo.streamguys1.com/wbgo128".into(),
+                genre: "Jazz".into(),
+                bitrate_kbps: 128,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+            RadioStation {
+                id: "npr-program".into(),
+                name: "NPR Live Program Stream".into(),
+                stream_url: "https://npr-ice.streamguys1.com/live.mp3".into(),
+                genre: "News / Talk".into(),
+                bitrate_kbps: 128,
+                format: "mp3".into(),
+                country: "US".into(),
+                favorite: false,
+            },
+        ]
+    }
+
+    pub fn load_or_default(path: &Path) -> R<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("Parse radio catalog {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                stations: Self::builtin_stations(),
+            }),
+            Err(e) => Err(format!("Read radio catalog {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+    }
+
+    pub fn add_station(&mut self, station: RadioStation) -> R<()> {
+        if station.id.trim().is_empty() || station.stream_url.trim().is_empty() {
+            return Err("Radio station id and stream_url are required".into());
+        }
+        if let Some(existing) = self.stations.iter_mut().find(|s| s.id == station.id) {
+            *existing = station;
+        } else {
+            self.stations.push(station);
+        }
+        Ok(())
+    }
+
+    pub fn toggle_favorite(&mut self, id: &str) -> bool {
+        if let Some(s) = self.stations.iter_mut().find(|s| s.id == id) {
+            s.favorite = !s.favorite;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        genre: Option<&str>,
+        min_bitrate_kbps: u32,
+    ) -> Vec<&RadioStation> {
+        let q = query.trim().to_ascii_lowercase();
+        let g = genre.map(|s| s.trim().to_ascii_lowercase());
+        self.stations
+            .iter()
+            .filter(|s| s.bitrate_kbps >= min_bitrate_kbps)
+            .filter(|s| {
+                if let Some(ref gq) = g {
+                    if !gq.is_empty() && !s.genre.to_ascii_lowercase().contains(gq) {
+                        return false;
+                    }
+                }
+                if q.is_empty() {
+                    true
+                } else {
+                    s.name.to_ascii_lowercase().contains(&q)
+                        || s.genre.to_ascii_lowercase().contains(&q)
+                        || s.country.to_ascii_lowercase().contains(&q)
+                        || s.stream_url.to_ascii_lowercase().contains(&q)
+                }
+            })
+            .collect()
+    }
+
+    /// Extract live stream URLs from `.pls` (`File1=...`) or `.m3u` playlist text.
+    pub fn parse_playlist_urls(text: &str) -> Vec<String> {
+        let mut urls = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let candidate = if let Some((k, v)) = line.split_once('=') {
+                if k.trim().to_ascii_lowercase().starts_with("file") {
+                    v.trim()
+                } else {
+                    continue;
+                }
+            } else {
+                line
+            };
+            let lower = candidate.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("icy://")
+                || lower.starts_with("rtsp://")
+            {
+                urls.push(candidate.to_owned());
+            }
+        }
+        urls
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WishlistStatus {
+    Pending,
+    Fulfilled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WishlistItem {
+    pub id: String,
+    pub artist: String,
+    pub title: String,
+    pub genre: String,
+    pub min_bitrate_kbps: u32,
+    pub status: WishlistStatus,
+    pub matched_path: Option<PathBuf>,
+    pub matched_epoch_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CaptureWishlist {
+    pub items: Vec<WishlistItem>,
+}
+
+impl CaptureWishlist {
+    pub fn load(path: &Path) -> R<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("Parse wishlist {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Read wishlist {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+    }
+
+    pub fn add(&mut self, item: WishlistItem) -> R<()> {
+        if item.id.trim().is_empty() {
+            return Err("Wishlist item id cannot be empty".into());
+        }
+        if item.artist.trim().is_empty() && item.title.trim().is_empty() {
+            return Err("Wishlist item requires an artist or title".into());
+        }
+        if self.items.iter().any(|x| x.id == item.id) {
+            return Err(format!("Wishlist item {:?} already exists", item.id));
+        }
+        self.items.push(item);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|x| x.id != id);
+        self.items.len() < before
+    }
+
+    /// Match a captured radio track or podcast episode against pending wishlist
+    /// entries, marking matching items `Fulfilled` with the saved output path.
+    pub fn match_and_fulfill(
+        &mut self,
+        artist: Option<&str>,
+        title: &str,
+        bitrate_kbps: u32,
+        saved_path: &Path,
+        now_secs: u64,
+    ) -> Vec<String> {
+        let a_low = artist.unwrap_or("").trim().to_ascii_lowercase();
+        let t_low = title.trim().to_ascii_lowercase();
+        let combined = format!("{a_low} {t_low}");
+        let mut matched_ids = Vec::new();
+        for item in &mut self.items {
+            if item.status != WishlistStatus::Pending {
+                continue;
+            }
+            if bitrate_kbps > 0 && item.min_bitrate_kbps > bitrate_kbps {
+                continue;
+            }
+            let want_artist = item.artist.trim().to_ascii_lowercase();
+            let want_title = item.title.trim().to_ascii_lowercase();
+            let artist_ok =
+                want_artist.is_empty() || a_low.contains(&want_artist) || combined.contains(&want_artist);
+            let title_ok =
+                want_title.is_empty() || t_low.contains(&want_title) || combined.contains(&want_title);
+            if artist_ok && title_ok {
+                item.status = WishlistStatus::Fulfilled;
+                item.matched_path = Some(saved_path.to_path_buf());
+                item.matched_epoch_secs = Some(now_secs);
+                matched_ids.push(item.id.clone());
+            }
+        }
+        matched_ids
+    }
+}
+
+/// Apply all tracks captured by [`capture_radio_stream`] against the persisted
+/// capture wishlist and save any fulfilled matches.
+pub fn match_radio_summary_against_wishlist(
+    wishlist_path: &Path,
+    summary: &RadioCaptureSummary,
+) -> R<Vec<String>> {
+    let mut wl = CaptureWishlist::load(wishlist_path)?;
+    let now = now_epoch_secs();
+    let bitrate = summary.station.bitrate_kbps.unwrap_or(0);
+    let mut fulfilled = Vec::new();
+    for track in &summary.tracks {
+        fulfilled.extend(wl.match_and_fulfill(
+            track.artist.as_deref(),
+            &track.title,
+            bitrate,
+            &track.path,
+            now,
+        ));
+    }
+    if !fulfilled.is_empty() {
+        wl.save(wishlist_path)?;
+    }
+    Ok(fulfilled)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PodcastSubscription {
+    pub id: String,
+    pub title: String,
+    pub feed_url: String,
+    pub library_root: PathBuf,
+    pub auto_download: bool,
+    pub max_episodes_per_sync: usize,
+    pub sync_interval_secs: u64,
+    pub seen_enclosures: Vec<String>,
+    pub last_sync_epoch_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PodcastSubscriptions {
+    pub subscriptions: Vec<PodcastSubscription>,
+}
+
+impl PodcastSubscriptions {
+    pub fn load(path: &Path) -> R<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("Parse podcast subscriptions {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Read podcast subscriptions {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+    }
+
+    pub fn subscribe(&mut self, sub: PodcastSubscription) -> R<()> {
+        if sub.id.trim().is_empty() || sub.feed_url.trim().is_empty() {
+            return Err("Podcast subscription id and feed_url are required".into());
+        }
+        if self.subscriptions.iter().any(|s| s.id == sub.id) {
+            return Err(format!("Podcast subscription {:?} already exists", sub.id));
+        }
+        self.subscriptions.push(sub);
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, id: &str) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|s| s.id != id);
+        self.subscriptions.len() < before
+    }
+
+    /// Incrementally sync one subscription, downloading only unseen enclosure URLs.
+    pub fn sync_one(
+        &mut self,
+        id: &str,
+        now_secs: u64,
+        timeout: Duration,
+        stop: &AtomicBool,
+        wishlist_path: Option<&Path>,
+    ) -> R<PodcastCaptureSummary> {
+        let sub = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Unknown podcast subscription {id:?}"))?;
+        let xml_bytes = fetch_url(&sub.feed_url, &[], timeout)?;
+        let feed = parse_podcast_feed(&String::from_utf8_lossy(&xml_bytes))?;
+        let show_dir = sub
+            .library_root
+            .join("Podcasts")
+            .join(sanitize_path_component(&feed.title, "Podcast"));
+        fs::create_dir_all(&show_dir).map_err(|e| format!("Create {}: {e}", show_dir.display()))?;
+
+        let limit = sub.max_episodes_per_sync.max(1);
+        let mut output_files = Vec::new();
+        let mut bytes_written = 0u64;
+        let mut captured_titles = Vec::new();
+        for (idx, ep) in feed.episodes.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || output_files.len() >= limit {
+                break;
+            }
+            let ep_url = resolve_url(&sub.feed_url, &ep.enclosure_url)?;
+            if sub.seen_enclosures.iter().any(|u| u == &ep_url) {
+                continue;
+            }
+            let data = fetch_url(&ep_url, &[], timeout)?;
+            let ext = podcast_extension(ep.mime_type.as_deref(), &ep_url);
+            let file_name = format!(
+                "{:02} - {}.{}",
+                idx + 1,
+                sanitize_path_component(&ep.title, "Episode"),
+                ext
+            );
+            let out_path = show_dir.join(file_name);
+            fs::write(&out_path, &data)
+                .map_err(|e| format!("Write {}: {e}", out_path.display()))?;
+            bytes_written = bytes_written.saturating_add(data.len() as u64);
+            sub.seen_enclosures.push(ep_url);
+            captured_titles.push((ep.title.clone(), out_path.clone()));
+            output_files.push(out_path);
+        }
+        sub.last_sync_epoch_secs = Some(now_secs);
+        if let Some(wl_path) = wishlist_path {
+            if !captured_titles.is_empty() {
+                if let Ok(mut wl) = CaptureWishlist::load(wl_path) {
+                    let mut any = false;
+                    for (title, path) in &captured_titles {
+                        if !wl
+                            .match_and_fulfill(Some(&feed.title), title, 0, path, now_secs)
+                            .is_empty()
+                        {
+                            any = true;
+                        }
+                    }
+                    if any {
+                        let _ = wl.save(wl_path);
+                    }
+                }
+            }
+        }
+        Ok(PodcastCaptureSummary {
+            feed_title: feed.title,
+            episodes_discovered: feed.episodes.len(),
+            episodes_captured: output_files.len(),
+            output_files,
+            bytes_written,
+        })
+    }
+
+    /// Sync every auto-download subscription whose `sync_interval_secs` has elapsed.
+    pub fn sync_due(
+        &mut self,
+        now_secs: u64,
+        timeout: Duration,
+        stop: &AtomicBool,
+        wishlist_path: Option<&Path>,
+    ) -> Vec<(String, R<PodcastCaptureSummary>)> {
+        let due_ids: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|s| {
+                s.auto_download
+                    && s.last_sync_epoch_secs
+                        .is_none_or(|last| now_secs.saturating_sub(last) >= s.sync_interval_secs.max(60))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let mut results = Vec::new();
+        for id in due_ids {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let r = self.sync_one(&id, now_secs, timeout, stop, wishlist_path);
+            results.push((id, r));
+        }
+        results
+    }
 }
 
 /// Execute a direct network stream capture while reporting protocol & completion
@@ -2846,47 +3707,341 @@ pub fn extract_h264_annex_b_from_mpegts(ts_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// CLI entrypoint (`disc-library --stream-ingest <url> --out <dir> --title <name>`).
+/// CLI entrypoint (`disc-library --stream-ingest <url|schedule|radio|wishlist|podcast> ...`).
 pub fn cli(args: &[String]) -> R<String> {
-    let url = args
+    let first = args
         .get(2)
         .filter(|s| !s.starts_with("--"))
-        .ok_or("Usage: disc-library --stream-ingest <url> [--out <library_dir>] [--title <name>] [--max-segments <n>]")?;
-    let mut out_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut title = "Stream Capture".to_owned();
-    let mut max_segments = None;
-    let mut i = 3;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" if i + 1 < args.len() => {
-                out_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
+        .ok_or("Usage: disc-library --stream-ingest <url|schedule|radio|wishlist|podcast> [...]")?;
+    let flag_value = |flag: &str| -> Option<String> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+    };
+    let resolve_data_dir = || -> PathBuf {
+        flag_value("--data-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::overrides::unified_data_dir)
+    };
+
+    match first.as_str() {
+        "schedule" => {
+            let sub = args.get(3).map(String::as_str).unwrap_or("list");
+            let data_dir = resolve_data_dir();
+            let sched_path = default_schedule_path(&data_dir);
+            match sub {
+                "add" => {
+                    let id = flag_value("--id").ok_or("schedule add requires --id")?;
+                    let name = flag_value("--name").unwrap_or_else(|| id.clone());
+                    let url = flag_value("--url").ok_or("schedule add requires --url")?;
+                    let out = flag_value("--out")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| data_dir.join("recordings"));
+                    let start = flag_value("--start")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(now_epoch_secs);
+                    let duration = flag_value("--duration")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    let recurrence = match flag_value("--recurrence")
+                        .unwrap_or_else(|| "once".into())
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "daily" => ScheduleRecurrence::Daily,
+                        "weekly" => ScheduleRecurrence::Weekly,
+                        _ => ScheduleRecurrence::Once,
+                    };
+                    let mut sched = RecordingSchedule::load(&sched_path)?;
+                    sched.add(
+                        ScheduleEntry {
+                            id: id.clone(),
+                            name,
+                            url,
+                            library_root: out,
+                            start_epoch_secs: start,
+                            duration_secs: duration,
+                            recurrence,
+                            status: ScheduleStatus::Pending,
+                            last_run_epoch_secs: None,
+                            output_files: Vec::new(),
+                            last_error: None,
+                        },
+                        true,
+                    )?;
+                    sched.save(&sched_path)?;
+                    Ok(serde_json::json!({
+                        "action": "schedule_add",
+                        "id": id,
+                        "schedule_path": sched_path.display().to_string(),
+                        "entries": sched.entries.len(),
+                    })
+                    .to_string())
+                }
+                "list" => {
+                    let sched = RecordingSchedule::load(&sched_path)?;
+                    serde_json::to_string(&sched).map_err(|e| e.to_string())
+                }
+                "cancel" => {
+                    let id = flag_value("--id").ok_or("schedule cancel requires --id")?;
+                    let mut sched = RecordingSchedule::load(&sched_path)?;
+                    let cancelled = sched.cancel(&id);
+                    sched.save(&sched_path)?;
+                    Ok(serde_json::json!({"action": "schedule_cancel", "id": id, "cancelled": cancelled}).to_string())
+                }
+                "run-due" => {
+                    let now = flag_value("--now")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(now_epoch_secs);
+                    let stop = AtomicBool::new(false);
+                    let outcomes = RecordingSchedule::execute_due_persisted(
+                        &sched_path,
+                        now,
+                        Duration::from_secs(15),
+                        &stop,
+                    )?;
+                    let summary: Vec<serde_json::Value> = outcomes
+                        .into_iter()
+                        .map(|(id, res)| match res {
+                            Ok(files) => serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "output_files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                            }),
+                            Err(err) => serde_json::json!({"id": id, "ok": false, "error": err}),
+                        })
+                        .collect();
+                    Ok(serde_json::json!({"action": "schedule_run_due", "executed": summary}).to_string())
+                }
+                "daemon" => {
+                    let poll_secs = flag_value("--poll-secs")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(5)
+                        .max(1);
+                    let max_ticks = flag_value("--max-ticks")
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let mut worker =
+                        StreamSchedulerWorker::start(data_dir, Duration::from_secs(poll_secs));
+                    if let Some(limit) = max_ticks {
+                        let start_wait = Instant::now();
+                        let max_wait = Duration::from_secs(poll_secs.saturating_mul(limit.max(1)) + 2);
+                        while start_wait.elapsed() < max_wait {
+                            if worker.status().last_tick_epoch_secs > 0 && limit <= 1 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        let st = worker.status();
+                        worker.stop();
+                        return serde_json::to_string(&st).map_err(|e| e.to_string());
+                    }
+                    loop {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                other => Err(format!(
+                    "Unknown schedule subcommand {other:?} (expected add, list, cancel, run-due, daemon)"
+                )),
             }
-            "--title" if i + 1 < args.len() => {
-                title = args[i + 1].clone();
-                i += 2;
+        }
+        "radio" => {
+            let sub = args.get(3).map(String::as_str).unwrap_or("search");
+            let data_dir = resolve_data_dir();
+            let cat_path = default_catalog_path(&data_dir);
+            let mut cat = RadioCatalog::load_or_default(&cat_path)?;
+            match sub {
+                "search" => {
+                    let query = flag_value("--query").unwrap_or_default();
+                    let genre = flag_value("--genre");
+                    let min_br = flag_value("--min-bitrate")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let matches = cat.search(&query, genre.as_deref(), min_br);
+                    serde_json::to_string(&matches).map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let id = flag_value("--id").ok_or("radio add requires --id")?;
+                    let name = flag_value("--name").unwrap_or_else(|| id.clone());
+                    let url = flag_value("--url").ok_or("radio add requires --url")?;
+                    let genre = flag_value("--genre").unwrap_or_else(|| "Custom".into());
+                    let bitrate = flag_value("--bitrate")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(128);
+                    cat.add_station(RadioStation {
+                        id: id.clone(),
+                        name,
+                        stream_url: url,
+                        genre,
+                        bitrate_kbps: bitrate,
+                        format: "mp3".into(),
+                        country: "Custom".into(),
+                        favorite: true,
+                    })?;
+                    cat.save(&cat_path)?;
+                    Ok(serde_json::json!({"action": "radio_add", "id": id, "total": cat.stations.len()}).to_string())
+                }
+                other => Err(format!("Unknown radio subcommand {other:?} (expected search, add)")),
             }
-            "--max-segments" if i + 1 < args.len() => {
-                max_segments = args[i + 1].parse().ok();
-                i += 2;
+        }
+        "wishlist" => {
+            let sub = args.get(3).map(String::as_str).unwrap_or("list");
+            let data_dir = resolve_data_dir();
+            let wl_path = default_wishlist_path(&data_dir);
+            let mut wl = CaptureWishlist::load(&wl_path)?;
+            match sub {
+                "add" => {
+                    let id = flag_value("--id").ok_or("wishlist add requires --id")?;
+                    let artist = flag_value("--artist").unwrap_or_default();
+                    let title = flag_value("--title").unwrap_or_default();
+                    let genre = flag_value("--genre").unwrap_or_default();
+                    let min_bitrate = flag_value("--min-bitrate")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    wl.add(WishlistItem {
+                        id: id.clone(),
+                        artist,
+                        title,
+                        genre,
+                        min_bitrate_kbps: min_bitrate,
+                        status: WishlistStatus::Pending,
+                        matched_path: None,
+                        matched_epoch_secs: None,
+                    })?;
+                    wl.save(&wl_path)?;
+                    Ok(serde_json::json!({"action": "wishlist_add", "id": id, "items": wl.items.len()}).to_string())
+                }
+                "list" => serde_json::to_string(&wl).map_err(|e| e.to_string()),
+                "remove" => {
+                    let id = flag_value("--id").ok_or("wishlist remove requires --id")?;
+                    let removed = wl.remove(&id);
+                    wl.save(&wl_path)?;
+                    Ok(serde_json::json!({"action": "wishlist_remove", "id": id, "removed": removed}).to_string())
+                }
+                other => Err(format!("Unknown wishlist subcommand {other:?} (expected add, list, remove)")),
             }
-            _ => i += 1,
+        }
+        "podcast" => {
+            let sub = args.get(3).map(String::as_str).unwrap_or("list");
+            let data_dir = resolve_data_dir();
+            let subs_path = default_subscriptions_path(&data_dir);
+            let wl_path = default_wishlist_path(&data_dir);
+            let mut subs = PodcastSubscriptions::load(&subs_path)?;
+            match sub {
+                "subscribe" => {
+                    let id = flag_value("--id").ok_or("podcast subscribe requires --id")?;
+                    let title = flag_value("--title").unwrap_or_else(|| id.clone());
+                    let feed_url = flag_value("--url").ok_or("podcast subscribe requires --url")?;
+                    let out = flag_value("--out")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| data_dir.join("podcasts"));
+                    let max_ep = flag_value("--max-episodes")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(5);
+                    subs.subscribe(PodcastSubscription {
+                        id: id.clone(),
+                        title,
+                        feed_url,
+                        library_root: out,
+                        auto_download: true,
+                        max_episodes_per_sync: max_ep,
+                        sync_interval_secs: 3600,
+                        seen_enclosures: Vec::new(),
+                        last_sync_epoch_secs: None,
+                    })?;
+                    subs.save(&subs_path)?;
+                    Ok(serde_json::json!({"action": "podcast_subscribe", "id": id, "subscriptions": subs.subscriptions.len()}).to_string())
+                }
+                "list" => serde_json::to_string(&subs).map_err(|e| e.to_string()),
+                "unsubscribe" => {
+                    let id = flag_value("--id").ok_or("podcast unsubscribe requires --id")?;
+                    let removed = subs.unsubscribe(&id);
+                    subs.save(&subs_path)?;
+                    Ok(serde_json::json!({"action": "podcast_unsubscribe", "id": id, "removed": removed}).to_string())
+                }
+                "sync" => {
+                    let stop = AtomicBool::new(false);
+                    let now = now_epoch_secs();
+                    let outcomes: Vec<(String, R<PodcastCaptureSummary>)> =
+                        if let Some(id) = flag_value("--id") {
+                            vec![(
+                                id.clone(),
+                                subs.sync_one(&id, now, Duration::from_secs(15), &stop, Some(&wl_path)),
+                            )]
+                        } else {
+                            let ids: Vec<String> =
+                                subs.subscriptions.iter().map(|s| s.id.clone()).collect();
+                            ids.into_iter()
+                                .map(|id| {
+                                    let r = subs.sync_one(
+                                        &id,
+                                        now,
+                                        Duration::from_secs(15),
+                                        &stop,
+                                        Some(&wl_path),
+                                    );
+                                    (id, r)
+                                })
+                                .collect()
+                        };
+                    subs.save(&subs_path)?;
+                    let json_rows: Vec<serde_json::Value> = outcomes
+                        .into_iter()
+                        .map(|(id, r)| match r {
+                            Ok(s) => serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "feed_title": s.feed_title,
+                                "episodes_captured": s.episodes_captured,
+                                "output_files": s.output_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                            }),
+                            Err(err) => serde_json::json!({"id": id, "ok": false, "error": err}),
+                        })
+                        .collect();
+                    Ok(serde_json::json!({"action": "podcast_sync", "results": json_rows}).to_string())
+                }
+                other => Err(format!(
+                    "Unknown podcast subcommand {other:?} (expected subscribe, list, unsubscribe, sync)"
+                )),
+            }
+        }
+        url => {
+            let mut out_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mut title = "Stream Capture".to_owned();
+            let mut max_segments = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" if i + 1 < args.len() => {
+                        out_dir = PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--title" if i + 1 < args.len() => {
+                        title = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--max-segments" if i + 1 < args.len() => {
+                        max_segments = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let mut cfg = StreamIngestConfig::new(out_dir, title);
+            cfg.max_segments = max_segments;
+            let stop = AtomicBool::new(false);
+            let summary = capture_stream(url, &cfg, &stop)?;
+            Ok(serde_json::json!({
+                "protocol": summary.protocol.label(),
+                "variant": summary.selected_variant,
+                "segments_captured": summary.segments_captured,
+                "bytes_written": summary.bytes_written,
+                "aes128_decrypted_segments": summary.aes128_decrypted_segments,
+                "episodes_split": summary.episodes_split,
+                "output_files": summary.output_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            })
+            .to_string())
         }
     }
-    let mut cfg = StreamIngestConfig::new(out_dir, title);
-    cfg.max_segments = max_segments;
-    let stop = AtomicBool::new(false);
-    let summary = capture_stream(url, &cfg, &stop)?;
-    Ok(serde_json::json!({
-        "protocol": summary.protocol.label(),
-        "variant": summary.selected_variant,
-        "segments_captured": summary.segments_captured,
-        "bytes_written": summary.bytes_written,
-        "aes128_decrypted_segments": summary.aes128_decrypted_segments,
-        "episodes_split": summary.episodes_split,
-        "output_files": summary.output_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-    })
-    .to_string())
 }
 
 #[cfg(test)]
@@ -3358,6 +4513,210 @@ seg0.ts
         assert_eq!(fs::read(&files[0]).unwrap(), b"BRIEF_01");
         assert_eq!(reloaded.entries[0].status, ScheduleStatus::Pending);
         assert_eq!(reloaded.entries[0].start_epoch_secs, 1_700_086_400);
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn production_scheduler_worker_executes_persisted_due_schedule_and_stops_cleanly() {
+        let rss = r#"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Worker Show</title>
+<item><title>Auto Episode</title><enclosure url="/ep.mp3" type="audio/mpeg"/></item>
+</channel></rss>"#;
+        let mut routes = HashMap::new();
+        routes.insert("/feed.rss".into(), rss.as_bytes().to_vec());
+        routes.insert("/ep.mp3".into(), b"AUTO_EP_BYTES".to_vec());
+        let (port, srv) = spawn_http_server(routes, 2);
+
+        let dir = temp_dir("scheduler-worker");
+        let data_dir = dir.join("data");
+        let lib_dir = dir.join("lib");
+        let sched_path = default_schedule_path(&data_dir);
+        let mut sched = RecordingSchedule::default();
+        sched
+            .add(
+                ScheduleEntry {
+                    id: "auto-bg-1".into(),
+                    name: "Auto Worker Capture".into(),
+                    url: format!("http://127.0.0.1:{port}/feed.rss"),
+                    library_root: lib_dir.clone(),
+                    start_epoch_secs: now_epoch_secs().saturating_sub(5),
+                    duration_secs: 15,
+                    recurrence: ScheduleRecurrence::Once,
+                    status: ScheduleStatus::Pending,
+                    last_run_epoch_secs: None,
+                    output_files: Vec::new(),
+                    last_error: None,
+                },
+                true,
+            )
+            .unwrap();
+        sched.save(&sched_path).unwrap();
+
+        let mut worker = StreamSchedulerWorker::start(data_dir.clone(), Duration::from_millis(80));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if worker.status().completed_count >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let st = worker.status();
+        worker.stop();
+        assert_eq!(st.completed_count, 1, "worker must execute due persisted entry: {st:?}");
+        let reloaded = RecordingSchedule::load(&sched_path).unwrap();
+        assert_eq!(reloaded.entries[0].status, ScheduleStatus::Completed);
+        assert_eq!(reloaded.entries[0].output_files.len(), 1);
+        assert_eq!(
+            fs::read(&reloaded.entries[0].output_files[0]).unwrap(),
+            b"AUTO_EP_BYTES"
+        );
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radio_catalog_wishlist_fulfillment_and_deduplicated_podcast_subscriptions_e2e() {
+        let dir = temp_dir("stream-discovery");
+        let data_dir = dir.join("data");
+
+        // 1. RadioCatalog search + custom station + PLS/M3U parsing.
+        let cat_path = default_catalog_path(&data_dir);
+        let cat = RadioCatalog::load_or_default(&cat_path).unwrap();
+        assert!(cat.stations.len() >= 8);
+        assert!(!cat.search("ambient", None, 256).is_empty());
+        assert!(cat.search("", Some("Jazz"), 128).len() >= 1);
+        let parsed = RadioCatalog::parse_playlist_urls(
+            "[playlist]\nNumberOfEntries=1\nFile1=https://stream.example.org/jazz.mp3\nTitle1=Jazz\n",
+        );
+        assert_eq!(parsed, vec!["https://stream.example.org/jazz.mp3"]);
+
+        // 2. CaptureWishlist auto-fulfillment from real radio track summary + CLI roundtrip.
+        let wl_path = default_wishlist_path(&data_dir);
+        let mut wl = CaptureWishlist::default();
+        wl.add(WishlistItem {
+            id: "wish-1".into(),
+            artist: "Miles Davis".into(),
+            title: "So What".into(),
+            genre: "Jazz".into(),
+            min_bitrate_kbps: 128,
+            status: WishlistStatus::Pending,
+            matched_path: None,
+            matched_epoch_secs: None,
+        })
+        .unwrap();
+        wl.save(&wl_path).unwrap();
+        let fake_track_path = dir.join("01 - Miles Davis - So What.mp3");
+        let radio_summary = RadioCaptureSummary {
+            station: RadioStationInfo {
+                name: "WBGO Jazz".into(),
+                genre: Some("Jazz".into()),
+                bitrate_kbps: Some(256),
+                content_type: "audio/mpeg".into(),
+                metaint: 0,
+            },
+            tracks: vec![RadioTrackReceipt {
+                index: 1,
+                artist: Some("Miles Davis".into()),
+                title: "So What".into(),
+                raw_stream_title: "Miles Davis - So What".into(),
+                path: fake_track_path.clone(),
+                bytes_written: 1024,
+            }],
+            total_bytes: 1024,
+        };
+        let matched = match_radio_summary_against_wishlist(&wl_path, &radio_summary).unwrap();
+        assert_eq!(matched, vec!["wish-1"]);
+        let wl_after = CaptureWishlist::load(&wl_path).unwrap();
+        assert_eq!(wl_after.items[0].status, WishlistStatus::Fulfilled);
+        assert_eq!(wl_after.items[0].matched_path.as_deref(), Some(fake_track_path.as_path()));
+
+        // 3. PodcastSubscriptions incremental deduplication (second sync downloads 0 duplicates).
+        let rss = r#"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Tech Weekly</title>
+<item><title>Ep One</title><enclosure url="/e1.mp3" type="audio/mpeg"/></item>
+</channel></rss>"#;
+        let mut routes = HashMap::new();
+        routes.insert("/pod.rss".into(), rss.as_bytes().to_vec());
+        routes.insert("/e1.mp3".into(), b"POD_EP_1".to_vec());
+        let (port, srv) = spawn_http_server(routes, 3);
+        let subs_path = default_subscriptions_path(&data_dir);
+        let mut subs = PodcastSubscriptions::default();
+        subs.subscribe(PodcastSubscription {
+            id: "tech-weekly".into(),
+            title: "Tech Weekly".into(),
+            feed_url: format!("http://127.0.0.1:{port}/pod.rss"),
+            library_root: dir.join("lib"),
+            auto_download: true,
+            max_episodes_per_sync: 5,
+            sync_interval_secs: 60,
+            seen_enclosures: Vec::new(),
+            last_sync_epoch_secs: None,
+        })
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let first_sync = subs
+            .sync_one("tech-weekly", 1000, Duration::from_secs(5), &stop, None)
+            .unwrap();
+        assert_eq!(first_sync.episodes_captured, 1);
+        let second_sync = subs
+            .sync_one("tech-weekly", 2000, Duration::from_secs(5), &stop, None)
+            .unwrap();
+        assert_eq!(
+            second_sync.episodes_captured, 0,
+            "second sync must deduplicate already-downloaded podcast enclosures"
+        );
+        subs.save(&subs_path).unwrap();
+
+        // 4. CLI schedule add/list/cancel works end-to-end against persisted data_dir.
+        let cli_args = |parts: &[&str]| -> Vec<String> {
+            parts.iter().map(|s| (*s).to_owned()).collect()
+        };
+        let dd = data_dir.to_string_lossy().into_owned();
+        let add_out = cli(&cli_args(&[
+            "disc-library",
+            "--stream-ingest",
+            "schedule",
+            "add",
+            "--id",
+            "cli-job-1",
+            "--name",
+            "Nightly News",
+            "--url",
+            "https://example.org/live.m3u8",
+            "--duration",
+            "30",
+            "--recurrence",
+            "daily",
+            "--data-dir",
+            &dd,
+        ]))
+        .unwrap();
+        assert!(add_out.contains("cli-job-1"));
+        let list_out = cli(&cli_args(&[
+            "disc-library",
+            "--stream-ingest",
+            "schedule",
+            "list",
+            "--data-dir",
+            &dd,
+        ]))
+        .unwrap();
+        assert!(list_out.contains("Nightly News"));
+        let cancel_out = cli(&cli_args(&[
+            "disc-library",
+            "--stream-ingest",
+            "schedule",
+            "cancel",
+            "--id",
+            "cli-job-1",
+            "--data-dir",
+            &dd,
+        ]))
+        .unwrap();
+        assert!(cancel_out.contains("\"cancelled\":true"));
 
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);

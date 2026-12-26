@@ -222,6 +222,8 @@ struct App {
     pro_collections_synced: Option<Instant>,
     /// Native DVD/Blu-ray remote window bound to live disc playback.
     remote_window: Option<crate::dvd_remote_window::RemoteSession>,
+    /// Production background scheduler for persisted stream recordings and podcasts.
+    stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -263,6 +265,21 @@ impl App {
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+        let stream_scheduler = if studio_settings
+            .get_bool("stream.scheduler_enabled")
+            .unwrap_or(true)
+        {
+            let poll_secs = studio_settings
+                .get_int("stream.scheduler_poll_secs")
+                .unwrap_or(15)
+                .max(1) as u64;
+            Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+                home(),
+                Duration::from_secs(poll_secs),
+            ))
+        } else {
+            None
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -408,6 +425,7 @@ impl App {
             pro_collections_dir: None,
             pro_collections_synced: None,
             remote_window: None,
+            stream_scheduler,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()

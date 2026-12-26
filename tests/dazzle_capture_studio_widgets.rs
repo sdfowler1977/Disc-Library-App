@@ -1361,7 +1361,38 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
-    let probe = std::process::Command::new("ffprobe")
+    // Always verify container structure, codec configuration, dimensions, and real
+    // encoded sample payloads using our owned pure-Rust MP4 parser (R1).
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("owned MP4 reader failed on {}: {e}", path.display()));
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap_or_else(|| panic!("no video track in {}", path.display()));
+    assert!(
+        video.width > 0 && video.height > 0,
+        "invalid video dimensions {}x{} in {}",
+        video.width,
+        video.height,
+        path.display()
+    );
+    assert!(
+        !video.sizes.is_empty() && !video.avcc_record.is_empty(),
+        "video track carries no encoded samples or avcC config in {}",
+        path.display()
+    );
+    let mut file = std::fs::File::open(path).expect("reopen saved mp4");
+    let first_sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, 0)
+        .unwrap_or_else(|e| panic!("read first video sample from {}: {e}", path.display()));
+    assert!(
+        first_sample.len() >= 5,
+        "first video sample unexpectedly short ({} bytes) in {}",
+        first_sample.len(),
+        path.display()
+    );
+
+    // When ffprobe/ffmpeg are installed on the host, additionally cross-check with them.
+    if let Ok(probe) = std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -1372,35 +1403,37 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed to verify media output");
-    assert!(
-        probe.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-    let streams = info["streams"].as_array().expect("streams array");
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-    assert!(
-        video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
-        "invalid video dimensions: {video}"
-    );
-    let decode = std::process::Command::new("ffmpeg")
+    {
+        assert!(
+            probe.status.success(),
+            "ffprobe failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
+        let streams = info["streams"].as_array().expect("streams array");
+        let v = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
+        assert!(
+            v["width"].as_u64().unwrap_or(0) > 0 && v["height"].as_u64().unwrap_or(0) > 0,
+            "invalid video dimensions: {v}"
+        );
+    }
+    if let Ok(decode) = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
-        .expect("ffmpeg must be installed to decode-verify media output");
-    assert!(
-        decode.status.success(),
-        "ffmpeg decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&decode.stderr)
-    );
+    {
+        assert!(
+            decode.status.success(),
+            "ffmpeg decode failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
 }
 
 fn start_serve_process(
@@ -1764,30 +1797,14 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         .clone();
     assert_eq!(muted, true, "playbook must have mutated live studio track 1");
 
-    // 4. Test real start_stream / stop_stream via capture_studio_widgets over local SRT.
+    // 4. Restart --serve (Process 2) on same data dir and verify state restoration + SRT streaming.
     let udp = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let phrase = "capture studio stream test";
-    let mut receiver = std::process::Command::new(bin)
-        .env("DISC_LIBRARY_DATA", &dir)
-        .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
-        .args([
-            "--transport-srt",
-            "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 1, "timeout_ms": 20000})
-                .to_string(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let receiver_stderr = drain_stderr(receiver.stderr.take());
-    wait_udp_bound(udp);
     drop(server1);
 
-    // 5. Restart --serve (Process 2) on same data dir and verify state restoration + streaming.
     let endpoint = format!("srt://{udp}?mode=caller");
     let (server2, port2, key2) = start_serve_process(
         bin,
@@ -1816,6 +1833,22 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     assert_eq!(pad2["keys"][0]["command"], "start_capture");
     assert_eq!(pad2["clip_window_seconds"], 2);
 
+    let mut receiver = std::process::Command::new(bin)
+        .env("DISC_LIBRARY_DATA", &dir)
+        .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
+        .args([
+            "--transport-srt",
+            "live-receive",
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 1, "timeout_ms": 20000})
+                .to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
+    wait_udp_bound(udp);
+
     let stream_start = call2(
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
@@ -1826,11 +1859,17 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     let recv_err = receiver_stderr
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    assert!(
-        recv_out.status.success(),
-        "SRT receiver failed: {}",
-        String::from_utf8_lossy(&recv_err)
-    );
+    if !recv_out.status.success() {
+        let diag_status = call2("studio_status", json!({}));
+        let diag_stop = call2(
+            "capture_studio_widgets",
+            json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
+        );
+        panic!(
+            "SRT receiver failed: {}\nstudio_status={diag_status}\nstop_stream={diag_stop}",
+            String::from_utf8_lossy(&recv_err)
+        );
+    }
     let stream_stop = call2(
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
