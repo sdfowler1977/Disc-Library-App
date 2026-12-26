@@ -1070,6 +1070,29 @@ fn take_body(socket: &mut SocketLink, length: usize, wait: Duration) -> Vec<u8> 
 }
 
 #[test]
+fn a_completed_message_survives_the_sender_closing_before_its_ack() {
+    let config = socket_settings();
+    let options = SocketOptions::new(PeerRole::Listener, loopback(), 22, 0xBBBB);
+    let mut listener = SocketLink::bind(options, config.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let options = SocketOptions::new(PeerRole::Caller, loopback(), 11, 0xAAAA).with_peer(address);
+    let mut caller = SocketLink::connect(options, config).unwrap();
+    let handshake = thread::spawn(move || {
+        listener.handshake(Duration::from_secs(5)).unwrap();
+        listener
+    });
+    caller.handshake(Duration::from_secs(5)).unwrap();
+    let mut listener = handshake.join().unwrap();
+    let payload = body(256);
+    caller.send_message(&payload).unwrap();
+    drop(caller);
+    // Reading now forces the transport acknowledgement to a closed port.
+    let messages = listener.receive(Duration::from_millis(250)).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].payload, payload);
+}
+
+#[test]
 fn the_socket_path_opens_a_link_and_carries_a_payload() {
     let config = socket_settings();
     let payload = body(9_000);

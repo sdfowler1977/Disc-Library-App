@@ -3696,6 +3696,13 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => {}
+                // A peer can close its UDP port immediately after its last
+                // message. A late reset for our acknowledgement must not
+                // discard messages already reassembled in this read window.
+                #[cfg(windows)]
+                Err(error) if error.kind() == ErrorKind::ConnectionReset && !messages.is_empty() => {
+                    break;
+                }
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
