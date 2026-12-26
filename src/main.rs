@@ -15,8 +15,8 @@ mod bridge;
 mod capture;
 mod capture_select;
 mod audio_sub_widgets;
-#[allow(dead_code)] mod dazzle_capture_widgets;
-mod dazzle_capture_studio_widgets;
+#[allow(dead_code)] mod capture_widgets;
+mod capture_studio_widgets;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
@@ -25,14 +25,14 @@ mod replay_buffer;
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
-mod dazzle_drive_widgets;
-#[allow(dead_code)] mod dazzle_series_widgets;
+mod drive_widgets;
+#[allow(dead_code)] mod series_widgets;
 mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
-mod dazzle_queue_widgets;
-#[allow(dead_code)] mod dazzle_restore_widgets;
+mod queue_widgets;
+#[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore};
@@ -57,8 +57,8 @@ mod series_planner;
 #[allow(dead_code)] mod temporal_vsr;
 #[allow(dead_code)] mod vsr_engine;
 #[allow(dead_code)] mod frame_repair;
-#[allow(dead_code)] mod dazzle_library_widgets;
-#[allow(dead_code)] mod dazzle_studio_widgets;
+#[allow(dead_code)] mod library_widgets;
+#[allow(dead_code)] mod studio_widgets;
 #[allow(dead_code)]
 mod delivery_profiles;
 mod codec_widgets;
@@ -84,7 +84,7 @@ mod reliability;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
-#[allow(dead_code)] mod dazzle_catalog_widgets;
+#[allow(dead_code)] mod catalog_widgets;
 mod net;
 mod network_delivery;
 mod output_projector;
@@ -115,12 +115,12 @@ mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
 #[allow(dead_code)] mod preview_viewport;
-mod dazzle_viewport;
+mod viewport;
 mod queue;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
-use disc_library::{dazzle_scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, capture_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{scaling_widgets, memory_budget};
+use disc_library::{streaming_outputs, hdr_replay_widgets, capture_monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine};
 mod ui;
 #[cfg(test)]

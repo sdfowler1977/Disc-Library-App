@@ -2245,7 +2245,7 @@ impl App {
             return;
         }
         if self.lib.formats_view {
-            let fmt_decl = crate::dazzle_catalog_widgets::library_formats_widget();
+            let fmt_decl = crate::catalog_widgets::library_formats_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
             c.txt(
                 x,
@@ -2327,11 +2327,11 @@ impl App {
             return;
         }
         if self.lib.library_view {
-            let lib_decl = crate::dazzle_catalog_widgets::library_catalog();
+            let lib_decl = crate::catalog_widgets::library_catalog();
             let catalog_dir = crate::engine_cli::library_catalog_config().catalog_dir;
             let catalog = crate::library_catalog::Catalog::open(&catalog_dir)
                 .unwrap_or_else(|_| crate::library_catalog::Catalog::empty(&catalog_dir));
-            let library_view = crate::dazzle_catalog_widgets::library_view(&catalog);
+            let library_view = crate::catalog_widgets::library_view(&catalog);
             let journal_scan = catalog.scan_journal();
             let library_error = match (&library_view, &journal_scan) {
                 (Ok(_), Ok(_)) => String::new(),
@@ -2348,7 +2348,7 @@ impl App {
                 WHITE,
             );
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
-            let actions = crate::dazzle_catalog_widgets::library_actions();
+            let actions = crate::catalog_widgets::library_actions();
             self.btn(
                 c,
                 x,
@@ -2586,7 +2586,7 @@ impl App {
             return;
         }
         if self.lib.catalog_view {
-            let cat_decl = crate::dazzle_catalog_widgets::organizer_catalog_widget();
+            let cat_decl = crate::catalog_widgets::organizer_catalog_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
             c.txt(
                 x,
@@ -3493,7 +3493,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     for (name, page, adv) in screens {
         a.page = page;
         a.adv_open = adv;
-        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "basic" }.into();
+        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "standard" }.into();
         for (label, w, h) in sizes {
             let mut c = Canvas::new(w, h);
             a.draw(&mut c);

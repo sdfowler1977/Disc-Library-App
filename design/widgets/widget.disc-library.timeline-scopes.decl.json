@@ -1,0 +1,1047 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "the playhead matches the position the control carries",
+        "the zoom matches the scale the control carries",
+        "the playhead advances only while the transport runs"
+      ],
+      "id": "acceptance.widget.timeline_scopes.playhead_is_reported",
+      "statement": "The timeline reports the playhead position and the zoom the view carries."
+    },
+    {
+      "expected": [
+        "the ripple tool and the cut tool are set in the professional mode",
+        "the same tools are refused in the standard mode",
+        "a cut lands where the playhead rests when the cut tool is in use"
+      ],
+      "id": "acceptance.widget.timeline_scopes.tools_are_gated",
+      "statement": "The edit tools stay out of the standard mode."
+    },
+    {
+      "expected": [
+        "the waveform scope is available in both modes",
+        "the parade, the vectorscope and the histogram are toggled in the professional mode",
+        "a scope not in use reports nothing"
+      ],
+      "id": "acceptance.widget.timeline_scopes.scopes_are_toggled",
+      "statement": "The scopes are toggled one at a time."
+    },
+    {
+      "expected": [
+        "every control receives focus in the declared order",
+        "no control traps focus"
+      ],
+      "id": "acceptance.widget.timeline_scopes.keyboard_focus",
+      "statement": "The controls receive focus in a stable order."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.timeline-scopes"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:7fbfc98adf9f1d464c7756e0179e1a19d839f9cdfcb10413aefeed603249e07d",
+  "data_contracts": [
+    "timeline.position",
+    "timeline.edit_tools",
+    "timeline.scopes"
+  ],
+  "declaration_kind": "widget",
+  "description": "The timeline and scopes controls: the playhead, the zoom, the ripple and cut tools and the scope toggles for the parade, the waveform, the vectorscope and the histogram.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "playhead_facts",
+      "cut_receipt",
+      "scope_state"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.timeline-scopes"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.timeline-scopes",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.timeline-scopes.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 240,
+          "minimum_width_dip": 300,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Timeline Panel",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that carries the playhead, the tools and the scopes.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Timeline Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "86a662bb-a4a9-4219-b027-b1f9125c2e78",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.mode",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "exclusive_pair",
+              "gap_dip": 8,
+              "label": "Mode",
+              "modes": [
+                "standard",
+                "professional"
+              ],
+              "title": "Mode"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Choose the mode the timeline controls show.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Mode",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "cef1912e-b590-4fb3-b211-94e31f7d6995",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.playhead",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 6,
+              "minimum_width_dip": 480,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "move_playhead",
+              "field": "playhead_ms",
+              "grab_dip": 12,
+              "label": "Playhead",
+              "playhead_width_dip": 3
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The position the transport rests at, in milliseconds.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Playhead",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "scroll_bar",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "dda6a52b-dd4e-4357-8109-11b8f963bc03",
+            "type": "component.v3.control.scrub_bar",
+            "widget_class": "scrub_bar"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.zoom",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "zoom_scale",
+              "label": "Zoom",
+              "maximum": 64,
+              "minimum": 1,
+              "title": "Zoom"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The scale the timeline is drawn at.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Zoom",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "265daaaa-2f89-4a0c-8cee-2970b381a8d7",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.ripple_edit",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "ripple_edit",
+              "label": "Ripple Edit",
+              "off_state": "Ripple Edit off",
+              "on_state": "Ripple Edit on",
+              "summary": "Closes the gap when an edit point is removed.",
+              "title": "Ripple Edit"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Closes the gap when an edit point is removed.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Ripple Edit",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "9d53c1ca-60b7-4732-a9f0-6793a1aab6f6",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.cut_tool",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "cut_tool",
+              "label": "Cut Tool",
+              "off_state": "Cut Tool off",
+              "on_state": "Cut Tool on",
+              "summary": "Places an edit point where the playhead rests.",
+              "title": "Cut Tool"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Places an edit point where the playhead rests.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Cut Tool",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6a8be4ea-d584-4811-8676-194538c34083",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.scope_waveform",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "scope_waveform",
+              "label": "Waveform",
+              "off_state": "Waveform off",
+              "on_state": "Waveform on",
+              "summary": "Shows the waveform of the soundtrack.",
+              "title": "Waveform"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Shows the waveform of the soundtrack.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Waveform",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "8a70fb0a-5921-4013-a830-36f15e1154ed",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.scope_rgb_parade",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 6,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "scope_rgb_parade",
+              "label": "RGB Parade",
+              "off_state": "RGB Parade off",
+              "on_state": "RGB Parade on",
+              "summary": "Shows the three colour channels side by side.",
+              "title": "RGB Parade"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Shows the three colour channels side by side.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "RGB Parade",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "65aa5e0b-7af0-4711-9bc9-a562c5799cb8",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.scope_vectorscope",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 7,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "scope_vectorscope",
+              "label": "Vectorscope",
+              "off_state": "Vectorscope off",
+              "on_state": "Vectorscope on",
+              "summary": "Shows the colour and the saturation of the picture.",
+              "title": "Vectorscope"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Shows the colour and the saturation of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Vectorscope",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a2eaf131-e638-488d-9da4-ff3d88b5a296",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.timeline-scopes.content.scope_histogram",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "field": "scope_histogram",
+              "label": "Histogram",
+              "off_state": "Histogram off",
+              "on_state": "Histogram on",
+              "summary": "Shows the distribution of the tones.",
+              "title": "Histogram"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Shows the distribution of the tones.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Histogram",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2bc4d970-59dd-41ae-be60-1592f68d2d7f",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          }
+        ],
+        "id": "widget.disc-library.timeline-scopes.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 220,
+          "minimum_width_dip": 600,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Timeline and Scopes",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The playhead, the edit tools and the scopes.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Timeline and Scopes",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "032cc2eb-2d38-4c10-88a1-5da0a5b1708c",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.timeline-scopes.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "timeline.position",
+          "empty_state": "The transport is stopped; the playhead rests at the start.",
+          "enabled": true,
+          "error_state": "A control was refused and the refusal names the reason.",
+          "fields": [
+            "mode",
+            "playhead_ms",
+            "zoom_scale"
+          ],
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "summary": "The mode in force, the playhead and the zoom the view carries.",
+          "title": "Timeline state",
+          "unmeasured_state": "No transport has run; the playhead rests at the start.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The timeline state: the mode, the playhead and the zoom.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Timeline state",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "fc7b9336-0127-4cb9-881f-f5588db2d0c7",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.timeline-scopes.actions.cut_at_playhead",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "cut_at_playhead",
+          "icon": "controls",
+          "label": "Cut At Playhead",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Places an edit point where the playhead rests.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Cut At Playhead",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "c6423b59-aad5-4e35-98d3-202b19de3d50",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.timeline-scopes.actions.ripple_delete",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "ripple_delete",
+          "icon": "controls",
+          "label": "Ripple Delete",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Removes the edit points from the playhead onward and closes the timeline.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Ripple Delete",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "23b33511-48ed-4244-8081-762844afec74",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.timeline-scopes.actions.reset_timeline",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "reset_timeline",
+          "icon": "controls",
+          "label": "Reset Timeline",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Returns the timeline to the state it starts from.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Reset Timeline",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "c6359944-ce18-4bd8-b10b-4b8ff8d85cea",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.timeline-scopes",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 420,
+      "minimum_width_dip": 640,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Timeline and Scopes",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The timeline and scopes controls: the playhead, the zoom, the edit tools and the scope toggles.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Timeline and Scopes",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "cf4ac2b8-35c5-4be4-b124-1945d562273b",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "cf4ac2b8-35c5-4be4-b124-1945d562273b",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "playing",
+    "paused"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Timeline and Scopes",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "host_carries_the_controls_and_the_engine_moves_the_playhead",
+    "fallback": "a timeline with no cuts reports no edit points and derives no cut",
+    "inputs": [
+      "mode_choice",
+      "playhead_position",
+      "zoom_scale",
+      "edit_tools",
+      "scope_toggles",
+      "cut_request",
+      "ripple_request",
+      "controls_reset"
+    ],
+    "outputs": [
+      "playhead_report",
+      "zoom_report",
+      "cut_report",
+      "scope_state"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Carries the timeline and scopes controls: the playhead, the zoom, the edit tools and the scope toggles.",
+    "risk": "bounded_by_declared_controls",
+    "side_effects": [
+      "advances the playhead while the transport runs",
+      "places an edit point where the playhead rests when a cut runs"
+    ]
+  }
+}

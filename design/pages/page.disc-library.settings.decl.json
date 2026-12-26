@@ -1,0 +1,50 @@
+{
+  "content_digest": "sha256:492c6b7ed9d2564299f71af70c878ea7354b48fb211a98debea1fa4a8c40af78",
+  "content_widget": "widget.disc-library.settings-studio-json",
+  "declaration_kind": "main_page",
+  "description": "Settings: output, automation, enhancement, broadcast, audio, video, NLE interchange, disc, tape, compute and studio.json settings.",
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": [
+        "title_action",
+        "primary_work",
+        "live_config",
+        "evidence_status",
+        "overlay_stack",
+        "context_support",
+        "breakaway_registry"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.settings"
+  },
+  "id": "page.disc-library.settings",
+  "layout": {
+    "categories": [
+      "overview",
+      "broadcast_output",
+      "audio_video",
+      "nle_color",
+      "disc_tape_compute",
+      "studio_json"
+    ],
+    "chrome": "unified_header_tabs_segmented_mode",
+    "controls": "segmented_tracks_and_paged_registry",
+    "settings_file": "studio.json"
+  },
+  "stable_id": "9a1f6c2e-7b43-4d18-9f2a-5c6e8a0b1d27",
+  "surface_class": "main_page",
+  "title": "Settings",
+  "web_policy": {
+    "authorizes_web": false,
+    "html_webview": false
+  }
+}

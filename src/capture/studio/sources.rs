@@ -25,19 +25,27 @@ use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use std::time::Duration;
 
-/// The kinds of input an Studio scene layer can name.
+/// The kinds of input a Studio scene layer can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// A monitor region grab.
     Screen,
     /// One top-level window.
     Window,
+    /// Dedicated fullscreen or windowed game capture.
+    GameCapture,
     /// A camera at this device index.
     Camera,
     /// A microphone at this device index.
     Microphone,
     /// A media file played through the engine.
     MediaFile,
+    /// A static or live-reloading image / image slideshow source (PNG/BMP/PPM/TGA).
+    Image,
+    /// A pure-Rust text / lower-third / file-backed overlay source.
+    Text,
+    /// A self-contained pure-Rust HTML/CSS/SVG browser scene source.
+    Browser,
     /// An SDI input, key or fill included.
     Sdi,
     /// A static colour: the backdrop behind every layer.
@@ -56,9 +64,13 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::MediaFile => "media",
+            SourceKind::Image => "image",
+            SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
@@ -68,12 +80,16 @@ impl SourceKind {
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "screen" => SourceKind::Screen,
             "window" => SourceKind::Window,
+            "game_capture" | "game" | "game_hook" => SourceKind::GameCapture,
             "camera" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
             "media" => SourceKind::MediaFile,
+            "image" | "picture" | "still" => SourceKind::Image,
+            "text" | "label" | "freetype" | "gdi_text" => SourceKind::Text,
+            "browser" | "web" | "html" => SourceKind::Browser,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
@@ -101,11 +117,33 @@ pub use super::scene::SourceSpec;
 /// SDI interface, plus the screen source. Pure metadata - reading pixels goes
 /// through a registered [`FrameSource`].
 pub fn list_sources() -> Vec<SourceInfo> {
-    let mut out = vec![SourceInfo {
-        id: "screen".into(),
-        kind: SourceKind::Screen,
-        name: "Screen".into(),
-    }];
+    let mut out = vec![
+        SourceInfo {
+            id: "screen".into(),
+            kind: SourceKind::Screen,
+            name: "Screen".into(),
+        },
+        SourceInfo {
+            id: "game_capture:any_fullscreen".into(),
+            kind: SourceKind::GameCapture,
+            name: "Game Capture (Fullscreen)".into(),
+        },
+        SourceInfo {
+            id: "image".into(),
+            kind: SourceKind::Image,
+            name: "Image / Slideshow".into(),
+        },
+        SourceInfo {
+            id: "text".into(),
+            kind: SourceKind::Text,
+            name: "Text Overlay".into(),
+        },
+        SourceInfo {
+            id: "browser".into(),
+            kind: SourceKind::Browser,
+            name: "Browser Source".into(),
+        },
+    ];
     for camera in list_cameras() {
         let (kind, prefix) = match camera.kind {
             DeviceKind::Camera => (SourceKind::Camera, "camera"),
@@ -429,6 +467,39 @@ impl SourceRegistry {
         Ok(())
     }
 
+    /// Register an Image / Image Slideshow scene source (PNG/BMP/PPM/TGA).
+    pub fn register_image(&mut self, id: &str, spec: &str) -> R<()> {
+        let source = super::scene_sources::ImageFrameSource::open_spec(spec)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a pure-Rust Text / File-Backed Text overlay scene source.
+    pub fn register_text(&mut self, id: &str, spec: &str, width: u32, height: u32) {
+        let source = super::scene_sources::TextFrameSource::from_spec(spec, width, height);
+        self.register(id, Box::new(source));
+    }
+
+    /// Register a pure-Rust HTML/CSS/SVG Browser scene source.
+    pub fn register_browser(
+        &mut self,
+        id: &str,
+        spec: &str,
+        width: u32,
+        height: u32,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a dedicated Game Capture scene source.
+    pub fn register_game_capture(&mut self, id: &str, spec: &str) {
+        let source = super::scene_sources::GameCaptureFrameSource::from_spec(spec);
+        self.register(id, Box::new(source));
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
         match self.sources.get_mut(id) {
             Some(source) => Some(&mut **source),
@@ -460,9 +531,13 @@ mod tests {
         for kind in [
             SourceKind::Screen,
             SourceKind::Window,
+            SourceKind::GameCapture,
             SourceKind::Camera,
             SourceKind::Microphone,
             SourceKind::MediaFile,
+            SourceKind::Image,
+            SourceKind::Text,
+            SourceKind::Browser,
             SourceKind::Sdi,
             SourceKind::Color,
             SourceKind::Srt,
@@ -471,6 +546,8 @@ mod tests {
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }
+        assert_eq!(SourceKind::parse("game"), Some(SourceKind::GameCapture));
+        assert_eq!(SourceKind::parse("html"), Some(SourceKind::Browser));
         assert_eq!(SourceKind::parse("nonsense"), None);
     }
 

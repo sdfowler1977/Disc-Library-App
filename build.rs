@@ -6,12 +6,12 @@ fn main() {
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
     }
-    // Compile Dazzle slot names and labels into the native renderer. The rest
+    // Compile design slot names and labels into the native renderer. The rest
     // of each design file is editable layout and accessibility metadata.
     let mut code = String::new();
     for page in ["import", "review", "connections", "preview", "settings", "operations", "studio", "restore"] {
         let def =
-            fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.dzv3"))).unwrap();
+            fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.decl.json"))).unwrap();
         let line = def
             .lines()
             .find(|l| l.trim().starts_with("\"surface_identity\":"))

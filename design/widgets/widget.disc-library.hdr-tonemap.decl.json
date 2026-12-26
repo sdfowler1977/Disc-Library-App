@@ -1,0 +1,891 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "the source peak readout matches the peak measured from the picture",
+        "the target peak matches the peak in force",
+        "the roll-off knee and ceiling are the ones the conversion derives from the peaks in force"
+      ],
+      "id": "acceptance.widget.hdr_tonemap.peaks_are_reported",
+      "statement": "The widget reports the peaks the gain map conversion runs between."
+    },
+    {
+      "expected": [
+        "the gain map is built at the resolution the picture is carried at",
+        "the black of the picture measures a neutral gain",
+        "the white of the picture carries the largest gain",
+        "the encoded map round-trips to the gains it carries within the code step"
+      ],
+      "id": "acceptance.widget.hdr_tonemap.gain_map_is_measured",
+      "statement": "The widget reports the gain map the conversion measures from the picture."
+    },
+    {
+      "expected": [
+        "the gamut matches the choice in force",
+        "the conversion carries the picture into the selected gamut",
+        "colours outside the selected gamut are pulled inside it"
+      ],
+      "id": "acceptance.widget.hdr_tonemap.gamut_is_reported",
+      "statement": "The widget reports the gamut the picture is carried into."
+    },
+    {
+      "expected": [
+        "every control receives focus in the declared order",
+        "no control traps focus"
+      ],
+      "id": "acceptance.widget.hdr_tonemap.keyboard_focus",
+      "statement": "The controls receive focus in a stable order."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.hdr-tonemap"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:d5f00d6cf1fc83f68d951a546ce053dc4f7c274d84f45a908135cbfc692208fd",
+  "data_contracts": [
+    "hdr.tonemap.peaks",
+    "hdr.tonemap.gain_map",
+    "hdr.tonemap.gamut"
+  ],
+  "declaration_kind": "widget",
+  "description": "The SDR-to-HDR gain map controls: the peaks the conversion runs between, the highlight roll-off, the gamut the picture is carried into and the gain map the conversion measures.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "gain_map_report",
+      "peak_facts",
+      "roll_off_facts",
+      "gamut_facts",
+      "expansion_receipt"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.hdr-tonemap"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.hdr-tonemap",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.hdr-tonemap.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 240,
+          "minimum_width_dip": 300,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Gain Map Panel",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that carries the peaks, the highlight roll-off, the gamut and the gain map measurement.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Gain Map Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "4142ee16-a1f5-456c-b7b2-022d9b6a54ce",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.hdr-tonemap.content.source_peak",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "hdr.tonemap.peaks",
+              "enabled": true,
+              "fields": [
+                "source_peak_nits"
+              ],
+              "honest_unmeasured": true,
+              "provenance": "required_for_displayed_values",
+              "readout": "source_peak",
+              "state_source": "authoritative_host_binding",
+              "title": "Source Peak",
+              "unit": "nits",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The peak of the source picture the conversion runs from, measured from the picture.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Source Peak",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "8458f740-3774-4bd1-ab60-424329f98bfc",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hdr-tonemap.content.target_peak",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "target_peak_nits",
+              "label": "Target Peak",
+              "maximum": 10000,
+              "minimum": 101,
+              "title": "Target Peak"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The peak the picture is expanded to.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Target Peak",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "83686da9-aa6d-4737-8696-09782c70ed83",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hdr-tonemap.content.roll_off",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "hdr.tonemap.peaks",
+              "enabled": true,
+              "fields": [
+                "roll_off_knee_nits",
+                "roll_off_ceiling_nits"
+              ],
+              "honest_unmeasured": true,
+              "provenance": "required_for_displayed_values",
+              "readout": "roll_off",
+              "state_source": "authoritative_host_binding",
+              "title": "Highlight Roll-off",
+              "unit": "nits",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The highlight roll-off the conversion applies: the knee where the expansion begins to compress and the ceiling it compresses toward.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Highlight Roll-off",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "85206ad7-9da9-429c-9eb4-a59e5ad24084",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hdr-tonemap.content.gamut",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "exclusive_pair",
+              "gap_dip": 8,
+              "label": "Gamut",
+              "modes": [
+                "standard",
+                "wide"
+              ],
+              "title": "Gamut"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Choose the gamut the expanded picture is carried into.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Gamut",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f3228cd7-5a08-41ef-b55f-ed69c3e941ec",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hdr-tonemap.content.gain_map",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "hdr.tonemap.gain_map",
+              "enabled": true,
+              "fields": [
+                "gain_map_width",
+                "gain_map_height",
+                "gain_map_max_gain",
+                "gain_map_encoded_bytes"
+              ],
+              "honest_unmeasured": true,
+              "provenance": "required_for_displayed_values",
+              "readout": "gain_map",
+              "state_source": "authoritative_host_binding",
+              "title": "Gain Map",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The gain map the conversion measures from the picture: the resolution it is built at, the largest gain it carries and the length of the encoded map.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Gain Map",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d84dc624-d351-4038-a541-e820654173e0",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          }
+        ],
+        "id": "widget.disc-library.hdr-tonemap.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 200,
+          "minimum_width_dip": 300,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "HDR Gain Map",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The peaks the conversion runs between, the highlight roll-off, the gamut and the gain map measurement.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "HDR Gain Map",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "ae3d50da-3419-408f-912d-e3dfd67f6343",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hdr-tonemap.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "hdr.tonemap.peaks",
+          "empty_state": "No picture has been measured; the peaks are not derived.",
+          "enabled": true,
+          "error_state": "A measurement was refused and the refusal names the reason.",
+          "fields": [
+            "source_peak_nits",
+            "target_peak_nits",
+            "gamut",
+            "gain_map_max_gain"
+          ],
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "summary": "The peaks in force, the gamut and the largest gain the map carries.",
+          "title": "Tone map state",
+          "unmeasured_state": "No measurement has completed; the map is not derived.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The tone map state: the peaks in force, the gamut and the largest gain the map carries.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Tone map state",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "4901f6f9-1a04-403a-8d76-5ff9768eed62",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hdr-tonemap.actions.apply_gain_map",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "apply_gain_map",
+          "icon": "controls",
+          "label": "Apply Gain Map",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Expands the picture with the gain map the controls in force measure.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Apply Gain Map",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "ef3fb26f-bb57-4be3-a29d-1bb9ef44f6b5",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hdr-tonemap.actions.reset_controls",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "reset_gain_map_controls",
+          "icon": "controls",
+          "label": "Reset Defaults",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Returns the controls to the peaks and gamut the conversion starts from.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Reset Defaults",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "ce972e07-1826-444c-a046-70fe7c4d9ed4",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.hdr-tonemap",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "HDR Gain Map",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The SDR-to-HDR gain map controls: the peaks, the highlight roll-off, the gamut and the gain map the conversion measures.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "HDR Gain Map",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "15cf8b8c-494c-4d62-ab11-be0e34a0a167",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "15cf8b8c-494c-4d62-ab11-be0e34a0a167",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "no_source",
+    "mapped",
+    "expanded"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "HDR Gain Map",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "host_records_the_controls_and_the_engine_derives_every_figure",
+    "fallback": "a picture with no measured source reports the peaks the conversion starts from and derives no map",
+    "inputs": [
+      "source_peak_measurement",
+      "target_peak_choice",
+      "gamut_choice",
+      "gain_map_request",
+      "expansion_request",
+      "controls_reset"
+    ],
+    "outputs": [
+      "gain_map_report",
+      "peak_facts",
+      "roll_off_facts",
+      "gamut_facts",
+      "expanded_picture"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Carries the SDR-to-HDR gain map controls: the peaks the conversion runs between, the highlight roll-off, the gamut the picture is carried into and the gain map the conversion measures.",
+    "risk": "bounded_by_declared_controls",
+    "side_effects": [
+      "expands the picture into the high dynamic range when applied",
+      "carries the expanded picture into the selected gamut"
+    ]
+  }
+}

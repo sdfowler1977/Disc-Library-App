@@ -17,23 +17,23 @@ use std::fmt;
 /// The declaration of the capture monitor picker, embedded from the design
 /// tree so the binding and the widget can never drift apart.
 pub const DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.decl.json");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
 pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.decl.json");
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
 
 /// The source format every declaration in the design tree carries.
-const SOURCE_FORMAT: &str = "dazzle.source.v3";
+const SOURCE_FORMAT: &str = "disc-library.declaration";
 
 /// The host contract format the universal host carries.
-const HOST_FORMAT: &str = "dazzle.universal-host.v1";
+const HOST_FORMAT: &str = "disc-library.host-contract";
 
 /// The universal host identifier every declaration names.
-const HOST_ID: &str = "host.dazzle.universal";
+const HOST_ID: &str = "host.disc-library.universal";
 
 /// The name of the widget slot catalog.
 const CATALOG_NAME: &str = "slot_catalog.widget";
@@ -769,7 +769,7 @@ const USER_TEXT_KEYS: [&str; 13] = [
 /// One validated node from the widget declaration's object tree, carrying
 /// its slot, component kind, widget class, layout order, action command,
 /// child indices, and typed text/number/boolean properties so the live UI
-/// renders directly from the `.dzv3` declaration without hardcoded drift.
+/// renders directly from the `.decl.json` declaration without hardcoded drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredNode {
     pub id: String,
@@ -815,19 +815,19 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
-    /// Every node of the validated `.dzv3` object tree in walk order.
+    /// Every node of the validated `.decl.json` object tree in walk order.
     pub nodes: Vec<DeclaredNode>,
-    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
+    /// Every `_dip` and `_percent` layout token declared in the `.decl.json`.
     pub tokens: BTreeMap<String, i64>,
 }
 
 impl Declaration {
-    /// Look up one declared node by its stable `.dzv3` node identifier.
+    /// Look up one declared node by its stable `.decl.json` node identifier.
     pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
+    /// Direct children of the root node bound to `slot`, sorted by `.decl.json` order.
     pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
@@ -842,7 +842,7 @@ impl Declaration {
         items
     }
 
-    /// Direct children of `parent`, sorted by `.dzv3` order.
+    /// Direct children of `parent`, sorted by `.decl.json` order.
     pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
         let mut items: Vec<&DeclaredNode> = parent
             .children
@@ -896,10 +896,11 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
     for root in roots {
         let candidate = root.join(DOCUMENT_PATH);
         if candidate.is_file() {
-            let text = std::fs::read_to_string(&candidate).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
-            })?;
-            return validate_source(&text);
+            if let Ok(text) = std::fs::read_to_string(&candidate) {
+                if let Ok(decl) = validate_source(&text) {
+                    return Ok(decl);
+                }
+            }
         }
     }
     validate()
@@ -2839,7 +2840,7 @@ mod tests {
             ]
         );
         // Every shipped picker control, overlay, status surface, and action button
-        // is declared in the .dzv3 object tree with its live runtime binding.
+        // is declared in the .decl.json object tree with its live runtime binding.
         for (node_id, expected_binding) in [
             ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
             ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),

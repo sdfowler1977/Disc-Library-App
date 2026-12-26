@@ -999,24 +999,24 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
         assert!(!title.trim().is_empty());
     }
 
-    // 3. All 4 new .dzv3 widget declarations exist on disk and match their canonical sha256 content_digest.
+    // 3. All 4 new .decl.json widget declarations exist on disk and match their canonical sha256 content_digest.
     use sha2::{Digest, Sha256};
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (file, expected_id) in [
         (
-            "design/widgets/widget.disc-library.capture-playbooks.dzv3",
+            "design/widgets/widget.disc-library.capture-playbooks.decl.json",
             "widget.disc-library.capture-playbooks",
         ),
         (
-            "design/widgets/widget.disc-library.hotkey-macros.dzv3",
+            "design/widgets/widget.disc-library.hotkey-macros.decl.json",
             "widget.disc-library.hotkey-macros",
         ),
         (
-            "design/widgets/widget.disc-library.organizer-catalog.dzv3",
+            "design/widgets/widget.disc-library.organizer-catalog.decl.json",
             "widget.disc-library.organizer-catalog",
         ),
         (
-            "design/widgets/widget.disc-library.library-formats.dzv3",
+            "design/widgets/widget.disc-library.library-formats.decl.json",
             "widget.disc-library.library-formats",
         ),
     ] {
@@ -1024,7 +1024,7 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
         assert!(!raw.contains("/home/"), "{file} contains hardcoded host path");
         let doc: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(doc["id"], json!(expected_id));
-        assert_eq!(doc["format"], json!("dazzle.source.v3"));
+        assert_eq!(doc["format"], json!("disc-library.declaration"));
         let declared = doc["content_digest"].as_str().unwrap().to_owned();
         let mut body = doc.clone();
         body.as_object_mut().unwrap().remove("content_digest");

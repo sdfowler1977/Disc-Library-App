@@ -916,8 +916,8 @@ fn a_killed_recording_keeps_its_markers_and_is_listed_for_recovery() {
 #[test]
 fn the_shipped_widget_declarations_carry_their_content_digests() {
     let widgets = [
-        "design/widgets/widget.disc-library.operations.dzv3",
-        "design/widgets/widget.disc-library.pro-studio-workspace.dzv3",
+        "design/widgets/widget.disc-library.operations.decl.json",
+        "design/widgets/widget.disc-library.pro-studio-workspace.decl.json",
     ];
     for widget in widgets {
         let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(widget))
@@ -941,7 +941,7 @@ fn the_shipped_widget_declarations_carry_their_content_digests() {
 
         // The two new controls are bound in the declaration the control surface
         // validates against.
-        if widget.ends_with("pro-studio-workspace.dzv3") {
+        if widget.ends_with("pro-studio-workspace.decl.json") {
             assert!(
                 text.contains("pro:chapter_marker"),
                 "{widget} binds no chapter marker control"

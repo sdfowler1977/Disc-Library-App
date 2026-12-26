@@ -1,0 +1,847 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "the clip starts at a key frame or the receipt says the window holds no key frame",
+        "the packet count and the byte count match the packets the flush delivered",
+        "the boundaries and the duration match the delivered timestamps"
+      ],
+      "id": "acceptance.widget.replay_clip.clip_starts_at_a_keyframe",
+      "statement": "The widget reports the clip a flush saved."
+    },
+    {
+      "expected": [
+        "the packet count and the resident bytes match the ring",
+        "the headroom is the budget minus the resident bytes",
+        "the span covers the oldest and the newest arrivals"
+      ],
+      "id": "acceptance.widget.replay_clip.window_is_reported",
+      "statement": "The widget reports the state of the ring."
+    },
+    {
+      "expected": [
+        "the retention window matches the window the ring was built with",
+        "a change to the window takes effect when the ring is next built"
+      ],
+      "id": "acceptance.widget.replay_clip.window_is_configured",
+      "statement": "The widget reports the window in force."
+    },
+    {
+      "expected": [
+        "every control receives focus in the declared order",
+        "no control traps focus"
+      ],
+      "id": "acceptance.widget.replay_clip.keyboard_focus",
+      "statement": "The controls receive focus in a stable order."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.replay-clip"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:69817d787abfc7122cd11a328c6961d0e3fda4d66ec508a49a6dc1de46b1e01f",
+  "data_contracts": [
+    "replay.window",
+    "replay.clip_receipt"
+  ],
+  "declaration_kind": "widget",
+  "description": "The rolling replay buffer: the retention window it keeps, the bytes it holds resident and the clip a flush saves from the window.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "clip_receipt",
+      "window_report",
+      "flush_receipt",
+      "budget_report"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.replay-clip"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.replay-clip",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.replay-clip.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 240,
+          "minimum_width_dip": 300,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Replay Clip Panel",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that carries the window, the buffer state and the clip receipt.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Replay Clip Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "f97ecafe-ccd3-46a6-8726-b73d5decf115",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.replay-clip.content.retention_window",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "retention_window_seconds",
+              "label": "Retention Window",
+              "maximum": 300,
+              "minimum": 10,
+              "title": "Retention Window"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The window the ring keeps resident: a flush saves the packets inside it and packets older than it leave the ring.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Retention Window",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "72d8242d-0107-432a-b62d-d8c73c1f8a92",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.replay-clip.content.memory_budget",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "replay.window",
+              "enabled": true,
+              "fields": [
+                "budget_bytes",
+                "headroom_bytes"
+              ],
+              "provenance": "required_for_displayed_values",
+              "readout": "memory_budget",
+              "state_source": "authoritative_host_binding",
+              "title": "Memory Budget",
+              "unit": "bytes",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The byte budget the ring holds resident and the headroom left under it.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Memory Budget",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "84b9d2cd-2348-40d1-a0fb-cc39faf10804",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.replay-clip.content.buffer_state",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "replay.window",
+              "enabled": true,
+              "fields": [
+                "packet_count",
+                "resident_bytes",
+                "window_span_ms"
+              ],
+              "provenance": "required_for_displayed_values",
+              "readout": "buffer_state",
+              "state_source": "authoritative_host_binding",
+              "title": "Buffer State",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "What the ring holds now: the packets it retains, the bytes they occupy and the span the oldest and newest arrivals cover.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Buffer State",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "65f73ba5-6f63-446e-b9d1-161bdec5b416",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.replay-clip.content.clip_receipt",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "replay.clip_receipt",
+              "empty_state": "No clip has been saved yet; the receipt is empty.",
+              "enabled": true,
+              "fields": [
+                "clip_start_ms",
+                "clip_end_ms",
+                "clip_duration_ms",
+                "clip_packet_count",
+                "clip_byte_count",
+                "starts_at_keyframe",
+                "front_trimmed",
+                "extended_by_ms"
+              ],
+              "provenance": "required_for_displayed_values",
+              "readout": "clip_receipt",
+              "state_source": "authoritative_host_binding",
+              "title": "Clip Receipt",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The receipt of the clip the last flush saved: the boundaries it spans, the packets and bytes it carries and how its start aligns with a key frame.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Clip Receipt",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5f7bcaa3-60cc-4deb-8cec-a19332b4ec76",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          }
+        ],
+        "id": "widget.disc-library.replay-clip.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 200,
+          "minimum_width_dip": 300,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Replay Clip",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The retention window, the memory budget, the buffer state and the clip receipt.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Replay Clip",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "63dd79cd-fa69-486a-aa6d-6c459f4172b5",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.replay-clip.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "replay.window",
+          "empty_state": "No packets are retained; the ring is empty.",
+          "enabled": true,
+          "error_state": "A push was refused and the refusal names the reason.",
+          "fields": [
+            "ring_state",
+            "packet_count",
+            "clip_saved"
+          ],
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "summary": "The state of the ring, the packets it retains and whether a clip has been saved.",
+          "title": "Replay clip state",
+          "unmeasured_state": "No push has completed; the ring state is not derived.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The replay clip state: the state of the ring, the packets it retains and whether a clip has been saved.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Replay clip state",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "47e7654f-17e3-495d-a23a-18472ecbfd0c",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.replay-clip.actions.save_clip",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "save_replay_clip",
+          "icon": "controls",
+          "label": "Save Clip",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Saves the clip the flush hands over from the retention window.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Save Clip",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "fcc6ce53-ca97-4535-95bc-bb8107bb60e1",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.replay-clip.actions.clear_buffer",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "clear_replay_buffer",
+          "icon": "controls",
+          "label": "Clear Buffer",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Empties the ring and forgets the pending configuration.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Clear Buffer",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "3ef86fb1-187a-48e7-8285-feb1c7db0013",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.replay-clip",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Replay Clip",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The rolling replay buffer: the retention window, the bytes held resident, the ring state and the clip receipt.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Replay Clip",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "2f3cee91-5f26-4600-b076-10fc4990d4d4",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "2f3cee91-5f26-4600-b076-10fc4990d4d4",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "retaining",
+    "saved"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Replay Clip",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "host_records_the_window_and_the_engine_derives_every_figure",
+    "fallback": "an empty ring hands over an empty clip and the receipt reports no packets",
+    "inputs": [
+      "packet_record",
+      "window_configuration",
+      "clip_save_request",
+      "buffer_clear"
+    ],
+    "outputs": [
+      "clip_receipt",
+      "window_report",
+      "flush_receipt",
+      "budget_report"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Keeps a rolling replay buffer: the retention window it keeps resident, the bytes it holds, and the clip a flush saves from the window.",
+    "risk": "bounded_by_retention_window_and_byte_budget",
+    "side_effects": [
+      "removes the delivered packets from the ring",
+      "evicts packets older than the retention window"
+    ]
+  }
+}

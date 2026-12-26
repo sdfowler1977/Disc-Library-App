@@ -1293,7 +1293,7 @@ fn batch_intake_preserves_good_files_and_recovers_after_refusal() {
     // or keep the local interoperability server from starting.
     let widgets = data.join("design/widgets");
     fs::create_dir_all(&widgets).unwrap();
-    fs::write(widgets.join("widget.disc-library.vhs-restore.dzv3"), "{}").unwrap();
+    fs::write(widgets.join("widget.disc-library.vhs-restore.decl.json"), "{}").unwrap();
     let request = json!({"action":"inspect", "source":dv, "sources":[missing, avi]});
     let survey = intake_cli(&data, request.clone());
     assert_eq!(survey["sources"], 3);
@@ -1335,7 +1335,7 @@ fn intake_writes_are_exclusive_and_never_redirect_a_batch() {
 
 #[test]
 fn operations_widget_declares_legacy_intake_with_valid_digest() {
-    let text = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let text = include_str!("../design/widgets/widget.disc-library.operations.decl.json");
     let mut document: Value = serde_json::from_str(text).expect("the operations widget is JSON");
     let stored = document["content_digest"]
         .as_str()
@@ -2822,5 +2822,743 @@ fn p2_02_widget_modules_are_wired_into_production_cli_and_mcp() {
     assert_eq!(
         chaps["widget"]["contract"],
         json!("disc-library.chapters")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit blocker E2E tests (P1-01..P1-06, P2-01, P2-02)
+// ---------------------------------------------------------------------------
+
+fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+fn mp4_full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(4 + body.len());
+    full.push(version);
+    full.push(((flags >> 16) & 0xFF) as u8);
+    full.push(((flags >> 8) & 0xFF) as u8);
+    full.push((flags & 0xFF) as u8);
+    full.extend_from_slice(body);
+    mp4_box(kind, &full)
+}
+
+/// Build a real standards-compliant ISO-BMFF MP4 video track with explicit `stts`
+/// sample durations and optional `ctts` (v0 unsigned or v1 signed) composition offsets.
+fn build_h264_mp4_with_ctts(
+    width: u16,
+    height: u16,
+    timescale: u32,
+    avcc: &[u8],
+    samples: &[Vec<u8>],
+    durations: &[u32],
+    ctts_offsets: Option<(u8, &[i32])>,
+) -> Vec<u8> {
+    assert_eq!(samples.len(), durations.len());
+    let total_dur: u32 = durations.iter().copied().sum();
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomavc1mp41");
+
+    let mut mdat_body = Vec::new();
+    let mut sample_rel_offsets = Vec::with_capacity(samples.len());
+    for s in samples {
+        sample_rel_offsets.push(mdat_body.len() as u32);
+        mdat_body.extend_from_slice(s);
+    }
+
+    let build_moov = |mdat_data_offset: u32| -> Vec<u8> {
+        let mut mvhd = Vec::new();
+        mvhd.extend_from_slice(&0u32.to_be_bytes()); // creation
+        mvhd.extend_from_slice(&0u32.to_be_bytes()); // mod
+        mvhd.extend_from_slice(&timescale.to_be_bytes());
+        mvhd.extend_from_slice(&total_dur.to_be_bytes());
+        mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
+        mvhd.extend_from_slice(&[0u8; 10]);
+        for &m in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            mvhd.extend_from_slice(&m.to_be_bytes());
+        }
+        mvhd.extend_from_slice(&[0u8; 24]);
+        mvhd.extend_from_slice(&2u32.to_be_bytes()); // next_track_id
+        let mvhd_box = mp4_full_box(b"mvhd", 0, 0, &mvhd);
+
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&total_dur.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 8]);
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        for &m in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            tkhd.extend_from_slice(&m.to_be_bytes());
+        }
+        tkhd.extend_from_slice(&((u32::from(width)) << 16).to_be_bytes());
+        tkhd.extend_from_slice(&((u32::from(height)) << 16).to_be_bytes());
+        let tkhd_box = mp4_full_box(b"tkhd", 0, 3, &tkhd);
+
+        let mut mdhd = Vec::new();
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&timescale.to_be_bytes());
+        mdhd.extend_from_slice(&total_dur.to_be_bytes());
+        mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // und
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+        let mdhd_box = mp4_full_box(b"mdhd", 0, 0, &mdhd);
+
+        let mut hdlr = Vec::new();
+        hdlr.extend_from_slice(&0u32.to_be_bytes());
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        hdlr.extend_from_slice(b"VideoHandler\0");
+        let hdlr_box = mp4_full_box(b"hdlr", 0, 0, &hdlr);
+
+        let vmhd_box = mp4_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+        let url_box = mp4_full_box(b"url ", 0, 1, &[]);
+        let mut dref_body = 1u32.to_be_bytes().to_vec();
+        dref_body.extend_from_slice(&url_box);
+        let dinf_box = mp4_box(b"dinf", &mp4_full_box(b"dref", 0, 0, &dref_body));
+
+        let mut avc1 = Vec::new();
+        avc1.extend_from_slice(&[0u8; 6]);
+        avc1.extend_from_slice(&1u16.to_be_bytes());
+        avc1.extend_from_slice(&[0u8; 16]);
+        avc1.extend_from_slice(&width.to_be_bytes());
+        avc1.extend_from_slice(&height.to_be_bytes());
+        avc1.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        avc1.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        avc1.extend_from_slice(&0u32.to_be_bytes());
+        avc1.extend_from_slice(&1u16.to_be_bytes());
+        avc1.extend_from_slice(&[0u8; 32]);
+        avc1.extend_from_slice(&0x0018u16.to_be_bytes());
+        avc1.extend_from_slice(&(-1i16).to_be_bytes());
+        avc1.extend_from_slice(&mp4_box(b"avcC", avcc));
+        let mut stsd_body = 1u32.to_be_bytes().to_vec();
+        stsd_body.extend_from_slice(&mp4_box(b"avc1", &avc1));
+        let stsd_box = mp4_full_box(b"stsd", 0, 0, &stsd_body);
+
+        let mut stts_body = (durations.len() as u32).to_be_bytes().to_vec();
+        for &d in durations {
+            stts_body.extend_from_slice(&1u32.to_be_bytes());
+            stts_body.extend_from_slice(&d.to_be_bytes());
+        }
+        let stts_box = mp4_full_box(b"stts", 0, 0, &stts_body);
+
+        let ctts_box = ctts_offsets.map(|(ver, offs)| {
+            let mut body = (offs.len() as u32).to_be_bytes().to_vec();
+            for &o in offs {
+                body.extend_from_slice(&1u32.to_be_bytes());
+                if ver == 0 {
+                    body.extend_from_slice(&(o as u32).to_be_bytes());
+                } else {
+                    body.extend_from_slice(&o.to_be_bytes());
+                }
+            }
+            mp4_full_box(b"ctts", ver, 0, &body)
+        });
+
+        let mut stsc_body = 1u32.to_be_bytes().to_vec();
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsc_box = mp4_full_box(b"stsc", 0, 0, &stsc_body);
+
+        let mut stsz_body = 0u32.to_be_bytes().to_vec();
+        stsz_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        for s in samples {
+            stsz_body.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        }
+        let stsz_box = mp4_full_box(b"stsz", 0, 0, &stsz_body);
+
+        let mut stco_body = 1u32.to_be_bytes().to_vec();
+        stco_body.extend_from_slice(&mdat_data_offset.to_be_bytes());
+        let stco_box = mp4_full_box(b"stco", 0, 0, &stco_body);
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd_box);
+        stbl_body.extend_from_slice(&stts_box);
+        if let Some(ctts) = ctts_box {
+            stbl_body.extend_from_slice(&ctts);
+        }
+        stbl_body.extend_from_slice(&stsc_box);
+        stbl_body.extend_from_slice(&stsz_box);
+        stbl_body.extend_from_slice(&stco_box);
+        let stbl_box = mp4_box(b"stbl", &stbl_body);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&vmhd_box);
+        minf_body.extend_from_slice(&dinf_box);
+        minf_body.extend_from_slice(&stbl_box);
+        let minf_box = mp4_box(b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd_box);
+        mdia_body.extend_from_slice(&hdlr_box);
+        mdia_body.extend_from_slice(&minf_box);
+        let mdia_box = mp4_box(b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd_box);
+        trak_body.extend_from_slice(&mdia_box);
+        let trak_box = mp4_box(b"trak", &trak_body);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd_box);
+        moov_body.extend_from_slice(&trak_box);
+        mp4_box(b"moov", &moov_body)
+    };
+
+    let probe_moov = build_moov(0);
+    let mdat_data_offset = (ftyp.len() + probe_moov.len() + 8) as u32;
+    let final_moov = build_moov(mdat_data_offset);
+    let mdat = mp4_box(b"mdat", &mdat_body);
+    let mut out = Vec::with_capacity(ftyp.len() + final_moov.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&final_moov);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+#[test]
+fn audit_p1_01_mp4_ctts_reordering_and_sub_ms_timing_e2e() {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder},
+        types::MemoryPolicy,
+    };
+
+    let scratch = Scratch::new("mp4-ctts-subms");
+    let data = scratch.data();
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let (w, h) = (128usize, 96usize);
+    let mut enc_cfg = H264EncoderConfig::new(w, h, 30, 2_000);
+    enc_cfg.rate_control = RateControlMode::Cqp { qp: 14 };
+    enc_cfg.keyframe_interval = 1;
+    let mut enc = RealH264Encoder::with_config(enc_cfg);
+    let avcc = enc.avcc_record();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+
+    // Encode 4 visually distinct solid-luma frames [40, 100, 160, 220], then pack them
+    // into an ISO-BMFF MP4 in B-frame decode order [0, 3, 1, 2] with exact 29.97 fps
+    // 90 kHz stts delta (3003 ticks = 33.3666... ms) and signed v1 ctts offsets:
+    //   decode 0 (luma  40): dts=0,    ctts=0     -> pts=0
+    //   decode 1 (luma 220): dts=3003, ctts=+6006 -> pts=9009
+    //   decode 2 (luma 100): dts=6006, ctts=-3003 -> pts=3003
+    //   decode 3 (luma 160): dts=9009, ctts=-3003 -> pts=6006
+    let decode_lumas = [40u8, 220, 100, 160];
+    let mut samples = Vec::new();
+    for (idx, &luma) in decode_lumas.iter().enumerate() {
+        let y = vec![luma; w * h];
+        let (cf, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, idx as u64 * 33_367, true);
+        samples.push(cf.avcc_sample);
+    }
+    let durations = [3003u32; 4];
+    let ctts_offs = [0i32, 6006, -3003, -3003];
+    let src_mp4 = scratch.path().join("reordered_ntsc_ctts.mp4");
+    fs::write(
+        &src_mp4,
+        build_h264_mp4_with_ctts(
+            w as u16,
+            h as u16,
+            90_000,
+            &avcc,
+            &samples,
+            &durations,
+            Some((1, &ctts_offs)),
+        ),
+    )
+    .unwrap();
+
+    // 1. Remux preserves exact ctts offsets, 90 kHz stts deltas, and does NOT falsely classify as VFR!
+    let remux_mp4 = scratch.path().join("remuxed_ctts.mp4");
+    let remux_res = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": src_mp4.display().to_string(),
+            "output": remux_mp4.display().to_string(),
+            "cfr": true
+        }),
+    );
+    assert_eq!(remux_res["source_vfr"], json!(false), "29.97 fps ctts stream must not be flagged VFR: {remux_res}");
+    let remux_bytes = fs::read(&remux_mp4).unwrap();
+    assert!(
+        !find_iso_boxes(&remux_bytes, b"ctts").is_empty(),
+        "remuxed MP4 must preserve ISO-BMFF ctts box"
+    );
+    let remux_tracks = disc_library::media_pipeline::mp4::read_tracks(&remux_mp4).unwrap();
+    let rvt = remux_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(rvt.timescale, 90_000);
+    assert_eq!(rvt.sample_durations, vec![3003u32; 4]);
+    assert_eq!(rvt.composition_offsets, vec![0i32, 6006, -3003, -3003]);
+
+    // 2. Convert with cfr=true reorders frames into exact presentation order [40, 100, 160, 220]!
+    let conv_mp4 = scratch.path().join("converted_presentation_order.mp4");
+    let conv_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": src_mp4.display().to_string(),
+            "output": conv_mp4.display().to_string(),
+            "video_codec": "h264",
+            "cfr": true,
+            "target_fps": "30000/1001"
+        }),
+    );
+    assert_eq!(conv_res["frames_out"], json!(4), "{conv_res}");
+    let conv_bytes = fs::read(&conv_mp4).unwrap();
+    let conv_tracks = disc_library::media_pipeline::mp4::read_tracks(&conv_mp4).unwrap();
+    let cvt = conv_tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut dec = BaselineH264Decoder::from_avcc(&cvt.avcc_record).expect("valid avcC");
+    let mut got_lumas = Vec::new();
+    for (&off, &sz) in cvt.offsets.iter().zip(cvt.sizes.iter()) {
+        let pic = dec
+            .decode_avcc_sample(&conv_bytes[off as usize..off as usize + sz as usize])
+            .expect("decode converted frame");
+        let mean = pic.y.iter().map(|&p| u64::from(p)).sum::<u64>() / (pic.y.len() as u64);
+        got_lumas.push(mean as i64);
+    }
+    for (idx, (&got, &exp)) in got_lumas.iter().zip([40i64, 100, 160, 220].iter()).enumerate() {
+        assert!(
+            (got - exp).abs() <= 14,
+            "presentation-order frame {idx} mismatch: got {got}, expected ~{exp} (all={got_lumas:?})"
+        );
+    }
+
+    // 3. Sub-ms VFR MP4 converted with cfr=false preserves sub-millisecond 90 kHz stts ticks!
+    // (3003 = 33.367ms, 4504 = 50.044ms, 1501 = 16.678ms, 3003 = 33.367ms — none are integer ms multiples of 90!)
+    let vfr_subms_mp4 = scratch.path().join("vfr_subms_src.mp4");
+    fs::write(
+        &vfr_subms_mp4,
+        build_h264_mp4_with_ctts(
+            w as u16,
+            h as u16,
+            90_000,
+            &avcc,
+            &samples,
+            &[3003, 4504, 1501, 3003],
+            None,
+        ),
+    )
+    .unwrap();
+    let vfr_out = scratch.path().join("vfr_subms_out.mp4");
+    let vfr_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_subms_mp4.display().to_string(),
+            "output": vfr_out.display().to_string(),
+            "video_codec": "h264",
+            "cfr": false
+        }),
+    );
+    assert_eq!(vfr_res["source_vfr"], json!(true), "{vfr_res}");
+    let vfr_tracks = disc_library::media_pipeline::mp4::read_tracks(&vfr_out).unwrap();
+    let vvt = vfr_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(vvt.timescale, 90_000);
+    assert_eq!(
+        vvt.sample_durations[0..3],
+        [3003, 4504, 1501],
+        "sub-millisecond 90 kHz deltas must be preserved without integer-ms rounding"
+    );
+}
+
+#[test]
+fn audit_p1_02_corrupt_design_dir_does_not_block_production_cli_or_codec_ops() {
+    let scratch = Scratch::new("no-closure-gates");
+    let data = scratch.data();
+    let bad_cwd = scratch.path().join("corrupt_cwd");
+    let bad_widgets = bad_cwd.join("design").join("widgets");
+    fs::create_dir_all(&bad_widgets).unwrap();
+    // Place deliberately broken widget declarations in cwd/design/widgets.
+    for name in [
+        "widget.disc-library.hdr-color.decl.json",
+        "widget.disc-library.encoder-telemetry.decl.json",
+        "widget.disc-library.capture-studio.decl.json",
+        "widget.disc-library.drive-health.decl.json",
+    ] {
+        fs::write(bad_widgets.join(name), "{ broken declaration json").unwrap();
+    }
+
+    for args in [
+        vec!["--codec-widgets", "{}"],
+        vec!["--settings-get", "capture.mode"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(&bad_cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(&args)
+            .output()
+            .expect("spawn disc-library");
+        assert!(
+            out.status.success(),
+            "ordinary CLI {:?} must NOT be blocked by corrupt design/: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn audit_p1_03_pure_tls_verifies_ca_transfers_https_and_rejects_untrusted() {
+    let scratch = Scratch::new("pure-tls");
+    let expected_body = b"PURE-RUST-TLS-ICY-PAYLOAD-OK";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        expected_body.len()
+    );
+    let mut full_resp = resp.into_bytes();
+    full_resp.extend_from_slice(expected_body);
+
+    let identity = tls12_loopback::TlsCertIdentity::generate_localhost();
+    let other_ca = tls12_loopback::TlsCertIdentity::generate_localhost();
+    let ca_pem = scratch.path().join("pure-tls-ca.pem");
+    let wrong_ca_pem = scratch.path().join("wrong-ca.pem");
+    fs::write(&ca_pem, &identity.cert_pem).unwrap();
+    fs::write(&wrong_ca_pem, &other_ca.cert_pem).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_id = identity;
+    let srv_resp = full_resp;
+    let srv_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((stream, _)) = listener.accept() {
+                let r = srv_resp.clone();
+                let _ = tls12_loopback::serve_https_once(stream, &srv_id, move |_req| r.clone());
+            }
+        }
+    });
+
+    // 1. Certificate signed by an untrusted CA MUST be rejected with trust failure.
+    let prev = std::env::var_os("SSL_CERT_FILE");
+    std::env::set_var("SSL_CERT_FILE", &wrong_ca_pem);
+    let untrusted = disc_os_ffi::pure_tls::PureTlsStream::connect(
+        "127.0.0.1",
+        port,
+        Duration::from_secs(15),
+        false,
+    );
+    assert!(
+        untrusted
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("trusted")),
+        "pure_tls must reject untrusted certificates with trust error, got: {:?}",
+        untrusted.err()
+    );
+
+    // 2. Trusted CA via SSL_CERT_FILE succeeds and transfers encrypted payload cleanly.
+    std::env::set_var("SSL_CERT_FILE", &ca_pem);
+    let mut stream = disc_os_ffi::pure_tls::PureTlsStream::connect(
+        "127.0.0.1",
+        port,
+        Duration::from_secs(15),
+        false,
+    )
+    .expect("pure_tls handshake with trusted CA succeeds");
+    stream
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write HTTP request over pure TLS");
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    assert!(
+        got.ends_with(expected_body),
+        "pure_tls received unexpected response: {:?}",
+        String::from_utf8_lossy(&got)
+    );
+
+    if let Some(old) = prev {
+        std::env::set_var("SSL_CERT_FILE", old);
+    } else {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
+    let _ = srv_thread.join();
+}
+
+#[test]
+fn audit_p1_04_bounded_radio_concurrency_and_schedule_admission_cap_e2e() {
+    let scratch = Scratch::new("bounded-radio");
+    let data = scratch.data();
+
+    let status = cli_ok(&data, &["--radio-podcast", r#"{"action":"status"}"#]);
+    let max_workers = status["max_workers"].as_u64().unwrap_or(0);
+    let schedule_limit = status["schedule_limit"].as_u64().unwrap_or(0);
+    assert!(max_workers >= 1, "radio max_workers must be reported and >= 1: {status}");
+    assert!(
+        schedule_limit >= 1,
+        "Standard mode must expose a finite schedule admission limit: {status}"
+    );
+    assert_eq!(
+        status["resource_mode"].as_str().map(|s| s.to_ascii_lowercase()),
+        Some("standard".to_owned()),
+        "{status}"
+    );
+
+    // Spawn 4 local radio stations and capture them in parallel via bounded worker pool.
+    let mut threads = Vec::new();
+    let mut stations = Vec::new();
+    for idx in 0..4u32 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let mp3 = vec![0xFFu8, 0xFB, 0x90, 0x64, (idx as u8) + 1, 0x22, 0x33, 0x44];
+                let hdr = format!(
+                    "ICY 200 OK\r\nicy-name: Bounded Station {idx}\r\nicy-genre: Ambient\r\nContent-Type: audio/mpeg\r\n\r\n"
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&mp3);
+                let _ = s.flush();
+            }
+        });
+        threads.push(handle);
+        stations.push(json!({
+            "url": format!("http://127.0.0.1:{port}/live"),
+            "name": format!("Bounded Station {idx}")
+        }));
+    }
+    let par_dir = scratch.path().join("bounded-par");
+    let res = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "capture_parallel",
+                "stations": stations,
+                "output_dir": par_dir.display().to_string(),
+                "max_bytes": 16_384,
+                "max_seconds": 5
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res["stations_captured"], json!(4), "{res}");
+    assert!(
+        res["workers_used"].as_u64().unwrap_or(999)
+            <= res["worker_limit"].as_u64().unwrap_or(0),
+        "workers_used must never exceed worker_limit bound: {res}"
+    );
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+#[test]
+fn audit_p1_05_p2_01_standard_mode_and_crf_distinct_from_cqp_e2e() {
+    let scratch = Scratch::new("standard-crf");
+    let data = scratch.data();
+
+    // 1. Default product mode is Standard Mode ("standard").
+    let mode = cli_ok(&data, &["--settings-get", "capture.mode"]);
+    assert_eq!(mode["value"], json!("standard"), "default mode must be standard: {mode}");
+
+    // 2. Professional encoder rate control (including CRF distinct from CQP) is accessible in Standard Mode.
+    let set_crf = cli_ok(&data, &["--settings-set", "output.rate_control=crf"]);
+    assert_eq!(set_crf["value"], json!("crf"));
+    let enc_crf = cli_ok(&data, &["--settings-set", "enc.rate_control=crf"]);
+    assert_eq!(enc_crf["value"], json!("crf"));
+    let got_rc = cli_ok(&data, &["--settings-get", "output.rate_control"]);
+    assert_eq!(got_rc["value"], json!("crf"), "output.rate_control=crf must not collapse to cqp");
+
+    // 3. Switch to Professional and migrate legacy "basic" cleanly back to "standard".
+    let pro = cli_ok(&data, &["--settings-set", "capture.mode=professional"]);
+    assert_eq!(pro["value"], json!("professional"));
+    let migrated = cli_ok(&data, &["--settings-set", "capture.mode=basic"]);
+    assert_eq!(migrated["value"], json!("standard"));
+}
+
+#[test]
+fn audit_p1_06_radio_station_catalog_search_browse_import_probe_and_capture_e2e() {
+    let scratch = Scratch::new("radio-catalog");
+    let data = scratch.data();
+
+    // 1. Built-in taxonomy & search work offline out of the box.
+    let genres = cli_ok(&data, &["--radio-podcast", r#"{"action":"catalog_genres"}"#]);
+    assert!(
+        genres["total_stations"].as_u64().unwrap_or(0) >= 30,
+        "built-in station catalog must ship curated stations: {genres}"
+    );
+    let search = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({"action": "catalog_search", "genre": "Jazz", "min_bitrate_kbps": 128})
+                .to_string(),
+        ],
+    );
+    assert!(
+        search["returned"].as_u64().unwrap_or(0) >= 1,
+        "catalog_search for Jazz >= 128 kbps must return matches: {search}"
+    );
+
+    // 2. Serve a local ICY station + M3U directory, import, probe, and capture by station_id!
+    let radio_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let radio_port = radio_listener.local_addr().unwrap().port();
+    let radio_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = radio_listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let hdr = "ICY 200 OK\r\nicy-name: Catalog Live FM\r\nicy-genre: Electronic\r\nicy-br: 192\r\nicy-metaint: 16\r\nContent-Type: audio/mpeg\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let audio = [0xFFu8, 0xFB, 0x90, 0x64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                let _ = s.write_all(&audio);
+                let meta = b"StreamTitle='Nova - Catalog Signal';";
+                let blocks = (meta.len() + 15) / 16;
+                let mut padded = vec![0u8; blocks * 16];
+                padded[..meta.len()].copy_from_slice(meta);
+                let _ = s.write_all(&[blocks as u8]);
+                let _ = s.write_all(&padded);
+                let _ = s.write_all(&audio);
+                let _ = s.flush();
+            }
+        }
+    });
+
+    let m3u_body = format!(
+        "#EXTM3U\r\n#EXTINF:-1,Catalog Live FM\r\nhttp://127.0.0.1:{radio_port}/live\r\n"
+    );
+    let m3u_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let m3u_port = m3u_listener.local_addr().unwrap().port();
+    let m3u_thread = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = m3u_listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                m3u_body.len(),
+                m3u_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let imp = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "catalog_import",
+                "url": format!("http://127.0.0.1:{m3u_port}/stations.m3u")
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(imp["imported"], json!(1), "{imp}");
+    let station_id = imp["stations"][0]["id"].as_str().unwrap().to_owned();
+
+    let probed = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({"action": "catalog_probe", "station_id": station_id}).to_string(),
+        ],
+    );
+    assert_eq!(probed["probe"]["reachable"], json!(true), "{probed}");
+    assert_eq!(probed["probe"]["station"], json!("Catalog Live FM"));
+    assert_eq!(probed["probe"]["bitrate_kbps"], json!(192));
+    assert_eq!(probed["probe"]["current_title"], json!("Nova - Catalog Signal"));
+
+    let out_dir = scratch.path().join("catalog-cap");
+    let cap = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            &json!({
+                "action": "capture_station",
+                "station_id": station_id,
+                "output_dir": out_dir.display().to_string(),
+                "max_bytes": 16_384,
+                "max_tracks": 1
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        cap["report"]["tracks"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            >= 1,
+        "{cap}"
+    );
+    let _ = m3u_thread.join();
+    let _ = radio_thread.join();
+}
+
+#[test]
+fn audit_p1_06_studio_browser_game_image_text_sources_mcp_e2e() {
+    let scratch = Scratch::new("studio-sources-mcp");
+    let data = scratch.data();
+
+    // Create a valid 8x8 24-bit BMP image file on disk for the Image source.
+    let img_path = scratch.path().join("badge.bmp");
+    let (w, h) = (8u32, 8u32);
+    let row_bytes = w * 3;
+    let img_bytes = row_bytes * h;
+    let mut bmp = Vec::with_capacity(54 + img_bytes as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(54 + img_bytes).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(h as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&img_bytes.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 16]);
+    for _ in 0..(w * h) {
+        bmp.extend_from_slice(&[20, 200, 240]); // BGR
+    }
+    fs::write(&img_path, &bmp).unwrap();
+
+    let server = Server::start(&data);
+    server.handshake();
+
+    let g = server.call(
+        "source_switch",
+        json!({"kind": "game_capture", "id": "game_capture:any_fullscreen", "layer": "game"}),
+    );
+    assert_eq!(g["layers"].as_array().unwrap().last().unwrap()["kind"], json!("game_capture"), "{g}");
+
+    let i = server.call(
+        "source_switch",
+        json!({"kind": "image", "id": img_path.display().to_string(), "layer": "badge"}),
+    );
+    assert_eq!(i["layers"].as_array().unwrap().last().unwrap()["kind"], json!("image"), "{i}");
+
+    let t = server.call(
+        "source_switch",
+        json!({"kind": "text", "id": "text:ON AIR", "layer": "banner"}),
+    );
+    assert_eq!(t["layers"].as_array().unwrap().last().unwrap()["kind"], json!("text"), "{t}");
+
+    let b = server.call(
+        "source_switch",
+        json!({"kind": "browser", "id": "html:<div style=\"background:#224488\">Alert</div>", "layer": "overlay"}),
+    );
+    assert_eq!(b["layers"].as_array().unwrap().last().unwrap()["kind"], json!("browser"), "{b}");
+
+    let status = server.call("studio_status", json!({}));
+    assert!(
+        status["scene"]["scenes"][0]["layers"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            >= 4,
+        "studio_status should reflect all 4 added source layers: {status}"
     );
 }

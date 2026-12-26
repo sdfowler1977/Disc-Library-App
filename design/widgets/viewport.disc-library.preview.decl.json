@@ -1,0 +1,679 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The picture keeps its display ratio at every declared scale.",
+        "The picture is sampled at the device resolution, not stretched."
+      ],
+      "id": "acceptance.widget.preview.viewport.fits_the_area",
+      "statement": "The picture fills the preview area it is given."
+    },
+    {
+      "expected": [
+        "A press seeks to the frame under the pointer.",
+        "A drag keeps seeking and a release ends the drag.",
+        "Both ends clamp to the first and the last frame."
+      ],
+      "id": "acceptance.widget.preview.viewport.scrub_seeks",
+      "statement": "The scrub bar seeks and snaps to whole frames."
+    },
+    {
+      "expected": [
+        "Each press moves exactly one frame.",
+        "Holding a step button at an end leaves the position unchanged."
+      ],
+      "id": "acceptance.widget.preview.viewport.frame_step",
+      "statement": "The step buttons move one frame at a time."
+    },
+    {
+      "expected": [
+        "The untouched picture keeps the left of the divider.",
+        "The processed picture keeps the right of the divider.",
+        "The divider stops at the declared edge travel."
+      ],
+      "id": "acceptance.widget.preview.viewport.split_comparison",
+      "statement": "The split view shows both pictures across a divider."
+    },
+    {
+      "expected": [
+        "Every control answers a pointer target of at least the declared minimum.",
+        "Focus follows the declared order and is never trapped."
+      ],
+      "id": "acceptance.widget.preview.viewport.pointer_and_focus",
+      "statement": "Every control is reachable by pointer and by keyboard."
+    },
+    {
+      "expected": [
+        "The empty state names the missing picture instead of drawing black.",
+        "A picture that cannot be decoded reports a scoped reason."
+      ],
+      "id": "acceptance.widget.preview.viewport.honest_empty",
+      "statement": "A missing or undecodable picture reports honestly."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "media.frames"
+  ],
+  "content_digest": "sha256:c218a54209228461836bf6274e119dfc64a9bd25e1f3120f71287a077e83f456",
+  "data_contracts": [
+    "media.frames"
+  ],
+  "declaration_kind": "widget",
+  "description": "Scaled picture preview with scrubbing, frame stepping and a split comparison.",
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.viewport_widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "scene",
+        "media",
+        "overlays",
+        "controls",
+        "status",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.preview.viewport"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.preview.viewport",
+  "input_contract": {
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "scene.disc-library.preview.viewport",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 90,
+          "minimum_width_dip": 160,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "scene",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "aspect_policy": "display_ratio_preserved",
+          "data_contract": "media.frames",
+          "empty_state": "No picture is selected.",
+          "enabled": true,
+          "fit": "contain_and_centre",
+          "maximum_picture_dip": 1280,
+          "precision_policy": "preserve_source_precision",
+          "sampling": "nearest_source_pixel",
+          "state_source": "decoded_frame",
+          "title": "Picture",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The decoded picture, fitted to the preview area.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Picture",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "image",
+          "status_announcements": "required"
+        },
+        "slot": "scene",
+        "stable_id": "d39f0b55-26c1-563c-bfa3-800aaaa04220",
+        "type": "component.v3.viewport.scene",
+        "widget_class": "scene"
+      },
+      {
+        "children": [],
+        "id": "media.disc-library.preview.untouched",
+        "layout": {
+          "container_queries": "required",
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "media",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "data_contract": "media.frames",
+          "role": "untouched",
+          "target": "scene.disc-library.preview.viewport",
+          "title": "Untouched picture"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The picture as it was read from the disc.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Untouched picture",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "image",
+          "status_announcements": "required"
+        },
+        "slot": "media",
+        "stable_id": "bced89e8-88ba-5ecd-ae66-1aba8d18648c",
+        "type": "resource.media.frames",
+        "widget_class": "media_stream"
+      },
+      {
+        "children": [],
+        "id": "media.disc-library.preview.processed",
+        "layout": {
+          "container_queries": "required",
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "media",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "data_contract": "media.frames",
+          "role": "processed",
+          "target": "scene.disc-library.preview.viewport",
+          "title": "Processed picture"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The picture after restoration.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Processed picture",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "image",
+          "status_announcements": "required"
+        },
+        "slot": "media",
+        "stable_id": "e5742c55-ebe6-5778-8efa-4cdf7d650a30",
+        "type": "resource.media.frames",
+        "widget_class": "media_stream"
+      },
+      {
+        "children": [],
+        "id": "overlays.disc-library.preview.comparison",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 90,
+          "minimum_width_dip": 16,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "overlays",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "after_label": "After",
+          "before_label": "Before",
+          "divider_anchor": "picture",
+          "enabled": false,
+          "initial_divider_percent": 50,
+          "minimum_edge_percent": 8,
+          "toggle_command": "compare_split"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The untouched and the processed picture side by side.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Comparison",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "overlays",
+        "stable_id": "57885c04-f409-5d6b-8da2-41c6db14452f",
+        "type": "component.v3.viewport.overlay_stack",
+        "widget_class": "overlay"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.preview.step_back",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 36,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "leading",
+              "command": "step_back",
+              "icon": "back",
+              "label": "Step back"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Move one frame back.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Step back",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "cf0ba048-a446-5bd1-99c3-18238186d072",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.preview.scrub",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 6,
+              "minimum_width_dip": 96,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "fill",
+              "command": "scrub",
+              "grab_dip": 12,
+              "label": "Scrub",
+              "playhead_width_dip": 3
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Move through the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Scrub",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "scroll_bar",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "1367b658-30f9-5444-9935-05ad97df7259",
+            "type": "component.v3.control.scrub_bar",
+            "widget_class": "scrub_bar"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.preview.step_forward",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 36,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "trailing",
+              "command": "step_forward",
+              "icon": "go",
+              "label": "Step forward"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Move one frame forward.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Step forward",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "2707de23-ebe8-57c9-980c-27f613953ad6",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.preview.compare",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 36,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "trailing",
+              "command": "compare_split",
+              "icon": "controls",
+              "label": "Split",
+              "off_state": "Comparison off",
+              "on_state": "Comparison on"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Show the untouched and the processed picture together.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Split",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "d4e27698-b650-5f19-bc4d-e8a89f3528d7",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          }
+        ],
+        "id": "controls.disc-library.preview.transport",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 180,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "bottom",
+          "slot": "controls",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 4,
+          "gap_dip": 10,
+          "layout_rule": "leading_trailing_anchors_with_a_filling_track",
+          "title": "Transport"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Scrubbing, frame stepping and the comparison switch.",
+          "focusable": false,
+          "keyboard_operation": "complete",
+          "name": "Transport",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "controls",
+        "stable_id": "10493d55-7649-5665-9362-e623d5158657",
+        "type": "component.v3.layout.group",
+        "widget_class": "controls"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.preview.position",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 160,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "below_controls",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "fields": [
+            "position",
+            "duration"
+          ],
+          "format": "minutes_and_seconds",
+          "label": "Position",
+          "offset_dip": 6,
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Where the preview stands in the picture.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Position",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "fc2ab088-5da3-564e-8b31-86dd2fd8cbf5",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "status"
+      }
+    ],
+    "id": "widget.disc-library.preview.viewport",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 160,
+      "minimum_width_dip": 180,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Preview",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The picture preview and its transport.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Preview",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "0ce9d743-7653-5407-9d26-4285fa05c8e1",
+    "type": "component.v3.layout.group",
+    "widget_class": "viewport"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "scene"
+      ],
+      "id": "scene",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "scene_content"
+    },
+    {
+      "allowed_nesting": [
+        "resource"
+      ],
+      "id": "media",
+      "max_count": 8,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "media_stream"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "overlays",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "world_overlay"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "controls",
+      "max_count": 1,
+      "min_count": 1,
+      "optional": false,
+      "order": 3,
+      "type": "viewport_controls"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 1,
+      "optional": false,
+      "order": 4,
+      "type": "viewport_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 5,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "0ce9d743-7653-5407-9d26-4285fa05c8e1",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "playing",
+    "paused",
+    "comparing",
+    "unsupported"
+  ],
+  "surface_class": "viewport_widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "backdrop": "0x03070c",
+    "divider": "foreground",
+    "playhead": "foreground",
+    "track": "line"
+  },
+  "title": "Preview"
+}

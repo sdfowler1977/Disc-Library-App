@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     fn running_controller() -> TrayReplayController {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         controller.start_feed();
         controller
     }
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn a_stopped_feed_refuses_packets_and_a_running_feed_admits_them() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         assert_eq!(controller.feed_state(), FeedState::Stopped);
         assert!(matches!(
             controller.ingest(packet(PacketKind::KeyFrame, 100, 64)),
@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn the_feed_toggle_follows_the_state() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         controller.toggle_feed();
         assert_eq!(controller.feed_state(), FeedState::Running);
         controller.toggle_feed();
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn the_retention_floor_lifts_and_the_window_has_no_ceiling() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         // Below the floor: lifted to it.
         let applied = controller
             .set_retention(1)
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn a_window_change_keeps_the_retained_packets() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         // Widen first: the whole minute will fit the window.
         let applied = controller
             .set_retention(KEEP_MEDIUM_MS)
@@ -1450,7 +1450,7 @@ mod tests {
 
     #[test]
     fn the_menu_labels_follow_the_feed_state() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         let stopped_items = controller.menu_items();
         let stopped: Vec<&str> = stopped_items
             .iter()
@@ -1481,7 +1481,7 @@ mod tests {
 
     #[test]
     fn the_tray_shows_and_polls_on_every_platform() {
-        let mut controller = TrayReplayController::new(CaptureMode::Basic);
+        let mut controller = TrayReplayController::new(CaptureMode::Standard);
         // The tray availability matches the platform; on every platform the
         // tray shows - on the ones without a shell notification area it is
         // the no-op parity.
@@ -1520,7 +1520,7 @@ mod tests {
     fn the_adapter_save_hands_the_ring_clip_to_a_file() {
         let directory = scratch_directory("adapter-save");
         let path = directory.path().join("direct.dclip");
-        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Basic, 60_000, 1 << 20)
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Standard, 60_000, 1 << 20)
             .expect("the adapter builds");
         adapter
             .ingest(packet(PacketKind::KeyFrame, 0, 32))

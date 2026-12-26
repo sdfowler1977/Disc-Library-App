@@ -4,7 +4,7 @@
   "current_inventory_is_not_limit": true,
   "current_page_count": 4,
   "fixed_count": false,
-  "format": "dazzle.page-catalog.v1",
+  "format": "disc-library.page-catalog",
   "maximum_page_count": "host_policy",
   "minimum_page_count": 0,
   "navigation_source": "catalog_order",
@@ -13,25 +13,25 @@
     {
       "id": "page.disc-library.import",
       "order": 0,
-      "source": "page.disc-library.import.dzv3",
+      "source": "page.disc-library.import.decl.json",
       "title": "Disc Library"
     },
     {
       "id": "page.disc-library.review",
       "order": 1,
-      "source": "page.disc-library.review.dzv3",
+      "source": "page.disc-library.review.decl.json",
       "title": "Review"
     },
     {
       "id": "page.disc-library.preview",
       "order": 2,
-      "source": "page.disc-library.preview.dzv3",
+      "source": "page.disc-library.preview.decl.json",
       "title": "Preview"
     },
     {
       "id": "page.disc-library.connections",
       "order": 3,
-      "source": "page.disc-library.connections.dzv3",
+      "source": "page.disc-library.connections.decl.json",
       "title": "Connections"
     }
   ],

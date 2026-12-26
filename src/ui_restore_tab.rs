@@ -7,7 +7,7 @@
 // ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style with
 // segmented button groups, toggles, and layered sub-pages (no scrolling and no
 // dropdown menus).
-use crate::dazzle_restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
+use crate::restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
 use crate::restore_presets::{Plan, Refinement};
 use crate::vhs_calibration;
 use crate::vhs_restore::{self, HeadSwitch, Report};

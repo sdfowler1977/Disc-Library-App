@@ -20,9 +20,9 @@ use super::frame::R;
 /// The modes the engine runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EngineMode {
-    /// The Basic mode: hands-free recording driven by the automation policy.
-    Basic,
-    /// The Studio mode: the scene compositor and its outputs.
+    /// Automated professional Standard mode driven by the automation policy.
+    Standard,
+    /// Manual Professional Studio mode: the scene compositor and its outputs.
     Studio,
 }
 
@@ -30,14 +30,14 @@ impl EngineMode {
     /// The label the product shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            EngineMode::Basic => "Automatic",
+            EngineMode::Standard => "Standard",
             EngineMode::Studio => "Studio",
         }
     }
 
     /// Every mode, in the order the product offers them.
     pub fn all() -> [EngineMode; 2] {
-        [EngineMode::Basic, EngineMode::Studio]
+        [EngineMode::Standard, EngineMode::Studio]
     }
 }
 
@@ -154,7 +154,7 @@ pub fn start_capture_with_replay(
 ) -> R<CaptureHandle> {
     let pause = Arc::new(Mutex::new(PauseController::new()));
     let inner = match mode {
-        EngineMode::Basic => Inner::Basic(super::basic::start_basic_capture_with_pause(
+        EngineMode::Standard => Inner::Basic(super::basic::start_basic_capture_with_pause(
             settings,
             out_dir.to_path_buf(),
             Some(pause.clone()),
@@ -179,20 +179,20 @@ mod tests {
 
     #[test]
     fn the_modes_are_named_for_the_product() {
-        assert_eq!(EngineMode::Basic.label(), "Automatic");
+        assert_eq!(EngineMode::Standard.label(), "Standard");
         assert_eq!(EngineMode::Studio.label(), "Studio");
         assert_eq!(EngineMode::all().len(), 2);
-        assert_ne!(EngineMode::Basic, EngineMode::Studio);
+        assert_ne!(EngineMode::Standard, EngineMode::Studio);
     }
 
     #[test]
     fn a_capture_reports_the_mode_it_ran() {
         let settings = EngineSettings::default();
         let dir = std::env::temp_dir().join(format!("capture-engine-mode-{}", std::process::id()));
-        let outcome = start_capture(EngineMode::Basic, &settings, &dir, "mode");
+        let outcome = start_capture(EngineMode::Standard, &settings, &dir, "mode");
         if super::super::basic::recording_supported() {
             let handle = outcome.expect("the capture starts when a display is present");
-            assert_eq!(handle.mode(), EngineMode::Basic);
+            assert_eq!(handle.mode(), EngineMode::Standard);
             let _ = handle.stop();
         } else {
             let error = outcome.err().expect("no display on this headless platform");

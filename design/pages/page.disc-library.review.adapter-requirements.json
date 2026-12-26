@@ -14,7 +14,7 @@
   },
   "closure_effect": "NONE",
   "consumer": "disc-library",
-  "format": "dazzle.consumer-adapter-requirements.v1",
+  "format": "disc-library.consumer-adapter-requirements",
   "source_id": "page.disc-library.review",
   "standard_contract": {
     "effective_date": "2026-08-26",

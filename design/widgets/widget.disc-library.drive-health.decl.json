@@ -1,0 +1,1057 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The status surface reports that no readings are recorded.",
+        "No condition is derived and no care advice is shown."
+      ],
+      "id": "acceptance.widget.drive_health.empty_reports_no_readings",
+      "statement": "Open the widget before any reading is recorded."
+    },
+    {
+      "expected": [
+        "The condition stays sound and the read count rises by the recorded span."
+      ],
+      "id": "acceptance.widget.drive_health.first_pass_read_is_counted",
+      "statement": "Record a read that completed on its first attempt."
+    },
+    {
+      "expected": [
+        "The condition leaves sound and the retry histogram carries the attempt count."
+      ],
+      "id": "acceptance.widget.drive_health.retried_read_raises_the_condition",
+      "statement": "Record a read that needed a retry."
+    },
+    {
+      "expected": [
+        "The condition reaches failing and the care advice names the affected run."
+      ],
+      "id": "acceptance.widget.drive_health.repeated_failed_read_degrades",
+      "statement": "Record enough failed reads over a small span."
+    },
+    {
+      "expected": [
+        "The rate profile names the slowest window and the mean rate."
+      ],
+      "id": "acceptance.widget.drive_health.rate_samples_feed_the_profile",
+      "statement": "Record rate samples of different speeds."
+    },
+    {
+      "expected": [
+        "The heatmap bins the region retries.",
+        "The gap list carries the run between recorded sectors."
+      ],
+      "id": "acceptance.widget.drive_health.gaps_and_heatmap_are_bounded",
+      "statement": "Record reads across many regions and leave a gap between runs."
+    },
+    {
+      "expected": [
+        "The report renders the condition, the retry totals, the slowest window, the gaps and the care advice."
+      ],
+      "id": "acceptance.widget.drive_health.report_renders_the_measurement",
+      "statement": "Run the report command after readings are recorded."
+    },
+    {
+      "expected": [
+        "The next status reports no readings again."
+      ],
+      "id": "acceptance.widget.drive_health.clear_resets_the_session",
+      "statement": "Run the clear command after readings are recorded."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.drive-health"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:ce57849a89ae1220180fb771b44d610b72527c586f8bd1738538be926790a182",
+  "data_contracts": [
+    "drive.health.measurements"
+  ],
+  "declaration_kind": "widget",
+  "description": "Disc condition measured from sector retries and read-rate samples, with the care guidance the measurement supports.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "health_report",
+      "retry_statistics",
+      "rate_profile",
+      "region_heatmap",
+      "splice_gap_audit",
+      "care_advice"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.drive-health"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.drive-health",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 240,
+          "minimum_width_dip": 300,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Drive Health Panel",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that carries the condition, the retry profile, the read rate, the heatmap, the gaps and the care advice.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Drive Health Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "9c7eaaf9-e2ce-4823-bbd3-6cf02dfb4d4d",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.condition",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "gauge",
+              "data_contract": "drive.health.measurements",
+              "enabled": true,
+              "fields": [
+                "condition",
+                "reads",
+                "retries",
+                "worst_sector"
+              ],
+              "gauge": "condition_tier",
+              "honest_unmeasured": true,
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Disc Condition",
+              "unit": "tier",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The disc condition derived from the recorded reads: sound, watch, degraded or failing.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Disc Condition",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "e0cc805b-9a18-46a0-9f99-d53cb532df66",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.retry_profile",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "drive.health.measurements",
+              "enabled": true,
+              "fields": [
+                "attempts",
+                "reads"
+              ],
+              "ordering": "ascending_attempts",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Sector Retries",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The attempt-count histogram of the recorded reads.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Sector Retries",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c9502d4-9bf3-4de0-b634-60e8623bb99d",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.read_rate",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "drive.health.measurements",
+              "enabled": true,
+              "fields": [
+                "slowest_window",
+                "average_rate",
+                "samples"
+              ],
+              "provenance": "required_for_displayed_values",
+              "readout": "read_rate",
+              "state_source": "authoritative_host_binding",
+              "title": "Read Rate",
+              "unit": "milli_sectors_per_second",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The slowest measured window and the mean rate of the recorded samples.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Read Rate",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "196c694b-ea8b-4798-94d4-09e9548b72ca",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.region_heatmap",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "drive.health.measurements",
+              "enabled": true,
+              "fields": [
+                "region",
+                "sectors",
+                "failed",
+                "retried",
+                "severity"
+              ],
+              "ordering": "bin_index",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Region Heatmap",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The retries and failed reads binned per region of the disc.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Region Heatmap",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "deb4730f-46f5-46ae-b62d-251ae51c3fd9",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.splice_gaps",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "drive.health.measurements",
+              "empty_state": "No gap between recorded runs.",
+              "enabled": true,
+              "fields": [
+                "run",
+                "length",
+                "severity"
+              ],
+              "ordering": "ascending_start",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Splice Gaps",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The runs the recorded sectors skip between, and their severity.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Splice Gaps",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2e57c217-37e2-4926-a353-9d11fcbe37e1",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.drive-health.content.care_advice",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 120,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "drive.health.measurements",
+              "empty_state": "No care action is indicated.",
+              "enabled": true,
+              "fields": [
+                "priority",
+                "area",
+                "summary",
+                "detail"
+              ],
+              "ordering": "highest_priority_first",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Care Advice",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The care actions the measurement supports, each with its area and the evidence behind it.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Care Advice",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "28660872-1874-4a5a-a1e1-75404c881941",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          }
+        ],
+        "id": "widget.disc-library.drive-health.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 200,
+          "minimum_width_dip": 300,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Drive Health",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The measured condition, the retry profile, the read rate, the heatmap, the gaps and the care advice.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Drive Health",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "22a9b35b-ffa7-4cbc-ac90-6b2aba9aa92b",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "drive.health.measurements",
+          "empty_state": "No readings are recorded yet.",
+          "enabled": true,
+          "error_state": "A recorded reading was refused and the refusal names the reason.",
+          "fields": [
+            "condition",
+            "reads",
+            "retries",
+            "worst_sector"
+          ],
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "summary": "The measured condition, the read count, the retry count and the worst sector.",
+          "title": "Drive Health State",
+          "unmeasured_state": "No reading has completed; the condition is not derived.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The measured drive health state: the condition, the reads, the retries and the worst sector.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Drive Health State",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "9d070d64-2231-4233-bd1a-df069718a054",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.actions.record_read",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "record_read",
+          "icon": "controls",
+          "label": "Record Read",
+          "parameters": [
+            "sector",
+            "sectors",
+            "attempts",
+            "outcome"
+          ]
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Records one read and the outcome it reached.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Record Read",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "8ac5365c-d8a1-4b19-99d1-f077b23afa39",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.actions.record_rate",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "record_rate",
+          "icon": "controls",
+          "label": "Record Rate",
+          "parameters": [
+            "sector",
+            "sectors",
+            "elapsed_micros"
+          ]
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Records one read-rate window sample.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Record Rate",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "c943e1ea-2fe8-436e-ac26-032161fb36cd",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.actions.report",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "report",
+          "icon": "controls",
+          "label": "Report",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Renders the health report from the recorded measurement.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Report",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "24737a45-a63c-4a74-a63e-6eadb344cd16",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.drive-health.actions.clear",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "clear",
+          "icon": "controls",
+          "label": "Clear",
+          "parameters": []
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Clears the recorded readings and starts a new measurement.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Clear",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "132249c6-7d2c-4885-aeaf-1fdd36fac21b",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.drive-health",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Drive Health",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The measured disc condition, the retry profile, the read rate, the region heatmap, the splice gaps and the care advice.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Drive Health",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "98874531-bbc0-441b-b8d9-0a72c5e4e001",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "16010cb1-72e1-4b65-b50c-eb29b0d6525e",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "measured",
+    "reported"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Drive Health",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "host_records_the_observations_and_the_engine_derives_every_figure",
+    "fallback": "an empty measurement reports no readings and derives no condition",
+    "inputs": [
+      "read_observation_record",
+      "rate_sample_record",
+      "report_request",
+      "measurement_clear"
+    ],
+    "outputs": [
+      "disc_condition",
+      "retry_histogram",
+      "rate_profile",
+      "region_heatmap",
+      "splice_gaps",
+      "care_advice",
+      "health_report"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Records disc read telemetry and reports the condition, the retry profile, the region heatmap, the splice gaps and the care advice the measurement supports.",
+    "risk": "bounded_by_recorded_telemetry",
+    "side_effects": [
+      "appends the recorded readings to the measurement session"
+    ]
+  }
+}

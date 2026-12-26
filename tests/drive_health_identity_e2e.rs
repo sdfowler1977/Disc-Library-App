@@ -769,20 +769,20 @@ fn provenance_unknown_fields_settings_validation_and_operations_widget_contract(
     assert_eq!(fs::read_to_string(&studio_path).unwrap(), bad_studio);
     fs::remove_file(&studio_path).unwrap();
 
-    // 4. Wired disc_mastering control is present in operations.dzv3 and digest self-verifies.
+    // 4. Wired disc_mastering control is present in operations.decl.json and digest self-verifies.
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.decl.json");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     assert!(
         ops["controls"].get("disc_mastering").is_some(),
-        "wired disc_mastering control must exist in operations.dzv3"
+        "wired disc_mastering control must exist in operations.decl.json"
     );
     let declared = ops["content_digest"].as_str().expect("content_digest");
     let mut body = ops.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(declared, computed, "operations.decl.json content_digest mismatch");
 
     let dm_cli = run_cli(&data, &["--disc-mastering".to_string(), "{}".to_string()]);
     assert!(!dm_cli.status.success());

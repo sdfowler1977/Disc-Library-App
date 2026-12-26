@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
-    include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    include_str!("../design/widgets/widget.disc-library.operations.decl.json");
 fn operation_widget() -> &'static OperationValue {
     static DECLARATION: OnceLock<OperationValue> = OnceLock::new();
     DECLARATION.get_or_init(|| {
@@ -284,7 +284,7 @@ fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
         .pointer("/workspace/mode")
         .or_else(|| response.pointer("/capture_settings/mode"))
         .and_then(OperationValue::as_str)
-        .unwrap_or("basic");
+        .unwrap_or("standard");
     let capture_running = response
         .pointer("/capture/running")
         .and_then(OperationValue::as_bool)
@@ -2667,6 +2667,46 @@ fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
     match action {
+        "catalog_search" => {
+            let total = response["total_matches"].as_u64().unwrap_or(0);
+            let shown = response["returned"].as_u64().unwrap_or(0);
+            let catalog_total = response["catalog_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Station catalog: {total} match(es) ({shown} shown of {catalog_total} stations)"
+            ));
+            if let Some(arr) = response["stations"].as_array() {
+                for st in arr.iter().take(8) {
+                    let id = st["id"].as_str().unwrap_or("");
+                    let name = st["name"].as_str().unwrap_or("Station");
+                    let genre = st["genre"].as_str().unwrap_or("");
+                    let br = st["bitrate_kbps"].as_u64().unwrap_or(0);
+                    let codec = st["codec"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("{name} [{id}] · {genre} · {codec} {br} kbps"),
+                    );
+                }
+            }
+        }
+        "catalog_genres" => {
+            let total = response["total_stations"].as_u64().unwrap_or(0);
+            let genres = response["genres"].as_object().map_or(0, serde_json::Map::len);
+            let countries = response["countries"].as_object().map_or(0, serde_json::Map::len);
+            lines.push(format!(
+                "Station directory: {total} stations across {genres} genres and {countries} countries"
+            ));
+        }
+        "catalog_probe" => {
+            let p = &response["probe"];
+            let station = p["station"].as_str().unwrap_or("Station");
+            let fmt = p["format"].as_str().unwrap_or("mp3");
+            let br = p["bitrate_kbps"].as_u64().unwrap_or(0);
+            let now_playing = p["current_title"].as_str().unwrap_or("(live)");
+            push_wrapped(
+                &mut lines,
+                format!("Live probe ({station}): {fmt} {br} kbps · {now_playing}"),
+            );
+        }
         "capture_station" => {
             let rep = &response["report"];
             let station = rep["station"].as_str().unwrap_or("Station");
@@ -4077,7 +4117,7 @@ fn operation_result_lines(
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4247,7 +4287,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -4370,7 +4410,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::viewport::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -6496,7 +6536,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::viewport::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,
@@ -6591,6 +6631,12 @@ impl App {
                 ("legacy_intake", "demux") => "Demux",
                 ("legacy_intake", "convert") => "Convert",
                 ("legacy_intake", "remux") => "Remux",
+                ("radio_podcast", "catalog_search") => "Search radio",
+                ("radio_podcast", "catalog_genres") => "Genres",
+                ("radio_podcast", "catalog_add") => "Add station",
+                ("radio_podcast", "catalog_remove") => "Remove stn",
+                ("radio_podcast", "catalog_import") => "Import list",
+                ("radio_podcast", "catalog_probe") => "Probe stn",
                 ("radio_podcast", "capture_station") => "Capture radio",
                 ("radio_podcast", "capture_parallel") => "Multi-station",
                 ("radio_podcast", "wishlist_add") => "Add wish",
@@ -8612,7 +8658,7 @@ mod operation_tests {
 
         let replay_sample = serde_json::json!({
             "format": "mp4",
-            "mode": "Basic Mode",
+            "mode": "Standard Mode",
             "saved": "/tmp/replay-clips/very-long-replay-clip-name-for-wrapping-verification-check/clip-5s.mp4",
             "requested_duration_seconds": 5,
             "duration_ms": 4967,
@@ -8636,7 +8682,7 @@ mod operation_tests {
             &replay_sample.to_string(),
         )
         .expect("replay_save formats labeled lines");
-        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Basic Mode")), "{rep_lines:?}");
+        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Standard Mode")), "{rep_lines:?}");
         assert!(rep_lines.iter().any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")), "{rep_lines:?}");
         assert!(rep_lines.iter().all(|l| l.chars().count() <= 108), "{rep_lines:?}");
         assert!(!rep_lines.iter().any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")), "{rep_lines:?}");
@@ -8644,11 +8690,11 @@ mod operation_tests {
         let status_sample = serde_json::json!({
             "capture": {"running": false},
             "stream": {"running": false},
-            "workspace": {"mode": "basic", "container": "mp4", "nle_frame_timing": "cfr", "color_space": "rec709"},
+            "workspace": {"mode": "standard", "container": "mp4", "nle_frame_timing": "cfr", "color_space": "rec709"},
             "scene": {"name": "Main", "count": 1, "transition": "cut"},
             "encoder": {"codec": "h264", "preference": "auto"},
             "replay": {
-                "mode": "Basic Mode",
+                "mode": "Standard Mode",
                 "retention_ms": 12_000,
                 "retention_seconds": 12,
                 "budget_bytes": 8_388_608,
@@ -8664,7 +8710,7 @@ mod operation_tests {
             &status_sample.to_string(),
         )
         .expect("studio_status formats labeled lines");
-        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Basic Mode") && l.contains("12 s")), "{st_lines:?}");
+        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Standard Mode") && l.contains("12 s")), "{st_lines:?}");
         assert!(st_lines.iter().all(|l| l.chars().count() <= 108), "{st_lines:?}");
         assert!(!st_lines.iter().any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")), "{st_lines:?}");
 
@@ -10893,7 +10939,7 @@ mod operation_tests {
         );
 
         // 2. vhs_restore (source stays populated across operation switches; replace output)
-        // Also exercise the operations.dzv3 field_order choice `top_field_first`.
+        // Also exercise the operations.decl.json field_order choice `top_field_first`.
         app.action("op:kind:vhs_restore").unwrap();
         app.action("op:choice:field_order:top_field_first").unwrap();
         app.operation.output.clear();
@@ -11134,7 +11180,7 @@ mod operation_tests {
             ("disc_log", 70),
             ("connections", 92),
             ("destination", 96),
-            ("capmode:basic", 110),
+            ("capmode:standard", 110),
             ("capmode:professional", 140),
         ] {
             let hit = app
@@ -11151,7 +11197,7 @@ mod operation_tests {
         let mode_basic = app
             .hits
             .iter()
-            .find(|h| h.action == "capmode:basic")
+            .find(|h| h.action == "capmode:standard")
             .unwrap();
         assert!(
             mode_basic.x > 646,

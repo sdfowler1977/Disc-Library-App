@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::dazzle_viewport::ViewportBridge,
+    viewport: crate::viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -133,11 +133,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -286,7 +286,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            viewport: crate::viewport::ViewportBridge::new(),
             crop: None,
             paused: false,
             ms: 0,
@@ -962,7 +962,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let luma = crate::viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -991,11 +991,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::viewport::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+            .map(|monitor| crate::viewport::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -1340,8 +1340,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = (mode_w * 43) / 100;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = (mode_w * 45) / 100;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -1418,7 +1418,7 @@ impl App {
                 self.tab_btn(c, 488, 6, 86, 42, "operations_page", "Operations", self.page == Page::Operations, false);
             }
 
-            // Right-aligned integrated mode switcher ("Basic Mode" | "Professional Mode") + utility strip.
+            // Right-aligned integrated mode switcher ("Standard Mode" | "Professional Mode") + utility strip.
             let util_x = w - 286;
             let mode_w = 256;
             let mode_x = util_x - mode_w - 10;
@@ -1441,8 +1441,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = 112;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = 116;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -1860,7 +1860,7 @@ impl App {
         c.fill_rect(0, h - 28, w, 1, LINE);
         c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
         c.txt(32, h - 22, (w - 392).max(160), &self.status, 12, false, SOFT);
-        let mode_tag = if professional { "Professional Mode" } else { "Basic Mode" };
+        let mode_tag = if professional { "Professional Mode" } else { "Standard Mode" };
         let container_tag = self
             .studio_settings
             .get_text("output.container")
@@ -2677,7 +2677,7 @@ mod ui_tests {
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
-        assert!(keys.iter().any(|k| k == "capmode:basic"));
+        assert!(keys.iter().any(|k| k == "capmode:standard"));
         assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
@@ -2735,7 +2735,7 @@ mod ui_tests {
             "tune1",
             "tune2",
             "tune3",
-            "capmode:basic",
+            "capmode:standard",
         ] {
             assert!(
                 keys.iter().any(|x| x == k),
@@ -2771,10 +2771,14 @@ mod ui_tests {
         }
         a.input("My capture");
         assert_eq!(a.cap_title, "My capture");
-        // Back to Basic: the mode text and the studio fields stay independent.
-        a.action("capmode:basic").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "basic");
+        // Back to Standard: the mode text and the studio fields stay independent.
+        a.action("capmode:standard").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
         assert_eq!(a.edit.extra.capture_scene, "Main scene");
+        // Legacy capmode:basic action alias still switches cleanly to Standard Mode.
+        a.action("capmode:professional").unwrap();
+        a.action("capmode:basic").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
     }
 
     #[test]
@@ -2879,24 +2883,24 @@ mod ui_tests {
         app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         assert_eq!(
             app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -2911,7 +2915,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -2952,13 +2956,13 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -2982,7 +2986,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saved_clip = None;
@@ -3030,7 +3034,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.
@@ -3106,8 +3110,8 @@ mod ui_tests {
         let basic_hit = app
             .hits
             .iter()
-            .find(|h| h.action == "capmode:basic")
-            .expect("header missing capmode:basic");
+            .find(|h| h.action == "capmode:standard")
+            .expect("header missing capmode:standard");
         let pro_hit = app
             .hits
             .iter()
@@ -3411,11 +3415,11 @@ mod ui_tests {
             }
         };
 
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         for page in 0..3 {
             a.draw(&mut c);
-            assert_no_hitbox_overlap(&a.hits, &format!("capmode:basic page {page}"));
+            assert_no_hitbox_overlap(&a.hits, &format!("capmode:standard page {page}"));
             let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
             if page == 0 {
                 for required in [
@@ -3438,7 +3442,7 @@ mod ui_tests {
                     "cap_crop_apply",
                     "cap_region_clear",
                 ] {
-                    assert!(keys.contains(&required), "capmode:basic missing {required}");
+                    assert!(keys.contains(&required), "capmode:standard missing {required}");
                 }
                 assert!(
                     !keys.contains(&"cap_mon:5"),
@@ -3451,7 +3455,7 @@ mod ui_tests {
         a.action("capmode:professional").unwrap();
         a.draw(&mut c);
         assert_clean_hit_geometry(&a, 1200, 750, "capmode:professional");
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         a.draw(&mut c);
 
@@ -3579,7 +3583,7 @@ mod ui_tests {
             assert_eq!(re_resolved.height, resolved.height - 120);
         }
 
-        // G5: live .dzv3-driven crop overlay preview, multi-size zero-overlap check,
+        // G5: live .decl.json-driven crop overlay preview, multi-size zero-overlap check,
         // and complete keyboard operation (Tab, Enter apply, Escape/Ctrl+R reset,
         // Arrow move, Shift+Arrow resize, and pointer drag).
         for (cw, ch) in [(920, 610), (1200, 750), (1920, 1080)] {
@@ -3696,7 +3700,7 @@ mod ui_tests {
         a.cap_region_text = "24,32,320,240".into();
         a.apply().unwrap();
         a.action("capmode:professional").unwrap();
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         let after_apply = crate::capture_select::load_capture_settings(
             &crate::capture_select::load_registry().unwrap(),
         )

@@ -1,0 +1,729 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Each row carries a neutral title, the origin it came from and the phase it is in.",
+        "A finished row is never shown as running."
+      ],
+      "id": "acceptance.widget.batch_queue.rows_follow_the_queue",
+      "statement": "The list shows the queued discs and files in dispatch order."
+    },
+    {
+      "expected": [
+        "The title the control names dispatches before the titles it moved past.",
+        "Lowering a title puts it back behind them."
+      ],
+      "id": "acceptance.widget.batch_queue.priority_moves_a_title",
+      "statement": "Raising a title's priority puts it ahead of the titles behind it."
+    },
+    {
+      "expected": [
+        "The estimated time and the rate come from the measured items.",
+        "An empty queue reports no estimate instead of a guessed one."
+      ],
+      "id": "acceptance.widget.batch_queue.progress_is_honest",
+      "statement": "The progress line reports the queue's own telemetry."
+    },
+    {
+      "expected": [
+        "A row is verified only when its saved copy passed verification.",
+        "A pending or failed copy is never shown as verified."
+      ],
+      "id": "acceptance.widget.batch_queue.save_badge_verifies",
+      "statement": "The badge reports the verification of each saved copy."
+    },
+    {
+      "expected": [
+        "Hold, release and remove act on the selected title.",
+        "Pause and resume act on the whole queue and leave every title where it is."
+      ],
+      "id": "acceptance.widget.batch_queue.controls_are_scoped",
+      "statement": "Every control acts on the queue and nothing else."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "batch.queue",
+    "batch.progress"
+  ],
+  "content_digest": "sha256:7c459f0fbdd46c3ef95fefbf560499c77936fa1f491a8ad394efed8f0953b427",
+  "data_contracts": [
+    "batch.queue",
+    "batch.progress"
+  ],
+  "declaration_kind": "widget",
+  "description": "The queued disc and file work, its dispatch order and the state of every saved copy.",
+  "format": "disc-library.declaration",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.batch-queue"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.batch-queue",
+  "input_contract": {
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "disc-library.declaration",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.batch_queue.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 320,
+          "minimum_width_dip": 360,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "badge_height_dip": 18,
+          "badge_width_dip": 72,
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "list_minimum_height_dip": 120,
+          "row_button_gap_dip": 4,
+          "row_gap_dip": 6,
+          "row_height_dip": 34,
+          "summary_offset_dip": 20
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the queue controls sit in.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "decoration",
+        "stable_id": "f9eeb1a0-df8a-23e4-9a17-1dbb780924f7",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.batch_queue.row_priority_raise",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 30,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "priority_raise",
+              "glyph": "+",
+              "label": "Raise priority"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Move the selected title one place earlier in the dispatch order.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Raise priority",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f20fad5a-52ac-39a8-865b-6a3315914017",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.batch_queue.row_priority_lower",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 30,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "priority_lower",
+              "glyph": "-",
+              "label": "Lower priority"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Move the selected title one place later in the dispatch order.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Lower priority",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f3cb82bf-44e2-b93b-66f1-7009f813b078",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.batch_queue.row_hold",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 54,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "hold_release",
+              "label": "Hold"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Hold the selected title, or release it back to the queue.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Hold",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "toggle",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "31a0e166-8a7b-fe76-e7be-a83bd0ce17c5",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.batch_queue.row_remove",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 64,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "remove",
+              "label": "Remove"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Take the selected title off the queue.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Remove",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2849f2c1-8f69-941a-d555-2955399410a8",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          }
+        ],
+        "id": "content.disc-library.batch_queue.queue_list",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 120,
+          "minimum_width_dip": 320,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "fields": [
+            "title",
+            "origin",
+            "phase",
+            "priority",
+            "progress",
+            "saved_copy"
+          ],
+          "label": "Queue",
+          "row_height_dip": 34,
+          "selection_width_dip": 3,
+          "title": "Queue"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The discs and files waiting, running and finished, in dispatch order.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Queue",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "a36258ab-4e43-c6ba-902b-54868823319b",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.batch_queue.save_badge",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 72,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "state_badge",
+          "fields": [
+            "saved_copy"
+          ],
+          "label": "Saved copy",
+          "states": [
+            "pending",
+            "verified",
+            "failed"
+          ]
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Whether the saved copy of the selected title passed verification.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Saved copy",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "e790cc6c-dda7-ea8a-ba04-c71ce4439737",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "badge"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.batch_queue.progress",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "fields": [
+            "estimated_time_remaining",
+            "throughput",
+            "completed",
+            "failed",
+            "paused"
+          ],
+          "format": "labelled_values",
+          "label": "Queue progress",
+          "offset_dip": 6,
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The queue's remaining time, rate and counts, in plain words.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Queue progress",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "f60177b6-a9f6-89b4-1836-236a476ab95e",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "status"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.batch_queue.add_titles",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 96,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "add_titles",
+          "icon": "queue",
+          "label": "Add titles"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Put discs and files on the queue.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add titles",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "66a4b765-c74f-06de-de2c-a0cd6ec811d6",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.batch_queue.pause",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 72,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pause",
+          "label": "Pause"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Stop dispatching until the queue is resumed.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Pause",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "246471e1-a29a-8d9e-828d-a181eb1f9a65",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.batch_queue.resume",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 72,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "resume",
+          "label": "Resume"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Start dispatching again.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Resume",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "70fe714a-e0d7-e720-6924-acbbc554e98d",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.batch_queue.clear_finished",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 110,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "clear_finished",
+          "label": "Clear finished"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Remove the finished titles from the list.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Clear finished",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "9040dfc0-12fc-c4f5-133a-c0c55443b2c1",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.batch-queue",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 320,
+      "minimum_width_dip": 360,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Batch queue",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The queued disc and file work, its dispatch order and the state of every saved copy.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Batch queue",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "7c5722b8-a901-28d2-58fb-ff9ed59ee5d6",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "7c5722b8-a901-28d2-58fb-ff9ed59ee5d6",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "running",
+    "paused",
+    "error",
+    "disabled"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "off": "line",
+    "on": "accent",
+    "panel": "surface"
+  },
+  "title": "Batch queue"
+}

@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn a_window_that_holds_nothing_saves_no_clip() {
         let dir = scratch("empty");
-        let mut clip = InstantClip::new(CaptureMode::Basic, 64, 64, 25, vec![1, 2, 3]);
+        let mut clip = InstantClip::new(CaptureMode::Standard, 64, 64, 25, vec![1, 2, 3]);
         assert_eq!(clip.window().packet_count, 0);
         let receipt = clip
             .save(&dir.join("clip.mp4"), "Clip")

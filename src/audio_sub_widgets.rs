@@ -30,19 +30,19 @@ use crate::scene_qc::Picture;
 
 /// The path of the subtitles and chapters widget declaration.
 pub const SUBTITLES_CHAPTERS_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.subtitles-chapters.dzv3";
+    "design/widgets/widget.disc-library.subtitles-chapters.decl.json";
 
 /// The path of the audio mastering widget declaration.
 pub const AUDIO_MASTERING_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.audio-mastering.dzv3";
+    "design/widgets/widget.disc-library.audio-mastering.decl.json";
 
 /// The subtitles and chapters widget declaration, compiled into the program.
 pub const SUBTITLES_CHAPTERS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.subtitles-chapters.dzv3");
+    include_str!("../design/widgets/widget.disc-library.subtitles-chapters.decl.json");
 
 /// The audio mastering widget declaration, compiled into the program.
 pub const AUDIO_MASTERING_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.audio-mastering.dzv3");
+    include_str!("../design/widgets/widget.disc-library.audio-mastering.decl.json");
 
 /// The identifier of the subtitles and chapters widget.
 pub const SUBTITLES_CHAPTERS_ID: &str = "widget.disc-library.subtitles-chapters";
@@ -161,6 +161,7 @@ pub fn audio_mastering_declaration() -> &'static Declaration {
 }
 
 /// Validate both shipped audio/subtitle widget declarations against the widget catalog.
+#[allow(dead_code)]
 pub fn validate_shipped_declarations() -> R<()> {
     let sub = crate::design_widgets::parse(
         SUBTITLES_CHAPTERS_SOURCE,
@@ -1069,7 +1070,7 @@ fn format_number(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::dazzle_scaling_widgets::{load_widget, scan_user_text, validate_widget};
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use serde_json::json;
 
     /// A solid picture at one luma level, the fixture the chapter

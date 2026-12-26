@@ -1778,12 +1778,12 @@ pub fn start_basic_capture_with_pause(
                 // settings, at the geometry the first recorded frame carried.
                 let video = settings::video_settings(
                     &settings,
-                    EngineMode::Basic,
+                    EngineMode::Standard,
                     geometry.0 as u32,
                     geometry.1 as u32,
                     EncodePixelFormat::Nv12,
                 );
-                let audio = settings::audio_tracks(&settings, EngineMode::Basic);
+                let audio = settings::audio_tracks(&settings, EngineMode::Standard);
                 let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                 recorder = Some(open_basic_recorder(
                     &out_dir,

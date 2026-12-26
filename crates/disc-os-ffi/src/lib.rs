@@ -9,6 +9,7 @@ pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod optical_burn;
+pub mod pure_tls;
 pub mod signal;
 pub mod tls_http;
 pub mod tray_win;

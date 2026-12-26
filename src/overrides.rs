@@ -1581,8 +1581,10 @@ pub fn resolve_upscale_denoise(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
-/// Effective capture product mode: "basic" (hands-free local recording of played video) or
-/// "professional" (studio). Priority: CLI > env (DISC_CAPTURE_MODE) > config > GUI default.
+/// Effective capture product mode: "standard" (automated professional local recording and
+/// disc conversion) or "professional" (multi-pane studio). Legacy values ("basic" -> "standard",
+/// "advanced" -> "professional") are canonicalized transparently.
+/// Priority: CLI > env (DISC_CAPTURE_MODE) > config > GUI default.
 pub fn resolve_capture_mode(extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("capture_mode");
     let env_val = env::var("DISC_CAPTURE_MODE").ok();
@@ -1591,10 +1593,11 @@ pub fn resolve_capture_mode(extra: &ExtraSettings) -> Resolved<String> {
         Some(("DISC_CAPTURE_MODE", env_val)),
         None,
         &extra.capture_mode,
-        "basic",
+        "standard",
     );
     Resolved {
         value: match resolved.value.to_ascii_lowercase().as_str() {
+            "basic" => "standard".into(),
             "advanced" => "professional".into(),
             mode => mode.to_owned(),
         },
@@ -2149,8 +2152,8 @@ mod tests {
         assert_eq!(resolve_upscale_ai_backend(&extra).value, "C:\\cli\\backend");
         assert!(!resolve_upscale_denoise(&extra).value);
         assert!(resolve_upscale_sharpen(&extra).value);
-        // The GUI asked for "advanced" but the command line asked for "basic": CLI wins.
-        assert_eq!(resolve_capture_mode(&extra).value, "basic");
+        // The GUI asked for "advanced" but the command line asked for "basic" (legacy alias for "standard"): CLI wins.
+        assert_eq!(resolve_capture_mode(&extra).value, "standard");
         assert!(!resolve_ai_assist(&extra).value);
         assert!(!resolve_capture_auto_record(&extra).value);
         // The runtime capture rows carry the command line's choices whole.

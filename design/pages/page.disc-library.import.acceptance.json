@@ -1,6 +1,6 @@
 {
   "closure_effect": "NONE",
-  "format": "dazzle.acceptance-scenarios.v1",
+  "format": "disc-library.acceptance-scenarios",
   "runtime_authority": false,
   "scenarios": [
     "page.disc-library.import.loading_to_ready",
