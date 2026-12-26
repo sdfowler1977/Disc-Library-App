@@ -1,14 +1,4 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
-        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
         snapshot.is_some(),
@@ -156,6 +146,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let broadcast_data_dir = crate::queue::home();
+    let broadcast_out_dir = broadcast_data_dir.join("BroadcastCaptures");
+    let _ = disc_library::broadcast_capture::start_global_timer_scheduler(
+        broadcast_data_dir,
+        broadcast_out_dir,
+        Duration::from_secs(disc_library::broadcast_capture::DEFAULT_SCHEDULER_CADENCE_SECS),
+    );
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -438,6 +435,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    let _ = disc_library::broadcast_capture::stop_global_timer_scheduler();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();

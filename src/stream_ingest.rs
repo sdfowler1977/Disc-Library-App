@@ -1888,13 +1888,34 @@ pub fn capture_stream(
     config: &StreamIngestConfig,
     stop: &AtomicBool,
 ) -> R<StreamIngestSummary> {
-    match StreamProtocol::detect(url)? {
+    let summary = match StreamProtocol::detect(url)? {
         StreamProtocol::Hls => ingest_hls(url, config, stop),
         StreamProtocol::Dash => ingest_dash(url, config, stop),
         StreamProtocol::Rtsp => ingest_rtsp(url, config, stop),
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
+    }?;
+    // Automatically evaluate any configured broadcast wish-list rules against
+    // captured music/video stream outputs so wish-list capture covers all
+    // streaming sources alongside radio and podcasts.
+    if let Ok(data_dir) = std::env::var("DISC_LIBRARY_DATA") {
+        if !data_dir.trim().is_empty() {
+            let store_dir = PathBuf::from(data_dir);
+            let genre = summary.protocol.label();
+            for path in &summary.output_files {
+                let _ = crate::broadcast_capture::evaluate_wishlist_against_store(
+                    &store_dir,
+                    &config.library_root,
+                    "",
+                    &config.title,
+                    genre,
+                    0,
+                    path,
+                );
+            }
+        }
     }
+    Ok(summary)
 }
 
 /// Execute a direct network stream capture while reporting protocol & completion

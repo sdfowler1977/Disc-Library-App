@@ -32,12 +32,20 @@ pub enum SourceKind {
     Screen,
     /// One top-level window.
     Window,
+    /// A dedicated low-latency fullscreen or titled game capture.
+    Game,
     /// A camera at this device index.
     Camera,
     /// A microphone at this device index.
     Microphone,
     /// A media file played through the engine.
     MediaFile,
+    /// A static image overlay (PNG, BMP, PPM, or TGA) with alpha preservation.
+    Image,
+    /// A pure-Rust live text or watched-file lower-third/label source.
+    Text,
+    /// A self-contained pure-Rust HTTP/HTML overlay source (zero foreign browser runtime).
+    Browser,
     /// An SDI input, key or fill included.
     Sdi,
     /// A static colour: the backdrop behind every layer.
@@ -56,9 +64,13 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::Game => "game",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::MediaFile => "media",
+            SourceKind::Image => "image",
+            SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
@@ -71,9 +83,13 @@ impl SourceKind {
         Some(match name {
             "screen" => SourceKind::Screen,
             "window" => SourceKind::Window,
+            "game" => SourceKind::Game,
             "camera" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
             "media" => SourceKind::MediaFile,
+            "image" => SourceKind::Image,
+            "text" => SourceKind::Text,
+            "browser" => SourceKind::Browser,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
@@ -101,11 +117,33 @@ pub use super::scene::SourceSpec;
 /// SDI interface, plus the screen source. Pure metadata - reading pixels goes
 /// through a registered [`FrameSource`].
 pub fn list_sources() -> Vec<SourceInfo> {
-    let mut out = vec![SourceInfo {
-        id: "screen".into(),
-        kind: SourceKind::Screen,
-        name: "Screen".into(),
-    }];
+    let mut out = vec![
+        SourceInfo {
+            id: "screen".into(),
+            kind: SourceKind::Screen,
+            name: "Screen".into(),
+        },
+        SourceInfo {
+            id: "game:fullscreen".into(),
+            kind: SourceKind::Game,
+            name: "Game Capture (Fullscreen)".into(),
+        },
+        SourceInfo {
+            id: "image".into(),
+            kind: SourceKind::Image,
+            name: "Image Overlay".into(),
+        },
+        SourceInfo {
+            id: "text:Live".into(),
+            kind: SourceKind::Text,
+            name: "Text Overlay".into(),
+        },
+        SourceInfo {
+            id: "browser:html:<h1>Studio Overlay</h1>".into(),
+            kind: SourceKind::Browser,
+            name: "Web Overlay".into(),
+        },
+    ];
     for camera in list_cameras() {
         let (kind, prefix) = match camera.kind {
             DeviceKind::Camera => (SourceKind::Camera, "camera"),
@@ -250,6 +288,711 @@ pub struct ColorSource {
 impl FrameSource for ColorSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         Ok(Some(Frame::solid(self.color, self.width, self.height, self.pts_ms)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Image, Text, Browser, and Game Studio Sources (P1-07)
+// ---------------------------------------------------------------------------
+
+/// Pure-Rust static image overlay source decoding BMP (24/32-bit), PPM (`P6`),
+/// TGA (uncompressed 24/32-bit), and PNG (8-bit RGB/RGBA/Grayscale) into
+/// alpha-preserving BGRA frames.
+pub struct ImageFrameSource {
+    frame: Frame,
+}
+
+impl ImageFrameSource {
+    pub fn from_file(path: &std::path::Path) -> R<Self> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Cannot read image source {}: {e}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> R<Self> {
+        let (w, h, bgra) = decode_image_to_bgra(bytes)?;
+        let frame = Frame::from_bgra(w, h, 0, bgra)?;
+        Ok(Self { frame })
+    }
+}
+
+impl FrameSource for ImageFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        Ok(Some(self.frame.clone()))
+    }
+}
+
+fn decode_image_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1A\n" {
+        decode_png_to_bgra(bytes)
+    } else if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+        decode_bmp_to_bgra(bytes)
+    } else if bytes.len() >= 9 && &bytes[0..2] == b"P6" {
+        decode_ppm_to_bgra(bytes)
+    } else if bytes.len() >= 18 && bytes[2] == 2 && matches!(bytes[16], 24 | 32) {
+        decode_tga_to_bgra(bytes)
+    } else {
+        Err("Unsupported image format (expected PNG, BMP, PPM P6, or uncompressed TGA)".into())
+    }
+}
+
+fn decode_bmp_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
+    let height_raw = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
+    if width <= 0 || height_raw == 0 || !matches!(bpp, 24 | 32) || (compression != 0 && compression != 3) {
+        return Err("Unsupported BMP image layout (expected uncompressed 24-bit or 32-bit)".into());
+    }
+    let w = width as usize;
+    let h = height_raw.unsigned_abs() as usize;
+    let top_down = height_raw < 0;
+    let src_bpp = (bpp / 8) as usize;
+    let stride = (w * src_bpp + 3) & !3;
+    if pixel_offset.saturating_add(stride.saturating_mul(h)) > bytes.len() {
+        return Err("Truncated BMP image pixel data".into());
+    }
+    let mut bgra = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let src_row = if top_down { row } else { h - 1 - row };
+        let src_base = pixel_offset + src_row * stride;
+        let dst_base = row * w * 4;
+        for col in 0..w {
+            let s = src_base + col * src_bpp;
+            let d = dst_base + col * 4;
+            bgra[d] = bytes[s];
+            bgra[d + 1] = bytes[s + 1];
+            bgra[d + 2] = bytes[s + 2];
+            bgra[d + 3] = if src_bpp == 4 { bytes[s + 3] } else { 255 };
+        }
+    }
+    Ok((w as u32, h as u32, bgra))
+}
+
+fn decode_ppm_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let mut pos = 2usize;
+    let next_token = |pos: &mut usize| -> Option<String> {
+        while *pos < bytes.len() {
+            if bytes[*pos] == b'#' {
+                while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                    *pos += 1;
+                }
+            } else if bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        let start = *pos;
+        while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        (*pos > start).then(|| String::from_utf8_lossy(&bytes[start..*pos]).into_owned())
+    };
+    let w: usize = next_token(&mut pos)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Invalid PPM width")?;
+    let h: usize = next_token(&mut pos)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Invalid PPM height")?;
+    let maxval: u32 = next_token(&mut pos)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Invalid PPM maxval")?;
+    if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
+        return Err("Unsupported PPM dimensions or maxval".into());
+    }
+    if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let need = w.checked_mul(h).and_then(|p| p.checked_mul(3)).ok_or("PPM overflow")?;
+    if pos + need > bytes.len() {
+        return Err("Truncated PPM pixel payload".into());
+    }
+    let mut bgra = Vec::with_capacity(w * h * 4);
+    for rgb in bytes[pos..pos + need].chunks_exact(3) {
+        bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+    }
+    Ok((w as u32, h as u32, bgra))
+}
+
+fn decode_tga_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let id_len = usize::from(bytes[0]);
+    let w = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+    let h = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+    let bpp = usize::from(bytes[16]) / 8;
+    let top_down = (bytes[17] & 0x20) != 0;
+    let off = 18 + id_len;
+    if w == 0 || h == 0 || off + w * h * bpp > bytes.len() {
+        return Err("Truncated or empty TGA image".into());
+    }
+    let mut bgra = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let src_row = if top_down { row } else { h - 1 - row };
+        for col in 0..w {
+            let s = off + (src_row * w + col) * bpp;
+            let d = (row * w + col) * 4;
+            bgra[d] = bytes[s];
+            bgra[d + 1] = bytes[s + 1];
+            bgra[d + 2] = bytes[s + 2];
+            bgra[d + 3] = if bpp == 4 { bytes[s + 3] } else { 255 };
+        }
+    }
+    Ok((w as u32, h as u32, bgra))
+}
+
+fn decode_png_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        if pos + 12 + len > bytes.len() {
+            return Err("Truncated PNG chunk".into());
+        }
+        let data = &bytes[pos + 8..pos + 8 + len];
+        pos += 12 + len;
+        match kind {
+            b"IHDR" if data.len() >= 13 => {
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+                bit_depth = data[8];
+                color_type = data[9];
+                if data[10] != 0 || data[11] != 0 || data[12] != 0 {
+                    return Err("Unsupported interlaced or non-standard PNG".into());
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+    if width == 0 || height == 0 || bit_depth != 8 || !matches!(color_type, 0 | 2 | 4 | 6) {
+        return Err("Unsupported PNG parameters (expected 8-bit Gray/RGB/RGBA)".into());
+    }
+    if idat.len() < 6 {
+        return Err("PNG IDAT zlib stream truncated".into());
+    }
+    let raw = inflate_deflate_blocks(&idat[2..idat.len() - 4])?;
+    let bpp = match color_type {
+        0 => 1usize,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => unreachable!(),
+    };
+    let stride = width * bpp;
+    if raw.len() < height * (stride + 1) {
+        return Err("Decompressed PNG scanlines truncated".into());
+    }
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    let mut bgra = vec![0u8; width * height * 4];
+    for row in 0..height {
+        let ftype = raw[row * (stride + 1)];
+        let scan = &raw[row * (stride + 1) + 1..row * (stride + 1) + 1 + stride];
+        for i in 0..stride {
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            cur[i] = match ftype {
+                0 => scan[i],
+                1 => scan[i].wrapping_add(a),
+                2 => scan[i].wrapping_add(b),
+                3 => scan[i].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => {
+                    let p = i32::from(a) + i32::from(b) - i32::from(c);
+                    let pa = (p - i32::from(a)).abs();
+                    let pb = (p - i32::from(b)).abs();
+                    let pc = (p - i32::from(c)).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    scan[i].wrapping_add(pr)
+                }
+                _ => return Err(format!("Unsupported PNG scanline filter {ftype}")),
+            };
+        }
+        for col in 0..width {
+            let d = (row * width + col) * 4;
+            match color_type {
+                0 => {
+                    let g = cur[col];
+                    bgra[d..d + 4].copy_from_slice(&[g, g, g, 255]);
+                }
+                2 => {
+                    let s = col * 3;
+                    bgra[d..d + 4].copy_from_slice(&[cur[s + 2], cur[s + 1], cur[s], 255]);
+                }
+                4 => {
+                    let s = col * 2;
+                    let g = cur[s];
+                    bgra[d..d + 4].copy_from_slice(&[g, g, g, cur[s + 1]]);
+                }
+                6 => {
+                    let s = col * 4;
+                    bgra[d..d + 4].copy_from_slice(&[cur[s + 2], cur[s + 1], cur[s], cur[s + 3]]);
+                }
+                _ => unreachable!(),
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Ok((width as u32, height as u32, bgra))
+}
+
+fn inflate_deflate_blocks(data: &[u8]) -> R<Vec<u8>> {
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Bits<'a> {
+        fn read(&mut self, n: usize) -> R<u32> {
+            let mut v = 0u32;
+            for i in 0..n {
+                let byte_i = self.pos / 8;
+                if byte_i >= self.data.len() {
+                    return Err("Unexpected EOF in DEFLATE bitstream".into());
+                }
+                let bit = (self.data[byte_i] >> (self.pos % 8)) & 1;
+                v |= u32::from(bit) << i;
+                self.pos += 1;
+            }
+            Ok(v)
+        }
+        fn align_byte(&mut self) {
+            self.pos = (self.pos + 7) & !7;
+        }
+    }
+    struct Huff {
+        codes: Vec<(u8, u16, u16)>, // (len, rev_code, sym)
+    }
+    impl Huff {
+        fn from_lengths(lens: &[u8]) -> R<Self> {
+            let max_bits = lens.iter().copied().max().unwrap_or(0) as usize;
+            if max_bits == 0 {
+                return Ok(Self { codes: Vec::new() });
+            }
+            let mut bl_count = [0u16; 16];
+            for &l in lens {
+                if l > 0 {
+                    bl_count[l as usize] += 1;
+                }
+            }
+            let mut next_code = [0u16; 16];
+            let mut code = 0u16;
+            for bits in 1..=max_bits {
+                code = (code + bl_count[bits - 1]) << 1;
+                next_code[bits] = code;
+            }
+            let mut codes = Vec::new();
+            for (sym, &l) in lens.iter().enumerate() {
+                if l > 0 {
+                    let c = next_code[l as usize];
+                    next_code[l as usize] += 1;
+                    codes.push((l, c, sym as u16));
+                }
+            }
+            Ok(Self { codes })
+        }
+        fn decode(&self, bits: &mut Bits<'_>) -> R<u16> {
+            let mut acc = 0u16;
+            for len in 1..=15u8 {
+                acc = (acc << 1) | (bits.read(1)? as u16);
+                if let Some(&(_, _, sym)) = self.codes.iter().find(|&&(l, c, _)| l == len && c == acc) {
+                    return Ok(sym);
+                }
+            }
+            Err("Invalid DEFLATE Huffman symbol".into())
+        }
+    }
+    const LEN_BASE: [u16; 29] = [
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
+        1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,
+    ];
+    let mut b = Bits { data, pos: 0 };
+    let mut out = Vec::new();
+    loop {
+        let bfinal = b.read(1)?;
+        let btype = b.read(2)?;
+        match btype {
+            0 => {
+                b.align_byte();
+                let byte_pos = b.pos / 8;
+                if byte_pos + 4 > data.len() {
+                    return Err("Truncated uncompressed DEFLATE block".into());
+                }
+                let len = u16::from_le_bytes([data[byte_pos], data[byte_pos + 1]]) as usize;
+                let start = byte_pos + 4;
+                if start + len > data.len() {
+                    return Err("Truncated uncompressed DEFLATE payload".into());
+                }
+                out.extend_from_slice(&data[start..start + len]);
+                b.pos = (start + len) * 8;
+            }
+            1 | 2 => {
+                let (lit_huff, dist_huff) = if btype == 1 {
+                    let mut lit = vec![8u8; 288];
+                    for v in &mut lit[144..256] { *v = 9; }
+                    for v in &mut lit[256..280] { *v = 7; }
+                    let dist = vec![5u8; 32];
+                    (Huff::from_lengths(&lit)?, Huff::from_lengths(&dist)?)
+                } else {
+                    let hlit = b.read(5)? as usize + 257;
+                    let hdist = b.read(5)? as usize + 1;
+                    let hclen = b.read(4)? as usize + 4;
+                    const CL_ORDER: [usize; 19] = [
+                        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15,
+                    ];
+                    let mut cl_lens = [0u8; 19];
+                    for i in 0..hclen {
+                        cl_lens[CL_ORDER[i]] = b.read(3)? as u8;
+                    }
+                    let cl_huff = Huff::from_lengths(&cl_lens)?;
+                    let mut all = Vec::with_capacity(hlit + hdist);
+                    while all.len() < hlit + hdist {
+                        let sym = cl_huff.decode(&mut b)?;
+                        match sym {
+                            0..=15 => all.push(sym as u8),
+                            16 => {
+                                let rep = b.read(2)? as usize + 3;
+                                let prev = *all.last().ok_or("Invalid DEFLATE repeat")?;
+                                all.resize(all.len() + rep, prev);
+                            }
+                            17 => {
+                                let rep = b.read(3)? as usize + 3;
+                                all.resize(all.len() + rep, 0);
+                            }
+                            18 => {
+                                let rep = b.read(7)? as usize + 11;
+                                all.resize(all.len() + rep, 0);
+                            }
+                            _ => return Err("Invalid DEFLATE code-length symbol".into()),
+                        }
+                    }
+                    (
+                        Huff::from_lengths(&all[..hlit])?,
+                        Huff::from_lengths(&all[hlit..hlit + hdist])?,
+                    )
+                };
+                loop {
+                    let sym = lit_huff.decode(&mut b)?;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let li = (sym - 257) as usize;
+                        if li >= LEN_BASE.len() {
+                            return Err("Invalid DEFLATE length symbol".into());
+                        }
+                        let length = usize::from(LEN_BASE[li])
+                            + (b.read(usize::from(LEN_EXTRA[li]))? as usize);
+                        let di = dist_huff.decode(&mut b)? as usize;
+                        if di >= DIST_BASE.len() {
+                            return Err("Invalid DEFLATE distance symbol".into());
+                        }
+                        let dist = usize::from(DIST_BASE[di])
+                            + (b.read(usize::from(DIST_EXTRA[di]))? as usize);
+                        if dist == 0 || dist > out.len() {
+                            return Err("DEFLATE back-reference out of bounds".into());
+                        }
+                        for _ in 0..length {
+                            let byte = out[out.len() - dist];
+                            out.push(byte);
+                        }
+                    }
+                }
+            }
+            _ => return Err("Invalid DEFLATE block type".into()),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Pure-Rust live text & watched-file overlay source (`SourceKind::Text`).
+pub struct TextFrameSource {
+    inline_text: String,
+    watch_file: Option<std::path::PathBuf>,
+    last_text: String,
+    width: u32,
+    height: u32,
+    font_size: f32,
+    fg_bgra: [u8; 4],
+    bg_bgra: [u8; 4],
+    bold: bool,
+    align: u32,
+    cached: Option<Frame>,
+}
+
+impl TextFrameSource {
+    /// Construct from a layer id: `"file:<path>"` watches a live text file,
+    /// `"text:<label>"` or plain string renders inline text.
+    pub fn from_spec(spec: &str, width: u32, height: u32) -> Self {
+        let trimmed = spec.trim();
+        let (watch_file, inline_text) = if let Some(path) = trimmed.strip_prefix("file:") {
+            (Some(std::path::PathBuf::from(path.trim())), String::new())
+        } else if let Some(txt) = trimmed.strip_prefix("text:") {
+            (None, txt.to_owned())
+        } else {
+            (None, if trimmed.is_empty() { "Live".to_owned() } else { trimmed.to_owned() })
+        };
+        let w = width.max(64);
+        let h = height.max(32);
+        let font_size = ((h as f32) * 0.28).clamp(14.0, 48.0);
+        Self {
+            inline_text,
+            watch_file,
+            last_text: String::new(),
+            width: w,
+            height: h,
+            font_size,
+            fg_bgra: [250, 244, 240, 255],
+            bg_bgra: [20, 14, 11, 185],
+            bold: true,
+            align: 0,
+            cached: None,
+        }
+    }
+
+    fn current_text(&self) -> String {
+        if let Some(path) = &self.watch_file {
+            std::fs::read_to_string(path).unwrap_or_else(|_| self.inline_text.clone())
+        } else {
+            self.inline_text.clone()
+        }
+    }
+}
+
+impl FrameSource for TextFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let text = self.current_text();
+        if self.cached.is_none() || text != self.last_text {
+            let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);
+            for _ in 0..(self.width * self.height) {
+                bgra.extend_from_slice(&self.bg_bgra);
+            }
+            let pad = ((self.width.min(self.height) as i32) / 14).clamp(6, 24);
+            disc_library::ui_font::draw_text_bgra(
+                &mut bgra,
+                self.width,
+                self.height,
+                pad,
+                pad,
+                (self.width as i32 - pad * 2).max(16),
+                (self.height as i32 - pad * 2).max(16),
+                &text,
+                self.font_size,
+                self.bold,
+                self.fg_bgra,
+                self.align,
+                true,
+            );
+            self.cached = Some(Frame::from_bgra(self.width, self.height, 0, bgra)?);
+            self.last_text = text;
+        }
+        Ok(self.cached.clone())
+    }
+}
+
+/// Pure-Rust self-contained live web/HTML overlay renderer (`SourceKind::Browser`).
+///
+/// Fetches HTTP/HTTPS overlay endpoints (or reads local HTML files / inline
+/// `html:...` markup) without any external Chromium, WebView, or foreign UI
+/// runtime (R1/R6), extracts headings, text, and basic CSS colors, and renders
+/// live BGRA overlay frames into the Studio compositor.
+pub struct BrowserFrameSource {
+    rx: Receiver<Frame>,
+    picture: Option<Frame>,
+    stop: Arc<AtomicBool>,
+}
+
+fn parse_css_hex_color(html: &str, prop: &str) -> Option<[u8; 4]> {
+    let lower = html.to_ascii_lowercase();
+    let idx = lower.find(prop)?;
+    let after = &lower[idx + prop.len()..];
+    let hash = after.find('#')?;
+    let hex = after[hash + 1..].trim();
+    if hex.len() >= 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some([b, g, r, 235]);
+    }
+    None
+}
+
+fn render_html_to_frame(html: &str, width: u32, height: u32, pts_ms: u64) -> R<Frame> {
+    let w = width.max(64);
+    let h = height.max(32);
+    let bg = parse_css_hex_color(html, "background-color").unwrap_or([24, 18, 12, 220]);
+    let fg = parse_css_hex_color(html, "color").unwrap_or([250, 244, 240, 255]);
+    // Strip <style>/<script> blocks and HTML tags into readable lines.
+    let mut cleaned = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut skip_block: Option<&'static str> = None;
+    for ch in html.chars() {
+        if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tl = tag_buf.trim().to_ascii_lowercase();
+                if tl.starts_with("script") {
+                    skip_block = Some("/script");
+                } else if tl.starts_with("style") {
+                    skip_block = Some("/style");
+                } else if let Some(end_tok) = skip_block {
+                    if tl.starts_with(end_tok) {
+                        skip_block = None;
+                    }
+                } else if matches!(
+                    tl.split_whitespace().next().unwrap_or(""),
+                    "br" | "br/" | "/p" | "/div" | "/h1" | "/h2" | "/h3" | "/li" | "/tr" | "/title"
+                ) {
+                    cleaned.push('\n');
+                }
+            } else {
+                tag_buf.push(ch);
+            }
+            continue;
+        }
+        if skip_block.is_none() {
+            cleaned.push(ch);
+        }
+    }
+    let decoded = cleaned
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&nbsp;", " ");
+    let body_lines: Vec<String> = decoded
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text = if body_lines.is_empty() {
+        "Web Overlay".to_owned()
+    } else {
+        body_lines.join("\n")
+    };
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        bgra.extend_from_slice(&bg);
+    }
+    let pad = ((w.min(h) as i32) / 14).clamp(6, 24);
+    let font_size = ((h as f32) * 0.22).clamp(13.0, 36.0);
+    disc_library::ui_font::draw_text_bgra(
+        &mut bgra,
+        w,
+        h,
+        pad,
+        pad,
+        (w as i32 - pad * 2).max(16),
+        (h as i32 - pad * 2).max(16),
+        &text,
+        font_size,
+        true,
+        fg,
+        0,
+        true,
+    );
+    Frame::from_bgra(w, h, pts_ms, bgra)
+}
+
+impl BrowserFrameSource {
+    /// Connect to an `http://`/`https://` URL, local HTML path, or inline
+    /// `html:...` overlay specification.
+    pub fn open(spec: &str, width: u32, height: u32, stop: Arc<AtomicBool>) -> R<Self> {
+        let trimmed = spec.trim();
+        let target = trimmed.strip_prefix("browser:").unwrap_or(trimmed).trim();
+        let (tx, rx) = mpsc::sync_channel::<Frame>(2);
+        if let Some(inline) = target.strip_prefix("html:") {
+            let frame = render_html_to_frame(inline, width, height, 0)?;
+            let _ = tx.try_send(frame.clone());
+            return Ok(Self {
+                rx,
+                picture: Some(frame),
+                stop,
+            });
+        }
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let url = target.to_owned();
+            let stop_bg = stop.clone();
+            thread::spawn(move || {
+                let mut pts = 0u64;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Ok(bytes) =
+                        disc_library::stream_ingest::fetch_url(&url, &[], Duration::from_secs(4))
+                    {
+                        let html = String::from_utf8_lossy(&bytes);
+                        if let Ok(frame) = render_html_to_frame(&html, width, height, pts) {
+                            let _ = tx.try_send(frame);
+                            pts = pts.saturating_add(1000);
+                        }
+                    }
+                    for _ in 0..20 {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+            return Ok(Self {
+                rx,
+                picture: None,
+                stop,
+            });
+        }
+        let html = std::fs::read_to_string(target)
+            .map_err(|e| format!("Cannot read browser source {target:?}: {e}"))?;
+        let frame = render_html_to_frame(&html, width, height, 0)?;
+        Ok(Self {
+            rx,
+            picture: Some(frame),
+            stop,
+        })
+    }
+}
+
+impl Drop for BrowserFrameSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl FrameSource for BrowserFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        while let Ok(frame) = self.rx.try_recv() {
+            self.picture = Some(frame);
+        }
+        Ok(self.picture.clone())
     }
 }
 
@@ -429,6 +1172,27 @@ impl SourceRegistry {
         Ok(())
     }
 
+    pub fn register_image(&mut self, id: &str, path: &std::path::Path) -> R<()> {
+        self.register(id, Box::new(ImageFrameSource::from_file(path)?));
+        Ok(())
+    }
+
+    pub fn register_text(&mut self, id: &str, spec: &str, width: u32, height: u32) {
+        self.register(id, Box::new(TextFrameSource::from_spec(spec, width, height)));
+    }
+
+    pub fn register_browser(
+        &mut self,
+        id: &str,
+        spec: &str,
+        width: u32,
+        height: u32,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        self.register(id, Box::new(BrowserFrameSource::open(spec, width, height, stop)?));
+        Ok(())
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
         match self.sources.get_mut(id) {
             Some(source) => Some(&mut **source),
@@ -460,9 +1224,13 @@ mod tests {
         for kind in [
             SourceKind::Screen,
             SourceKind::Window,
+            SourceKind::Game,
             SourceKind::Camera,
             SourceKind::Microphone,
             SourceKind::MediaFile,
+            SourceKind::Image,
+            SourceKind::Text,
+            SourceKind::Browser,
             SourceKind::Sdi,
             SourceKind::Color,
             SourceKind::Srt,
@@ -472,6 +1240,89 @@ mod tests {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }
         assert_eq!(SourceKind::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn image_text_and_browser_studio_sources_render_real_bgra_frames() {
+        // 1. ImageFrameSource decodes a 4x4 32-bit BGRA BMP with alpha transparency.
+        let mut bmp = Vec::new();
+        let pixel_bytes = 4 * 4 * 4u32;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + pixel_bytes).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&4i32.to_le_bytes());
+        bmp.extend_from_slice(&(-4i32).to_le_bytes()); // top-down
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for _ in 0..16 {
+            bmp.extend_from_slice(&[10, 80, 220, 180]);
+        }
+        let mut img_src = ImageFrameSource::from_bytes(&bmp).unwrap();
+        let img_frame = img_src.read_frame().unwrap().unwrap();
+        assert_eq!((img_frame.width, img_frame.height), (4, 4));
+        assert_eq!(img_frame.pixel(2, 2), [10, 80, 220, 180]);
+
+        // 2. TextFrameSource renders inline text and refreshes when a watched file changes.
+        let tmp_txt = std::env::temp_dir().join(format!(
+            "disc-studio-text-src-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_txt, "Track One").unwrap();
+        let mut txt_src = TextFrameSource::from_spec(
+            &format!("file:{}", tmp_txt.display()),
+            240,
+            64,
+        );
+        let f1 = txt_src.read_frame().unwrap().unwrap();
+        std::fs::write(&tmp_txt, "Track Two Updated").unwrap();
+        let f2 = txt_src.read_frame().unwrap().unwrap();
+        assert_ne!(f1.bgra, f2.bgra, "watched TextFrameSource must re-render on file update");
+        let _ = std::fs::remove_file(&tmp_txt);
+
+        // 3. BrowserFrameSource fetches live HTML over local loopback HTTP and renders BGRA overlay.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let html = "<html><body style='background-color:#102030;color:#ffffff'><h1>Live Score</h1><p>Round 3</p></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut web_src = BrowserFrameSource::open(
+            &format!("http://127.0.0.1:{port}/overlay"),
+            240,
+            80,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut got = None;
+        for _ in 0..40 {
+            if let Some(frame) = web_src.read_frame().unwrap() {
+                got = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let web_frame = got.expect("BrowserFrameSource must yield rendered BGRA frame");
+        assert_eq!((web_frame.width, web_frame.height), (240, 80));
+        // Background #102030 -> BGRA [0x30, 0x20, 0x10, 235]
+        assert_eq!(web_frame.pixel(0, 0), [0x30, 0x20, 0x10, 235]);
     }
 
     #[test]

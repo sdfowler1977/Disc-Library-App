@@ -957,11 +957,11 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     // 1. Verify shipped declarations and product mode labels contain zero banned tokens.
     let forbidden_live = format!("{} {}", "live", "config");
     for (name, body) in [
-        ("header", disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE),
-        ("pro", disc_library::dazzle_studio_shell::PRO_STUDIO_WORKSPACE_SOURCE),
-        ("settings_widget", disc_library::dazzle_studio_shell::SETTINGS_STUDIO_JSON_SOURCE),
-        ("studio_page", disc_library::dazzle_studio_shell::STUDIO_PAGE_SOURCE),
-        ("settings_page", disc_library::dazzle_studio_shell::SETTINGS_PAGE_SOURCE),
+        ("header", disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE),
+        ("pro", disc_library::studio_shell::PRO_STUDIO_WORKSPACE_SOURCE),
+        ("settings_widget", disc_library::studio_shell::SETTINGS_STUDIO_JSON_SOURCE),
+        ("studio_page", disc_library::studio_shell::STUDIO_PAGE_SOURCE),
+        ("settings_page", disc_library::studio_shell::SETTINGS_PAGE_SOURCE),
     ] {
         let lower = body.to_ascii_lowercase();
         assert!(
@@ -973,8 +973,8 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
             "shipped declaration {name} must not contain regressed mode labels"
         );
     }
-    assert!(disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Basic Mode\""));
-    assert!(disc_library::dazzle_studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
+    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Basic Mode\""));
+    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
 
     // 2. Copy disc-library binary to an isolated temp folder with NO design/ directory beside it
     //    and run CLI, --serve, and GUI --snapshot from an empty working directory outside CARGO_MANIFEST_DIR.

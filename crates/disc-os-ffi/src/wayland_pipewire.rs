@@ -1800,10 +1800,34 @@ mod linux_impl {
             }
         }
     }
+
+    /// Open a local directory in the desktop session's file manager directly
+    /// over our pure-Rust session D-Bus client (`org.freedesktop.FileManager1`)
+    /// without linking or loading GLib/GIO or invoking external binaries.
+    pub(crate) fn show_folder_via_dbus(uri: &str) -> R<()> {
+        let mut client = DbusClient::connect_session()?;
+        let mut body = Writer::new();
+        let mut arr = Writer::new();
+        arr.string(uri);
+        body.u32_val(arr.buf.len() as u32);
+        body.buf.extend_from_slice(&arr.buf);
+        body.string("");
+        let _ = client.call(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowFolders",
+            "ass",
+            &body.buf,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::WaylandPipeWireSession;
+#[cfg(target_os = "linux")]
+pub(crate) use linux_impl::show_folder_via_dbus;
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3e39a7703d84fc5dd1c37db0863eeed319f017f38e0e1fdac1e4fc86760d622f",
+  "content_digest": "sha256:43f521a288319d950ce615ea48fd6b02bf2f2983a501405014195e7d25eab548",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "nle_export": {"label":"NLE interchange export","actions":["export","validate","import","status","formats"],"fields":["output:path","source:path","title:text","format:choice:edl|xmeml|fcpxml|aaf|omf|drt|otio|ale|cdl","timebase:choice:24000/1001|24000/1000|25|30000/1001|30|50|60000/1001|60","drop_frame:bool","include_markers:bool","reels:list:reel.text|path.path|width.uint|height.uint|frame_rate.text|timecode_rate.text|duration.text","clips:list:name.text|reel.text|video_track.uint|audio_track.uint|source_in.text|source_out.text|record_in.text|record_out.text|channels.text|speed.text","markers:list:name.text|kind.choice:cue,chapter|time.text|duration.text|comment.text","reel_audio:list:reel.text|channels.uint|sample_rate.uint|bit_depth.uint","reel_prefix:text","pretty_print:bool"]},
@@ -41,7 +41,7 @@
     "capture_stop": {"label":"Recording stop","fields":["output:path"]},
     "scene_new": {"label":"Scene","fields":["name:text","width:uint","height:uint"]},
     "scene_switch": {"label":"Live scene","fields":["scene:text"]},
-    "source_switch": {"label":"Live source","fields":["kind:choice:srt|media|camera|screen","source_id:text","layer:text","scene:text"]},
+    "source_switch": {"label":"Live source","fields":["kind:choice:screen|window|game|camera|microphone|media|image|text|browser|srt|network_stream|whep_stream|sdi|color","source_id:text","layer:text","scene:text"]},
     "audio_mute": {"label":"Track mute","fields":["track:uint","mute:bool"]},
     "audio_gain": {"label":"Track gain","fields":["track:uint","gain_db:float"]},
     "studio_status": {"label":"Studio status","fields":["track_offset:uint"]},
@@ -125,8 +125,8 @@
     },
     "broadcast_capture": {
       "label": "Broadcast capture",
-      "actions": ["status", "station_add", "station_remove", "station_list", "radio_record", "timer_add", "timer_remove", "timer_list", "timer_run_due", "podcast_subscribe", "podcast_unsubscribe", "podcast_list", "podcast_sync", "wishlist_add", "wishlist_remove", "wishlist_list", "wishlist_match"],
-      "fields": ["url:text", "name:text", "id:text", "genre:text", "bitrate_kbps:uint", "favorite:bool", "output_dir:path", "output_format:choice:source|mp3|aac|flac|wav|ogg|opus|m4a", "duration_seconds:uint", "max_bytes:uint", "max_tracks:uint", "split_tracks:bool", "write_tags:bool", "timeout_seconds:uint", "max_parallel_stations:uint", "kind:choice:radio|podcast", "target:text", "schedule:choice:once|daily|weekly|weekdays|weekends", "start_epoch_secs:uint", "enabled:bool", "dry_run:bool", "max_episodes:uint", "artist:text", "title:text", "keyword:text", "min_bitrate_kbps:uint", "max_captures:uint"]
+      "actions": ["status", "station_add", "station_remove", "station_list", "radio_record", "stream_record", "timer_add", "timer_remove", "timer_list", "timer_run_due", "scheduler_status", "scheduler_start", "scheduler_stop", "podcast_subscribe", "podcast_unsubscribe", "podcast_list", "podcast_sync", "wishlist_add", "wishlist_remove", "wishlist_list", "wishlist_match"],
+      "fields": ["url:text", "name:text", "id:text", "genre:text", "bitrate_kbps:uint", "favorite:bool", "output_dir:path", "output_format:choice:source|mp3|aac|flac|wav|ogg|opus|m4a", "duration_seconds:uint", "max_bytes:uint", "max_tracks:uint", "split_tracks:bool", "write_tags:bool", "timeout_seconds:uint", "max_parallel_stations:uint", "kind:choice:radio|podcast|stream", "target:text", "schedule:choice:once|daily|weekly|weekdays|weekends", "start_epoch_secs:uint", "poll_interval_seconds:uint", "enabled:bool", "dry_run:bool", "max_episodes:uint", "artist:text", "title:text", "keyword:text", "min_bitrate_kbps:uint", "max_captures:uint"]
     }
   }
 }

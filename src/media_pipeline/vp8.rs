@@ -832,6 +832,8 @@ pub struct Vp8Encoder {
     height: usize,
     q_index: u8,
     target_frame_bytes: usize,
+    two_pass_qps: Vec<u8>,
+    two_pass_idx: usize,
     last_frame: Option<Vec<u8>>,
 }
 
@@ -856,8 +858,20 @@ impl Vp8Encoder {
             height,
             q_index,
             target_frame_bytes,
+            two_pass_qps: Vec::new(),
+            two_pass_idx: 0,
             last_frame: None,
         }
+    }
+
+    /// Load a Pass-2 QP allocation plan (0..=51 scale) computed by
+    /// `plan_two_pass_qps`, mapping each frame's QP onto VP8's 0..=127 range.
+    pub fn load_two_pass_plan(&mut self, qps: Vec<u8>) {
+        self.two_pass_qps = qps
+            .into_iter()
+            .map(|qp| ((u16::from(qp.min(51)) * 127) / 51).clamp(4, 127) as u8)
+            .collect();
+        self.two_pass_idx = 0;
     }
 
     pub fn last_frame(&self) -> Option<&[u8]> {
@@ -902,6 +916,11 @@ impl Vp8Encoder {
         let mut rec_u = vec![128u8; coded_cw * coded_ch];
         let mut rec_v = vec![128u8; coded_cw * coded_ch];
 
+        let using_two_pass_plan = self.two_pass_idx < self.two_pass_qps.len();
+        if using_two_pass_plan {
+            self.q_index = self.two_pass_qps[self.two_pass_idx];
+            self.two_pass_idx += 1;
+        }
         let q = usize::from(self.q_index.min(127));
         let y1_ac_q = AC_QLOOKUP[q];
         let y2_dc_q = DC_QLOOKUP[q] * 2;
@@ -1213,8 +1232,9 @@ impl Vp8Encoder {
         frame.extend_from_slice(&((h as u16) & 0x3FFF).to_le_bytes());
         frame.extend_from_slice(&part0);
         frame.extend_from_slice(&part1);
-        // Smooth per-frame bitrate-guided quantizer adaptation when target bitrate is set.
-        if self.target_frame_bytes > 0 {
+        // Smooth per-frame bitrate-guided quantizer adaptation for 1-pass mode
+        // (2-pass mode follows the precomputed global bit-allocation plan).
+        if !using_two_pass_plan && self.target_frame_bytes > 0 {
             let actual = frame.len();
             if actual > self.target_frame_bytes.saturating_mul(3) / 2 {
                 self.q_index = self.q_index.saturating_add(4).min(110);

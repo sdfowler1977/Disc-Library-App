@@ -2083,3 +2083,131 @@ fn import_project_respects_r16_standard_memory_ceiling_and_yolo_uncapped() {
         "YOLO mode must lift the import memory ceiling: {yolo_ok:?}"
     );
 }
+
+#[test]
+fn independent_structural_conformance_checks_pass_across_all_nine_nle_interchange_formats() {
+    let work = workspace("nle-independent-conformance");
+    let data = work.join("data");
+
+    let base_req = |fmt: &str, out: &Path| {
+        json!({
+            "action": "export",
+            "title": "ConformCheck",
+            "format": fmt,
+            "timebase": "24000/1001",
+            "output": out.display().to_string(),
+            "reels": {
+                "CAM_A": {
+                    "width": 1920,
+                    "height": 1080,
+                    "frame_rate": "24000/1001",
+                    "duration": "10"
+                }
+            },
+            "clips": [{
+                "name": "Scene01",
+                "reel": "CAM_A",
+                "video_track": 1,
+                "audio_track": 1,
+                "source_in": "00:00:00:00",
+                "source_out": "00:00:02:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00"
+            }],
+            "markers": [{
+                "name": "CueA",
+                "kind": "cue",
+                "time": "00:00:01:00",
+                "comment": "Verify mark"
+            }]
+        })
+    };
+
+    // 1. Premiere XMEML v5 independent XML element & timebase verification
+    let xmeml_path = work.join("conform.xml");
+    let _ = export(&data, &base_req("xmeml", &xmeml_path));
+    let xmeml = xml_text(&xmeml_path);
+    assert!(xmeml.contains("<xmeml version=\"5\">"));
+    assert!(xmeml.contains("<sequence"));
+    assert!(xmeml.contains("<timebase>24</timebase>"));
+    assert!(xmeml.contains("<ntsc>TRUE</ntsc>"));
+    assert!(xmeml.contains("<clipitem"));
+    assert!(xmeml.contains("</xmeml>"));
+
+    // 2. Final Cut Pro FCPXML 1.15 independent structural verification
+    let fcpxml_path = work.join("conform.fcpxml");
+    let _ = export(&data, &base_req("fcpxml", &fcpxml_path));
+    let fcpxml = xml_text(&fcpxml_path);
+    assert!(fcpxml.contains("<!DOCTYPE fcpxml>"));
+    assert!(fcpxml.contains("<fcpxml version=\"1.15\">"));
+    assert!(fcpxml.contains("<resources>"));
+    assert!(fcpxml.contains("<spine>"));
+    assert!(fcpxml.contains("1001/24000s"));
+    assert!(fcpxml.contains("</fcpxml>"));
+
+    // 3. CMX 3600 EDL syntax verification
+    let edl_path = work.join("conform.edl");
+    let _ = export(&data, &base_req("edl", &edl_path));
+    let edl = xml_text(&edl_path);
+    assert!(edl.lines().any(|l| l.starts_with("TITLE:")));
+    assert!(edl.lines().any(|l| l.starts_with("FCM:")));
+    assert!(edl.lines().any(|l| l.starts_with("001 ") && l.contains("00:00:02:00")));
+
+    // 4. DaVinci Resolve DRT ZIP archive verification (`PK\x03\x04` local header + `PK\x05\x06` EOCD)
+    let drt_path = work.join("conform.drt");
+    let _ = export(&data, &base_req("drt", &drt_path));
+    let drt_bytes = fs::read(&drt_path).unwrap();
+    assert!(drt_bytes.len() > 22);
+    assert_eq!(&drt_bytes[0..4], b"PK\x03\x04", "DRT must start with ZIP local file header");
+    assert!(
+        drt_bytes.windows(4).any(|w| w == b"PK\x05\x06"),
+        "DRT must terminate with ZIP end-of-central-directory record"
+    );
+
+    // 5. OpenTimelineIO JSON schema verification
+    let otio_path = work.join("conform.otio");
+    let _ = export(&data, &base_req("otio", &otio_path));
+    let otio: Value = serde_json::from_str(&xml_text(&otio_path)).expect("valid OTIO JSON");
+    assert_eq!(otio["OTIO_SCHEMA"], "Timeline.1");
+    assert_eq!(otio["tracks"]["OTIO_SCHEMA"], "Stack.1");
+    assert!(!otio["tracks"]["children"].as_array().unwrap().is_empty());
+
+    // 6. Avid ALE tab-delimited Heading/Column/Data verification
+    let ale_path = work.join("conform.ale");
+    let _ = export(&data, &base_req("ale", &ale_path));
+    let ale = xml_text(&ale_path);
+    assert!(ale.contains("Heading"));
+    assert!(ale.contains("Column"));
+    assert!(ale.contains("Data"));
+    assert!(ale.contains("Scene01"));
+
+    // 7. ASC CDL XML verification
+    let cdl_path = work.join("conform.cdl");
+    let _ = export(&data, &base_req("cdl", &cdl_path));
+    let cdl = xml_text(&cdl_path);
+    assert!(cdl.contains("ColorDecisionList"));
+    assert!(cdl.contains("<SOPNode>"));
+    assert!(cdl.contains("<SatNode>"));
+
+    // 8. AAF Microsoft Compound File Binary (OLE/CFB) magic signature verification
+    let aaf_path = work.join("conform.aaf");
+    let _ = export(&data, &base_req("aaf", &aaf_path));
+    let aaf = fs::read(&aaf_path).unwrap();
+    assert!(aaf.len() >= 512);
+    assert_eq!(
+        &aaf[0..8],
+        &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+        "AAF must carry valid OLE/CFB compound file magic header"
+    );
+
+    // 9. OMFI Bento 1.0d5 magic label verification
+    let omf_path = work.join("conform.omf");
+    let _ = export(&data, &base_req("omf", &omf_path));
+    let omf = fs::read(&omf_path).unwrap();
+    assert!(omf.len() >= 24);
+    assert_eq!(
+        &omf[omf.len() - 24..omf.len() - 16],
+        &[0xA4, 0x43, 0x4D, 0xA5, 0x48, 0x64, 0x72, 0xD7],
+        "OMF must terminate with conforming Bento 1.0d5 container label"
+    );
+}

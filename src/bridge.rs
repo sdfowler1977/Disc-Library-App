@@ -431,7 +431,7 @@ impl StudioState {
             let doc: V = serde_json::from_str(raw)
                 .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             let (studio_widget, pad_widget) =
-                crate::dazzle_capture_studio_widgets::validate_persisted_document(&doc)
+                crate::capture_studio_widgets::validate_persisted_document(&doc)
                     .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             settings.studio.fps = studio_widget.frame_rate();
             settings.basic.fps = studio_widget.frame_rate();
@@ -2576,7 +2576,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game, camera, microphone, media, image, text, browser, srt, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2589,6 +2589,13 @@ impl Studio {
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image, Some(path)) if Path::new(path).is_file() => path.to_string(),
+                (SourceKind::Image, Some(_)) => return Err("Image source needs an existing PNG, BMP, PPM, or TGA file path".into()),
+                (SourceKind::Game | SourceKind::Browser | SourceKind::Text | SourceKind::NetworkStream | SourceKind::WhepStream, Some(spec))
+                    if !spec.trim().is_empty() && !spec.chars().any(char::is_control) =>
+                {
+                    spec.trim().to_string()
+                }
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());
@@ -3838,10 +3845,10 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
-    fn live_runtime_state(&self) -> crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+    fn live_runtime_state(&self) -> crate::capture_studio_widgets::LiveRuntimeState {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
-        crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+        crate::capture_studio_widgets::LiveRuntimeState {
             recording: st.capture.is_some(),
             streaming: st.stream.is_some(),
             retained_packets: window.packet_count as u64,
@@ -3892,7 +3899,7 @@ impl Studio {
                             if let Some(cs) = doc
                                 .get_mut("state")
                                 .and_then(|s| {
-                                    s.get_mut(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
                                 })
                                 .and_then(V::as_object_mut)
                             {
@@ -4092,7 +4099,7 @@ impl Studio {
 
     fn apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.refresh_settings()?;
         self.set_mode(&studio.mode().label().to_ascii_lowercase())?;
@@ -4112,7 +4119,7 @@ impl Studio {
         let state = result
             .get("state")
             .and_then(|state| {
-                state.get(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                state.get(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
             })
             .cloned()
             .unwrap_or(V::Null);
@@ -4634,7 +4641,7 @@ impl State {
     }
     pub(crate) fn studio_apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
@@ -4849,21 +4856,8 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        // The serve bridge answers widget commands against the shipped widget
-        // documents, so the declarations are proven to match the binding before
-        // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
-            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
+        // Widget declarations are validated locally inside the widget operations
+        // that consume them so unrelated server routes stay available (R5/R8).
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -5337,7 +5331,7 @@ impl Desktop {
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game|camera|microphone|media|image|text|browser|srt|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -6475,7 +6469,7 @@ impl App for Desktop {
                 let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
-                let mut result = crate::dazzle_capture_studio_widgets::operation_with_live(
+                let mut result = crate::capture_studio_widgets::operation_with_live(
                     &merged,
                     live,
                     &playbooks,
@@ -6484,7 +6478,7 @@ impl App for Desktop {
                 let after = self.studio.live_runtime_state();
                 // Rebuild tallies against actual post-apply live studio state.
                 if let Ok((mut studio_state, mut pad_state)) =
-                    crate::dazzle_capture_studio_widgets::states_from_document(&result)
+                    crate::capture_studio_widgets::states_from_document(&result)
                 {
                     studio_state.sync_live_state(
                         after.recording,
@@ -6492,13 +6486,13 @@ impl App for Desktop {
                         after.retained_packets,
                         after.retained_bytes,
                     );
-                    crate::dazzle_capture_studio_widgets::sync_tallies(
+                    crate::capture_studio_widgets::sync_tallies(
                         &studio_state,
                         &mut pad_state,
                     );
                     result["state"] = json!({
-                        crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
-                        crate::dazzle_capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
+                        crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
+                        crate::capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
                     });
                 }
                 result["live"] = json!({
@@ -7497,6 +7491,13 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let broadcast_data_dir = crate::queue::home();
+    let broadcast_out_dir = broadcast_data_dir.join("BroadcastCaptures");
+    let _ = disc_library::broadcast_capture::start_global_timer_scheduler(
+        broadcast_data_dir,
+        broadcast_out_dir,
+        Duration::from_secs(disc_library::broadcast_capture::DEFAULT_SCHEDULER_CADENCE_SECS),
+    );
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     for url in s.addresses() {
@@ -7517,6 +7518,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    let _ = disc_library::broadcast_capture::stop_global_timer_scheduler();
     Ok(())
 }
 
@@ -7842,6 +7844,18 @@ fn finalize_recording_deliverables(
             }
         }
     }
+
+    // 4. Evaluate active broadcast wish-list rules against completed studio recordings.
+    let broadcast_data_dir = crate::queue::home();
+    let _ = disc_library::broadcast_capture::evaluate_wishlist_against_store(
+        &broadcast_data_dir,
+        parent,
+        "",
+        stem,
+        "studio",
+        0,
+        output,
+    );
 
     out
 }

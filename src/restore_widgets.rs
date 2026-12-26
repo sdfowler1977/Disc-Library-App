@@ -1156,7 +1156,7 @@ mod tests {
     fn the_module_carries_no_unsafe_code() {
         // The check covers the product code only: the tests below carry the
         // word inside their own literals, and a literal is not code.
-        let source = include_str!("dazzle_restore_widgets.rs");
+        let source = include_str!("restore_widgets.rs");
         let product = source
             .split_once("#[cfg(test)]")
             .map_or(source, |(head, _)| head);

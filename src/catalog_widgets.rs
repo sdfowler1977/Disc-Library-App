@@ -1933,11 +1933,11 @@ mod tests {
             ),
         ];
         for (rel_path, embedded, decl, actions, primary_contract) in specs {
-            let on_disk = crate::dazzle_scaling_widgets::load_widget(rel_path)
+            let on_disk = crate::scaling_widgets::load_widget(rel_path)
                 .unwrap_or_else(|e| panic!("{rel_path}: {e}"));
             let from_str: Value = serde_json::from_str(embedded).unwrap();
             assert_eq!(on_disk, from_str, "{rel_path} embedded bytes drifted from disk");
-            crate::dazzle_scaling_widgets::validate_widget(
+            crate::scaling_widgets::validate_widget(
                 &on_disk,
                 &decl.id,
                 actions,

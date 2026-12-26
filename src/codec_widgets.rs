@@ -29,7 +29,7 @@
 //! Every drawn row is bound to the data contract its widget node declares,
 //! so the declaration and the drawn value agree on what is being reported.
 
-use crate::dazzle_library_widgets::{validate_declaration, BindingError};
+use crate::library_widgets::{validate_declaration, BindingError};
 use crate::hevc_av1::{
     parse_bitstream, Av1Stream, ColourDescription, HdrMetadata, HevcStream, ParsedBitstream,
 };
@@ -1194,7 +1194,7 @@ pub fn operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dazzle_library_widgets::{
+    use crate::library_widgets::{
         action_commands, canonical_digest, focus_order, focusable_control_ids, load_widget,
         scan_user_text,
     };
@@ -2182,7 +2182,7 @@ mod tests {
 
     #[test]
     fn the_binding_needs_no_unsafe_and_starts_no_program() {
-        let source = include_str!("dazzle_codec_widgets.rs");
+        let source = include_str!("codec_widgets.rs");
         // The production half of the module: everything before the test
         // module, which is where the words this test looks for also appear.
         let production = source

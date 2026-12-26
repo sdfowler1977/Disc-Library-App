@@ -22,6 +22,48 @@ pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically replace `dst` with `src` without ever unlinking `dst` first.
+///
+/// On Windows this calls `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` so a crash or failed
+/// rename never loses the prior authoritative file. On Unix this performs
+/// atomic `rename` followed by syncing the parent directory entry.
+#[cfg(windows)]
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let a = w(src);
+    let b = w(dst);
+    // SAFETY: `a` and `b` are NUL-terminated UTF-16 buffers valid for the call.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+/// Atomically replace `dst` with `src` and sync the parent directory on Unix.
+#[cfg(unix)]
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::rename(src, dst).map_err(|e| format!("atomic replace {} -> {}: {e}", src.display(), dst.display()))?;
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::rename(src, dst).map_err(|e| format!("atomic replace {} -> {}: {e}", src.display(), dst.display()))
+}
+
 /// Atomically publish part to end without replacing an existing file (Linux).
 #[cfg(target_os = "linux")]
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {

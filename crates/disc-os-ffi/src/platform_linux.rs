@@ -1,9 +1,10 @@
-//! Thin safe wrappers over dynamically loaded X11, GTK, Cairo and Pango calls.
-//! Windowing logic lives in src/linux_platform.rs.
-//! Load desktop libraries on first use so --serve and --import work without a display.
+//! Thin safe wrappers over the Linux X11 display-server protocol (`libX11.so.6`).
+//! Windowing, pure-Rust software rendering, clipboard, and modal dialogs live in
+//! `src/linux_platform.rs` with zero foreign UI toolkits (no GTK, Cairo, Pango, or GIO).
+//! The X11 display library loads on first use so `--serve` and headless commands work without a display.
 #![allow(non_snake_case)]
 use std::{
-    ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString},
+    ffi::{c_char, c_int, c_long, c_ulong, c_void, CString},
     ptr::null_mut,
     sync::OnceLock,
 };
@@ -141,6 +142,37 @@ struct XClientMessageEvent {
     data_l: [c_long; 5],
 }
 
+/// Xlib `XSelectionRequestEvent` matching `<X11/Xlib.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionRequestEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: P,
+    owner: c_ulong,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
+/// Xlib `XSelectionEvent` (`SelectionNotify`) matching `<X11/Xlib.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: P,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+
 /// An Xlib colour value.
 ///
 /// The field order and the field widths are Xlib's own: the structure is
@@ -217,9 +249,6 @@ macro_rules! lib {
     };
 }
 lib!(xlib, "libX11.so.6");
-lib!(gtk, "libgtk-3.so.0");
-lib!(cairo, "libcairo.so.2");
-lib!(pango, "libpangocairo-1.0.so.0");
 macro_rules! api{($lib:ident,$($f:ident($($arg:ident:$t:ty),*)->$r:ty;)+)=>{$(
  unsafe fn $f($($arg:$t),*)->$r{
  static FN:OnceLock<unsafe extern "C" fn($($t),*)->$r>=OnceLock::new();
@@ -235,6 +264,7 @@ api!(xlib,
  XSetWMNormalHints(d:P,w:H,hints:*const i32)->i32;
  XStoreName(d:P,w:H,name:*const c_char)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
  XChangeProperty(d:P,w:H,property:H,prop_type:H,format:i32,mode:i32,data:*const u8,nelements:i32)->i32;
+ XDeleteProperty(d:P,w:H,property:H)->i32;
  XInternAtom(d:P,name:*const c_char,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
  XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XMoveWindow(d:P,w:H,x:i32,y:i32)->i32;XResizeWindow(d:P,w:H,width:u32,height:u32)->i32;XFlush(d:P)->i32;
  XCreateFontCursor(d:P,shape:u32)->H;XDefineCursor(d:P,w:H,c:H)->i32;
@@ -260,26 +290,12 @@ api!(xlib,
  XFreeColormap(d:P,cmap:H)->i32;
  XRaiseWindow(d:P,w:H)->i32;
  XCloseDisplay(d:P)->i32;
+ XSetSelectionOwner(d:P,selection:H,owner:H,time:c_ulong)->i32;
+ XGetSelectionOwner(d:P,selection:H)->H;
+ XConvertSelection(d:P,selection:H,target:H,property:H,requestor:H,time:c_ulong)->i32;
+ XSendEvent(d:P,w:H,propagate:i32,event_mask:c_long,event:*mut i64)->i32;
  XGetWindowProperty(d:P,w:H,property:H,long_offset:c_long,long_length:c_long,delete:c_int,req_type:c_ulong,rtype:*mut c_ulong,format:*mut c_int,items:*mut c_ulong,bytes_after:*mut c_ulong,value:*mut P)->c_int;
  XFree(data:P)->i32;
-);
-api!(gtk,
- gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const c_char,parent:P,action:i32,accept:*const c_char,cancel:*const c_char)->P;
- gtk_native_dialog_run(dialog:P)->i32;gtk_file_chooser_get_filename(d:P)->*mut c_char;gtk_native_dialog_destroy(d:P)->();
- gtk_dialog_run(d:P)->i32;gtk_widget_destroy(d:P)->();gtk_events_pending()->i32;gtk_main_iteration_do(block:i32)->i32;
- gtk_clipboard_get(a:P)->P;gdk_atom_intern_static_string(s:*const c_char)->P;gtk_clipboard_set_text(c:P,s:*const c_char,n:i32)->();gtk_clipboard_store(c:P)->();
- gtk_clipboard_wait_for_text(c:P)->*mut c_char;g_free(s:P)->();g_object_unref(p:P)->();
-);
-api!(cairo,
- cairo_image_surface_create_for_data(data:P,fmt:i32,w:i32,h:i32,stride:i32)->P;
- cairo_surface_mark_dirty(s:P)->();cairo_surface_flush(s:P)->();cairo_create(s:P)->P;cairo_destroy(c:P)->();cairo_surface_destroy(s:P)->();
- cairo_move_to(c:P,x:f64,y:f64)->();cairo_set_source_rgb(c:P,r:f64,g:f64,b:f64)->();
-);
-api!(pango,
- pango_cairo_create_layout(c:P)->P;pango_cairo_show_layout(c:P,l:P)->();pango_layout_set_width(l:P,w:i32)->();
- pango_layout_set_text(l:P,s:*const c_char,n:i32)->();pango_layout_set_ellipsize(l:P,e:i32)->();pango_layout_set_single_paragraph_mode(l:P,e:i32)->();
- pango_layout_set_font_description(l:P,f:P)->();pango_layout_set_alignment(l:P,a:i32)->();pango_layout_get_pixel_size(l:P,w:*mut i32,h:*mut i32)->();
- pango_font_description_from_string(s:*const c_char)->P;pango_font_description_set_absolute_size(f:P,n:f64)->();pango_font_description_free(f:P)->();
 );
 
 /// Safe wrapper for XInitThreads (xlib).
@@ -693,185 +709,91 @@ pub fn safe_XGetWindowProperty(d:P, w:H, property:H, long_offset:i64, long_lengt
         Some(XProperty { atoms, kind: kind as H, format })
     }
 }
-/// Safe wrapper for gtk_init_check (gtk).
-pub fn safe_gtk_init_check(argc:P, argv:P) -> i32 {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_init_check call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_init_check(argc,argv) }
+/// Safe wrapper for XSetSelectionOwner (xlib).
+pub fn safe_XSetSelectionOwner(d: P, selection: H, owner: H, time: u64) -> i32 {
+    // SAFETY: `d` is an open X11 Display pointer; `selection` and `owner` are XIDs.
+    unsafe { XSetSelectionOwner(d, selection, owner, time as c_ulong) }
 }
-/// Safe wrapper for gtk_file_chooser_native_new (gtk).
-pub fn safe_gtk_file_chooser_native_new(title:*const c_char, parent:P, action:i32, accept:*const c_char, cancel:*const c_char) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_native_new call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_file_chooser_native_new(title,parent,action,accept,cancel) }
+/// Safe wrapper for XGetSelectionOwner (xlib).
+pub fn safe_XGetSelectionOwner(d: P, selection: H) -> H {
+    // SAFETY: `d` is an open X11 Display pointer; `selection` is an Atom.
+    unsafe { XGetSelectionOwner(d, selection) }
 }
-/// Safe wrapper for gtk_native_dialog_run (gtk).
-pub fn safe_gtk_native_dialog_run(dialog:P) -> i32 {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_native_dialog_run call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_native_dialog_run(dialog) }
+/// Safe wrapper for XConvertSelection (xlib).
+pub fn safe_XConvertSelection(d: P, selection: H, target: H, property: H, requestor: H, time: u64) -> i32 {
+    // SAFETY: `d` is an open X11 Display pointer; atoms and window XID are caller-owned.
+    unsafe { XConvertSelection(d, selection, target, property, requestor, time as c_ulong) }
 }
-/// Safe wrapper for gtk_file_chooser_get_filename (gtk).
-pub fn safe_gtk_file_chooser_get_filename(d:P) -> *mut c_char {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_get_filename call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_file_chooser_get_filename(d) }
+/// Safe wrapper for XDeleteProperty (xlib).
+pub fn safe_XDeleteProperty(d: P, w: H, property: H) -> i32 {
+    // SAFETY: `d` is an open X11 Display pointer and `w` is a live window.
+    unsafe { XDeleteProperty(d, w, property) }
 }
-/// Safe wrapper for gtk_native_dialog_destroy (gtk).
-pub fn safe_gtk_native_dialog_destroy(d:P) {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_native_dialog_destroy call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_native_dialog_destroy(d) }
+/// Answer an incoming X11 `SelectionRequest` (event type 30) for our CLIPBOARD
+/// selection with UTF-8 / STRING text or `TARGETS` list without any foreign UI toolkit.
+pub fn safe_respond_selection_request(d: P, event: &[i64; 24], clipboard_text: &str) {
+    if d.is_null() {
+        return;
+    }
+    // SAFETY: `XSelectionRequestEvent` fits within `[i64; 24]` and matches `<X11/Xlib.h>`.
+    let req = unsafe { &*(event.as_ptr() as *const XSelectionRequestEvent) };
+    let utf8 = safe_XInternAtom(d, c"UTF8_STRING".as_ptr(), 0) as c_ulong;
+    let string_atom = safe_XInternAtom(d, c"STRING".as_ptr(), 0) as c_ulong;
+    let targets_atom = safe_XInternAtom(d, c"TARGETS".as_ptr(), 0) as c_ulong;
+    let atom_type = safe_XInternAtom(d, c"ATOM".as_ptr(), 0) as c_ulong;
+    let prop = if req.property != 0 { req.property } else { req.target };
+    let mut reply_prop = 0 as c_ulong;
+    if req.target == targets_atom {
+        let supported: [c_ulong; 3] = [targets_atom, utf8, string_atom];
+        safe_XChangeProperty(
+            d,
+            req.requestor as H,
+            prop as H,
+            atom_type as H,
+            32,
+            0,
+            supported.as_ptr().cast(),
+            supported.len() as i32,
+        );
+        reply_prop = prop;
+    } else if req.target == utf8 || req.target == string_atom {
+        let bytes = clipboard_text.as_bytes();
+        safe_XChangeProperty(
+            d,
+            req.requestor as H,
+            prop as H,
+            req.target as H,
+            8,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+        );
+        reply_prop = prop;
+    }
+    let mut raw_ev = [0i64; 24];
+    let notify = XSelectionEvent {
+        event_type: 31, // SelectionNotify
+        serial: 0,
+        send_event: 1,
+        display: d,
+        requestor: req.requestor,
+        selection: req.selection,
+        target: req.target,
+        property: reply_prop,
+        time: req.time,
+    };
+    // SAFETY: `XSelectionEvent` is smaller than `[i64; 24]` and matches `<X11/Xlib.h>`.
+    unsafe {
+        std::ptr::write(raw_ev.as_mut_ptr().cast::<XSelectionEvent>(), notify);
+        XSendEvent(d, req.requestor as H, 0, 0, raw_ev.as_mut_ptr());
+        XFlush(d);
+    }
 }
-/// Safe wrapper for gtk_dialog_run (gtk).
-pub fn safe_gtk_dialog_run(d:P) -> i32 {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_dialog_run call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_dialog_run(d) }
-}
-/// Safe wrapper for gtk_widget_destroy (gtk).
-pub fn safe_gtk_widget_destroy(d:P) {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_widget_destroy call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_widget_destroy(d) }
-}
-/// Safe wrapper for gtk_events_pending (gtk).
-pub fn safe_gtk_events_pending() -> i32 {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_events_pending call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_events_pending() }
-}
-/// Safe wrapper for gtk_main_iteration_do (gtk).
-pub fn safe_gtk_main_iteration_do(block:i32) -> i32 {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_main_iteration_do call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_main_iteration_do(block) }
-}
-/// Safe wrapper for gtk_clipboard_get (gtk).
-pub fn safe_gtk_clipboard_get(a:P) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_get call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_clipboard_get(a) }
-}
-/// Safe wrapper for gdk_atom_intern_static_string (gtk).
-pub fn safe_gdk_atom_intern_static_string(s:*const c_char) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original gdk_atom_intern_static_string call sites; callers pass handles and buffers valid for the call.
-    unsafe { gdk_atom_intern_static_string(s) }
-}
-/// Safe wrapper for gtk_clipboard_set_text (gtk).
-pub fn safe_gtk_clipboard_set_text(c:P, s:*const c_char, n:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_set_text call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_clipboard_set_text(c,s,n) }
-}
-/// Safe wrapper for gtk_clipboard_store (gtk).
-pub fn safe_gtk_clipboard_store(c:P) {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_store call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_clipboard_store(c) }
-}
-/// Safe wrapper for gtk_clipboard_wait_for_text (gtk).
-pub fn safe_gtk_clipboard_wait_for_text(c:P) -> *mut c_char {
-    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_wait_for_text call sites; callers pass handles and buffers valid for the call.
-    unsafe { gtk_clipboard_wait_for_text(c) }
-}
-/// Safe wrapper for g_free (gtk).
-pub fn safe_g_free(s:P) {
-    // SAFETY: arguments are forwarded unchanged from the original g_free call sites; callers pass handles and buffers valid for the call.
-    unsafe { g_free(s) }
-}
-/// Safe wrapper for g_object_unref (gtk).
-pub fn safe_g_object_unref(p:P) {
-    // SAFETY: arguments are forwarded unchanged from the original g_object_unref call sites; callers pass handles and buffers valid for the call.
-    unsafe { g_object_unref(p) }
-}
-/// Safe wrapper for cairo_image_surface_create_for_data (cairo).
-pub fn safe_cairo_image_surface_create_for_data(data:P, fmt:i32, w:i32, h:i32, stride:i32) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_image_surface_create_for_data call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_image_surface_create_for_data(data,fmt,w,h,stride) }
-}
-/// Safe wrapper for cairo_surface_mark_dirty (cairo).
-pub fn safe_cairo_surface_mark_dirty(s:P) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_mark_dirty call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_surface_mark_dirty(s) }
-}
-/// Safe wrapper for cairo_surface_flush (cairo).
-pub fn safe_cairo_surface_flush(s:P) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_flush call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_surface_flush(s) }
-}
-/// Safe wrapper for cairo_create (cairo).
-pub fn safe_cairo_create(s:P) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_create call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_create(s) }
-}
-/// Safe wrapper for cairo_destroy (cairo).
-pub fn safe_cairo_destroy(c:P) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_destroy call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_destroy(c) }
-}
-/// Safe wrapper for cairo_surface_destroy (cairo).
-pub fn safe_cairo_surface_destroy(s:P) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_destroy call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_surface_destroy(s) }
-}
-/// Safe wrapper for cairo_move_to (cairo).
-pub fn safe_cairo_move_to(c:P, x:f64, y:f64) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_move_to call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_move_to(c,x,y) }
-}
-/// Safe wrapper for cairo_set_source_rgb (cairo).
-pub fn safe_cairo_set_source_rgb(c:P, r:f64, g:f64, b:f64) {
-    // SAFETY: arguments are forwarded unchanged from the original cairo_set_source_rgb call sites; callers pass handles and buffers valid for the call.
-    unsafe { cairo_set_source_rgb(c,r,g,b) }
-}
-/// Safe wrapper for pango_cairo_create_layout (pango).
-pub fn safe_pango_cairo_create_layout(c:P) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original pango_cairo_create_layout call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_cairo_create_layout(c) }
-}
-/// Safe wrapper for pango_cairo_show_layout (pango).
-pub fn safe_pango_cairo_show_layout(c:P, l:P) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_cairo_show_layout call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_cairo_show_layout(c,l) }
-}
-/// Safe wrapper for pango_layout_set_width (pango).
-pub fn safe_pango_layout_set_width(l:P, w:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_width call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_width(l,w) }
-}
-/// Safe wrapper for pango_layout_set_text (pango).
-pub fn safe_pango_layout_set_text(l:P, s:*const c_char, n:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_text call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_text(l,s,n) }
-}
-/// Safe wrapper for pango_layout_set_ellipsize (pango).
-pub fn safe_pango_layout_set_ellipsize(l:P, e:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_ellipsize call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_ellipsize(l,e) }
-}
-/// Safe wrapper for pango_layout_set_single_paragraph_mode (pango).
-pub fn safe_pango_layout_set_single_paragraph_mode(l:P, e:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_single_paragraph_mode call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_single_paragraph_mode(l,e) }
-}
-/// Safe wrapper for pango_layout_set_font_description (pango).
-pub fn safe_pango_layout_set_font_description(l:P, f:P) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_font_description call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_font_description(l,f) }
-}
-/// Safe wrapper for pango_layout_set_alignment (pango).
-pub fn safe_pango_layout_set_alignment(l:P, a:i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_alignment call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_set_alignment(l,a) }
-}
-/// Safe wrapper for pango_layout_get_pixel_size (pango).
-pub fn safe_pango_layout_get_pixel_size(l:P, w:*mut i32, h:*mut i32) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_layout_get_pixel_size call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_layout_get_pixel_size(l,w,h) }
-}
-/// Safe wrapper for pango_font_description_from_string (pango).
-pub fn safe_pango_font_description_from_string(s:*const c_char) -> P {
-    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_from_string call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_font_description_from_string(s) }
-}
-/// Safe wrapper for pango_font_description_set_absolute_size (pango).
-pub fn safe_pango_font_description_set_absolute_size(f:P, n:f64) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_set_absolute_size call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_font_description_set_absolute_size(f,n) }
-}
-/// Safe wrapper for pango_font_description_free (pango).
-pub fn safe_pango_font_description_free(f:P) {
-    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_free call sites; callers pass handles and buffers valid for the call.
-    unsafe { pango_font_description_free(f) }
+/// Extract the destination property atom from an X11 `SelectionNotify` event.
+pub fn xselection_notify_property(event: &[i64; 24]) -> H {
+    // SAFETY: `XSelectionEvent` fits inside `[i64; 24]` and matches `<X11/Xlib.h>`.
+    let ev = unsafe { &*(event.as_ptr() as *const XSelectionEvent) };
+    ev.property as H
 }
 
 pub fn make_cstring(s: &str) -> CString {
@@ -885,29 +807,6 @@ pub fn init_threads() {
     ONCE.call_once(|| {
         safe_XInitThreads();
     })
-}
-
-/// Look up gtk_message_dialog_new and create a modal message dialog with the given text.
-pub fn gtk_message_dialog_new_text(msg: &CString) -> P {
-    // SAFETY: the symbol resolves to gtk_message_dialog_new, a variadic function called here with a "%s" format and one C string.
-    unsafe {
-        let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const c_char, ...) -> P =
-            std::mem::transmute(symbol(gtk(), b"gtk_message_dialog_new\0".as_ptr()));
-        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr().cast(), msg.as_ptr())
-    }
-}
-
-/// Copy a NUL-terminated GLib string into a String and free it with g_free.
-pub fn take_glib_string(p: *mut c_char) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: p is a NUL-terminated string allocated by GLib/GTK and is freed exactly once with g_free.
-    unsafe {
-        let t = CStr::from_ptr(p.cast()).to_string_lossy().to_string();
-        g_free(p.cast());
-        Some(t)
-    }
 }
 
 /// Detach the borrowed pixel buffer from an XImage so XDestroyImage does not free it.
@@ -1004,9 +903,9 @@ pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
     }
 }
 
-/// Open a local directory in the user's default Linux desktop file manager
-/// directly via GIO (`g_app_info_launch_default_for_uri` in `libgio-2.0.so.0`),
-/// avoiding any external `xdg-open` process invocation.
+/// Open a local directory in the user's Linux desktop file manager directly
+/// over our pure-Rust session D-Bus client (`org.freedesktop.FileManager1`),
+/// with zero foreign toolkit or GLib/GIO dependencies and no external CLI calls.
 pub fn open_folder_uri(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let raw_bytes = path.as_os_str().as_bytes();
@@ -1019,27 +918,7 @@ pub fn open_folder_uri(path: &std::path::Path) -> Result<(), String> {
             uri.push_str(&format!("%{b:02X}"));
         }
     }
-    let uri_c = cs(&uri);
-    // SAFETY: Dynamically resolves libgio-2.0.so.0 and calls g_app_info_launch_default_for_uri
-    // with a valid NUL-terminated UTF-8 URI string and NULL context/error pointers.
-    unsafe {
-        let gio = library("libgio-2.0.so.0");
-        if gio.is_null() {
-            return Err("Desktop file opener requires libgio-2.0.so.0".to_owned());
-        }
-        let sym = symbol(gio, b"g_app_info_launch_default_for_uri\0".as_ptr());
-        if sym.is_null() {
-            return Err("g_app_info_launch_default_for_uri is unavailable".to_owned());
-        }
-        let launch: unsafe extern "C" fn(*const c_char, P, *mut P) -> c_int =
-            std::mem::transmute(sym);
-        let ok = launch(uri_c.as_ptr(), null_mut(), null_mut());
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err(format!("Unable to open folder {}", path.display()))
-        }
-    }
+    crate::wayland_pipewire::show_folder_via_dbus(&uri)
 }
 
 #[cfg(test)]

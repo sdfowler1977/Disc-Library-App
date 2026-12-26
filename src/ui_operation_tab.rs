@@ -813,9 +813,59 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
                     response["wishlist_count"].as_u64().unwrap_or(0),
                 ),
             );
+            let sched_running = response
+                .pointer("/scheduler/running")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(false);
+            let sched_ticks = response
+                .pointer("/scheduler/ticks")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Timer scheduler: {}  ·  Ticks: {sched_ticks}",
+                    if sched_running { "running" } else { "stopped" }
+                ),
+            );
             if let Some(dir) = response["output_dir"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Capture folder: {dir}"));
             }
+        }
+        "scheduler_status" | "scheduler_start" | "scheduler_stop" => {
+            let running = response
+                .pointer("/scheduler/running")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(false);
+            let ticks = response
+                .pointer("/scheduler/ticks")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(0);
+            let executed = response
+                .pointer("/scheduler/total_runs_executed")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Timer scheduler ({action}): {}  ·  Ticks: {ticks}  ·  Completed runs: {executed}",
+                    if running { "running" } else { "stopped" }
+                ),
+            );
+        }
+        "stream_record" => {
+            let files = response["output_files"]
+                .as_array()
+                .map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Stream capture complete ({})  ·  {} file(s)  ·  {} bytes",
+                    response["protocol"].as_str().unwrap_or("stream"),
+                    files,
+                    response["bytes_written"].as_u64().unwrap_or(0),
+                ),
+            );
         }
         "radio_record" => {
             push_wrapped(
@@ -4031,7 +4081,7 @@ fn operation_result_lines(
             return Some((interchange_lines(resp), "Details"));
         }
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4201,7 +4251,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -4324,7 +4374,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::studio_viewport::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -6516,7 +6566,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::studio_viewport::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,

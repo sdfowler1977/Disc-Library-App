@@ -768,7 +768,7 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 #[test]
 fn release_gate_neutral_user_facing_labels() {
     for path in product_sources() {
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs") { continue; }
         // The settings, library catalog and codec widget bindings name the
         // declaration format identifiers they read, and carry the tokens the
         // label rule forbids in user-facing text as the words it looks for in
@@ -776,10 +776,10 @@ fn release_gate_neutral_user_facing_labels() {
         // rule finds a forbidden label. The rule has to name them to find
         // them; none of them is drawn. The declarations the bindings read are
         // checked against the same rule by the bindings themselves.
-        if rel(&path) == "src/dazzle_catalog_widgets.rs" {
+        if rel(&path) == "src/catalog_widgets.rs" {
             continue;
         }
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs" | "src/dazzle_series_widgets.rs" | "src/dazzle_codec_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs" | "src/library_widgets.rs" | "src/studio_widgets.rs" | "src/audio_sub_widgets.rs" | "src/series_widgets.rs" | "src/codec_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             let low = lit.to_lowercase();
@@ -891,7 +891,7 @@ const VERSION_ALLOWLIST: &[&str] = &[
 fn release_gate_no_version_number_in_ui() {
     // No product string literal displays a version number.
     for path in product_sources() {
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs" | "src/dazzle_series_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs" | "src/dazzle_series_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs" | "src/library_widgets.rs" | "src/studio_widgets.rs" | "src/audio_sub_widgets.rs" | "src/series_widgets.rs" | "src/studio_widgets.rs" | "src/audio_sub_widgets.rs" | "src/series_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             if VERSION_ALLOWLIST.contains(&lit.as_str()) {

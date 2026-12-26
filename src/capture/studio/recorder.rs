@@ -1913,12 +1913,12 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
     if target_layers.is_empty()
         || target_layers
             .iter()
-            .any(|(k, _)| matches!(*k, SourceKind::Screen | SourceKind::Window))
+            .any(|(k, _)| matches!(*k, SourceKind::Screen | SourceKind::Window | SourceKind::Game))
     {
         if let Ok(rect) = DisplaySource::configured_display(settings).or_else(|_| DisplaySource::primary_display()) {
             attach_display(&mut session, rect, clock.clone());
             for (kind, id) in &target_layers {
-                if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
+                if matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game) && id != DISPLAY_SOURCE_ID {
                     session
                         .registry_mut()
                         .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
@@ -1943,6 +1943,16 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                 if let Ok(src) = MediaFileSource::open(Path::new(&id), clock.clone()) {
                     session.registry_mut().register(&id, Box::new(src));
                 }
+            }
+            SourceKind::Image => {
+                let _ = session.registry_mut().register_image(&id, Path::new(&id));
+            }
+            SourceKind::Text => {
+                session.registry_mut().register_text(&id, &id, w, h);
+            }
+            SourceKind::Browser => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let _ = session.registry_mut().register_browser(&id, &id, w, h, stop);
             }
             _ => {}
         }
@@ -1975,7 +1985,7 @@ fn register_scene_sources(
     if !active_has_layers
         || all_visible
             .iter()
-            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window))
+            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game))
     {
         let rect = match pre_resolved {
             Some(rect) => rect,
@@ -1983,7 +1993,7 @@ fn register_scene_sources(
         };
         attach_display(session, rect, clock.clone());
         for (_, kind, id, _, _) in &all_visible {
-            if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
+            if matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game) && id != DISPLAY_SOURCE_ID {
                 session
                     .registry_mut()
                     .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
@@ -2009,6 +2019,23 @@ fn register_scene_sources(
                         &id,
                         Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
                     );
+                }
+            }
+            SourceKind::Image => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_image(&id, Path::new(&id))?;
+                }
+            }
+            SourceKind::Text => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_text(&id, &id, width, height);
+                }
+            }
+            SourceKind::Browser if is_active => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register_browser(&id, &id, width, height, stop.clone())?;
                 }
             }
             SourceKind::Srt if is_active => {

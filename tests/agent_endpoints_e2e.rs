@@ -1056,3 +1056,46 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
     let hello = call(port, &legacy_key, "/acp", "initialize", json!({"protocolVersion": "1"}));
     assert_eq!(hello["result"]["protocolVersion"], "1");
 }
+
+#[test]
+fn served_broadcast_scheduler_runs_automatically_and_studio_accepts_all_parity_sources() {
+    let (reloc, _server, port, key, _) = start_relocated_serve("broadcast-auto-sched", [true, false, false]);
+    let mcp = |name: &str, arguments: Value| {
+        call(
+            port,
+            &key,
+            "/mcp",
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )["result"]
+            .clone()
+    };
+
+    // 1. Background recurring timer scheduler is automatically running inside --serve (P1-02).
+    let status = mcp("broadcast_capture", json!({"action": "status"}));
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(
+        status["structuredContent"]["scheduler"]["running"],
+        json!(true),
+        "headless --serve must run the automatic recurring timer scheduler: {status}"
+    );
+
+    // 2. Scoped failure isolation: a failing widget or invalid broadcast call must not degrade unrelated routes (P1-06).
+    let bad = mcp("broadcast_capture", json!({"action": "station_add"}));
+    assert_eq!(bad["isError"], true);
+    let ok_nle = mcp("nle_export", json!({"action": "formats"}));
+    assert_eq!(ok_nle["isError"], false, "{ok_nle}");
+
+    // 3. Studio source_switch accepts Game, Text, Browser, and Image sources end-to-end (P1-07).
+    let img_path = reloc.0.join("badge.ppm");
+    std::fs::write(&img_path, b"P6\n2 2\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff").unwrap();
+    for (kind, id) in [
+        ("game", "game:fullscreen"),
+        ("text", "text:On Air"),
+        ("browser", "html:<h1>Ticker</h1>"),
+        ("image", img_path.to_str().unwrap()),
+    ] {
+        let sw = mcp("source_switch", json!({"kind": kind, "id": id, "layer": format!("layer-{kind}")}));
+        assert_eq!(sw["isError"], false, "source_switch {kind} failed: {sw}");
+    }
+}
