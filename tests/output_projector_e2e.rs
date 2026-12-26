@@ -202,7 +202,7 @@ fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = fs::read_to_string(data_dir.join("server.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }
@@ -1680,7 +1680,7 @@ fn start_serve_on_display(data_dir: &Path, display: &str) -> (ChildGuard, u16, S
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = fs::read_to_string(data_dir.join("server.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }

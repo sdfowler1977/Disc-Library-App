@@ -780,7 +780,7 @@ impl LiveServer {
             .read_line(&mut line)
             .expect("read the server banner");
         assert!(line.contains("/mcp"), "unexpected serve banner: {line:?}");
-        let key = fs::read_to_string(dir.join("harness-v2.key"))
+        let key = fs::read_to_string(dir.join("server.key"))
             .expect("the serve key is written")
             .trim()
             .to_owned();
