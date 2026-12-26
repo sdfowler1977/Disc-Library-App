@@ -1218,6 +1218,18 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        crate::capture_scheduler::OPERATION => {
+            // The scheduler owns its field set: each action reads its own
+            // fields, and a field an action does not read is refused here
+            // rather than passed on and ignored.
+            let action = match fields.get("action") {
+                None => "list",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The capture scheduler action must be text")?,
+            };
+            crate::capture_scheduler::validate_request(action, fields)?;
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -4948,6 +4960,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
+            | crate::capture_scheduler::OPERATION
             | "disc_mastering"
             | "whep_studio"
     ) {
@@ -5653,6 +5666,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
+            | crate::capture_scheduler::OPERATION
             | "whep_studio"
             | "audio_loudness"
             | "audio_mastering"
@@ -6270,6 +6284,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
         }
+        crate::capture_scheduler::OPERATION => crate::capture_scheduler::operation(&x),
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }

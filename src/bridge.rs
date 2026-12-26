@@ -6166,6 +6166,28 @@ impl Desktop {
                     "journal": {"type": "string"},
                     "finalize": {"type": "boolean"}
                 });
+            } else if name == disc_library::settings_registry::CAPTURE_SCHEDULER_OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "list", "add", "update", "remove", "enable", "disable",
+                        "arm", "disarm", "status", "start", "stop", "rules", "due"
+                    ]},
+                    "id": {"type": "string", "minLength": 1},
+                    "name": {"type": "string", "minLength": 1},
+                    "trigger": {"type": "object"},
+                    "trigger_kind": {"type": "string", "enum": ["at", "every", "on_start"]},
+                    "minute": {"type": "integer", "minimum": 0, "maximum": 1439},
+                    "every_minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+                    "from_minute": {"type": "integer", "minimum": 0, "maximum": 1439},
+                    "signal": {"type": "string", "enum": ["content", "window_title", "process"]},
+                    "contains": {"type": "string"},
+                    "duration_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+                    "folder": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["automatic", "studio"]},
+                    "split": {"type": "boolean"}
+                });
             } else if name == "audio_loudness" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);

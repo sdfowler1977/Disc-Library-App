@@ -314,6 +314,8 @@ pub enum Unit {
     Nits,
     /// A dimensionless ratio.
     Ratio,
+    /// A share of a whole, in percent.
+    Percent,
 }
 
 impl Unit {
@@ -339,6 +341,7 @@ impl Unit {
             Unit::Megabytes => "megabytes",
             Unit::Nits => "nits",
             Unit::Ratio => "ratio",
+            Unit::Percent => "percent",
         }
     }
 }
@@ -1000,6 +1003,40 @@ pub const MODE_KEY: &str = "capture.mode";
 
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
+
+/// The name the product gives the file of a split recording when the
+/// operator has not chosen one.
+pub const DEFAULT_NAMING_TEMPLATE: &str = "{title}-{index}";
+
+/// The name the stream capture scheduler operation is known by.
+pub const CAPTURE_SCHEDULER_OPERATION: &str = "capture_scheduler";
+
+/// The key the automatic split names its files with.
+pub const NAMING_TEMPLATE_KEY: &str = "capture_scheduler.naming_template";
+
+/// The key the automatic split switch lives under.
+pub const AUTO_SPLIT_KEY: &str = "capture_scheduler.auto_split";
+
+/// The key the automatic split unit lives under.
+pub const SPLIT_UNIT_KEY: &str = "capture_scheduler.split_unit";
+
+/// The key the quiet level the split cuts on lives under.
+pub const SILENCE_DB_KEY: &str = "capture_scheduler.silence_db";
+
+/// The key the length of the quiet the split cuts on lives under.
+pub const MIN_SILENCE_MS_KEY: &str = "capture_scheduler.min_silence_ms";
+
+/// The key the change in the picture the split cuts on lives under.
+pub const SCENE_RATIO_KEY: &str = "capture_scheduler.scene_ratio";
+
+/// The key the shortest piece the split leaves lives under.
+pub const MIN_SEGMENT_MS_KEY: &str = "capture_scheduler.min_segment_ms";
+
+/// The key the material the split keeps before a cut lives under.
+pub const PRE_ROLL_MS_KEY: &str = "capture_scheduler.pre_roll_ms";
+
+/// The key the material the split keeps after a cut lives under.
+pub const POST_ROLL_MS_KEY: &str = "capture_scheduler.post_roll_ms";
 
 /// The name the earlier builds saved for the professional mode.
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
@@ -2190,6 +2227,100 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Rule::Boolean,
             BOTH_MODES,
             2,
+        ),
+        // The stream capture scheduler: the automatic split that cuts a
+        // recording into its tracks, episodes or chapters. The switch and
+        // the unit are the two choices the standard mode offers, and the
+        // numbers behind them are the professional mode's controls.
+        descriptor(
+            AUTO_SPLIT_KEY,
+            "Automatic split",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SPLIT_UNIT_KEY,
+            "Split unit",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("track".to_owned()),
+            Rule::Choice(&["track", "episode", "chapter"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SILENCE_DB_KEY,
+            "Split silence threshold",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-45.0),
+            Rule::SilenceThresholdDb,
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            MIN_SILENCE_MS_KEY,
+            "Split minimum silence",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(1_200),
+            Rule::BoundedInt { min: 200, max: 10_000 },
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            SCENE_RATIO_KEY,
+            "Split scene change",
+            ValueType::Int,
+            Unit::Percent,
+            SettingValue::Int(400),
+            Rule::BoundedInt { min: 100, max: 2_000 },
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            MIN_SEGMENT_MS_KEY,
+            "Split shortest segment",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(30_000),
+            Rule::BoundedInt { min: 5_000, max: 600_000 },
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            PRE_ROLL_MS_KEY,
+            "Split keep before",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(250),
+            Rule::BoundedInt { min: 0, max: 10_000 },
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            POST_ROLL_MS_KEY,
+            "Split keep after",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(250),
+            Rule::BoundedInt { min: 0, max: 10_000 },
+            PROFESSIONAL_ONLY,
+            1,
+        ),
+        descriptor(
+            NAMING_TEMPLATE_KEY,
+            "Split names",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(DEFAULT_NAMING_TEMPLATE.to_owned()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            1,
         ),
     ];
     studio_entries(&mut entries);
@@ -3598,6 +3729,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
+    (
+        CAPTURE_SCHEDULER_OPERATION,
+        "Stream capture scheduler and automatic split (action list, add, update, remove, enable, disable, arm, disarm, status, start, stop, rules, due; id, name, trigger, trigger_kind, minute, every_minutes, from_minute, signal, contains, duration_minutes, folder, mode, split)",
+        "{}",
+    ),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
         "multicam_sync",

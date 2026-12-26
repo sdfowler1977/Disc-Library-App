@@ -637,6 +637,7 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
             profile: "Master".into(),
             title: "Broadcast".into(),
             extension: "mkv".into(),
+            index: 1,
         })
         .unwrap();
     assert_eq!(rendered, "2026-12-26_Studio_Broadcast.mkv");

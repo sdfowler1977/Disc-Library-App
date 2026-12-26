@@ -242,6 +242,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | disc_library::settings_registry::CAPTURE_SCHEDULER_OPERATION
                 | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"

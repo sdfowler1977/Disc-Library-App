@@ -1611,15 +1611,17 @@ pub struct TemplateContext {
     pub title: String,
     /// The extension the file is written with.
     pub extension: String,
+    /// The number of the file, counting from one.
+    pub index: u32,
 }
 
 /// The name of a recording file, rendered from a template.
 ///
-/// The template holds a token for the day, the time, the scene, the profile
-/// and the title, and nothing else: there is no token for the person using
-/// the machine or for the machine itself, so a name can never carry them. A
-/// token the template does not know is refused, and so is a value that
-/// carries a path.
+/// The template holds a token for the day, the time, the scene, the profile,
+/// the title and the number of the file, and nothing else: there is no token
+/// for the person using the machine or for the machine itself, so a name can
+/// never carry them. A token the template does not know is refused, and so is
+/// a value that carries a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileNameTemplate {
     template: String,
@@ -1692,7 +1694,7 @@ impl FileNameTemplate {
             let token = &rest[start + 1..end];
             if !matches!(
                 token,
-                "date" | "time" | "scene" | "profile" | "title" | "ext"
+                "date" | "time" | "scene" | "profile" | "title" | "ext" | "index"
             ) {
                 return Err(format!(
                     "the file name template does not know the token {{{token}}}"
@@ -1730,6 +1732,7 @@ impl FileNameTemplate {
                 "scene" => name_part(&ctx.scene, "scene")?,
                 "profile" => name_part(&ctx.profile, "profile")?,
                 "title" => name_part(&ctx.title, "untitled")?,
+                "index" => name_part(&ctx.index.to_string(), "0")?,
                 "ext" => {
                     let extension = ctx.extension.trim().trim_start_matches('.');
                     let lowered = extension.to_ascii_lowercase();
@@ -5824,6 +5827,7 @@ fn action_record_template(object: &Map<String, Value>, state: &mut OperationStat
             profile: optional_text(object, "profile")?.unwrap_or_default(),
             title: optional_text(object, "title")?.unwrap_or_default(),
             extension: optional_text(object, "ext")?.unwrap_or_else(|| "mp4".to_string()),
+            index: 1,
         };
         let file_name = parsed.render(&context)?;
         ensure_recording_target_available(&file_name)?;

@@ -4032,6 +4032,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "capture_scheduler" {
+            let lines = crate::capture_scheduler::format_operation_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Schedules"));
+            }
+        }
         if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
@@ -4100,6 +4106,7 @@ fn operation_result_lines(
                 | "streaming_outputs"
                 | "recording_pause"
                 | "scene_collections"
+                | "capture_scheduler"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -4503,6 +4510,45 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "capture_scheduler" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "list" | "arm" | "disarm" | "status" | "stop" | "rules" => false,
+                    "add" => matches!(
+                        key,
+                        "name"
+                            | "trigger_kind"
+                            | "minute"
+                            | "every_minutes"
+                            | "from_minute"
+                            | "signal"
+                            | "contains"
+                            | "duration_minutes"
+                            | "folder"
+                            | "mode"
+                            | "split"
+                    ),
+                    "update" => matches!(
+                        key,
+                        "id"
+                            | "name"
+                            | "trigger_kind"
+                            | "minute"
+                            | "every_minutes"
+                            | "from_minute"
+                            | "signal"
+                            | "contains"
+                            | "duration_minutes"
+                            | "folder"
+                            | "mode"
+                            | "split"
+                    ),
+                    "remove" | "enable" | "disable" | "start" => key == "id",
+                    "due" => key == "minute",
+                    _ => false,
+                }
+            });
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -4638,6 +4684,7 @@ impl OperationPanel {
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "capture_scheduler"
                 | "disc_mastering"
                 | "whep_studio"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -4656,6 +4703,46 @@ impl OperationPanel {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
                     "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
                     _ => {}
+                }
+            }
+            if self.kind == "capture_scheduler" {
+                let keep = match self.action {
+                    "list" | "arm" | "disarm" | "status" | "stop" | "rules" => false,
+                    "add" => matches!(
+                        key,
+                        "name"
+                            | "trigger_kind"
+                            | "minute"
+                            | "every_minutes"
+                            | "from_minute"
+                            | "signal"
+                            | "contains"
+                            | "duration_minutes"
+                            | "folder"
+                            | "mode"
+                            | "split"
+                    ),
+                    "update" => matches!(
+                        key,
+                        "id"
+                            | "name"
+                            | "trigger_kind"
+                            | "minute"
+                            | "every_minutes"
+                            | "from_minute"
+                            | "signal"
+                            | "contains"
+                            | "duration_minutes"
+                            | "folder"
+                            | "mode"
+                            | "split"
+                    ),
+                    "remove" | "enable" | "disable" | "start" => key == "id",
+                    "due" => key == "minute",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
                 }
             }
             if self.kind == "whep_studio" {
@@ -5366,7 +5453,11 @@ impl App {
                 "status"
             } else if value == "captions" {
                 "report"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if value == "streaming_outputs"
+                || value == "restore_presets"
+                || value == "scene_collections"
+                || value == "capture_scheduler"
+            {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
@@ -6418,6 +6509,18 @@ impl App {
                 ("scene_collections", "profiles_export") => "Exp prof",
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
+                ("capture_scheduler", "list") => "List",
+                ("capture_scheduler", "add") => "New",
+                ("capture_scheduler", "update") => "Edit",
+                ("capture_scheduler", "remove") => "Remove",
+                ("capture_scheduler", "enable") => "On",
+                ("capture_scheduler", "disable") => "Off",
+                ("capture_scheduler", "arm") => "Arm",
+                ("capture_scheduler", "disarm") => "Disarm",
+                ("capture_scheduler", "start") => "Start",
+                ("capture_scheduler", "stop") => "Stop",
+                ("capture_scheduler", "rules") => "Rules",
+                ("capture_scheduler", "due") => "Due",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
@@ -6736,7 +6839,7 @@ impl App {
         };
         if result_y < result_bottom {
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
-            if matches!(self.operation.kind, "network_delivery" | "memory_budget" | "scene_collections") {
+            if matches!(self.operation.kind, "network_delivery" | "memory_budget" | "scene_collections" | "capture_scheduler") {
                     let start_y = result_y + 24;
                     let max_lines = ((result_bottom - start_y) / 20).max(0) as usize;
                     let formatted = if let Some(response) = self.operation.last_response.as_ref() {
@@ -6744,6 +6847,15 @@ impl App {
                             format_network_delivery_lines(response, max_lines)
                         } else if self.operation.kind == "scene_collections" {
                             format_scene_collections_lines(response)
+                                .into_iter()
+                                .take(max_lines)
+                                .enumerate()
+                                .map(|(idx, line)| {
+                                    (line, if idx == 0 { WHITE } else { SOFT }, idx == 0)
+                                })
+                                .collect()
+                        } else if self.operation.kind == "capture_scheduler" {
+                            crate::capture_scheduler::format_operation_lines(response)
                                 .into_iter()
                                 .take(max_lines)
                                 .enumerate()
@@ -6956,6 +7068,7 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "streaming_outputs"
+                                    | "capture_scheduler"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
                                     | "audio_loudness"

@@ -460,6 +460,7 @@ fn a_recording_is_split_by_size_and_by_time() {
         profile: "Home".to_string(),
         title: "Concert".to_string(),
         extension: "mp4".to_string(),
+        index: 1,
     };
 
     let mut splitter = RecordingSplitter::new(
@@ -508,6 +509,7 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
         profile: "Home".to_string(),
         title: "Concert".to_string(),
         extension: "mp4".to_string(),
+        index: 1,
     };
 
     let name = template.render(&context).unwrap();

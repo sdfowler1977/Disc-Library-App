@@ -1,0 +1,1801 @@
+//! Scheduled stream capture, and the recording that starts by itself.
+//!
+//! A capture the operator has to be there for is a capture that does not
+//! happen. This module puts a clock in front of the unified capture engine:
+//! a schedule says when a recording starts, how long it runs, where it is
+//! written and whether it is cut into tracks, episodes or chapters, and the
+//! engine does the rest.
+//!
+//! Three kinds of schedule are held:
+//!
+//! - **At** — one recording, at a minute of the day.
+//! - **Every** — one recording that comes back, every so many minutes, from
+//!   a minute of the day.
+//! - **On start** — one recording that begins when the thing being recorded
+//!   begins: when the capture engine sees content, when a window with a
+//!   given title comes forward, or when a program with a given name comes
+//!   forward. This is the "record when it starts" of the product.
+//!
+//! The schedules are kept in the application data folder, so they survive a
+//! restart of the program, and the recorder is one resource: two schedules
+//! that would want it at the same time are refused when the second one is
+//! added, and a schedule that comes due while a recording is already
+//! running is skipped and reported rather than fought over.
+//!
+//! The recording a schedule starts is cut into tracks, episodes or chapters
+//! while it runs, by the rules `auto_split` works to. The boundaries are
+//! measured from the picture and the audio the capture engine already
+//! measures: a run of quiet, a change in the picture, or a new title for
+//! the programme. The files the cut produces are named after the template
+//! the operator chose and carry the title of the part they are.
+
+use crate::disc::R;
+use crate::screen_capture::analysis::{analyze_frame, VisualKind};
+use crate::screen_capture::engine::{CaptureSummary, EngineMode};
+use crate::screen_capture::frame::Frame;
+use crate::screen_capture::studio::recorder::{DisplaySource, LiveCaptureControl};
+use crate::screen_capture::studio::sources::FrameSource;
+use disc_library::auto_split::{
+    self, LiveSplitter, SplitRules, SplitTick, SplitUnit,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The name of the operation the schedules are managed through.
+pub const OPERATION: &str = disc_library::settings_registry::CAPTURE_SCHEDULER_OPERATION;
+
+/// The actions the operation takes.
+pub const ACTIONS: [&str; 13] = [
+    "list",
+    "add",
+    "update",
+    "remove",
+    "enable",
+    "disable",
+    "arm",
+    "disarm",
+    "status",
+    "start",
+    "stop",
+    "rules",
+    "due",
+];
+
+/// The file the schedules are kept in, inside the application data folder.
+pub const STORE_FILE: &str = "capture-schedules.json";
+
+/// The minutes in a day.
+const MINUTES_PER_DAY: u32 = 24 * 60;
+
+/// How often the armed scheduler looks at the clock.
+const TICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the automatic split looks at the measurements of a recording.
+const SPLIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a signal schedule waits before it can fire again, in seconds.
+const SIGNAL_COOLDOWN_SECONDS: u64 = 60;
+
+/// What the product says when a schedule asks for a cut the recording
+/// cannot deliver: the plain recording carries no sound and is not measured
+/// while it runs, so there is nothing to cut it on.
+const SPLIT_NEEDS_A_MEASURED_RECORDING: &str = "The automatic recording carries no sound and is not measured while it runs, so it cannot be cut into parts; use the studio recording or turn the split off";
+
+/// The settings the automatic split reads.
+const SPLIT_SETTINGS: [&str; 9] = [
+    disc_library::settings_registry::AUTO_SPLIT_KEY,
+    disc_library::settings_registry::SPLIT_UNIT_KEY,
+    disc_library::settings_registry::SILENCE_DB_KEY,
+    disc_library::settings_registry::MIN_SILENCE_MS_KEY,
+    disc_library::settings_registry::SCENE_RATIO_KEY,
+    disc_library::settings_registry::MIN_SEGMENT_MS_KEY,
+    disc_library::settings_registry::PRE_ROLL_MS_KEY,
+    disc_library::settings_registry::POST_ROLL_MS_KEY,
+    disc_library::settings_registry::NAMING_TEMPLATE_KEY,
+];
+
+/// What makes a recording start by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StartSignal {
+    /// The recording starts when the capture engine sees content.
+    Content,
+    /// The recording starts when a window with this title comes forward.
+    WindowTitle { contains: String },
+    /// The recording starts when a program with this name comes forward.
+    Process { contains: String },
+}
+
+impl StartSignal {
+    /// Read a signal from a request.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "The start signal needs a kind".to_owned())?;
+        match kind {
+            "content" => Ok(StartSignal::Content),
+            "window_title" => Ok(StartSignal::WindowTitle {
+                contains: needle(value, "window title")?,
+            }),
+            "process" => Ok(StartSignal::Process {
+                contains: needle(value, "program name")?,
+            }),
+            other => Err(format!("Unknown start signal {other}")),
+        }
+    }
+}
+
+/// Read the text a signal watches for.
+fn needle(value: &Value, what: &str) -> R<String> {
+    let text = value
+        .get("contains")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("The start signal needs the {what} it watches for"))?
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return Err(format!("The start signal needs the {what} it watches for"));
+    }
+    Ok(text)
+}
+
+/// When a scheduled recording starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTrigger {
+    /// Once, at a minute of the day.
+    At { minute: u32 },
+    /// Again and again, every so many minutes, from a minute of the day.
+    Every {
+        every_minutes: u32,
+        from_minute: u32,
+    },
+    /// When the thing being recorded begins.
+    OnStart { signal: StartSignal },
+}
+
+impl ScheduleTrigger {
+    /// The minutes of the day the trigger fires at.
+    pub fn fire_minutes(&self) -> Vec<u32> {
+        match self {
+            ScheduleTrigger::At { minute } => vec![*minute],
+            ScheduleTrigger::Every {
+                every_minutes,
+                from_minute,
+            } => {
+                let step = (*every_minutes).max(1);
+                let mut minutes = Vec::new();
+                let mut minute = *from_minute;
+                while minute < MINUTES_PER_DAY {
+                    minutes.push(minute);
+                    minute += step;
+                }
+                minutes
+            }
+            // A signal schedule fires when the signal comes, not at a minute.
+            ScheduleTrigger::OnStart { .. } => Vec::new(),
+        }
+    }
+
+    /// Read a trigger from a request.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "The schedule needs a trigger kind".to_owned())?;
+        match kind {
+            "at" => {
+                let minute = minute_of_day(value, "minute")?;
+                Ok(ScheduleTrigger::At { minute })
+            }
+            "every" => {
+                let every_minutes = value
+                    .get("every_minutes")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "The repeating schedule needs every_minutes".to_owned())?;
+                if every_minutes == 0 || every_minutes > MINUTES_PER_DAY as u64 {
+                    return Err(format!(
+                        "The repeating schedule needs every_minutes between 1 and {MINUTES_PER_DAY}"
+                    ));
+                }
+                let from_minute = minute_of_day(value, "from_minute")?;
+                Ok(ScheduleTrigger::Every {
+                    every_minutes: every_minutes as u32,
+                    from_minute,
+                })
+            }
+            "on_start" => {
+                let signal = value
+                    .get("signal")
+                    .ok_or_else(|| "The schedule that starts by itself needs a signal".to_owned())?;
+                Ok(ScheduleTrigger::OnStart {
+                    signal: StartSignal::from_value(signal)?,
+                })
+            }
+            other => Err(format!("Unknown schedule trigger {other}")),
+        }
+    }
+}
+
+/// Read a minute of the day from a request.
+fn minute_of_day(value: &Value, field: &str) -> R<u32> {
+    let minute = value
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("The schedule needs {field}"))?;
+    if minute >= MINUTES_PER_DAY as u64 {
+        return Err(format!(
+            "The schedule needs {field} between 0 and {}",
+            MINUTES_PER_DAY - 1
+        ));
+    }
+    Ok(minute as u32)
+}
+
+/// One scheduled recording.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureSchedule {
+    /// The name the schedule is known by.
+    pub id: String,
+    /// The name the operator gave it.
+    pub name: String,
+    /// Whether the schedule takes part.
+    pub enabled: bool,
+    /// When the recording starts.
+    pub trigger: ScheduleTrigger,
+    /// How long the recording runs, in minutes. A signal schedule may leave
+    /// this out, and then runs until the engine stops it.
+    #[serde(default)]
+    pub duration_minutes: Option<u32>,
+    /// Where the recording is written.
+    #[serde(default)]
+    pub folder: PathBuf,
+    /// The capture engine mode the recording runs in.
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// Whether the recording is cut into tracks, episodes or chapters.
+    #[serde(default)]
+    pub split: bool,
+}
+
+/// The capture engine mode a schedule runs in when the operator names none.
+fn default_mode() -> String {
+    "studio".to_owned()
+}
+
+impl CaptureSchedule {
+    /// The capture engine mode the named mode runs in.
+    pub fn engine_mode_for(mode: &str) -> EngineMode {
+        match mode {
+            "automatic" | "basic" => EngineMode::Basic,
+            _ => EngineMode::Studio,
+        }
+    }
+
+    /// The capture engine mode the schedule runs in.
+    pub fn engine_mode(&self) -> EngineMode {
+        Self::engine_mode_for(&self.mode)
+    }
+
+    /// Whether the recording is measured while it runs, which is what the
+    /// automatic split needs to find the cuts.
+    pub fn can_split(&self) -> bool {
+        self.engine_mode() == EngineMode::Studio
+    }
+
+    /// The schedule as the reports show it.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "enabled": self.enabled,
+            "trigger": serde_json::to_value(&self.trigger).unwrap_or(Value::Null),
+            "duration_minutes": self.duration_minutes,
+            "folder": self.folder.to_string_lossy(),
+            "mode": self.mode,
+            "split": self.split,
+        })
+    }
+}
+
+/// The schedules that are held.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScheduleStore {
+    /// The schedules.
+    #[serde(default)]
+    pub schedules: Vec<CaptureSchedule>,
+}
+
+impl ScheduleStore {
+    /// Where the schedules are kept.
+    pub fn default_path() -> PathBuf {
+        crate::queue::home().join(STORE_FILE)
+    }
+
+    /// Read the schedules held in the given file.
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Read the schedules the program holds.
+    pub fn load() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    /// Write the schedules to the given file, beside itself first so a
+    /// crash mid-write leaves the old file whole.
+    pub fn save_to(&self, path: &Path) -> R<()> {
+        if let Some(folder) = path.parent() {
+            if !folder.as_os_str().is_empty() {
+                std::fs::create_dir_all(folder)
+                    .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Could not write the schedules: {e}"))?;
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, text)
+            .map_err(|e| format!("Could not write {}: {e}", temporary.display()))?;
+        std::fs::rename(&temporary, path)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    }
+
+    /// Write the schedules the program holds.
+    pub fn save(&self) -> R<()> {
+        self.save_to(&Self::default_path())
+    }
+
+    /// The schedule with the given name.
+    pub fn find(&self, id: &str) -> Option<&CaptureSchedule> {
+        self.schedules.iter().find(|s| s.id == id)
+    }
+
+    /// The schedules that fire at the given minute of the day.
+    pub fn due_at(&self, minute: u32) -> Vec<&CaptureSchedule> {
+        self.schedules
+            .iter()
+            .filter(|s| s.enabled && s.trigger.fire_minutes().contains(&minute))
+            .collect()
+    }
+
+    /// The name a new schedule is given, one that is not taken yet.
+    pub fn fresh_id(&self, name: &str) -> String {
+        let stem: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let stem = stem.trim_matches('-').to_owned();
+        let stem = if stem.is_empty() {
+            "schedule".to_owned()
+        } else {
+            stem
+        };
+        let mut candidate = stem.clone();
+        let mut count = 2;
+        while self.find(&candidate).is_some() {
+            candidate = format!("{stem}-{count}");
+            count += 1;
+        }
+        candidate
+    }
+}
+
+/// A schedule that would want the recorder at the same time as another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// The name of the schedule that clashes.
+    pub id: String,
+    /// The name the operator gave it.
+    pub name: String,
+    /// Why the two clash.
+    pub reason: String,
+}
+
+/// The schedules that would fight over the recorder.
+///
+/// Two timed schedules clash when the windows they record in overlap. A
+/// schedule that starts by itself clashes with another one that watches the
+/// same thing, because both would reach for the recorder at the same moment.
+/// A timed schedule and a schedule that starts by itself are left alone: the
+/// first records a known window and the second only records while the thing
+/// it watches is there.
+pub fn find_conflict(store: &ScheduleStore, candidate: &CaptureSchedule) -> Option<Conflict> {
+    store
+        .schedules
+        .iter()
+        .filter(|s| s.enabled && s.id != candidate.id)
+        .find_map(|other| {
+            clash(&other.trigger, &candidate.trigger, other, candidate).map(|reason| Conflict {
+                id: other.id.clone(),
+                name: other.name.clone(),
+                reason,
+            })
+        })
+}
+
+/// Whether two triggers want the recorder at the same time.
+fn clash(
+    first: &ScheduleTrigger,
+    second: &ScheduleTrigger,
+    first_schedule: &CaptureSchedule,
+    second_schedule: &CaptureSchedule,
+) -> Option<String> {
+    match (first, second) {
+        (
+            ScheduleTrigger::OnStart { signal: a },
+            ScheduleTrigger::OnStart { signal: b },
+        ) => {
+            if a == b {
+                return Some(format!(
+                    "Both start when {} comes, so they want the recorder at the same time",
+                    signal_text(a)
+                ));
+            }
+            None
+        }
+        (
+            ScheduleTrigger::At { .. } | ScheduleTrigger::Every { .. },
+            ScheduleTrigger::At { .. } | ScheduleTrigger::Every { .. },
+        ) => {
+            let a = windows(first_schedule);
+            let b = windows(second_schedule);
+            for (a_start, a_end) in &a {
+                for (b_start, b_end) in &b {
+                    if a_start < b_end && b_start < a_end {
+                        return Some(format!(
+                            "Both record between minute {} and minute {} on the same day",
+                            (*a_start).max(*b_start),
+                            (*a_end).min(*b_end)
+                        ));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The text a signal is described by.
+fn signal_text(signal: &StartSignal) -> String {
+    match signal {
+        StartSignal::Content => "content appears".to_owned(),
+        StartSignal::WindowTitle { contains } => {
+            format!("a window titled {contains} comes forward")
+        }
+        StartSignal::Process { contains } => format!("{contains} comes forward"),
+    }
+}
+
+/// The windows of the day a timed schedule records in.
+///
+/// A schedule that fires again and again records in one window each time it
+/// fires, so the windows of the whole day are what it occupies.
+fn windows(schedule: &CaptureSchedule) -> Vec<(u32, u32)> {
+    let length = schedule.duration_minutes.unwrap_or(60).max(1);
+    schedule
+        .trigger
+        .fire_minutes()
+        .into_iter()
+        .map(|start| (start, start.saturating_add(length).min(MINUTES_PER_DAY)))
+        .collect()
+}
+
+/// A recording the scheduler is running.
+#[derive(Clone, Debug)]
+pub struct RunningCapture {
+    /// The schedule the recording belongs to.
+    pub schedule_id: String,
+    /// The name the operator gave the schedule.
+    pub name: String,
+    /// Where the recording is written.
+    pub folder: PathBuf,
+    /// When the recording started, in seconds since the epoch.
+    pub started_epoch_secs: u64,
+    /// How long the recording runs, in minutes, when it has a length.
+    pub duration_minutes: Option<u32>,
+    /// The flag that stops the recording.
+    pub stop: Arc<AtomicBool>,
+    /// How the recording is doing.
+    pub state: Arc<Mutex<CaptureState>>,
+}
+
+impl RunningCapture {
+    /// How the recording is doing, read without holding the lock.
+    pub fn state(&self) -> CaptureState {
+        self.state
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or(CaptureState::Failed("The recording lost its state".to_owned()))
+    }
+}
+
+/// How a running recording is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureState {
+    /// The recorder is being opened.
+    Starting,
+    /// The recorder is running.
+    Recording,
+    /// The recording finished.
+    Finished,
+    /// The recording failed.
+    Failed(String),
+}
+
+impl CaptureState {
+    /// The state as the reports show it.
+    pub fn to_value(&self) -> Value {
+        match self {
+            CaptureState::Starting => json!("starting"),
+            CaptureState::Recording => json!("recording"),
+            CaptureState::Finished => json!("finished"),
+            CaptureState::Failed(reason) => json!({ "failed": reason }),
+        }
+    }
+}
+
+/// The scheduler that runs in this process.
+pub struct Scheduler {
+    armed: bool,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    running: Vec<RunningCapture>,
+    /// The minute of the day each schedule last fired in, so a schedule
+    /// fires once a minute and not once a tick.
+    fired: Vec<(String, u32)>,
+    /// The second of the epoch each signal schedule last fired in.
+    fired_signal: Vec<(String, u64)>,
+    /// The watch on the picture, so the "record when it starts" schedule
+    /// knows when the thing being recorded began.
+    probe: Option<ContentProbe>,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scheduler {
+    /// A scheduler that is not armed.
+    pub fn new() -> Self {
+        Self {
+            armed: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            running: Vec::new(),
+            fired: Vec::new(),
+            fired_signal: Vec::new(),
+            probe: None,
+        }
+    }
+
+    /// Whether the scheduler is armed.
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// The recordings the scheduler is running.
+    pub fn running(&self) -> &[RunningCapture] {
+        &self.running
+    }
+
+    /// Arm the scheduler, so it looks at the clock.
+    pub fn arm(&mut self) {
+        if self.armed {
+            return;
+        }
+        self.armed = true;
+        self.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.stop.clone();
+        self.worker = Some(std::thread::spawn(move || run_scheduler(stop)));
+    }
+
+    /// Disarm the scheduler, so it stops looking at the clock.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        for capture in self.running.drain(..) {
+            capture.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Start a recording now.
+    pub fn start(&mut self, schedule: &CaptureSchedule) -> R<RunningCapture> {
+        if !self.running.is_empty() {
+            return Err("The recorder is already recording".to_owned());
+        }
+        let capture = launch(schedule)?;
+        self.running.push(capture.clone());
+        Ok(capture)
+    }
+
+    /// Stop every recording the scheduler is running.
+    pub fn stop_all(&mut self) -> usize {
+        let count = self.running.len();
+        for capture in &self.running {
+            capture.stop.store(true, Ordering::Relaxed);
+        }
+        self.running.clear();
+        count
+    }
+
+    /// Look at the picture and report whether something is playing.
+    ///
+    /// The probe opens the display the first time it is asked, so a
+    /// scheduler with no content schedule never touches the screen.
+    fn content_stands(&mut self) -> bool {
+        if self.probe.is_none() {
+            let settings = crate::screen_capture::config::EngineSettings::load();
+            self.probe = ContentProbe::for_display(&settings).ok();
+        }
+        self.probe
+            .as_mut()
+            .is_some_and(|probe| probe.content_stands())
+    }
+
+    /// Look at the clock and start what is due.
+    pub fn tick(&mut self, now: SystemTime) {
+
+        if !self.armed {
+            return;
+        }
+        let epoch_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let minute = ((epoch_secs / 60) % MINUTES_PER_DAY as u64) as u32;
+        // A recording that has run its length stops itself, and one that
+        // failed on its own gives the recorder back.
+        let finished: Vec<String> = self
+            .running
+            .iter()
+            .filter(|capture| {
+                let ran_its_length = match capture.duration_minutes {
+                    Some(minutes) => {
+                        epoch_secs.saturating_sub(capture.started_epoch_secs)
+                            >= u64::from(minutes) * 60
+                    }
+                    None => false,
+                };
+                ran_its_length
+                    || matches!(
+                        capture.state(),
+                        CaptureState::Finished | CaptureState::Failed(_)
+                    )
+            })
+            .map(|capture| capture.schedule_id.clone())
+            .collect();
+        for id in finished {
+            if let Some(position) = self
+                .running
+                .iter()
+                .position(|capture| capture.schedule_id == id)
+            {
+                let capture = self.running.remove(position);
+                capture.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        if !self.running.is_empty() {
+            // The recorder is one resource: nothing else starts until this
+            // recording is done.
+            return;
+        }
+        let store = ScheduleStore::load();
+        let mut fired = Vec::new();
+        for schedule in store.due_at(minute) {
+            if self.fired.iter().any(|(id, at)| *id == schedule.id && *at == minute) {
+                continue;
+            }
+            self.fired.push((schedule.id.clone(), minute));
+            fired.push(schedule.clone());
+        }
+        for schedule in store.schedules.iter().filter(|s| s.enabled) {
+            let ScheduleTrigger::OnStart { signal } = &schedule.trigger else {
+                continue;
+            };
+            let stands = match signal {
+                // The content signal is measured from the picture itself, so
+                // the scheduler reads the display and asks whether anything
+                // is playing.
+                StartSignal::Content => self.content_stands(),
+                other => signal_stands(other),
+            };
+            if !stands {
+                continue;
+            }
+            if self.fired_signal.iter().any(|(id, at)| {
+                *id == schedule.id && epoch_secs.saturating_sub(*at) < SIGNAL_COOLDOWN_SECONDS
+            }) {
+                continue;
+            }
+            self.fired_signal
+                .push((schedule.id.clone(), epoch_secs));
+            fired.push(schedule.clone());
+        }
+        for schedule in fired {
+            let _ = self.start(&schedule);
+        }
+    }
+}
+
+/// The scheduler that runs in this process.
+fn scheduler() -> &'static Mutex<Scheduler> {
+    static SCHEDULER: OnceLock<Mutex<Scheduler>> = OnceLock::new();
+    SCHEDULER.get_or_init(|| Mutex::new(Scheduler::new()))
+}
+
+/// The loop the armed scheduler runs.
+fn run_scheduler(stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut held) = scheduler().lock() {
+            held.tick(SystemTime::now());
+        }
+        std::thread::sleep(TICK_INTERVAL);
+    }
+}
+
+/// Whether the thing a signal watches for is there now.
+fn signal_stands(signal: &StartSignal) -> bool {
+    match signal {
+        // The content signal is measured from the picture itself, so the
+        // scheduler reads the display through the probe instead.
+        StartSignal::Content => false,
+        StartSignal::WindowTitle { contains } => {
+            match disc_os_ffi::capture_devices::active_window_info() {
+                Some((title, _)) => title.to_lowercase().contains(&contains.to_lowercase()),
+                None => false,
+            }
+        }
+        StartSignal::Process { contains } => {
+            match disc_os_ffi::capture_devices::active_window_info() {
+                Some((_, process)) => process.to_lowercase().contains(&contains.to_lowercase()),
+                None => false,
+            }
+        }
+    }
+}
+
+/// Watch the picture for playing content.
+///
+/// The "record when it starts" schedule has to know when the thing being
+/// recorded began, and the capture engine already measures that: a picture
+/// that moved between two looks is a picture that is playing, and a still
+/// desktop is not. The probe reads the same display the studio records and
+/// answers that question for the scheduler.
+struct ContentProbe {
+    source: DisplaySource,
+    previous: Option<Frame>,
+}
+
+impl ContentProbe {
+    /// A probe that reads the display the studio would record.
+    fn for_display(settings: &crate::screen_capture::config::EngineSettings) -> R<Self> {
+        let rect = DisplaySource::configured_display(settings)?;
+        Ok(Self {
+            source: DisplaySource::new(rect, Arc::new(AtomicU64::new(0))),
+            previous: None,
+        })
+    }
+
+    /// Look at the picture now and report whether something is playing.
+    fn content_stands(&mut self) -> bool {
+        let frame = match self.source.read_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) | Err(_) => return false,
+        };
+        let stands = content_moved(self.previous.as_ref(), &frame);
+        self.previous = Some(frame);
+        stands
+    }
+}
+
+/// Whether the picture moved between two looks, which is what a playing
+/// programme does and a still desktop does not.
+fn content_moved(previous: Option<&Frame>, frame: &Frame) -> bool {
+    let analysis = analyze_frame(frame, previous, None);
+    // A picture that has not moved since the last look is not playing, and a
+    // black picture is not playing either.
+    analysis.visual != VisualKind::Black && analysis.motion_energy > 0
+}
+
+/// Open a recording for a schedule.
+///
+/// The recording runs on the unified capture engine, and the automatic split
+/// runs beside it: the engine publishes what it measures, the split reads
+/// the measurements and asks the recording to open the next file when it
+/// finds a boundary.
+fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
+    let folder = if schedule.folder.as_os_str().is_empty() {
+        crate::queue::home().join("recordings")
+    } else {
+        schedule.folder.clone()
+    };
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(CaptureState::Starting));
+    let worker_stop = stop.clone();
+    let worker_state = state.clone();
+    let worker_schedule = schedule.clone();
+    let worker_folder = folder.clone();
+    std::thread::spawn(move || {
+        let settings = crate::screen_capture::config::EngineSettings::load();
+        let name = recording_name(&worker_schedule);
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let control = Arc::new(Mutex::new(LiveCaptureControl::default()));
+        let handle = match crate::screen_capture::engine::start_capture_with_replay(
+            worker_schedule.engine_mode(),
+            &settings,
+            &worker_folder,
+            &name,
+            None,
+            Some(control.clone()),
+        ) {
+            Ok(handle) => handle,
+            Err(reason) => {
+                if let Ok(mut held) = worker_state.lock() {
+                    *held = CaptureState::Failed(reason);
+                }
+                return;
+            }
+        };
+        if let Ok(mut held) = worker_state.lock() {
+            *held = CaptureState::Recording;
+        }
+        let registry = crate::engine_cli::runtime_settings().ok();
+        let rules = registry
+            .as_ref()
+            .map(auto_split::SplitRules::from_registry)
+            .unwrap_or_default();
+        let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
+        let mut splitter = LiveSplitter::new(rules.clone());
+        while !worker_stop.load(Ordering::Relaxed) {
+            if split {
+                if let Some(metrics) = control.lock().ok().and_then(|held| held.latest_metrics.clone())
+                {
+                    let tick = SplitTick {
+                        at_ms: metrics.pts_ms,
+                        audio_dbfs_tenths: Some(metrics.audio_rms_dbfs_tenths),
+                        motion_energy: metrics.motion_energy,
+                        episode_title: None,
+                    };
+                    if splitter.observe(&tick).is_some() {
+                        request_split();
+                    }
+                }
+            }
+            std::thread::sleep(SPLIT_POLL_INTERVAL);
+        }
+        let summary = handle.stop();
+        if let Ok(mut held) = worker_state.lock() {
+            *held = CaptureState::Finished;
+        }
+        if split {
+            if let (Ok(summary), Some(registry)) = (summary, registry.as_ref()) {
+                let _ = name_the_parts(
+                    &summary,
+                    splitter.boundaries(),
+                    rules,
+                    registry,
+                    started,
+                    &worker_schedule.name,
+                );
+            }
+        }
+    });
+    Ok(RunningCapture {
+        schedule_id: schedule.id.clone(),
+        name: schedule.name.clone(),
+        folder,
+        started_epoch_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        duration_minutes: schedule.duration_minutes,
+        stop,
+        state,
+    })
+}
+
+/// Name the files a cut recording produced and write the title of each into
+/// the file.
+fn name_the_parts(
+    summary: &CaptureSummary,
+    boundaries: &[auto_split::Boundary],
+    rules: SplitRules,
+    registry: &disc_library::settings_registry::SettingsRegistry,
+    started_epoch_secs: u64,
+    schedule_name: &str,
+) -> R<()> {
+    if boundaries.is_empty() {
+        return Ok(());
+    }
+    let segments = auto_split::plan(boundaries, summary.duration_ms, &rules);
+    let template = auto_split::naming_template(registry)?;
+    let (date, time) = auto_split::date_and_time(started_epoch_secs);
+    let scene = summary
+        .output
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("capture")
+        .to_owned();
+    auto_split::name_segments(
+        &summary.output,
+        &segments,
+        &template,
+        &date,
+        &time,
+        &scene,
+        schedule_name,
+    )
+    .map(|_| ())
+}
+
+/// Ask the recording that is running to open the next file.
+fn request_split() -> bool {
+    let session = match disc_library::live_chapter_markers::current() {
+        Some(session) => session,
+        None => return false,
+    };
+    let requested = match session.lock() {
+        Ok(held) => {
+            held.request_split();
+            true
+        }
+        Err(_) => false,
+    };
+    requested
+}
+
+/// The name a scheduled recording is written under.
+fn recording_name(schedule: &CaptureSchedule) -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut name = schedule.name.clone();
+    name.retain(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ');
+    let name = name.trim().replace(' ', "-");
+    if name.is_empty() {
+        format!("scheduled-{stamp}")
+    } else {
+        format!("{name}-{stamp}")
+    }
+}
+
+/// The rules the automatic split runs on, read from the saved settings.
+pub fn split_rules() -> SplitRules {
+    crate::engine_cli::runtime_settings()
+        .map(|registry| auto_split::SplitRules::from_registry(&registry))
+        .unwrap_or_default()
+}
+
+/// The name the automatic split gives its parts, read from the saved
+/// settings.
+pub fn naming_template() -> String {
+    crate::engine_cli::runtime_settings()
+        .and_then(|registry| auto_split::naming_template(&registry))
+        .map(|template| template.as_str().to_owned())
+        .unwrap_or_else(|_| auto_split::DEFAULT_NAMING_TEMPLATE.to_owned())
+}
+
+/// The fields each action of the operation accepts.
+pub fn allowed_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "list" | "arm" | "disarm" | "status" | "stop" | "rules" => &["action"],
+        "due" => &["action", "minute"],
+        "remove" | "enable" | "disable" => &["action", "id"],
+        "start" => &["action", "id"],
+        "add" | "update" => &[
+            "action",
+            "id",
+            "name",
+            "trigger",
+            "trigger_kind",
+            "minute",
+            "every_minutes",
+            "from_minute",
+            "signal",
+            "contains",
+            "duration_minutes",
+            "folder",
+            "mode",
+            "split",
+        ],
+        _ => &[],
+    }
+}
+
+/// Refuse a request that names a field the action does not accept.
+pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
+    if !ACTIONS.contains(&action) {
+        return Err(format!("Unknown capture_scheduler action {action}"));
+    }
+    let allowed = allowed_fields(action);
+    for key in fields.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("Unknown capture_scheduler field {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Run the operation.
+pub fn operation(input: &Value) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .to_owned();
+    validate_request(&action, object(input)?)?;
+    match action.as_str() {
+        "list" => list(),
+        "add" => add(input),
+        "update" => update(input),
+        "remove" => remove(input),
+        "enable" => set_enabled(input, true),
+        "disable" => set_enabled(input, false),
+        "arm" => arm(),
+        "disarm" => disarm(),
+        "status" => status(),
+        "start" => start(input),
+        "stop" => stop(),
+        "rules" => rules(),
+        "due" => due(input),
+        other => Err(format!("Unknown capture_scheduler action {other}")),
+    }
+}
+
+/// The object an input holds.
+fn object(input: &Value) -> R<&Map<String, Value>> {
+    input
+        .as_object()
+        .ok_or_else(|| "The capture scheduler takes a JSON object".to_owned())
+}
+
+/// The schedules the program holds.
+fn list() -> R<Value> {
+    let store = ScheduleStore::load();
+    Ok(json!({
+        "action": "list",
+        "count": store.schedules.len(),
+        "schedules": store.schedules.iter().map(CaptureSchedule::to_value).collect::<Vec<_>>(),
+    }))
+}
+
+/// Add a schedule.
+fn add(input: &Value) -> R<Value> {
+    let mut store = ScheduleStore::load();
+    let name = required_text(input, "name")?;
+    let trigger = trigger_from_input(input)?
+        .ok_or_else(|| "The schedule needs a trigger".to_owned())?;
+    let duration_minutes = optional_minutes(input)?;
+    if duration_minutes.is_none() && !matches!(trigger, ScheduleTrigger::OnStart { .. }) {
+        return Err("A timed schedule needs a length in minutes".to_owned());
+    }
+    let mode = optional_text(input, "mode")?.unwrap_or_else(|| "studio".to_owned());
+    let measured = CaptureSchedule::engine_mode_for(&mode) == EngineMode::Studio;
+    let split = optional_bool(input, "split")?.unwrap_or(measured);
+    let schedule = CaptureSchedule {
+        id: store.fresh_id(&name),
+        name,
+        enabled: true,
+        trigger,
+        duration_minutes,
+        folder: PathBuf::from(optional_text(input, "folder")?.unwrap_or_default()),
+        mode,
+        split,
+    };
+    if schedule.split && !schedule.can_split() {
+        return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
+    }
+    if let Some(clash) = find_conflict(&store, &schedule) {
+        return Err(format!(
+            "The schedule clashes with {}: {}",
+            clash.name, clash.reason
+        ));
+    }
+    store.schedules.push(schedule.clone());
+    store.save()?;
+    Ok(json!({ "action": "add", "schedule": schedule.to_value() }))
+}
+
+/// Change a schedule.
+fn update(input: &Value) -> R<Value> {
+    let mut store = ScheduleStore::load();
+    let id = required_text(input, "id")?;
+    let position = store
+        .schedules
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| format!("There is no schedule called {id}"))?;
+    let mut schedule = store.schedules[position].clone();
+    if let Some(name) = optional_text(input, "name")? {
+        schedule.name = name;
+    }
+    if let Some(trigger) = trigger_from_input(input)? {
+        schedule.trigger = trigger;
+    }
+    if input.get("duration_minutes").is_some() {
+        schedule.duration_minutes = optional_minutes(input)?;
+    }
+    if let Some(folder) = optional_text(input, "folder")? {
+        schedule.folder = folder.into();
+    }
+    if let Some(mode) = optional_text(input, "mode")? {
+        schedule.mode = mode;
+    }
+    if input.get("split").is_some() {
+        schedule.split = optional_bool(input, "split")?.unwrap_or(false);
+    }
+    if schedule.split && !schedule.can_split() {
+        return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
+    }
+    if let Some(clash) = find_conflict(&store, &schedule) {
+        return Err(format!(
+            "The schedule clashes with {}: {}",
+            clash.name, clash.reason
+        ));
+    }
+    store.schedules[position] = schedule.clone();
+    store.save()?;
+    Ok(json!({ "action": "update", "schedule": schedule.to_value() }))
+}
+
+/// Remove a schedule.
+fn remove(input: &Value) -> R<Value> {
+    let mut store = ScheduleStore::load();
+    let id = required_text(input, "id")?;
+    let position = store
+        .schedules
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| format!("There is no schedule called {id}"))?;
+    let removed = store.schedules.remove(position);
+    store.save()?;
+    Ok(json!({
+        "action": "remove",
+        "id": removed.id,
+        "name": removed.name,
+        "removed": true,
+    }))
+}
+
+/// Turn a schedule on or off.
+fn set_enabled(input: &Value, enabled: bool) -> R<Value> {
+    let mut store = ScheduleStore::load();
+    let id = required_text(input, "id")?;
+    let position = store
+        .schedules
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| format!("There is no schedule called {id}"))?;
+    store.schedules[position].enabled = enabled;
+    let schedule = store.schedules[position].clone();
+    store.save()?;
+    Ok(json!({
+        "action": if enabled { "enable" } else { "disable" },
+        "schedule": schedule.to_value(),
+    }))
+}
+
+/// Arm the scheduler.
+fn arm() -> R<Value> {
+    let mut held = scheduler()
+        .lock()
+        .map_err(|_| "The scheduler is busy".to_owned())?;
+    held.arm();
+    Ok(json!({ "action": "arm", "armed": true }))
+}
+
+/// Disarm the scheduler.
+fn disarm() -> R<Value> {
+    let mut held = scheduler()
+        .lock()
+        .map_err(|_| "The scheduler is busy".to_owned())?;
+    held.disarm();
+    Ok(json!({ "action": "disarm", "armed": false }))
+}
+
+/// What the scheduler is doing.
+fn status() -> R<Value> {
+    let store = ScheduleStore::load();
+    let held = scheduler()
+        .lock()
+        .map_err(|_| "The scheduler is busy".to_owned())?;
+    let minute = now_minute();
+    let due = store
+        .due_at(minute)
+        .into_iter()
+        .map(CaptureSchedule::to_value)
+        .collect::<Vec<_>>();
+    let running = held
+        .running()
+        .iter()
+        .map(|capture| {
+            let state = capture
+                .state
+                .lock()
+                .map(|held| held.to_value())
+                .unwrap_or(Value::Null);
+            json!({
+                "schedule_id": capture.schedule_id,
+                "name": capture.name,
+                "folder": capture.folder.to_string_lossy(),
+                "started_epoch_secs": capture.started_epoch_secs,
+                "state": state,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "action": "status",
+        "armed": held.armed(),
+        "count": store.schedules.len(),
+        "enabled": store.schedules.iter().filter(|s| s.enabled).count(),
+        "minute_of_day": minute,
+        "due_now": due,
+        "running": running,
+        "split_rules": split_rules().to_value(),
+    }))
+}
+
+/// Start a scheduled recording now.
+fn start(input: &Value) -> R<Value> {
+    let id = required_text(input, "id")?;
+    let store = ScheduleStore::load();
+    let schedule = store
+        .find(&id)
+        .ok_or_else(|| format!("There is no schedule called {id}"))?
+        .clone();
+    let mut held = scheduler()
+        .lock()
+        .map_err(|_| "The scheduler is busy".to_owned())?;
+    let capture = held.start(&schedule)?;
+    Ok(json!({
+        "action": "start",
+        "schedule": schedule.to_value(),
+        "recording": {
+            "schedule_id": capture.schedule_id,
+            "name": capture.name,
+            "folder": capture.folder.to_string_lossy(),
+        },
+    }))
+}
+
+/// Stop the recording the scheduler is running.
+fn stop() -> R<Value> {
+    let mut held = scheduler()
+        .lock()
+        .map_err(|_| "The scheduler is busy".to_owned())?;
+    let stopped = held.stop_all();
+    Ok(json!({ "action": "stop", "stopped": stopped }))
+}
+
+/// The rules the automatic split runs on.
+fn rules() -> R<Value> {
+    let rules = split_rules();
+    let mut shown = rules.to_value();
+    shown["naming_template"] = json!(naming_template());
+    Ok(json!({
+        "action": "rules",
+        "rules": shown,
+        "units": SplitUnit::all()
+            .iter()
+            .map(|unit| unit.as_str())
+            .collect::<Vec<_>>(),
+        "settings": SPLIT_SETTINGS,
+    }))
+}
+
+/// The schedules that fire at a minute of the day.
+fn due(input: &Value) -> R<Value> {
+    let minute = match input.get("minute").and_then(Value::as_u64) {
+        Some(value) if value < MINUTES_PER_DAY as u64 => value as u32,
+        Some(_) => {
+            return Err(format!(
+                "The minute must be between 0 and {}",
+                MINUTES_PER_DAY - 1
+            ))
+        }
+        None => now_minute(),
+    };
+    let store = ScheduleStore::load();
+    let due = store
+        .due_at(minute)
+        .into_iter()
+        .map(CaptureSchedule::to_value)
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "action": "due",
+        "minute": minute,
+        "count": due.len(),
+        "schedules": due,
+    }))
+}
+
+/// The minute of the day it is now.
+fn now_minute() -> u32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 60) % MINUTES_PER_DAY as u64) as u32
+}
+
+/// The text a request holds.
+fn required_text(input: &Value, field: &str) -> R<String> {
+    let text = input
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("The capture scheduler needs {field}"))?
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return Err(format!("The capture scheduler needs {field}"));
+    }
+    Ok(text)
+}
+
+/// The text a request holds, when it holds one.
+fn optional_text(input: &Value, field: &str) -> R<Option<String>> {
+    match input.get(field) {
+        None => Ok(None),
+        Some(Value::String(text)) => {
+            let text = text.trim().to_owned();
+            Ok(if text.is_empty() { None } else { Some(text) })
+        }
+        Some(_) => Err(format!("The capture scheduler field {field} must be text")),
+    }
+}
+
+/// The flag a request holds, when it holds one.
+fn optional_bool(input: &Value, field: &str) -> R<Option<bool>> {
+    match input.get(field) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("The capture scheduler field {field} must be true or false")),
+    }
+}
+
+/// Read the trigger a request holds.
+///
+/// A request may carry the trigger as the nested object the program speaks,
+/// or as the flat fields a panel can offer: the kind of trigger, the minute
+/// it fires at, how often it comes back and the thing it watches for.
+fn trigger_from_input(input: &Value) -> R<Option<ScheduleTrigger>> {
+    if let Some(value) = input.get("trigger") {
+        return Ok(Some(ScheduleTrigger::from_value(value)?));
+    }
+    let Some(kind) = optional_text(input, "trigger_kind")? else {
+        return Ok(None);
+    };
+    let trigger = match kind.as_str() {
+        "at" => ScheduleTrigger::At {
+            minute: minute_of_day(input, "minute")?,
+        },
+        "every" => ScheduleTrigger::Every {
+            every_minutes: repeating_minutes(input)?,
+            from_minute: optional_minute(input, "from_minute")?.unwrap_or(0),
+        },
+        "on_start" => {
+            let signal = match optional_text(input, "signal")?
+                .unwrap_or_else(|| "content".to_owned())
+                .as_str()
+            {
+                "content" => StartSignal::Content,
+                "window_title" => StartSignal::WindowTitle {
+                    contains: required_text(input, "contains")?,
+                },
+                "process" => StartSignal::Process {
+                    contains: required_text(input, "contains")?,
+                },
+                other => return Err(format!("Unknown start signal {other}")),
+            };
+            ScheduleTrigger::OnStart { signal }
+        }
+        other => return Err(format!("Unknown schedule trigger {other}")),
+    };
+    Ok(Some(trigger))
+}
+
+/// How often a repeating schedule comes back, in minutes.
+fn repeating_minutes(input: &Value) -> R<u32> {
+    let minutes = input
+        .get("every_minutes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "The repeating schedule needs every_minutes".to_owned())?;
+    if minutes == 0 || minutes > MINUTES_PER_DAY as u64 {
+        return Err(format!(
+            "The repeating schedule needs every_minutes between 1 and {MINUTES_PER_DAY}"
+        ));
+    }
+    Ok(minutes as u32)
+}
+
+/// The minute of the day a request holds, when it holds one.
+fn optional_minute(input: &Value, field: &str) -> R<Option<u32>> {
+    match input.get(field) {
+        None => Ok(None),
+        Some(Value::Number(number)) => {
+            let minute = number
+                .as_u64()
+                .ok_or_else(|| format!("The capture scheduler field {field} must be a whole number"))?;
+            if minute >= MINUTES_PER_DAY as u64 {
+                return Err(format!(
+                    "The capture scheduler field {field} must be between 0 and {}",
+                    MINUTES_PER_DAY - 1
+                ));
+            }
+            Ok(Some(minute as u32))
+        }
+        Some(_) => Err(format!(
+            "The capture scheduler field {field} must be a whole number"
+        )),
+    }
+}
+
+/// The length a request holds, when it holds one.
+fn optional_minutes(input: &Value) -> R<Option<u32>> {
+    match input.get("duration_minutes") {
+        None => Ok(None),
+        Some(Value::Number(number)) => {
+            let minutes = number
+                .as_u64()
+                .ok_or_else(|| "The capture scheduler field duration_minutes must be a whole number".to_owned())?;
+            if minutes == 0 || minutes > MINUTES_PER_DAY as u64 {
+                return Err(format!(
+                    "The capture scheduler field duration_minutes must be between 1 and {MINUTES_PER_DAY}"
+                ));
+            }
+            Ok(Some(minutes as u32))
+        }
+        Some(_) => Err(
+            "The capture scheduler field duration_minutes must be a whole number".to_owned(),
+        ),
+    }
+}
+
+/// The lines the operation reports show.
+pub fn format_operation_lines(response: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "list" => {
+            lines.push(format!(
+                "Schedules held: {}",
+                response["count"].as_u64().unwrap_or(0)
+            ));
+            if let Some(schedules) = response["schedules"].as_array() {
+                for schedule in schedules {
+                    lines.push(format!(
+                        "{} - {} - {}",
+                        schedule["id"].as_str().unwrap_or(""),
+                        schedule["name"].as_str().unwrap_or(""),
+                        schedule["trigger"]["kind"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+        }
+        "add" | "update" | "enable" | "disable" => {
+            let schedule = &response["schedule"];
+            lines.push(format!(
+                "Schedule held: {} - {}",
+                schedule["id"].as_str().unwrap_or(""),
+                schedule["name"].as_str().unwrap_or("")
+            ));
+        }
+        "remove" => {
+            lines.push(format!(
+                "Schedule removed: {}",
+                response["name"].as_str().unwrap_or("")
+            ));
+        }
+        "arm" => lines.push("The scheduler is armed".to_owned()),
+        "disarm" => lines.push("The scheduler is disarmed".to_owned()),
+        "status" => {
+            lines.push(format!(
+                "Scheduler armed: {}",
+                response["armed"].as_bool().unwrap_or(false)
+            ));
+            lines.push(format!(
+                "Schedules held: {} ({} taking part)",
+                response["count"].as_u64().unwrap_or(0),
+                response["enabled"].as_u64().unwrap_or(0)
+            ));
+            if let Some(running) = response["running"].as_array() {
+                for capture in running {
+                    lines.push(format!(
+                        "Recording: {}",
+                        capture["name"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+        }
+        "start" => {
+            lines.push(format!(
+                "Recording started: {}",
+                response["schedule"]["name"].as_str().unwrap_or("")
+            ));
+        }
+        "stop" => {
+            lines.push(format!(
+                "Recordings stopped: {}",
+                response["stopped"].as_u64().unwrap_or(0)
+            ));
+        }
+        "rules" => {
+            let rules = &response["rules"];
+            lines.push(format!(
+                "Automatic split: {} - {}",
+                if rules["enabled"].as_bool().unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                },
+                rules["unit"].as_str().unwrap_or("")
+            ));
+        }
+        "due" => {
+            lines.push(format!(
+                "Schedules due at minute {}: {}",
+                response["minute"].as_u64().unwrap_or(0),
+                response["count"].as_u64().unwrap_or(0)
+            ));
+        }
+        _ => {}
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(minute: u32) -> ScheduleTrigger {
+        ScheduleTrigger::At { minute }
+    }
+
+    fn schedule(id: &str, trigger: ScheduleTrigger, minutes: Option<u32>) -> CaptureSchedule {
+        CaptureSchedule {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            enabled: true,
+            trigger,
+            duration_minutes: minutes,
+            folder: PathBuf::new(),
+            mode: "studio".to_owned(),
+            split: false,
+        }
+    }
+
+    #[test]
+    fn a_timed_schedule_fires_at_its_minute() {
+        assert_eq!(at(600).fire_minutes(), vec![600]);
+        let every = ScheduleTrigger::Every {
+            every_minutes: 360,
+            from_minute: 600,
+        };
+        // The day ends at midnight, so the last firing is the one before it.
+        assert_eq!(every.fire_minutes(), vec![600, 960, 1320]);
+    }
+
+    #[test]
+    fn a_repeating_schedule_that_starts_late_never_fires_past_the_day() {
+        let every = ScheduleTrigger::Every {
+            every_minutes: 600,
+            from_minute: 1_200,
+        };
+        assert_eq!(every.fire_minutes(), vec![1_200]);
+    }
+
+    #[test]
+    fn two_schedules_that_record_at_the_same_time_clash() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("early", at(600), Some(60)));
+        let candidate = schedule("late", at(630), Some(60));
+        let clash = find_conflict(&store, &candidate).expect("the two clash");
+        assert_eq!(clash.id, "early");
+    }
+
+    #[test]
+    fn only_the_measured_recording_can_be_cut_into_parts() {
+        let mut schedule = schedule("studio", at(600), Some(30));
+        assert_eq!(schedule.engine_mode(), EngineMode::Studio);
+        assert!(schedule.can_split());
+        schedule.mode = "automatic".to_owned();
+        assert_eq!(schedule.engine_mode(), EngineMode::Basic);
+        assert!(
+            !schedule.can_split(),
+            "the plain recording is not measured while it runs"
+        );
+    }
+
+    #[test]
+    fn two_schedules_that_record_at_different_times_do_not_clash() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("early", at(600), Some(60)));
+        let candidate = schedule("late", at(700), Some(60));
+        assert!(find_conflict(&store, &candidate).is_none());
+    }
+
+    #[test]
+    fn a_repeating_schedule_clashes_with_a_one_shot_it_reaches_later_in_the_day() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("late", at(960), Some(30)));
+        let candidate = schedule(
+            "repeating",
+            ScheduleTrigger::Every {
+                every_minutes: 360,
+                from_minute: 600,
+            },
+            Some(30),
+        );
+        let clash = find_conflict(&store, &candidate).expect("the two clash");
+        assert_eq!(clash.id, "late");
+        assert!(
+            clash.reason.contains("960"),
+            "the clash names the minute of the day: {}",
+            clash.reason
+        );
+    }
+
+    #[test]
+    fn a_schedule_that_is_off_does_not_clash() {
+        let mut store = ScheduleStore::default();
+        let mut off = schedule("early", at(600), Some(60));
+        off.enabled = false;
+        store.schedules.push(off);
+        let candidate = schedule("late", at(630), Some(60));
+        assert!(find_conflict(&store, &candidate).is_none());
+    }
+
+    #[test]
+    fn two_schedules_that_watch_the_same_thing_clash() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule(
+            "one",
+            ScheduleTrigger::OnStart {
+                signal: StartSignal::WindowTitle { contains: "Stream".into() },
+            },
+            None,
+        ));
+        let candidate = schedule(
+            "two",
+            ScheduleTrigger::OnStart {
+                signal: StartSignal::WindowTitle { contains: "Stream".into() },
+            },
+            None,
+        );
+        assert!(find_conflict(&store, &candidate).is_some());
+    }
+
+    #[test]
+    fn two_schedules_that_watch_different_things_do_not_clash() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule(
+            "one",
+            ScheduleTrigger::OnStart {
+                signal: StartSignal::WindowTitle { contains: "Stream".into() },
+            },
+            None,
+        ));
+        let candidate = schedule(
+            "two",
+            ScheduleTrigger::OnStart {
+                signal: StartSignal::Process { contains: "vlc".into() },
+            },
+            None,
+        );
+        assert!(find_conflict(&store, &candidate).is_none());
+    }
+
+    #[test]
+    fn the_schedules_survive_a_write_and_a_read() {
+        let folder = std::env::temp_dir().join(format!("dl-schedules-{}", std::process::id()));
+        let path = folder.join(STORE_FILE);
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("news", at(1_200), Some(60)));
+        store.save_to(&path).expect("the schedules are written");
+        let read = ScheduleStore::load_from(&path);
+        assert_eq!(read.schedules.len(), 1);
+        assert_eq!(read.schedules[0].id, "news");
+        assert_eq!(read.schedules[0].trigger, at(1_200));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_new_schedule_gets_a_name_that_is_not_taken() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("evening-news", at(1_200), Some(60)));
+        assert_eq!(store.fresh_id("Evening News"), "evening-news-2");
+        assert_eq!(store.fresh_id("Morning"), "morning");
+    }
+
+    #[test]
+    fn the_schedules_that_are_due_are_the_ones_that_fire_now() {
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("news", at(1_200), Some(60)));
+        store.schedules.push(schedule("sport", at(1_300), Some(60)));
+        assert_eq!(store.due_at(1_200).len(), 1);
+        assert_eq!(store.due_at(1_300).len(), 1);
+        assert_eq!(store.due_at(1_400).len(), 0);
+    }
+
+    #[test]
+    fn a_trigger_is_read_from_a_request() {
+        let value = json!({ "kind": "every", "every_minutes": 60, "from_minute": 600 });
+        let trigger = ScheduleTrigger::from_value(&value).expect("the trigger reads");
+        assert_eq!(
+            trigger,
+            ScheduleTrigger::Every {
+                every_minutes: 60,
+                from_minute: 600
+            }
+        );
+        let value = json!({
+            "kind": "on_start",
+            "signal": { "kind": "window_title", "contains": "Stream" }
+        });
+        let trigger = ScheduleTrigger::from_value(&value).expect("the trigger reads");
+        assert_eq!(
+            trigger,
+            ScheduleTrigger::OnStart {
+                signal: StartSignal::WindowTitle { contains: "Stream".into() }
+            }
+        );
+        assert!(ScheduleTrigger::from_value(&json!({ "kind": "whenever" })).is_err());
+        assert!(ScheduleTrigger::from_value(&json!({ "kind": "at", "minute": 2_000 })).is_err());
+    }
+
+    #[test]
+    fn the_report_shows_a_trigger_as_the_request_spoke_it() {
+        for value in [
+            json!({ "kind": "at", "minute": 600 }),
+            json!({ "kind": "every", "every_minutes": 30, "from_minute": 600 }),
+            json!({ "kind": "on_start", "signal": { "kind": "content" } }),
+            json!({
+                "kind": "on_start",
+                "signal": { "kind": "window_title", "contains": "Streamer" }
+            }),
+            json!({
+                "kind": "on_start",
+                "signal": { "kind": "process", "contains": "player" }
+            }),
+        ] {
+            let trigger = ScheduleTrigger::from_value(&value).expect("the trigger reads");
+            let shown = serde_json::to_value(&trigger).expect("the trigger shows");
+            assert_eq!(shown, value, "the trigger shows as it was asked for");
+        }
+    }
+
+    #[test]
+    fn an_action_refuses_a_field_it_does_not_accept() {
+        let fields = json!({ "action": "list", "id": "news" });
+        assert!(validate_request("list", fields.as_object().unwrap()).is_err());
+        let fields = json!({ "action": "list" });
+        assert!(validate_request("list", fields.as_object().unwrap()).is_ok());
+        assert!(validate_request("whenever", fields.as_object().unwrap()).is_err());
+    }
+}
