@@ -135,6 +135,7 @@ const HEVC_PARAMETERS: u64 = 1024 * 1024;
 enum VideoDecoder {
     Avc(AvcPictures),
     Hevc(HevcPictures),
+    ProRes,
 }
 impl VideoDecoder {
     fn new(hevc: bool, config: &[u8], budget: &BudgetGuard) -> R<Self> {
@@ -157,10 +158,15 @@ impl VideoDecoder {
         }
     }
 
+    fn prores() -> Self {
+        Self::ProRes
+    }
+
     fn resident_bytes(&self) -> u64 {
         match self {
             Self::Avc(d) => d.resident_bytes(),
             Self::Hevc(d) => HEVC_PARAMETERS.saturating_add(d.picture_bytes()),
+            Self::ProRes => 0,
         }
     }
 
@@ -194,6 +200,14 @@ impl VideoDecoder {
                     rest = &rest[field + size..];
                 }
                 Ok(())
+            }
+            Self::ProRes => {
+                let decoded = crate::media_pipeline::prores::decode_frame_rgb24(sample)?;
+                let live = budget.with_reserved(
+                    decoded.rgb24.capacity() as u64,
+                    "ProRes decoded RGB picture",
+                )?;
+                emit(decoded.width, decoded.height, &decoded.rgb24, &live)
             }
         }
     }
@@ -752,13 +766,23 @@ fn load_matroska_video(
     if scale == 0 {
         return Err("Matroska timestamp scale is zero".into());
     }
-    let hevc = match track.codec.as_str() {
-        "V_MPEG4/ISO/AVC" => false,
-        "V_MPEGH/ISO/HEVC" => true,
+    let hevc = track.codec == "V_MPEGH/ISO/HEVC";
+    let base = budget.with_reserved(track_bytes, "Matroska video track")?;
+    let mut decoder = match track.codec.as_str() {
+        "V_MPEG4/ISO/AVC" => VideoDecoder::new(false, &track.private, &base)?,
+        "V_MPEGH/ISO/HEVC" => VideoDecoder::new(true, &track.private, &base)?,
+        "V_QUICKTIME"
+            if track
+                .private
+                .get(4..8)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .and_then(|tag| crate::media_pipeline::prores::ProResProfile::from_fourcc(&tag))
+                .is_some() =>
+        {
+            VideoDecoder::prores()
+        }
         _ => return Err(format!("Unsupported Matroska video codec {}", track.codec)),
     };
-    let base = budget.with_reserved(track_bytes, "Matroska video track")?;
-    let mut decoder = VideoDecoder::new(hevc, &track.private, &base)?;
     let mut clock = VideoClock::default();
     let mut output = None;
     let nominal = if track.default_duration == 0 {

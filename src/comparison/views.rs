@@ -5,7 +5,15 @@ thread_local! {
 }
 
 fn reset_view_execution() {
-    VIEW_EXECUTION.with(|slot| *slot.borrow_mut() = json!({"backend":"cpu","precision":"integer RGB8","accelerator_executed":false,"fallback_reason":"no delta kernel for this view"}));
+    VIEW_EXECUTION.with(|slot| {
+        *slot.borrow_mut() = json!({
+            "backend": "cpu",
+            "simd_isa": active_simd_isa(),
+            "precision": "integer RGB8",
+            "accelerator_executed": false,
+            "fallback_reason": "pending comparison dispatch"
+        })
+    });
 }
 
 fn view_execution() -> Value {
@@ -19,8 +27,9 @@ fn set_view_execution(value: Value) {
 /// Compute signed channel differences on a real optional device. The full
 /// readback is checked against the integer CPU result before it is used.
 fn accelerated_delta(first: &Frame, second: &Frame, budget: &BudgetGuard) -> Option<Vec<f32>> {
+    let simd = active_simd_isa();
     let fallback = |reason: &str| {
-        set_view_execution(json!({"backend":"cpu","accelerator_executed":false,
+        set_view_execution(json!({"backend":"cpu","simd_isa":simd,"accelerator_executed":false,
             "precision":"integer RGBA16","fallback_reason":reason}));
         None
     };
@@ -136,6 +145,7 @@ fn accelerated_delta(first: &Frame, second: &Frame, budget: &BudgetGuard) -> Opt
     }
     set_view_execution(json!({
         "backend":device.backend, "device":id,"accelerator_executed":true,
+        "simd_isa":simd,
         "kernel":"convolution", "precision":"f32_exact_integer_delta",
         "input_bytes":input_len * 4, "output_bytes":output_len * 4,
         "weights_bytes":weights.len()*4,"readback_bytes":result.len()*4,
@@ -185,6 +195,20 @@ fn render_comparison(
     gain: f64,
     budget: &BudgetGuard,
     parallel_rows: bool,
+) -> R<Frame> {
+    render_comparison_with_delta(mode, first, second, split_ratio, gain, budget, parallel_rows, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_comparison_with_delta(
+    mode: &str,
+    first: &Frame,
+    second: &Frame,
+    split_ratio: f64,
+    gain: f64,
+    budget: &BudgetGuard,
+    parallel_rows: bool,
+    precomputed_delta: Option<&[f32]>,
 ) -> R<Frame> {
     match mode {
         "side_by_side" => {
@@ -275,20 +299,38 @@ fn render_comparison(
         "difference" => {
             let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison difference frame")?;
             let row_bytes = first.width * 3;
-            let device_delta = accelerated_delta(
-                first,
-                second,
-                &budget.with_reserved(rgb.capacity() as u64, "display RGB")?,
-            );
+            let owned_delta = if precomputed_delta.is_none() {
+                accelerated_delta(
+                    first,
+                    second,
+                    &budget.with_reserved(rgb.capacity() as u64, "display RGB")?,
+                )
+            } else {
+                None
+            };
+            let device_delta = precomputed_delta.or(owned_delta.as_deref());
             let plane = first.width * first.height;
+            let fast_unit_rgb8 = device_delta.is_none()
+                && first.precise.is_none()
+                && second.precise.is_none()
+                && (gain - 1.0).abs() < 1e-12;
             let render_row = |row: usize, dst_row: &mut [u8]| {
+                if fast_unit_rgb8 {
+                    let off = row * row_bytes;
+                    absdiff_bytes_row(
+                        &first.rgb[off..off + row_bytes],
+                        &second.rgb[off..off + row_bytes],
+                        dst_row,
+                    );
+                    return;
+                }
                 for x in 0..first.width {
                     let pixel = row * first.width + x;
                     let a = first.sample(pixel);
                     let b = second.sample(pixel);
                     let alpha = a[3].abs_diff(b[3]) as f64 / 257.0;
                     for channel in 0..3 {
-                        let delta = if let Some(ref d) = device_delta {
+                        let delta = if let Some(d) = device_delta {
                             d[channel * plane + pixel].abs() as f64
                         } else {
                             a[channel].abs_diff(b[channel]) as f64 / 257.0
@@ -308,11 +350,16 @@ fn render_comparison(
         _ => {
             let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison heatmap frame")?;
             let row_bytes = first.width * 3;
-            let device_delta = accelerated_delta(
-                first,
-                second,
-                &budget.with_reserved(rgb.capacity() as u64, "display RGB")?,
-            );
+            let owned_delta = if precomputed_delta.is_none() {
+                accelerated_delta(
+                    first,
+                    second,
+                    &budget.with_reserved(rgb.capacity() as u64, "display RGB")?,
+                )
+            } else {
+                None
+            };
+            let device_delta = precomputed_delta.or(owned_delta.as_deref());
             let plane = first.width * first.height;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 for x in 0..first.width {
@@ -322,7 +369,7 @@ fn render_comparison(
                     let b = second.sample(pixel);
                     let mut delta = a[3].abs_diff(b[3]) as f64 / 257.0;
                     for channel in 0..3 {
-                        let mag = if let Some(ref d) = device_delta {
+                        let mag = if let Some(d) = device_delta {
                             d[channel * plane + pixel].abs() as f64
                         } else {
                             a[channel].abs_diff(b[channel]) as f64 / 257.0
@@ -370,12 +417,7 @@ fn frame_to_even_bgra(
         check_cancelled()?;
         let src_row = &frame.rgb[y * frame.width * 3..(y + 1) * frame.width * 3];
         let dst_row = &mut bgra[y * enc_width * 4..(y * enc_width + frame.width) * 4];
-        for x in 0..frame.width {
-            dst_row[x * 4] = src_row[x * 3 + 2];
-            dst_row[x * 4 + 1] = src_row[x * 3 + 1];
-            dst_row[x * 4 + 2] = src_row[x * 3];
-            dst_row[x * 4 + 3] = 255;
-        }
+        rgb24_to_bgra_row(src_row, dst_row);
     }
     Ok(bgra)
 }

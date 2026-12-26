@@ -425,7 +425,10 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         .position(|t| t.is_video())
         .ok_or("Movie has no video track")?;
     let track = &tracks[video_ordinal];
-    if !matches!(track.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+    if !matches!(
+        track.codec.as_str(),
+        "avc1" | "avc3" | "hvc1" | "hev1" | "apcn" | "apch" | "apcs" | "apco"
+    ) {
         return Err(format!("Video codec {} is not decodable", track.codec));
     }
     if track.timescale == 0 {
@@ -528,11 +531,16 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             .saturating_add(top_bytes),
         "movie metadata",
     )?;
-    let mut decoder = VideoDecoder::new(
-        matches!(track.codec.as_str(), "hvc1" | "hev1"),
-        &track.avcc_record,
-        &base,
-    )?;
+    let is_prores = matches!(track.codec.as_str(), "apcn" | "apch" | "apcs" | "apco");
+    let mut decoder = if is_prores {
+        VideoDecoder::prores()
+    } else {
+        VideoDecoder::new(
+            matches!(track.codec.as_str(), "hvc1" | "hev1"),
+            &track.avcc_record,
+            &base,
+        )?
+    };
     let mut sample = Vec::new();
     let mut times = Vec::new();
     base.check(

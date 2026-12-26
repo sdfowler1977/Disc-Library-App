@@ -5884,7 +5884,17 @@ impl Desktop {
                     "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
                     "split_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                     "difference_gain": {"type": "number", "exclusiveMinimum": 0.0},
-                    "metrics": {"type": "boolean"}
+                    "metrics": {"type": "boolean"},
+                    "video_codec": {"type": "string", "enum": ["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]},
+                    "rate_control": {"type": "string", "enum": ["vbr", "cbr", "crf", "cqp", "lossless", "abr"]},
+                    "multipass": {"type": "string", "enum": ["single", "quarter_res", "full_res"]},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "max_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "cfr": {"type": "boolean"},
+                    "keyframe_interval": {"type": "integer", "minimum": 0},
+                    "preset": {"type": "string", "enum": ["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]},
+                    "profile": {"type": "string", "enum": ["baseline", "main", "high", "main10", "high422", "high444"]}
                 });
                 let mut direct = entry["inputSchema"]["properties"].clone();
                 direct.as_object_mut().unwrap().remove("input");

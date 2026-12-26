@@ -1583,6 +1583,16 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "split_ratio",
                 "difference_gain",
                 "metrics",
+                "video_codec",
+                "rate_control",
+                "multipass",
+                "video_bitrate_kbps",
+                "max_bitrate_kbps",
+                "qp_crf",
+                "cfr",
+                "keyframe_interval",
+                "preset",
+                "profile",
             ];
             reject_unknown_fields(&Value::Object(fields.clone()), "ab_compare", allowed)?;
             for (field, choices) in [("reference", ["first", "second"]), ("alignment", ["frame", "time"])] {
@@ -1911,11 +1921,122 @@ fn validate_ab_compare_option_fields(
                 .ok_or("The ab_compare metrics flag must be a switch")?;
         }
     }
+    for (field, choices) in [
+        (
+            "video_codec",
+            &[
+                "auto",
+                "h264",
+                "h264_intra",
+                "hevc",
+                "prores",
+                "prores_hq",
+                "prores_lt",
+                "prores_proxy",
+            ][..],
+        ),
+        (
+            "rate_control",
+            &["vbr", "cbr", "crf", "cqp", "lossless", "abr"][..],
+        ),
+        ("multipass", &["single", "quarter_res", "full_res"][..]),
+        (
+            "preset",
+            &[
+                "ultrafast",
+                "fast",
+                "balanced",
+                "quality",
+                "max_quality",
+                "low_latency",
+            ][..],
+        ),
+        (
+            "profile",
+            &["baseline", "main", "high", "main10", "high422", "high444"][..],
+        ),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null()) {
+                let text = val
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .ok_or_else(|| format!("The ab_compare {field} must be text"))?;
+                if !choices.contains(&text.as_str()) {
+                    return Err(format!(
+                        "Unknown ab_compare {field} {text:?}; expected one of {}",
+                        choices.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    let mut target_kbps: Option<u64> = None;
+    if let Some(val) = fields.get("video_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v > 0 && v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare video_bitrate_kbps must be a positive integer")?;
+            target_kbps = Some(n);
+        }
+    }
+    if let Some(val) = fields.get("max_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare max_bitrate_kbps must be a non-negative integer")?;
+            if n > 0 {
+                let effective_target = target_kbps.unwrap_or(6000);
+                if n < effective_target {
+                    return Err(format!(
+                        "The ab_compare max_bitrate_kbps ({n}) must be at least video_bitrate_kbps ({effective_target})"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(val) = fields.get("qp_crf") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= 51)
+                .ok_or("The ab_compare qp_crf must be an integer between 0 and 51")?;
+        }
+    }
+    if let Some(val) = fields.get("cfr") {
+        if !(allow_null && val.is_null()) {
+            val.as_bool()
+                .ok_or("The ab_compare cfr flag must be a switch")?;
+        }
+    }
+    if let Some(val) = fields.get("keyframe_interval") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare keyframe_interval must be a non-negative integer")?;
+        }
+    }
     Ok(())
 }
 
 fn validate_ab_compare_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
-    const SAVED_FIELDS: &[&str] = &["mode", "split_ratio", "difference_gain", "metrics"];
+    const SAVED_FIELDS: &[&str] = &[
+        "mode",
+        "split_ratio",
+        "difference_gain",
+        "metrics",
+        "video_codec",
+        "rate_control",
+        "multipass",
+        "video_bitrate_kbps",
+        "max_bitrate_kbps",
+        "qp_crf",
+        "cfr",
+        "keyframe_interval",
+        "preset",
+        "profile",
+    ];
     reject_unknown_fields(&Value::Object(values.clone()), "ab_compare", SAVED_FIELDS)?;
     validate_ab_compare_option_fields(values, false)
 }

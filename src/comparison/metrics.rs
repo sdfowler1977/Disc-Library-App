@@ -335,6 +335,16 @@ fn compare_frames(
     budget: &BudgetGuard,
     parallel_rows: bool,
 ) -> R<FrameMetrics> {
+    compare_frames_with_delta(first, second, budget, parallel_rows, None)
+}
+
+fn compare_frames_with_delta(
+    first: &Frame,
+    second: &Frame,
+    budget: &BudgetGuard,
+    parallel_rows: bool,
+    device_delta: Option<&[f32]>,
+) -> R<FrameMetrics> {
     let pixels = first
         .width
         .checked_mul(first.height)
@@ -347,9 +357,57 @@ fn compare_frames(
     } else {
         1
     };
+    let fast_rgb8 = first.precise.is_none() && second.precise.is_none();
     let reduce = |band: usize, acc: &mut RowAccum| {
         let stride = pixels.div_ceil(bands);
-        for i in band * stride..((band + 1) * stride).min(pixels) {
+        let lo = band * stride;
+        let hi = ((band + 1) * stride).min(pixels);
+        if lo >= hi {
+            return;
+        }
+        if let Some(delta) = device_delta {
+            // Readback-verified GPU/NPU signed channel deltas (planar [C][pixels]).
+            let mut sq = [0u64; 3];
+            let mut ab = [0u64; 3];
+            let mut peak8 = (acc.peak / 257) as u8;
+            let mut worst = acc.worst;
+            let mut changed = 0usize;
+            for i in lo..hi {
+                let dr = delta[i].abs().round() as u8;
+                let dg = delta[pixels + i].abs().round() as u8;
+                let db = delta[2 * pixels + i].abs().round() as u8;
+                ab[0] += u64::from(dr);
+                ab[1] += u64::from(dg);
+                ab[2] += u64::from(db);
+                sq[0] += u64::from(dr) * u64::from(dr);
+                sq[1] += u64::from(dg) * u64::from(dg);
+                sq[2] += u64::from(db) * u64::from(db);
+                let p = dr.max(dg).max(db);
+                if p != 0 {
+                    changed += 1;
+                    if p > peak8 {
+                        peak8 = p;
+                        worst = i;
+                    }
+                }
+            }
+            for c in 0..3 {
+                acc.absolute[c] += u128::from(ab[c]) * 257u128;
+                acc.squared[c] += u128::from(sq[c]) * (257u128 * 257u128);
+            }
+            let peak16 = u16::from(peak8) * 257;
+            if peak16 > acc.peak {
+                acc.peak = peak16;
+                acc.worst = worst;
+            }
+            acc.changed += changed;
+            return;
+        }
+        if fast_rgb8 {
+            reduce_rgb8_band(&first.rgb[lo * 3..hi * 3], &second.rgb[lo * 3..hi * 3], lo, acc);
+            return;
+        }
+        for i in lo..hi {
             let a = first.sample(i);
             let b = second.sample(i);
             let mut peak = 0;

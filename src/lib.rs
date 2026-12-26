@@ -91,6 +91,8 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
+    #[path = "prores.rs"]
+    pub mod prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]

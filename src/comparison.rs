@@ -26,7 +26,9 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value};
 
-use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+use crate::container_recording::{
+    ContainerEncodeOptions, ContainerMediaSink, RecordingContainer, RecordingVideoCodec,
+};
 #[cfg(test)]
 use crate::media_pipeline::compute::parallel_map;
 use crate::media_pipeline::compute::ComputeTopology;
@@ -48,9 +50,133 @@ const MODES: [&str; 5] = [
 /// video container is asked for.
 const STILL_VIDEO_FPS: (u32, u32) = (25, 1);
 
-/// The mux rate the comparison videos carry, matching the product's render
-/// default.
+/// Default mux rate for comparison videos when no explicit bitrate is given.
 const VIDEO_BITRATE_KBPS: u32 = 6000;
+
+const VIDEO_CODEC_CHOICES: [&str; 8] = [
+    "auto",
+    "h264",
+    "h264_intra",
+    "hevc",
+    "prores",
+    "prores_hq",
+    "prores_lt",
+    "prores_proxy",
+];
+const RATE_CONTROL_CHOICES: [&str; 6] = ["vbr", "cbr", "crf", "cqp", "lossless", "abr"];
+const MULTIPASS_CHOICES: [&str; 3] = ["single", "quarter_res", "full_res"];
+const PRESET_CHOICES: [&str; 6] = [
+    "ultrafast",
+    "fast",
+    "balanced",
+    "quality",
+    "max_quality",
+    "low_latency",
+];
+const PROFILE_CHOICES: [&str; 6] = ["baseline", "main", "high", "main10", "high422", "high444"];
+
+#[derive(Clone, Debug)]
+struct VideoExportSettings {
+    video_codec: RecordingVideoCodec,
+    rate_control: String,
+    multipass: String,
+    video_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    qp_crf: u8,
+    cfr: Option<bool>,
+    keyframe_interval: Option<u32>,
+    preset: String,
+    profile: String,
+}
+
+fn choice_of(x: &Value, key: &str, default: &str, allowed: &[&str]) -> R<String> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if allowed.contains(&trimmed.as_str()) {
+                Ok(trimmed)
+            } else {
+                Err(format!(
+                    "Unknown ab_compare {key} {raw:?}; expected one of {}",
+                    allowed.join(", ")
+                ))
+            }
+        }
+        Some(other) => Err(format!("The ab_compare {key} must be text, got {other:?}")),
+    }
+}
+
+fn optional_u32_of(x: &Value, key: &str) -> R<Option<u32>> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("The ab_compare {key} must be a non-negative integer"))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("The ab_compare {key} exceeds 32-bit range"))
+        }
+    }
+}
+
+fn optional_bool_of(x: &Value, key: &str) -> R<Option<bool>> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("The ab_compare {key} must be a switch")),
+    }
+}
+
+fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
+    let codec_name = choice_of(x, "video_codec", "h264", &VIDEO_CODEC_CHOICES)?;
+    let video_codec = RecordingVideoCodec::parse(&codec_name)?;
+    let rate_control = choice_of(x, "rate_control", "vbr", &RATE_CONTROL_CHOICES)?;
+    let multipass = choice_of(x, "multipass", "single", &MULTIPASS_CHOICES)?;
+    let video_bitrate_kbps = match optional_u32_of(x, "video_bitrate_kbps")? {
+        None => VIDEO_BITRATE_KBPS,
+        Some(0) => return Err("The ab_compare video_bitrate_kbps must be greater than zero".into()),
+        Some(v) => v,
+    };
+    let max_bitrate_kbps = match optional_u32_of(x, "max_bitrate_kbps")? {
+        None | Some(0) => None,
+        Some(max_br) => {
+            if max_br < video_bitrate_kbps {
+                return Err(format!(
+                    "The ab_compare max_bitrate_kbps ({max_br}) must be at least video_bitrate_kbps ({video_bitrate_kbps})"
+                ));
+            }
+            Some(max_br)
+        }
+    };
+    let qp_crf = match optional_u32_of(x, "qp_crf")? {
+        None => 18u8,
+        Some(v) if v <= 51 => v as u8,
+        Some(v) => return Err(format!("The ab_compare qp_crf {v} must sit between 0 and 51")),
+    };
+    let cfr = optional_bool_of(x, "cfr")?;
+    let keyframe_interval = match optional_u32_of(x, "keyframe_interval")? {
+        None | Some(0) => None,
+        Some(kf) => Some(kf),
+    };
+    let preset = choice_of(x, "preset", "balanced", &PRESET_CHOICES)?;
+    let profile = choice_of(x, "profile", "high", &PROFILE_CHOICES)?;
+    Ok(VideoExportSettings {
+        video_codec,
+        rate_control,
+        multipass,
+        video_bitrate_kbps,
+        max_bitrate_kbps,
+        qp_crf,
+        cfr,
+        keyframe_interval,
+        preset,
+        profile,
+    })
+}
 
 /// The smallest picture the container muxers accept.
 const MIN_VIDEO_EDGE: usize = 16;
@@ -229,6 +355,7 @@ include!("comparison/pictures.rs");
 include!("comparison/stills.rs");
 include!("comparison/resampling.rs");
 include!("comparison/metrics.rs");
+include!("comparison/simd.rs");
 include!("comparison/views.rs");
 include!("comparison/publication.rs");
 include!("comparison/inspection.rs");
@@ -834,7 +961,7 @@ fn path_of(x: &Value, key: &str) -> R<PathBuf> {
 }
 
 pub fn operation(input: &Value) -> R<Value> {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 19] = [
         "reference",
         "alignment",
         "source",
@@ -844,6 +971,16 @@ pub fn operation(input: &Value) -> R<Value> {
         "split_ratio",
         "difference_gain",
         "metrics",
+        "video_codec",
+        "rate_control",
+        "multipass",
+        "video_bitrate_kbps",
+        "max_bitrate_kbps",
+        "qp_crf",
+        "cfr",
+        "keyframe_interval",
+        "preset",
+        "profile",
     ];
     if let Some(object) = input.as_object() {
         for key in object.keys() {
@@ -870,6 +1007,7 @@ pub fn operation(input: &Value) -> R<Value> {
         return Err("The ab_compare difference_gain must be larger than zero".into());
     }
     let want_metrics = bool_of(input, "metrics", false)?;
+    let video_encode = video_export_settings_of(input)?;
     let format = parse_output_format(&output)?;
     let sidecar_path = want_metrics.then(|| metrics_sidecar_path(&output));
 
@@ -894,7 +1032,16 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 
     check_cancelled()?;
-    export(input, output, format, sidecar_path, mode, split_ratio, gain)
+    export(
+        input,
+        output,
+        format,
+        sidecar_path,
+        mode,
+        split_ratio,
+        gain,
+        video_encode,
+    )
 }
 
 #[cfg(test)]

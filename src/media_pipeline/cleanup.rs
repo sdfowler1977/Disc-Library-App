@@ -769,6 +769,10 @@ pub struct MotionField {
     pub motion: Vec<Motion>,
     /// The residual a block has to stay inside to be averaged, in code values.
     pub limit: f64,
+    /// Median block MAD of stationary/matched zero-mean noise blocks (`0.0` on
+    /// clean or high-motion scenes so dark-scene protection stays at its
+    /// tightest envelope).
+    pub(crate) noise_floor: f64,
 }
 
 /// The best match a block found, before the pair of pictures has decided
@@ -911,12 +915,49 @@ fn measure_motion_with_cap(
         })
         .collect();
     let mut residuals: Vec<f64> = motions.iter().map(|motion| motion.residual).collect();
+    // Distinguish zero-mean temporal sensor/film noise on stationary scenes from
+    // structured dark/bright motion jumps: a zero-mean noisy block has small
+    // block-mean shift even when pixel-by-pixel MAD exceeds 11, whereas moving
+    // foreground/background transitions carry large mean shifts.
+    let mut zero_mean_residuals = Vec::new();
+    let mut mean_shifts = Vec::with_capacity(motions.len());
+    for (idx, motion) in motions.iter().enumerate() {
+        let bx = idx % across;
+        let by = idx / across;
+        let ms = block_mean_shift(
+            current,
+            reference,
+            width,
+            height,
+            bx * block,
+            by * block,
+            motion.dx,
+            motion.dy,
+            block,
+        );
+        mean_shifts.push(ms);
+        if ms <= 4.5 {
+            zero_mean_residuals.push(motion.residual);
+        }
+    }
+    let noise_floor = if !motions.is_empty()
+        && zero_mean_residuals.len() * 100 >= motions.len() * 50
+    {
+        middle(&mut zero_mean_residuals)
+    } else {
+        0.0
+    };
+    let effective_cap = if noise_floor > 3.5 {
+        limit_cap.max((noise_floor * 1.75).min(22.0))
+    } else {
+        limit_cap
+    };
     // Hard ceiling prevents fast-motion / action frames from inflating `limit`
     // to 50-60 luma levels and falsely matching unrelated background blocks.
-    let limit = (middle(&mut residuals) * 2.0 + 3.0).min(limit_cap);
+    let limit = (middle(&mut residuals) * 2.0 + 3.0).min(effective_cap);
     let mut unmatched = 0usize;
-    for motion in motions.iter_mut() {
-        motion.matched = motion.residual <= limit;
+    for (motion, &ms) in motions.iter_mut().zip(&mean_shifts) {
+        motion.matched = motion.residual <= limit && (noise_floor <= 3.5 || ms <= 8.0);
         if !motion.matched {
             unmatched += 1;
         }
@@ -935,6 +976,47 @@ fn measure_motion_with_cap(
         down,
         motion: motions,
         limit,
+        noise_floor,
+    }
+}
+
+/// Absolute difference between the mean luma of a block and its matched
+/// reference block. Zero-mean temporal noise stays near 0, whereas occlusions
+/// and unmatched moving edges exhibit large mean shifts.
+#[allow(clippy::too_many_arguments)]
+fn block_mean_shift(
+    current: &[u8],
+    reference: &[u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    dx: i32,
+    dy: i32,
+    size: usize,
+) -> f64 {
+    let mut sum_diff = 0i64;
+    let mut count = 0i64;
+    for row in 0..size {
+        let cy = (y + row) as i32;
+        if cy >= height as i32 {
+            break;
+        }
+        for col in 0..size {
+            let cx = (x + col) as i32;
+            if cx >= width as i32 {
+                break;
+            }
+            let a = i64::from(current[cy as usize * width + cx as usize]);
+            let b = i64::from(sample(reference, width, height, cx + dx, cy + dy));
+            sum_diff += a - b;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_diff.abs() as f64) / (count as f64)
     }
 }
 
@@ -1126,11 +1208,18 @@ pub fn compensate_with_workers(
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
     let limit = field.limit;
-    let sub_limit = (limit + 2.0).min(limit + 3.0);
+    let sub_limit = if field.noise_floor > 3.5 {
+        (limit + 4.0).min(26.0)
+    } else {
+        limit + 2.0
+    };
     // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
     // mosaic block boundaries and zero ghost tracers on dark or bright motion.
     let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
         (14.0, 26.0)
+    } else if field.noise_floor > 3.5 {
+        let nf = field.noise_floor as f32;
+        ((nf * 2.0).clamp(5.5, 28.0), (nf * 3.2).clamp(13.0, 44.0))
     } else {
         (5.5, 13.0)
     };
@@ -1451,6 +1540,7 @@ fn finalize_field(found: &[Found], block: usize, across: usize, down: usize) -> 
         down,
         motion: motions,
         limit,
+        noise_floor: 0.0,
     }
 }
 
@@ -1480,6 +1570,7 @@ fn scale_motion_field_for_chroma(luma_field: &MotionField, cw: usize, ch: usize)
         down: cd,
         motion,
         limit: (luma_field.limit * 0.75).min(8.0),
+        noise_floor: 0.0,
     }
 }
 
@@ -1643,9 +1734,16 @@ unsafe fn compensate_row(
     let block = field.block;
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
-    let sub_limit = (field.limit + 2.0).min(20.0);
+    let sub_limit = if field.noise_floor > 3.5 {
+        (field.limit + 4.0).min(26.0)
+    } else {
+        (field.limit + 2.0).min(20.0)
+    };
     let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
         (14.0, 26.0)
+    } else if field.noise_floor > 3.5 {
+        let nf = field.noise_floor as f32;
+        ((nf * 2.0).clamp(5.5, 28.0), (nf * 3.2).clamp(13.0, 44.0))
     } else {
         (5.5, 13.0)
     };

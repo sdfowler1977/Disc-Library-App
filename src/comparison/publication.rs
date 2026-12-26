@@ -187,7 +187,10 @@ fn reserve_temp_sibling(target: &Path) -> R<(TempFileGuard, std::fs::File)> {
         let mut entropy = [0; 16];
         getrandom::fill(&mut entropy).map_err(|e| e.to_string())?;
         let dir = parent.join(format!(".comparison-{:032x}", u128::from_le_bytes(entropy)));
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

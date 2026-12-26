@@ -3814,6 +3814,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("ab_compare.split_ratio", "Split position: the fraction of the picture showing the first input", ValueType::Float, Unit::Fraction, SettingValue::Float(0.5), Rule::Fraction, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.difference_gain", "Amplification applied to the pixel difference in difference and heatmap views", ValueType::Float, Unit::None, SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.metrics", "Write a JSON metrics summary beside the comparison output", ValueType::Bool, Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.video_codec", "Comparison video export codec (H.264, H.264 All-Intra, HEVC, or ProRes 422 mezzanine)", ValueType::Text, Unit::Choice, SettingValue::Text("h264".into()), Rule::Choice(&["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.rate_control", "Comparison video rate control mode (VBR, CBR, CRF, CQP, lossless, ABR)", ValueType::Text, Unit::Choice, SettingValue::Text("vbr".into()), Rule::Choice(&["vbr", "cbr", "crf", "cqp", "lossless", "abr"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.multipass", "Comparison video multipass mode (single, quarter_res, or full_res two-pass)", ValueType::Text, Unit::Choice, SettingValue::Text("single".into()), Rule::Choice(&["single", "quarter_res", "full_res"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.video_bitrate_kbps", "Comparison video target bitrate in kilobits per second", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(6000), Rule::Positive, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.max_bitrate_kbps", "Comparison video peak bitrate ceiling in kilobits per second (zero auto)", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.qp_crf", "Comparison video constant quality QP / CRF level", ValueType::Int, Unit::Level, SettingValue::Int(18), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.cfr", "Force constant frame rate output on comparison video export", ValueType::Bool, Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.keyframe_interval", "Comparison video keyframe interval in frames (zero auto, one for all-intra)", ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.preset", "Comparison video encoder preset", ValueType::Text, Unit::Choice, SettingValue::Text("balanced".into()), Rule::Choice(&["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.profile", "Comparison video bitstream profile", ValueType::Text, Unit::Choice, SettingValue::Text("high".into()), Rule::Choice(&["baseline", "main", "high", "main10", "high422", "high444"]), BOTH_MODES, 2));
     entries.push(descriptor(
         "burn.write_speed",
         "Optical write speed (zero for maximum)",
@@ -4485,7 +4495,17 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &[
+                "auto",
+                "h264",
+                "h264_intra",
+                "hevc",
+                "prores",
+                "prores_hq",
+                "prores_lt",
+                "prores_proxy",
+                "av1",
+            ],
         ),
         (
             "output.rate_control",

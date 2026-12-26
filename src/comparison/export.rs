@@ -28,6 +28,7 @@ fn write_json(file: &mut std::fs::File, value: &Value) -> R<()> {
         .map_err(|e| format!("Cannot write comparison measurements: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export(
     input: &Value,
     output: PathBuf,
@@ -36,6 +37,7 @@ fn export(
     mode: String,
     split_ratio: f64,
     gain: f64,
+    video_encode: VideoExportSettings,
 ) -> R<Value> {
     clear_preview();
     reset_view_execution();
@@ -61,6 +63,7 @@ fn export(
     let height = a.height;
     let mut stage = None;
     let mut sink = None;
+    let mut video_cfr = true;
     let (out_w, out_h, work) = if let OutputFormat::Video(container) = format {
         let w = width.checked_add(width % 2).ok_or("Video width overflow")?;
         let h = height
@@ -90,10 +93,21 @@ fn export(
             w,
             h,
             a.fps.unwrap_or(STILL_VIDEO_FPS),
-            VIDEO_BITRATE_KBPS,
+            video_encode.video_bitrate_kbps,
             None,
         );
-        options.cfr = !sources.timed;
+        options.video_codec = video_encode.video_codec;
+        options.rate_control = video_encode.rate_control.clone();
+        options.multipass = video_encode.multipass.clone();
+        options.max_bitrate_kbps = video_encode.max_bitrate_kbps;
+        options.qp_crf = video_encode.qp_crf;
+        options.cfr = video_encode.cfr.unwrap_or(!sources.timed);
+        if let Some(kf) = video_encode.keyframe_interval {
+            options.keyframe_interval_frames = kf;
+        }
+        options.preset = video_encode.preset.clone();
+        options.profile = video_encode.profile.clone();
+        video_cfr = options.cfr;
         sink = Some(ContainerMediaSink::create_with_file(
             guard.path(),
             file,
@@ -140,9 +154,16 @@ fn export(
                 &work,
                 parallel,
                 |left, right, paired, frame_budget| {
-                    let m = compare_frames(left, right, frame_budget, parallel)?;
+                    let device_delta = accelerated_delta(left, right, frame_budget);
+                    let m = compare_frames_with_delta(
+                        left,
+                        right,
+                        frame_budget,
+                        parallel,
+                        device_delta.as_deref(),
+                    )?;
                     if index == 0 || sink.is_some() {
-                        let rendered = render_comparison(
+                        let rendered = render_comparison_with_delta(
                             &mode,
                             left,
                             right,
@@ -150,13 +171,14 @@ fn export(
                             gain,
                             frame_budget,
                             parallel,
+                            device_delta.as_deref(),
                         )?;
                         if let Some(encoder) = sink.as_mut() {
                             let encoded = frame_budget
                                 .with_reserved(rendered.resident(), "rendered frame")?;
                             let bgra = frame_to_even_bgra(&rendered, out_w, out_h, &encoded)?;
                             check_cancelled()?;
-                            if sources.timed {
+                            if !video_cfr && sources.timed {
                                 let (pts, span) = sources.reference_interval(index)?;
                                 encoder.push_bgra_vfr(&bgra, pts / 1000, span / 1000)?;
                             } else {
@@ -184,9 +206,11 @@ fn export(
         }
         check_cancelled()?;
     }
-    if let Some(encoder) = sink {
-        encoder.finish()?;
-    }
+    let encode_report = if let Some(encoder) = sink {
+        Some(encoder.finish_with_report()?)
+    } else {
+        None
+    };
     let staged_output = stage.ok_or("Comparison produced no picture")?;
     let staged_output = if matches!(format, OutputFormat::Video(RecordingContainer::HybridMp4)) {
         check_cancelled()?;
@@ -214,14 +238,43 @@ fn export(
     check_cancelled()?;
     let committed_sidecar = commit_pair(staged_output, &output, staged_sidecar)?;
     let absolute = std::path::absolute(&output).unwrap_or(output);
-    Ok(json!({
+    let mut response = json!({
         "output":absolute.display().to_string(),
         "format":match &format {OutputFormat::Png=>"png",OutputFormat::Bmp=>"bmp",OutputFormat::Video(c)=>c.key()},
         "width":out_w,"height":out_h,"frames":sources.count,"mode":mode,"split_ratio":split_ratio,"difference_gain":gain,
         "reference":reference,"alignment":alignment,"mismatch":sources.mismatch,"first":input_json(first),"second":input_json(second),
         "metrics":aggregate,"metrics_path":committed_sidecar,
         "execution":{"cpu_workers":ROW_WORKERS.with(|n|n.get()),"cpu_cores":topology.cpu_cores,
+            "simd_isa":active_simd_isa(),
+            "compute_topology":{
+                "cpu_cores":topology.cpu_cores,
+                "default_workers":topology.default_workers,
+                "memory_policy":work.mode.label(),
+                "accelerators_enabled":accelerators_enabled_by_policy(),
+            },
             "metrics_precision":"u16 samples, u128 sums, f64 SSIM","view":view_execution(),
             "elapsed_us":started.elapsed().as_micros().min(u64::MAX as u128) as u64}
-    }))
+    });
+    if let Some(rep) = encode_report {
+        response["encode"] = json!({
+            "container": match &format { OutputFormat::Video(c) => c.key(), _ => rep.container.as_str() },
+            "video_codec": rep.video_codec,
+            "rate_control": rep.rate_control,
+            "multipass": rep.multipass,
+            "passes_executed": rep.passes_executed,
+            "pass1_width": rep.pass1_width,
+            "pass1_height": rep.pass1_height,
+            "pass1_frames": rep.pass1_frames,
+            "pass2_frames": rep.pass2_frames,
+            "frames_encoded": rep.frames_encoded,
+            "target_bitrate_kbps": rep.target_bitrate_kbps,
+            "max_bitrate_kbps": rep.max_bitrate_kbps,
+            "achieved_bitrate_kbps": rep.achieved_bitrate_kbps,
+            "qp_crf": rep.qp_crf,
+            "cfr": rep.cfr,
+            "keyframe_interval_frames": rep.keyframe_interval_frames,
+            "video_bytes": rep.video_bytes,
+        });
+    }
+    Ok(response)
 }

@@ -3984,6 +3984,31 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
         );
     }
 
+    if let Some(encode) = response.get("encode").filter(|v| v.is_object()) {
+        let codec = encode["video_codec"].as_str().unwrap_or("h264");
+        let rc = encode["rate_control"].as_str().unwrap_or("vbr");
+        let passes = encode["passes_executed"].as_u64().unwrap_or(1);
+        let multipass = encode["multipass"].as_str().unwrap_or("single");
+        let target_kbps = encode["target_bitrate_kbps"].as_u64().unwrap_or(0);
+        let achieved_kbps = encode["achieved_bitrate_kbps"].as_u64().unwrap_or(0);
+        let timing = if encode["cfr"].as_bool().unwrap_or(true) {
+            "CFR"
+        } else {
+            "VFR"
+        };
+        let mut parts = vec![
+            format!("Codec {codec}"),
+            format!("Rate {rc}"),
+            format!("Passes {passes} ({multipass})"),
+            format!("Bitrate {achieved_kbps} kbps (target {target_kbps} kbps)"),
+            timing.to_owned(),
+        ];
+        if let Some(max_kbps) = encode["max_bitrate_kbps"].as_u64() {
+            parts.push(format!("Max {max_kbps} kbps"));
+        }
+        push_wrapped(&mut lines, format!("Encode: {}", parts.join("  ·  ")));
+    }
+
     if let Some(sidecar) = response["metrics_path"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -5802,6 +5827,7 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("metrics".into(), effective_metrics);
+                self.operation.bool_defaults.insert("cfr".into(), true);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "output_projector" {

@@ -850,6 +850,14 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(properties["metrics"]["type"], "boolean");
     assert_eq!(properties["reference"]["enum"],json!(["first","second"]));
     assert_eq!(properties["alignment"]["enum"],json!(["frame","time"]));
+    assert_eq!(properties["video_codec"]["enum"], json!(["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]));
+    assert_eq!(properties["rate_control"]["enum"], json!(["vbr", "cbr", "crf", "cqp", "lossless", "abr"]));
+    assert_eq!(properties["multipass"]["enum"], json!(["single", "quarter_res", "full_res"]));
+    assert_eq!(properties["video_bitrate_kbps"]["minimum"], json!(1));
+    assert_eq!(properties["max_bitrate_kbps"]["minimum"], json!(0));
+    assert_eq!(properties["qp_crf"]["maximum"], json!(51));
+    assert_eq!(properties["cfr"]["type"], "boolean");
+    assert_eq!(properties["keyframe_interval"]["minimum"], json!(0));
     assert_eq!(schema["oneOf"][0]["required"],json!(["source","second","output"]));
     assert_eq!(schema["oneOf"][1]["maxProperties"],1);
     let wrapped=&schema["oneOf"][1]["properties"]["input"]["oneOf"][0];
@@ -1091,6 +1099,16 @@ fn operations_widget_declares_the_ab_compare_control() {
             "split_ratio:float",
             "difference_gain:float",
             "metrics:bool",
+            "video_codec:choice:auto|h264|h264_intra|hevc|prores|prores_hq|prores_lt|prores_proxy",
+            "rate_control:choice:vbr|cbr|crf|cqp|lossless|abr",
+            "multipass:choice:single|quarter_res|full_res",
+            "video_bitrate_kbps:uint",
+            "max_bitrate_kbps:uint",
+            "qp_crf:uint",
+            "cfr:bool",
+            "keyframe_interval:uint",
+            "preset:choice:ultrafast|fast|balanced|quality|max_quality|low_latency",
+            "profile:choice:baseline|main|high|main10|high422|high444",
         ])
     );
 
@@ -2491,4 +2509,149 @@ fn cancelling_a_live_comparison_discards_the_stage_and_keeps_the_server_usable()
     );
     assert_eq!(task["status"]["state"], "completed");
     assert_eq!(png_dimensions(&dir.join("another.png")), (1, 1));
+}
+
+#[test]
+fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_refusals() {
+    let temp = scratch_dir("tunable-video-export");
+    let dir = temp.path();
+    let clip_a = write_video_fixture(dir, "a.m2v", 60);
+    let clip_b = write_video_fixture(dir, "b.m2v", 95);
+
+    // 1. Real two-pass VBR (quarter_res and full_res) with target + max bitrate + CFR.
+    for mp in ["quarter_res", "full_res"] {
+        let out = dir.join(format!("cmp_{mp}.mp4"));
+        let res = comparison(
+            &clip_a,
+            &clip_b,
+            &out,
+            json!({
+                "mode": "side_by_side",
+                "video_codec": "h264",
+                "rate_control": "vbr",
+                "multipass": mp,
+                "video_bitrate_kbps": 1800,
+                "max_bitrate_kbps": 2600,
+                "cfr": true,
+            }),
+        );
+        assert_eq!(res["encode"]["video_codec"], "h264");
+        assert_eq!(res["encode"]["rate_control"], "vbr");
+        assert_eq!(res["encode"]["multipass"], mp);
+        assert_eq!(res["encode"]["passes_executed"], 2);
+        assert_eq!(res["encode"]["pass1_frames"], res["frames"]);
+        assert_eq!(res["encode"]["pass2_frames"], res["frames"]);
+        assert_eq!(res["encode"]["target_bitrate_kbps"], 1800);
+        assert_eq!(res["encode"]["max_bitrate_kbps"], 2600);
+        assert_eq!(res["encode"]["cfr"], true);
+        assert!(res["execution"]["simd_isa"].is_string());
+        assert!(res["execution"]["compute_topology"]["cpu_cores"].as_u64().unwrap() >= 1);
+        // Exported two-pass MP4 reads back cleanly through ab_compare.
+        let rb = comparison(
+            &out,
+            &out,
+            &dir.join(format!("rb_{mp}.png")),
+            json!({"mode": "difference"}),
+        );
+        assert_eq!(rb["metrics"]["identical_frames"], res["frames"]);
+    }
+
+    // 2. Independent CRF mode + H.264 All-Intra edit-ready mezzanine into MP4.
+    let intra_out = dir.join("cmp_intra_crf.mp4");
+    let intra_res = comparison(
+        &clip_a,
+        &clip_b,
+        &intra_out,
+        json!({
+            "mode": "split_vertical",
+            "video_codec": "h264_intra",
+            "rate_control": "crf",
+            "qp_crf": 16,
+            "cfr": true,
+        }),
+    );
+    assert_eq!(intra_res["encode"]["video_codec"], "h264_intra");
+    assert_eq!(intra_res["encode"]["rate_control"], "crf");
+    assert_eq!(intra_res["encode"]["qp_crf"], 16);
+    assert_eq!(intra_res["encode"]["keyframe_interval_frames"], 1);
+    assert_eq!(intra_res["encode"]["passes_executed"], 1);
+
+    // 3. SMPTE RDD 36 ProRes 422 HQ mezzanine into QuickTime .mov + full pixel readback!
+    let prores_mov = dir.join("cmp_prores_hq.mov");
+    let prores_res = comparison(
+        &clip_a,
+        &clip_b,
+        &prores_mov,
+        json!({
+            "mode": "side_by_side",
+            "video_codec": "prores_hq",
+            "cfr": true,
+        }),
+    );
+    assert_eq!(prores_res["encode"]["video_codec"], "prores_hq");
+    assert_eq!(prores_res["encode"]["keyframe_interval_frames"], 1);
+    let prores_bytes = fs::read(&prores_mov).unwrap();
+    assert!(prores_bytes.windows(4).any(|w| w == b"apch"));
+    assert!(prores_bytes.windows(4).any(|w| w == b"icpf"));
+    let prores_rb = comparison(
+        &prores_mov,
+        &prores_mov,
+        &dir.join("prores_rb.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(prores_rb["metrics"]["identical_frames"], prores_res["frames"]);
+
+    // 4. ProRes 422 Standard into Matroska .mkv + readback!
+    let prores_mkv = dir.join("cmp_prores.mkv");
+    let mkv_res = comparison(
+        &clip_a,
+        &clip_b,
+        &prores_mkv,
+        json!({"mode": "heatmap", "video_codec": "prores"}),
+    );
+    assert_eq!(mkv_res["encode"]["video_codec"], "prores");
+    let mkv_rb = comparison(
+        &prores_mkv,
+        &prores_mkv,
+        &dir.join("prores_mkv_rb.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(mkv_rb["metrics"]["identical_frames"], mkv_res["frames"]);
+
+    // 5. Strict validation refusals BEFORE writing any output file.
+    for (name, bad_extra, expected_substr) in [
+        (
+            "bad_max_br.mp4",
+            json!({"video_bitrate_kbps": 4000, "max_bitrate_kbps": 2000}),
+            "max_bitrate_kbps",
+        ),
+        ("bad_qp.mp4", json!({"qp_crf": 77}), "qp_crf"),
+        ("bad_br.mp4", json!({"video_bitrate_kbps": 0}), "video_bitrate_kbps"),
+        (
+            "prores_in_mp4.mp4",
+            json!({"video_codec": "prores"}),
+            "QuickTime",
+        ),
+        (
+            "prores_2pass.mov",
+            json!({"video_codec": "prores", "multipass": "full_res"}),
+            "Two-pass",
+        ),
+    ] {
+        let bad_out = dir.join(name);
+        let mut req = json!({
+            "source": clip_a,
+            "second": clip_b,
+            "output": bad_out,
+        });
+        for (k, v) in bad_extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let err = run_refused(dir, &["--ab-compare", &req.to_string()]);
+        assert!(
+            err.contains(expected_substr),
+            "{name}: expected {expected_substr:?} in error, got: {err}"
+        );
+        assert!(!bad_out.exists(), "{name}: refused export must not create file");
+    }
 }
