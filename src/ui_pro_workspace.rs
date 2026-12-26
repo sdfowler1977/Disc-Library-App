@@ -1129,24 +1129,13 @@ impl App {
         // switcher + Broadcast Transport & Chapter Marker Controls.
         // Choose row geometry strictly from available interior height so every
         // hit target stays >= 24px tall and never overflows the dock bounds.
-        let tr = self.capture_studio.transition();
         let dur = self
             .studio_settings
             .get_int("video.transition_duration_ms")
             .unwrap_or(300);
         let avail = (y + h - 4) - body;
-        let transitions = [
-            ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-            ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-            ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-            ("cs_transition:slide", "Slide", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Slide),
-            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
-            ("cs_transition:fade_to_color", "To color", tr == crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor),
-            ("cs_transition:dip_to_white", "Dip white", tr == crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite),
-            ("cs_transition:morph", "Morph", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Morph),
-        ];
         let containers = [
-            ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),
+            ("pro:container:hybrid_mp4", if iw < 430 { "Hybrid" } else { "Hybrid MP4" }, container == "hybrid_mp4"),
             ("pro:container:mp4", "MP4", container == "mp4"),
             ("pro:container:mkv", "MKV", container == "mkv"),
             ("pro:container:mov", "MOV", container == "mov"),
@@ -1180,15 +1169,22 @@ impl App {
             let spacious = avail >= 214;
             let tr_h = if spacious { 26 } else { 24 };
             let label_y = if spacious { body + 3 } else { body + 2 };
-            let tr_y = if spacious { body + 18 } else { body + 16 };
+            let stepper = avail >= 228;
+            let tr_y = if stepper { body + 29 } else if spacious { body + 18 } else { body + 16 };
             c.txt(ix, label_y, iw - 110, "Scene transition", 11, true, SOFT);
-            c.text(ix + iw - 106, label_y, 106, 15, &format!("{dur} ms"), 11, true, CYAN, 2);
-            self.seg_row(c, ix, tr_y, iw, tr_h, &transitions);
+            if stepper {
+                self.btn(c, ix + iw - 144, body + 1, 28, 24, "pro:duration_less", "-", 0);
+                c.center(ix + iw - 116, body + 1, 88, 24, &format!("{dur} ms"), 12, true, CYAN);
+                self.btn(c, ix + iw - 28, body + 1, 28, 24, "pro:duration_more", "+", 0);
+            } else {
+                c.text(ix + iw - 106, label_y, 106, 15, &format!("{dur} ms"), 11, true, CYAN, 2);
+            }
+            self.transition_row(c, ix, tr_y, iw, tr_h);
 
-            let cy = if spacious { body + 50 } else { body + 44 };
+            let cy = if stepper { body + 61 } else if spacious { body + 50 } else { body + 44 };
             self.seg_row(c, ix, cy, iw, 24, &containers);
 
-            let ty = if spacious { body + 80 } else { body + 72 };
+            let ty = if stepper { body + 91 } else if spacious { body + 80 } else { body + 72 };
             let bw = (iw - 8) / 2;
             let bh = if spacious { 28 } else { 26 };
             let step = bh + if spacious { 6 } else { 3 };
@@ -1211,7 +1207,7 @@ impl App {
             // Compact dock (176 <= h < 217): 2 stacked segmented rows + 3×3 button grid.
             c.txt(ix, body + 2, iw - 110, "Scene transition", 11, true, SOFT);
             c.text(ix + iw - 106, body + 2, 106, 14, &format!("{dur} ms"), 11, true, CYAN, 2);
-            self.seg_row(c, ix, body + 16, iw, 24, &transitions);
+            self.transition_row(c, ix, body + 16, iw, 24);
             self.seg_row(c, ix, body + 43, iw, 24, &containers);
 
             let ty = body + 70;
@@ -1238,7 +1234,7 @@ impl App {
             let g = 6;
             let tr_w = (iw * 44) / 100;
             let ct_w = iw - tr_w - g;
-            self.seg_row(c, ix, body + 4, tr_w, 24, &transitions);
+            self.transition_row(c, ix, body + 4, tr_w, 24);
             self.seg_row(c, ix + tr_w + g, body + 4, ct_w, 24, &containers);
 
             let ty = body + 32;
@@ -1614,6 +1610,16 @@ impl App {
             "pro:studio_mode" => {
                 let next = !self.pro_studio_mode_enabled();
                 Some(self.apply_studio_json_setting("studio.studio_mode", if next { "true" } else { "false" }))
+            }
+            "pro:duration_less" | "pro:duration_more" => {
+                let key_name = "video.transition_duration_ms";
+                let current = self.studio_settings.get_int(key_name).unwrap_or(300);
+                let next = if key == "pro:duration_more" {
+                    current.saturating_add(50)
+                } else {
+                    current.saturating_sub(50).max(0)
+                };
+                Some(self.apply_studio_json_setting(key_name, &next.to_string()))
             }
             "pro:transition_exec" => {
                 let (_, prev_active, _) = self.mcp.studio_scenes_snapshot();

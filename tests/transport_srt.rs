@@ -1028,6 +1028,26 @@ fn the_module_says_what_it_holds() {
     assert_eq!(link.receiver().base_sequence(), 0);
 }
 
+#[test]
+fn rejected_frame_leaves_the_send_window_usable() {
+    let config = TransportConfig::new(120, 10_000, 1_400, 0, FecMatrix::new(2, 2).unwrap(), 2)
+        .unwrap();
+    let mut sender = Link::new(config.clone(), None, 0).unwrap();
+    let mut receiver = Link::new(config, None, 0).unwrap();
+    let first = sender.send_message(b"config", 0).unwrap();
+    assert!(sender.send_message(&vec![0; 2_000], 1).is_err());
+    assert_eq!(sender.sender().room(), 1);
+    assert_eq!(sender.sender().next_sequence(), 1);
+    let next = sender.send_message(b"frame", 2).unwrap();
+    for (datagram, expected) in [(&first[0], b"config".as_slice()), (&next[0], b"frame".as_slice())] {
+        let LinkEvent::Data(messages) = receiver.on_datagram(datagram, 3).unwrap() else {
+            panic!("expected media data");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload, expected);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The socket path
 // ---------------------------------------------------------------------------

@@ -1130,7 +1130,6 @@ impl App {
         let cs_cfr = self.capture_studio.constant_frame_rate();
         let cs_multi = self.capture_studio.multi_track_audio();
         let cs_track_count = self.capture_studio.audio_tracks().len();
-        let cs_transition = self.capture_studio.transition();
         let cs_retention = self.capture_studio.retention_window_seconds();
         let cs_recording = self.capture_studio.recording();
         let cs_streaming = self.capture_studio.streaming();
@@ -1228,23 +1227,7 @@ impl App {
                 ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
             ],
         );
-        self.seg_row(
-            c,
-            cs_ix + 202,
-            ey,
-            (cs_iw - 202).max(160),
-            26,
-            &[
-                ("cs_transition:cut", "Cut", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-                ("cs_transition:fade", "Fade", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-                ("cs_transition:swipe", "Swipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-                ("cs_transition:slide", "Slide", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Slide),
-                ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
-                ("cs_transition:fade_to_color", "To color", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor),
-                ("cs_transition:dip_to_white", "Dip white", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite),
-                ("cs_transition:morph", "Morph", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Morph),
-            ],
-        );
+        self.transition_row(c, cs_ix + 202, ey, (cs_iw - 202).max(160), 26);
 
         // Transport row
         let ty = cs_body + 106;

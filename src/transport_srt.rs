@@ -3048,13 +3048,27 @@ impl Link {
         self.acknowledgements
     }
 
-    /// Split a message into packets and hand back the datagrams that carry
-    /// them.
-    pub fn send_message(&mut self, payload: &[u8], now_us: u64) -> R<Vec<Vec<u8>>> {
-        let max = if self.key.is_some() {
+    fn fragment_size(&self) -> R<usize> {
+        if self.key.is_some() {
             self.config.max_payload_size().checked_sub(16).filter(|n| *n > 0)
-                .ok_or("datagram too small for authentication tag")?
-        } else { self.config.max_payload_size().max(1) };
+                .ok_or_else(|| "datagram too small for authentication tag".into())
+        } else {
+            Ok(self.config.max_payload_size().max(1))
+        }
+    }
+
+    pub fn message_packets(&self, bytes: usize) -> R<usize> {
+        Ok(bytes.div_ceil(self.fragment_size()?).max(1))
+    }
+
+    /// Split a message into packets and hand back the datagrams that carry
+    /// them. Reserve room for the entire message before advancing either
+    /// sequence. A rejected frame must not leave an unsent gap on the wire.
+    pub fn send_message(&mut self, payload: &[u8], now_us: u64) -> R<Vec<Vec<u8>>> {
+        let max = self.fragment_size()?;
+        if self.message_packets(payload.len())? > self.sender.room() {
+            return Err("the send window is full".into());
+        }
         let message_number = self.next_message_number;
         self.next_message_number = self.next_message_number.wrapping_add(1);
         let chunks: Vec<&[u8]> = if payload.is_empty() {
@@ -3666,7 +3680,9 @@ impl SocketLink {
         let deadline = Instant::now() + timeout;
         let mut messages = Vec::new();
         loop {
-            self.flush()?;
+            // Read queued acknowledgements before preparing retransmissions.
+            // Re-sending a full video window can consume a short poll's entire
+            // budget, starving the socket even while ACKs are waiting in it.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -3695,7 +3711,17 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error) if wait_expired(&error) => {
+                    if Instant::now() < deadline {
+                        self.flush()?;
+                    }
+                }
+                // Winsock reports ICMP port-unreachable for a previous UDP
+                // send on the next read, even after a successful final ACK.
+                // Finish this poll and let the link's idle timer govern
+                // disconnects, as on platforms that discard the ICMP reply.
+                #[cfg(windows)]
+                Err(error) if error.raw_os_error() == Some(10054) => break,
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }

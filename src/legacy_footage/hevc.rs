@@ -6,9 +6,13 @@
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
+#[path = "hevc/dec.rs"]
 pub mod dec;
+#[path = "hevc/dsp.rs"]
 mod dsp;
+#[path = "hevc/syntax.rs"]
 mod syntax;
+#[path = "hevc/tables.rs"]
 mod tables;
 
 use crate::hevc_av1::{
@@ -942,6 +946,15 @@ fn decode_nals(
     Ok((sequence.width, sequence.height, frames))
 }
 
+// Only the legacy 8x8 PCM syntax belongs to the original decoder. A readable
+// SPS alone says nothing about the coding units (including our 16x16 output).
+fn is_legacy_pcm(sps: &[u8]) -> bool {
+    parse_sequence(sps).is_ok_and(|s| {
+        s.pcm_enabled && s.min_cb_log2 == 3 && s.max_cb_log2 == 3
+            && s.min_pcm_log2 == 3 && s.max_pcm_log2 == 3
+    })
+}
+
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
 ///
 /// The returned picture bytes are packed RGB24 in display order. Supports both
@@ -982,7 +995,7 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
+            .is_some_and(is_legacy_pcm);
         if sps_is_legacy_pcm {
             return decode_nals(&parameter_sets, &access_units);
         }
@@ -1024,7 +1037,7 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
+        .is_some_and(is_legacy_pcm);
 
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();

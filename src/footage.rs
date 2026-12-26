@@ -291,6 +291,17 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                 usize::from(channels),
                 pcm,
             )
+        } else if track.codec == "fLaC" {
+            if track.audio_specific_config_raw.is_empty() {
+                return Err("MP4 FLAC track is missing its decoder configuration".into());
+            }
+            let mut stream = b"fLaC".to_vec();
+            stream.extend_from_slice(&track.audio_specific_config_raw);
+            for index in 0..track.sizes.len() {
+                stream.extend(mp4::read_sample(&mut file, track, index)?);
+            }
+            let pcm = disc_library::audio_codecs::flac::decode_flac(&stream)?;
+            Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
         } else if track.codec == "alac" {
             let mut samples = Vec::with_capacity(track.sizes.len());
             for index in 0..track.sizes.len() {

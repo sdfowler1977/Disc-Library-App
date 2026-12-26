@@ -1541,6 +1541,18 @@ pub fn start_capture_with_framing_and_container(
         let mut last_v_ts: i64 = -1;
         let mut audio_samples_written: u64 = 0;
         let mut have_frame = false;
+        let mut last_cpu_frame = false;
+        let hold_to = |idx: &mut u64, target: u64, picture: &[u8]| -> R<()> {
+            while *idx < target {
+                sink.write_video(
+                    picture,
+                    cfr_frame_timestamp_hns(*idx, fps),
+                    cfr_frame_duration_hns(*idx, fps),
+                )?;
+                *idx += 1;
+            }
+            Ok(())
+        };
 
         // Prime first frame via DXGI before loop so static screens still produce a real frame immediately
         if let Some(ref mut d) = dxgi {
@@ -1561,6 +1573,9 @@ pub fn start_capture_with_framing_and_container(
                 // rate alone; a variable frame rate recording stamps each picture
                 // from the active wall clock instead.
                 let now_hns = (active.as_nanos() / 100) as i64;
+                if cfr && last_cpu_frame {
+                    hold_to(&mut v_idx, cfr_elapsed_slots(active.as_nanos(), fps.into(), 1), &nv12)?;
+                }
                 let (v_ts, v_dur) = if cfr {
                     (
                         cfr_frame_timestamp_hns(v_idx, fps),
@@ -1649,6 +1664,7 @@ pub fn start_capture_with_framing_and_container(
                     bgra_to_nv12(&bgra, w, h, &mut nv12);
                     sink.write_video(&nv12, v_ts, v_dur)?;
                 }
+                last_cpu_frame = !wrote_gpu;
 
                 // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to the active clock.
                 let mut pcm = if let Some(ref wa) = wasapi {
@@ -1682,6 +1698,22 @@ pub fn start_capture_with_framing_and_container(
             }
         }
 
+        // Hold the last acquired picture through stop even on a static or
+        // slow desktop. Paused time is excluded from both timelines.
+        if last_cpu_frame {
+            let (_, _, active) = pause_snapshot(&pause_c);
+            if cfr {
+                hold_to(&mut v_idx, cfr_final_frame_target(active.as_nanos(), fps.into(), 1), &nv12)?;
+            } else {
+                let end = (active.as_nanos() / 100) as i64;
+                let next = last_v_ts + frame_dur_hns;
+                if end > next {
+                    sink.write_video(&nv12, next, end - next)?;
+                    v_idx += 1;
+                }
+            }
+            frames_c.store(v_idx, Ordering::Relaxed);
+        }
         sink.finalize()?;
         // Tag audio track with ISO 639-2 language code via mp4_mux
         tag_captured_mp4(&out_c);

@@ -89,6 +89,23 @@ impl LiveLink {
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
         bytes.extend_from_slice(&packet.payload);
+        // A frame can span many datagrams. Allow the previous frame's ACK
+        // to arrive within the configured latency before declaring a loss.
+        let needed = self.socket.link().message_packets(bytes.len())?;
+        let latency = Duration::from_micros(self.socket.link().config().latency_us());
+        let started = Instant::now();
+        while self.socket.link().sender().room() < needed {
+            let link = self.socket.link();
+            let remaining = latency.saturating_sub(started.elapsed());
+            if needed > link.sender().capacity() || remaining.is_zero() {
+                return Err(format!(
+                    "the send window is full (kind {}, {} bytes, {needed} packets, {} available of {}, {} acknowledged)",
+                    packet.kind, bytes.len(), link.sender().room(), link.sender().capacity(),
+                    link.sender().base_sequence(),
+                ));
+            }
+            self.socket.receive(remaining.min(Duration::from_millis(5)))?;
+        }
         let sent = self.socket.send_message(&bytes)?;
         self.socket.receive(Duration::from_millis(1))?;
         Ok(sent)
@@ -523,7 +540,12 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
         while packets.len() < count {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("live receive timed out".into());
+                return Err(format!(
+                    "live receive timed out ({} datagrams, {} discarded, next sequence {}, highest {})",
+                    link.socket.datagrams_received(), link.socket.discarded_datagrams(),
+                    link.socket.link().receiver().base_sequence(),
+                    link.socket.link().receiver().highest_sequence(),
+                ));
             }
             for packet in link.receive(left.min(Duration::from_millis(20)))? {
                 packets.push(json!({"kind": packet.kind, "pts_ms": packet.pts_ms,

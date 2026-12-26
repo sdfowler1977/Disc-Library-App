@@ -3004,6 +3004,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             | b".mp2"
             | b".mp3"
             | b"alac"
+            | b"fLaC"
             | b"lpcm"
             | b"sowt"
             | b"twos"
@@ -3050,7 +3051,15 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
-        if &code == b"alac" {
+        if &code == b"fLaC" {
+            // The FLAC configuration box carries the native metadata blocks
+            // after the full-box version and flags. Samples hold the frames.
+            if let Some(dfla) = find_child_box(body, child_offset, b"dfLa") {
+                if let Some(metadata) = dfla.strip_prefix(&[0, 0, 0, 0]) {
+                    audio_specific_config_raw = metadata.to_vec();
+                }
+            }
+        } else if &code == b"alac" {
             let found = find_child_box(body, child_offset, b"alac")
                 .or_else(|| {
                     find_child_box(body, child_offset, b"wave")

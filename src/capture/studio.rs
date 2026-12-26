@@ -49,6 +49,8 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/virtual_camera.rs"]
+pub(crate) mod virtual_camera;
 
 use super::ai;
 use super::analysis::AudioChunk;
@@ -463,7 +465,7 @@ impl StudioSession {
         let active_idx = self.scenes.active;
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
-        // Execute live program transition (`cut`, `fade`, `swipe`, `luma_wipe`) using 16-bit SceneChange.
+        // Composite the live scene change before applying the shared video filters.
         if let Some(mut tr) = self.active_transition.take() {
             let start_ms = *tr.start_pts_ms.get_or_insert(pts_ms);
             let elapsed = pts_ms.saturating_sub(start_ms);

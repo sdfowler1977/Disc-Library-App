@@ -3891,6 +3891,22 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "scene_transitions" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{} × {} · {frames} video frames", resp["width"], resp["height"]));
+            }
+            if let Some(tracks) = resp["audio_tracks"].as_u64() {
+                let frames = resp.get("audio_frames").unwrap_or(&resp["frames"]);
+                lines.push(format!("Audio tracks {tracks} · {frames} sample frames"));
+            }
+            if let Some(path) = resp["output"].as_str() {
+                lines.push(format!("Output  {path}"));
+            }
+            if !lines.is_empty() {
+                return Some((lines, "Scene transition"));
+            }
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4290,7 +4306,17 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
-        if self.kind == "dvd_nav" {
+        if self.kind == "scene_transitions" {
+            let stinger = self.field("style") == "stinger";
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                if key.starts_with("stinger") || key == "matte" {
+                    stinger
+                } else {
+                    !stinger || !matches!(key, "duration_seconds" | "color" | "easing")
+                }
+            });
+        } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         } else if self.kind == "library_catalog" {
@@ -5603,6 +5629,21 @@ impl App {
             self.operation.refreshing = false;
             self.operation.height.clear();
             self.operation.bitrate.clear();
+            if value == "scene_transitions" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for spec in widget_list(value, "fields") {
+                    let key = spec.split(':').next().unwrap_or_default();
+                    let saved = match &defaults[key] {
+                        OperationValue::String(s) => s.clone(),
+                        OperationValue::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    if let Some(field) = self.operation.field_mut(key) {
+                        *field = saved;
+                    }
+                }
+                self.operation.fields.entry("style".into()).or_insert_with(|| "cross_fade".into());
+            }
             if value == "streaming_outputs" {
                 self.operation.id.clear();
             }
@@ -7997,6 +8038,73 @@ mod operation_tests {
         let stopped = crate::engine_cli::gui_operation("render_queue", &stop.to_string()).unwrap();
         assert_eq!(stopped["enabled"], false);
     }
+    #[test]
+    fn scene_transitions_panel_renders_stingers_and_restores_live_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("scene-transitions-panel");
+        let clip = |name: &str, frames, level| {
+            let path = data.path.join(name);
+            fs::write(&path, generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64, height: 32, frame_count: frames, aspect: VideoAspect::Ratio4x3,
+                telecined: false, letterboxed: false, luma_level: level,
+            })).unwrap();
+            path
+        };
+        let first = clip("first.m2v", 8, 65);
+        let second = clip("second.m2v", 8, 180);
+        let overlay = clip("overlay.m2v", 4, 70);
+        let output = data.path.join("transition.mp4");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.apply_studio_json_setting("scene_transitions", r#"{"style":"slide","shape":"linear","duration_seconds":0.08}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:scene_transitions").unwrap();
+        assert_eq!(app.operation.field("style"), "slide");
+        assert_eq!(app.operation.field("duration_seconds"), "0.08");
+        app.action("op:choice:style:stinger").unwrap();
+        app.action("op:choice:shape:smooth").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:stinger_point_ms"));
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
+        for (key, value) in [
+            ("source", first.to_str().unwrap()), ("second", second.to_str().unwrap()),
+            ("output", output.to_str().unwrap()), ("stinger", overlay.to_str().unwrap()),
+            ("stinger_point_ms", "80"), ("bitrate_kbps", "600"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        let payload = app.operation.payload().unwrap();
+        let request = crate::engine_cli::operation_input("scene_transitions", &payload, true).unwrap();
+        assert_eq!(request["style"], "stinger");
+        assert_eq!(request["shape"], "smooth");
+        assert_eq!(request["stinger_point_ms"], 80);
+        execute(&mut app, &mut canvas);
+        let receipt = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(receipt["video_frames"], 12);
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 12);
+        let (lines, _) = operation_result_lines("scene_transitions", Some(receipt), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("12 video frames")));
+        app.action("op:choice:style:slide").unwrap();
+        let next: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(next.get("stinger").is_none() && next.get("stinger_point_ms").is_none());
+        app.action("capmode:professional").unwrap();
+        app.action("cs_transition:morph").unwrap();
+        app.action("pro:duration_more").unwrap();
+        assert_eq!(app.studio_settings.get_int("video.transition_duration_ms").unwrap(), 350);
+        app.action("pro:duration_less").unwrap();
+        app.apply_studio_json_setting("video.transition_kind", "dip_to_white").unwrap();
+        assert_eq!(app.capture_studio.transition().label(), "dip_to_white");
+        let mut reopened = App::new(start(true));
+        assert_eq!(reopened.capture_studio.transition().label(), "dip_to_white");
+        reopened.action("pro:scene_add").unwrap();
+        reopened.pro_preview_scene = 0;
+        reopened.action("pro:transition_exec").unwrap();
+        assert_eq!(reopened.pro_gui_transition.as_ref().map(|tr| (tr.2.as_str(), tr.3)), Some(("dip_to_white", 300)));
+    }
+
     #[test]
     fn expanded_operation_fields_build_typed_payloads() {
         let _lock = crate::overrides::test_env_lock();

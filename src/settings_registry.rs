@@ -3638,7 +3638,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "scene_transitions",
-        "Scene transition (source, second, output, style, direction, softness_px, color, easing, matte, shape, duration_seconds, stinger, stinger_point_ms, stinger_fade_in_ms, stinger_fade_out_ms, bitrate_kbps)",
+        "Scene transition (source or source_path, second, output, style, direction, softness_px, color, easing, matte, shape, duration_seconds, stinger, stinger_point_ms, stinger_fade_in_ms, stinger_fade_out_ms, bitrate_kbps, media, format)",
         r#"{"shape":"equal_power"}"#,
     ),
     (
@@ -3801,6 +3801,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
+];
+
+/// Live transitions use a name alone. File-backed stingers also require a clip.
+pub const LIVE_TRANSITIONS: &[&str] = &[
+    "cut", "cross_fade", "fade", "dissolve", "swipe", "wipe", "slide", "luma_wipe",
+    "fade_to_color", "dip_to_black", "dip_to_white", "morph",
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -4584,20 +4590,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "video.transition_kind",
             "Default scene transition",
             "fade",
-            &[
-                "cut",
-                "cross_fade",
-                "fade",
-                "dissolve",
-                "swipe",
-                "wipe",
-                "slide",
-                "luma_wipe",
-                "fade_to_color",
-                "dip_to_black",
-                "dip_to_white",
-                "morph",
-            ],
+            LIVE_TRANSITIONS,
         ),
         (
             "hotkeys.focus_behavior",

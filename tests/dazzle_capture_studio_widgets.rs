@@ -758,7 +758,8 @@ fn the_codec_cfr_audio_and_transition_controls_move_the_state() {
         SceneTransition::parse("luma_wipe"),
         Some(SceneTransition::LumaWipe)
     );
-    assert_eq!(SceneTransition::parse("dissolve"), None);
+    assert_eq!(SceneTransition::parse("dissolve"), Some(SceneTransition::Fade));
+    assert_eq!(SceneTransition::parse("sparkle"), None);
 }
 
 #[test]
@@ -1723,8 +1724,19 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait briefly so real Studio capture encodes real H.264 frames into ReplayBuffer.
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    // Startup time depends on the capture device and software encoder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = call1("studio_status", json!({}));
+        if status["structuredContent"]["replay"]["packet_count"].as_u64().unwrap_or(0) >= 4 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let stop = call1("capture_stop", json!({}));
+            panic!("replay buffer did not fill: {stop}, {status}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
     let saved_clip = call1(
@@ -1826,14 +1838,15 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     let recv_err = receiver_stderr
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    assert!(
-        recv_out.status.success(),
-        "SRT receiver failed: {}",
-        String::from_utf8_lossy(&recv_err)
-    );
     let stream_stop = call2(
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
+    );
+    assert!(
+        recv_out.status.success(),
+        "SRT receiver failed: {}, sender: {}",
+        String::from_utf8_lossy(&recv_err),
+        stream_stop["structuredContent"]["studio_sync"]["bound"][0]["studio"]
     );
     assert_eq!(stream_stop["isError"], false, "stop_stream failed: {stream_stop}");
     assert_eq!(stream_stop["structuredContent"]["live"]["streaming"], false);

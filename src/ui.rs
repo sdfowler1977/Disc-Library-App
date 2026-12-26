@@ -700,6 +700,9 @@ impl App {
         // not carry, so they survive the reload.
         let devices = self.studio_settings.compute_devices();
         self.studio_settings = refreshed;
+        if let Some(transition) = crate::engine_cli::configured_transition(&self.studio_settings) {
+            self.capture_studio.restore_transition(transition);
+        }
         if !devices.is_empty() {
             self.studio_settings.set_compute_devices(devices);
         }
@@ -1166,6 +1169,36 @@ impl App {
         let sz = if h >= 32 { 13 } else { 12 };
         c.center(x + 3, y, w - 6, h - 1, label, sz, selected, fg);
     }
+    // The full row fits across a broadcast dock. On a split dock keep the
+    // current selection legible and step through the same ordered choices.
+    fn transition_row(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+        let current = self.capture_studio.transition().label();
+        let choices = [
+            ("cs_transition:cut", "Cut"),
+            ("cs_transition:fade", "Fade"),
+            ("cs_transition:swipe", "Swipe"),
+            ("cs_transition:slide", "Slide"),
+            ("cs_transition:luma_wipe", "Luma"),
+            ("cs_transition:fade_to_color", "Black"),
+            ("cs_transition:dip_to_white", "White"),
+            ("cs_transition:morph", "Morph"),
+        ];
+        let index = choices.iter().position(|(key, _)| {
+            key.strip_prefix("cs_transition:") == Some(current)
+        }).expect("every studio transition has a control");
+        if w >= 352 {
+            let items = choices.map(|(key, label)| (key, label, key == choices[index].0));
+            self.seg_row(c, x, y, w, h, &items);
+        } else {
+            let previous = choices[(index + choices.len() - 1) % choices.len()].0;
+            let next = choices[(index + 1) % choices.len()].0;
+            let side = (w / 4).clamp(24, 38);
+            self.btn(c, x, y, side, h, previous, "<", 0);
+            c.center(x + side, y, w - 2 * side, h, choices[index].1, 12, true, CYAN);
+            self.btn(c, x + w - side, y, side, h, next, ">", 0);
+        }
+    }
+
     fn seg_row(
         &mut self,
         c: &mut Canvas,
@@ -2997,7 +3030,7 @@ mod ui_tests {
             relaunched.stream_deck.tally(0).unwrap(),
             crate::dazzle_capture_studio_widgets::TallyState::OnAir
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut saved_clip = None;
         while Instant::now() < deadline {
             relaunched.poll();

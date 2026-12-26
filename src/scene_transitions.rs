@@ -469,7 +469,8 @@ impl AudioPlan {
 /// the change of scene lasts exactly as long as the clip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StingerClip {
-    frames: Vec<Picture>,
+    // Independent render workers share the decoded clip.
+    frames: std::sync::Arc<[Picture]>,
     frame_duration_ms: u64,
     duration_ms: u64,
 }
@@ -502,7 +503,7 @@ impl StingerClip {
             None => return Err("the clip is longer than the clock can carry".to_string()),
         };
         Ok(StingerClip {
-            frames,
+            frames: frames.into(),
             frame_duration_ms,
             duration_ms,
         })

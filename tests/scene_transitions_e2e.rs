@@ -39,11 +39,38 @@ pub mod aac;
 pub mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/media_pipeline/ac3.rs"]
+pub mod ac3;
+#[path = "../src/media_pipeline/analysis.rs"]
+pub mod analysis;
+#[path = "../src/media_pipeline/containers.rs"]
+pub mod containers;
+#[path = "../src/media_pipeline/legacy.rs"]
+pub mod legacy;
+#[path = "../src/media_pipeline/mp2.rs"]
+pub mod mp2;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+pub mod picture_clock;
+#[path = "../src/media_pipeline/profile.rs"]
+pub mod profile;
+#[path = "../src/media_pipeline/ps.rs"]
+pub mod ps;
+#[path = "../src/media_pipeline/source.rs"]
+pub mod source;
+#[path = "../src/media_pipeline/transport.rs"]
+pub mod transport;
 
 // The modules above refer to one another through `crate::media_pipeline::...`
 // in their own test modules, which compile here too.
 mod media_pipeline {
-    pub(crate) use crate::{aac, compute, h264, types};
+    pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
+
+    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+        let seq = super::NEXT_WORK.fetch_add(1, super::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{tag}-{}-{seq}", std::process::id()));
+        std::fs::create_dir(&path).expect("fresh decoder scratch directory");
+        path
+    }
 }
 
 use serde_json::{json, Value};
@@ -150,9 +177,10 @@ impl Work {
         fs::create_dir_all(&dir).expect("create the work directory");
         // The product's settings file: line index 9 is the MCP switch, which
         // the served surface refuses to start without.
-        let mut settings = [""; 11];
+        let mut settings = [""; 16];
         settings[9] = "true";
-        fs::write(dir.join("settings"), settings.join("\n")).expect("write the settings");
+        let settings = format!("{}\nadv.serve_acp=true\nadv.serve_a2a=true", settings.join("\n"));
+        fs::write(dir.join("settings"), settings).expect("write the settings");
         Self { dir }
     }
 
@@ -368,29 +396,29 @@ impl RpcServer {
             .stderr(Stdio::piped());
         let mut child = command.spawn().expect("the server starts");
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut line = String::new();
-        stdout.read_line(&mut line).expect("the banner line");
-        assert!(
-            line.contains("/mcp"),
-            "--serve failed to advertise /mcp (got {line:?})"
-        );
-        let key = fs::read_to_string(work.path("harness-v2.key"))
-            .unwrap_or_else(|e| panic!("the harness key exists: {e}"));
-        Self {
-            child,
-            port,
-            key: key.trim().to_string(),
+        let mut server = Self { child, port, key: String::new() };
+        for endpoint in ["/mcp", "/acp", "/a2a"] {
+            let mut line = String::new();
+            stdout.read_line(&mut line).expect("the banner line");
+            assert!(line.contains(endpoint), "missing {endpoint} in {line:?}");
         }
+        server.key = fs::read_to_string(work.path("server.key")).unwrap().trim().to_owned();
+        server
     }
 
     fn post(&self, body: &Value) -> Value {
+        self.post_to("/mcp", body)
+    }
+
+    fn post_to(&self, path: &str, body: &Value) -> Value {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         stream
             .set_write_timeout(Some(Duration::from_secs(30)))
             .expect("write timeout");
         let payload = body.to_string();
         let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.port,
             self.key,
             payload.len(),
@@ -432,6 +460,10 @@ impl RpcServer {
 
     fn list(&self) -> Value {
         self.post(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+    }
+
+    fn agent(&self, path: &str, method: &str, params: Value) -> Value {
+        self.post_to(path, &json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
     }
 }
 
@@ -574,11 +606,11 @@ fn the_unified_container_set_writes_genuine_bytes() {
         assert!(bytes.len() > 1024, "{name} holds real media");
     }
 
-    // The EBML family: Matroska and WebM are genuine Matroska bytes — the
-    // EBML header, a matroska DocType, a Segment, and the pictures in
-    // Clusters. The flat gray fixtures compress to a few hundred bytes, so
-    // the Cluster element, not a size floor, is the proof of media.
-    for name in ["family.mkv", "family.webm"] {
+    // Verify the selected EBML profile as well as actual video clusters.
+    for (name, doc_type, codec) in [
+        ("family.mkv", "matroska", "V_MPEG4/ISO/AVC"),
+        ("family.webm", "webm", "V_VP8"),
+    ] {
         let output = run(name);
         let bytes = read_bytes(&output);
         assert_eq!(
@@ -588,9 +620,10 @@ fn the_unified_container_set_writes_genuine_bytes() {
         );
         let head = &bytes[..bytes.len().min(1024)];
         assert!(
-            head.windows(8).any(|w| w == b"matroska"),
-            "{name} carries a matroska DocType"
+            head.windows(doc_type.len()).any(|w| w == doc_type.as_bytes()),
+            "{name} carries the {doc_type} DocType"
         );
+        assert!(bytes.windows(codec.len()).any(|w| w == codec.as_bytes()), "{name} {codec}");
         assert!(
             head.windows(4).any(|w| w == &[0x1A, 0x45, 0xDF, 0xA3]),
             "{name} EBML header"
@@ -919,6 +952,17 @@ fn the_audio_crossfades_with_the_picture() {
     let first_movie = muxed(&first, &first_wav, "first.mp4");
     let second_movie = muxed(&second, &second_wav, "second.mp4");
 
+    // A zero-length overlap is a join. The incoming soundtrack must start
+    // at the cut even though there are no samples in the fade interval.
+    let cut = work.path("cut.mp4");
+    let joined = work.scene(&json!({
+        "source": first_movie, "second": second_movie, "output": cut,
+        "style": "cut", "duration_seconds": 0.0, "bitrate_kbps": 600
+    }));
+    assert_eq!(joined["video_frames"], 16);
+    let (_, _, joined_audio) = decode_audio_samples(&cut);
+    assert!(rms(&joined_audio[joined_audio.len() * 3 / 4..]) > 0.02);
+
     let output = work.path("crossfade.mp4");
     let receipt = work.scene(&json!({
         "source": first_movie.to_str().unwrap(),
@@ -1124,6 +1168,11 @@ fn strict_fields_and_bad_values_are_refused_before_io() {
     let output = work.path("strict-out.mp4");
 
     let cases: Vec<(Value, &str)> = vec![
+        (json!({"source": absent, "second": second, "output": output, "color": "#1é345"}), "Invalid color"),
+        (json!({"source": absent, "second": second, "output": output, "style": 7}), "Invalid style"),
+        (json!({"source": absent, "second": second, "output": output, "shape": false}), "Invalid shape"),
+        (json!({"source": absent, "second": second, "output": output, "easing": null}), "Invalid easing"),
+        (json!({"source": absent, "second": second, "output": output, "bitrate_kbps": -1}), "Invalid bitrate_kbps"),
         (
             json!({"source": absent.to_str().unwrap(), "second": second.to_str().unwrap(), "output": output.to_str().unwrap(), "colour": "#FFFFFF"}),
             "Unknown scene_transitions field",
@@ -1290,8 +1339,7 @@ fn the_served_rpc_surface_runs_the_same_operation() {
         "the saved value must be served: {saved_row}"
     );
 
-    // With the linear shape saved, the same request now renders through the
-    // saved setting, and the bytes differ from the equal-power default above.
+    // An explicit change in picture style still works with the saved audio setting.
     let saved_output = work.path("rpc-out-linear.mp4");
     let saved_reply = server.call(
         "scene_transitions",
@@ -1308,8 +1356,125 @@ fn the_served_rpc_surface_runs_the_same_operation() {
     assert_ne!(
         read_bytes(&saved_output),
         read_bytes(&output),
-        "the saved shape must change the render"
+        "the cross-fade must differ from the morph"
     );
+}
+
+#[test]
+fn served_transitions_share_schemas_settings_and_scoped_errors() {
+    let work = Work::new("served");
+    let (first, second) = work.pair();
+    let server = RpcServer::spawn(&work);
+    let listing = server.list();
+    let schema = |name: &str| {
+        let tool = listing["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == name).unwrap();
+        &tool["inputSchema"]["properties"]
+    };
+    let file = schema("scene_transitions");
+    for style in STYLE_NAMES {
+        assert!(file["style"]["enum"].as_array().unwrap().contains(&json!(style)));
+        for method in ["scene_switch", "studio_transition"] {
+            assert!(schema(method)["transition"]["enum"].as_array().unwrap().contains(&json!(style)));
+        }
+    }
+    assert!(file["style"]["enum"].as_array().unwrap().contains(&json!("stinger")));
+    assert!(file["shape"]["enum"].as_array().unwrap().contains(&json!("smooth")));
+    let settings = |key: &str, value: Value| server.method("settings.set", json!({"key":key,"value":value}));
+    for bad in [json!({"style":"sparkle"}), json!({"color":"#xyz"}), json!({"stinger":"cached.mp4"}),
+                json!({"direction":"north"}), json!({"duraton_seconds":0.2})] {
+        let refused = settings("scene_transitions", json!(bad.to_string()));
+        assert!(refused.get("error").is_some(), "{refused}");
+    }
+    for (key, value) in [
+        ("video.transition_kind", json!("slide")),
+        ("video.transition_duration_ms", json!(240)),
+        // Four frames of overlap at the MPEG fixture's 30000/1001 fps.
+        ("scene_transitions", json!(r#"{"style":"dip_to_white","duration_seconds":0.134}"#)),
+    ] {
+        let reply = settings(key, value);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let status = server.call("studio_status", json!({}));
+    assert_eq!(status["result"]["structuredContent"]["scene"]["transition"], "slide", "{status}");
+    let live = server.call("scene_switch", json!({"scene":"0"}));
+    assert_eq!(live["result"]["structuredContent"]["transition"], "slide", "{live}");
+    assert_eq!(live["result"]["structuredContent"]["duration_ms"], 240);
+    let rejected = server.call("studio_transition", json!({"scene":"0","transition":"sparkle"}));
+    assert_eq!(rejected["result"]["isError"], true);
+    for style in STYLE_NAMES {
+        let switched = server.call("studio_transition", json!({"scene":"0","transition":style,"duration_ms":75}));
+        assert_eq!(switched["result"]["structuredContent"]["transition"], style, "{switched}");
+    }
+    let widget = "widget.disc-library.capture-studio";
+    let selected = server.call("capture_studio_widgets", json!({"commands":[
+        {"widget":widget, "command":"set_mode", "parameter":"professional"},
+        {"widget":widget, "command":"select_transition", "parameter":"morph"}
+    ]}));
+    assert_eq!(selected["result"]["structuredContent"]["state"][widget]["transition"], "morph", "{selected}");
+    assert_eq!(work.settings_get("video.transition_kind")["value"], "morph");
+    let switched = server.call("scene_switch", json!({"scene":"0"}));
+    assert_eq!(switched["result"]["structuredContent"]["transition"], "morph", "{switched}");
+    let changed = settings("video.transition_kind", json!("dip_to_white"));
+    assert!(changed.get("error").is_none(), "{changed}");
+    let restored = server.call("capture_studio_widgets", json!({}));
+    assert_eq!(restored["result"]["structuredContent"]["state"][widget]["transition"], "dip_to_white", "{restored}");
+
+    let cli = work.path("reference.mp4");
+    let payload = json!({"source":first,"second":second,"output":cli,"bitrate_kbps":600});
+    assert_eq!(work.scene(&payload)["video_frames"], 12);
+    let reference = decode_luma_planes(&cli).2;
+    assert!(mean_luma(&reference[6]) > 215.0);
+    let direct = work.path("direct.mp4");
+    let reply = server.method("scene_transitions", json!({
+        "source_path":first, "second":second, "output":direct, "media":true,
+        "format":"mp4", "bitrate_kbps":600, "shape":"smooth"
+    }));
+    assert_eq!(reply["result"]["video_frames"], 12, "{reply}");
+    assert_eq!(decode_luma_planes(&direct).2, reference);
+
+    let session = server.agent("/acp", "session/new", json!({}));
+    let sid = session["result"]["sessionId"].as_str().unwrap();
+    for endpoint in ["/acp", "/a2a"] {
+        let output = work.path(&format!("{}.mp4", &endpoint[1..]));
+        let send = |arguments: Value| {
+            let text = json!({"operation":"scene_transitions","arguments":arguments}).to_string();
+            if endpoint == "/acp" {
+                server.agent(endpoint, "session/prompt", json!({
+                    "sessionId":sid, "prompt":[{"type":"text","text":text}]
+                }))
+            } else {
+                server.agent(endpoint, "message/send", json!({"message":{
+                    "kind":"message", "role":"user", "messageId":format!("transition-{}", text.len()),
+                    "parts":[{"kind":"text","text":text}]
+                }}))
+            }
+        };
+        let invalid = send(json!({"source":first,"second":second,"output":output,"style":"sparkle"}));
+        assert!(invalid["error"]["code"] == -32602 || invalid["result"]["status"]["state"] == "failed", "{invalid}");
+        assert!(!output.exists());
+        let mut args = payload.clone();
+        args["output"] = json!(output);
+        let valid = send(if endpoint == "/acp" { args } else { json!({"input":args}) });
+        let answer = if endpoint == "/acp" {
+            assert_eq!(valid["result"]["stopReason"], "end_turn", "{valid}");
+            &valid["result"]["content"][0]["text"]
+        } else {
+            assert_eq!(valid["result"]["status"]["state"], "completed", "{valid}");
+            &valid["result"]["artifacts"][0]["parts"][0]["text"]
+        };
+        let receipt: Value = serde_json::from_str(answer.as_str().unwrap()).unwrap();
+        assert_eq!(receipt["video_frames"], 12);
+        assert_eq!(decode_luma_planes(&output).2, reference);
+    }
+    let unrelated = server.call("get_capabilities", json!({}));
+    assert_eq!(unrelated["result"]["isError"], false, "{unrelated}");
+    let saved = settings("scene_transitions", json!(r#"{"style":"stinger","matte":"ramp"}"#));
+    assert!(saved.get("error").is_none(), "{saved}");
+    let output = work.path("plain.mp4");
+    let plain = json!({"source":first,"second":second,"output":output,
+        "style":"slide","duration_seconds":0.134});
+    assert_eq!(work.scene(&plain)["video_frames"], 12);
 }
 
 /// The settings registry configures the operation from the command line too:
@@ -1396,4 +1561,3 @@ fn the_settings_registry_seeds_the_operation_from_the_cli() {
         "the saved shape must seed the request identically to naming it"
     );
 }
-

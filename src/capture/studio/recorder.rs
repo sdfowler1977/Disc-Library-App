@@ -1018,7 +1018,7 @@ fn run(
                 );
                 let _ = vc.publish(&vc_frame, pts);
             }
-            crate::streaming_backend::publish_live_recorder_vcam_frame(
+            super::virtual_camera::publish_live_recorder_vcam_frame(
                 count,
                 frame.canvas.width,
                 frame.canvas.height,
@@ -1626,8 +1626,14 @@ fn mix_scene_audio(
 ) -> R<MixedSceneAudio> {
     let any_solo = !solo_tracks.is_empty();
     let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
+    // Keep the same source IDs advertised by studio_status. A live microphone
+    // may deliver an empty chunk on any tick, which must never renumber media.
+    let sources = audio_sources(session.scenes());
+    let mic_track = 2 + sources.len() as u64;
     let track_allowed = |track: u64| -> bool {
-        if (track == 2 && dsp.mic_1_disabled) || (track == 3 && dsp.mic_2_disabled) {
+        if (track == mic_track && dsp.mic_1_disabled)
+            || (track == mic_track + 1 && dsp.mic_2_disabled)
+        {
             return false;
         }
         if let Some(ref enabled) = dsp.enabled_tracks {
@@ -1694,20 +1700,19 @@ fn mix_scene_audio(
             isolated_desktop = Some(scale_pcm_chunk(&audio, loop_gain));
         }
     }
-    // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
-    let mut next_scene_track_id = 2u64;
+    // The microphone follows the scene sources (track 2 with no media).
     if let Some(mic_audio) = mic_input {
-        let mic_gain = gain(2);
-        measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
+        let mic_gain = gain(mic_track);
+        measured.insert(mic_track, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain)?;
         if mic_gain > 0.0 {
             isolated_mic = Some(scale_pcm_chunk(&mic_audio, mic_gain));
         }
         if need_separate_stream {
             let include_in_stream = if dsp.stream_audio_track > 1 {
-                dsp.stream_audio_track == 2
+                dsp.stream_audio_track == mic_track
             } else {
-                !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
+                !(dsp.vod_track_enabled && dsp.vod_track_index == mic_track)
             };
             if include_in_stream {
                 add_to(&mut stream_samples, &mic_audio, mic_gain)?;
@@ -1715,10 +1720,9 @@ fn mix_scene_audio(
                 stream_samples.resize(mic_audio.samples.len(), 0.0);
             }
         }
-        next_scene_track_id = 3;
     }
-    for (index, id) in audio_sources(session.scenes()).into_iter().enumerate() {
-        let track_id = index as u64 + next_scene_track_id;
+    for (index, id) in sources.into_iter().enumerate() {
+        let track_id = index as u64 + 2;
         let Some(source) = session.registry_mut().get_mut(&id) else {
             continue;
         };
@@ -3143,7 +3147,9 @@ impl PacketSink for ResilientSink {
         if let Err(e) = self.inner.write_packet(packet) {
             if is_retryable_stream_error(&e) {
                 if let Ok(mut failure) = self.failure.lock() {
-                    *failure = Some(e);
+                    // Keep the first delivery error while retries are pending.
+                    // The next successful write clears it below.
+                    failure.get_or_insert(e);
                 }
             } else {
                 self.keep(&e);
@@ -3482,7 +3488,13 @@ fn open_recording(
     );
     let needs_split = !live_settings.split_mode.trim().is_empty()
         && !live_settings.split_mode.eq_ignore_ascii_case("none");
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
+    // Media Foundation may reject small scene canvases or encode them with
+    // device-specific padding. Keep their exact geometry in the Rust sink.
+    let software = config.preference == super::super::config::EncoderPreference::Software;
+    let small_canvas = config.width < 128 || config.height < 96;
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4
+        || needs_split || software || small_canvas
+    {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -3496,6 +3508,9 @@ fn open_recording(
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
+        if settings.studio.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+        }
         opts.video_codec =
             crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
         let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;

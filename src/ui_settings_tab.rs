@@ -158,6 +158,11 @@ impl App {
                 let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
             }
         }
+        if key == "video.transition_kind" {
+            if let Some(transition) = crate::engine_cli::configured_transition(&self.studio_settings) {
+                self.capture_studio.restore_transition(transition);
+            }
+        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;

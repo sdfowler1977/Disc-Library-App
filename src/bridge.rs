@@ -394,6 +394,7 @@ impl StudioState {
     }
 
     fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
+        use crate::settings_registry::Origin;
         crate::engine_cli::sync_memory_budget_settings()?;
         // The replay ring is seeded from the saved replay settings and the
         // active capture mode: these are the product's readers for the window,
@@ -460,7 +461,11 @@ impl StudioState {
                 settings.studio.audio_tracks = two.clone();
                 settings.basic.audio_tracks = two;
             }
-            transition = studio_widget.transition().label().to_owned();
+            if limits.get_with_origin("video.transition_kind").is_ok_and(|(_, origin)| {
+                matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
+            }) {
+                transition = studio_widget.transition().label().to_owned();
+            }
             // Keep `limits.mode()` (`capture.mode` in `studio.json`) authoritative
             // over any older cached widget snapshot.
             mode = limits.mode().key().to_owned();
@@ -1540,6 +1545,11 @@ impl Studio {
                 ));
             }
         }
+        if limits.get_with_origin("video.transition_kind").ok()
+            != st.limits.get_with_origin("video.transition_kind").ok()
+        {
+            st.transition = limits.get_text("video.transition_kind").map_err(|e| e.to_string())?;
+        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -2396,6 +2406,7 @@ impl Studio {
                     "name": running.name,
                     "frames": summary.frames,
                     "output": summary.output.display().to_string(),
+                    "backend": summary.backend,
                 }),
                 event,
                 stop_rec,
@@ -4642,6 +4653,10 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.select_widget_source(kind, name)
     }
+    pub(crate) fn studio_select_transition(&self, transition: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.select_transition(transition)
+    }
     pub(crate) fn studio_scenes_snapshot(
         &self,
     ) -> (Vec<(String, u32, u32, usize)>, usize, Vec<(String, String, bool)>) {
@@ -5309,6 +5324,10 @@ impl Desktop {
     }
 
     fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
+        let transition_spec = format!(
+            "scene transition?:{} duration_ms?:n",
+            crate::settings_registry::LIVE_TRANSITIONS.join("|")
+        );
         let discovered = include_discovered_devices.then(device_ids);
         let fallback_cpu = || vec![json!("cpu")];
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
@@ -5334,8 +5353,8 @@ impl Desktop {
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
- tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
- tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
+ tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.",&transition_spec),
+ tool("studio_transition","Execute a live transition to the target scene over duration_ms.",&transition_spec),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
  tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),

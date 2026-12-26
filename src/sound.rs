@@ -721,6 +721,14 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
     {
         return media_operation(name, x);
     }
+    if name == "scene_transitions" {
+        let options = TransitionOptions::parse(x)?;
+        if options.style == "stinger" || x.get("stinger").is_some() || options.matte.is_some() {
+            return Err("Stingers and track mattes require video sources".into());
+        }
+        let paths = [field(x, "source")?, field(x, "second")?];
+        validate_new_output_path(field(x, "output")?, &paths)?;
+    }
     let input = source(x)?;
     match name {
         "studio_audio_mixer" | "mixer_widgets" => {
@@ -1714,7 +1722,7 @@ fn media_save(x: &Value, clip: &crate::footage::Clip, sources: &[String]) -> Res
         }
         crate::footage::write(Path::new(output), clip, bitrate)?;
     } else {
-        write_video_container(output, clip, bitrate)?;
+        write_video_container(output, clip, bitrate, x.get("bitrate_kbps").is_some())?;
     }
     Ok(
         json!({"output":output,"video_frames":clip.frames.len(),"audio_frames":clip.audio.iter().map(Soundtrack::frames).max().unwrap_or(0),"audio_tracks":clip.audio.len(),"width":clip.width,"height":clip.height}),
@@ -1732,9 +1740,6 @@ fn media_container(output: &str) -> Result<crate::container_recording::Recording
         .and_then(|extension| extension.to_str())
         .map(|extension| extension.to_ascii_lowercase())
         .ok_or_else(|| "Output requires a path with a container extension".to_string())?;
-    if extension == "webm" {
-        return Ok(crate::container_recording::RecordingContainer::Matroska);
-    }
     crate::container_recording::RecordingContainer::parse(&extension).ok_or_else(|| {
         format!(
             "Output requires a supported container path (mp4, hybrid_mp4, fmp4, mkv, mov, ts, m2ts, flv, webm), got .{extension}"
@@ -1742,15 +1747,17 @@ fn media_container(output: &str) -> Result<crate::container_recording::Recording
     })
 }
 
-/// Writes a video clip through the unified container sink: the pictures go
-/// in as BGRA and the first soundtrack in as interleaved samples, and the
-/// sink encodes and muxes them into genuine container bytes.
+/// Feed every rendered picture and soundtrack to the selected muxer.
 fn write_video_container(
     output: &str,
     clip: &crate::footage::Clip,
     bitrate_kbps: u32,
+    explicit_bitrate: bool,
 ) -> Result<(), String> {
     let container = media_container(output)?;
+    if clip.audio.len() > 1 && container == crate::container_recording::RecordingContainer::Flv {
+        return Err("FLV supports one soundtrack. Choose a multi-track container.".into());
+    }
     let audio_format = clip
         .audio
         .first()
@@ -1763,10 +1770,24 @@ fn write_video_container(
         bitrate_kbps,
         audio_format,
     );
-    if let Ok(reg) = crate::engine_cli::runtime_settings() {
-        options.apply_registry(&reg)?;
+    options.apply_registry(&crate::engine_cli::runtime_settings()?)?;
+    if explicit_bitrate {
+        options.video_bitrate_kbps = bitrate_kbps;
     }
     options.container = container;
+    options.fps = clip.fps;
+    for (index, track) in clip.audio.iter().enumerate().skip(1) {
+        options.extra_audio_tracks.push(crate::container_recording::ExtraAudioTrackConfig {
+            name: if track.name.is_empty() {
+                format!("Audio {}", index + 1)
+            } else {
+                track.name.clone()
+            },
+            language: track.language,
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+        });
+    }
     let mut sink =
         crate::container_recording::ContainerMediaSink::create(Path::new(output), options)?;
     for frame in &clip.frames {
@@ -1778,6 +1799,9 @@ fn write_video_container(
     }
     if let Some(track) = clip.audio.first() {
         sink.push_audio(&track.samples)?;
+    }
+    for (index, track) in clip.audio.iter().skip(1).enumerate() {
+        sink.push_extra_audio(index, &track.samples)?;
     }
     sink.finish()?;
     Ok(())
@@ -1800,6 +1824,7 @@ fn optional_u64(x: &Value, key: &str) -> Result<Option<u64>, String> {
 fn transition_color(value: &str) -> Result<crate::scene_transitions::Color, String> {
     let digits = value
         .strip_prefix('#')
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| format!("Invalid color {value}"))?;
     let byte = |range: std::ops::Range<usize>| -> Result<u8, String> {
         u8::from_str_radix(&digits[range], 16).map_err(|_| format!("Invalid color {value}"))
@@ -1812,6 +1837,74 @@ fn transition_color(value: &str) -> Result<crate::scene_transitions::Color, Stri
     Ok(crate::scene_transitions::Color::from_rgba8([
         red, green, blue, alpha,
     ]))
+}
+
+struct TransitionOptions<'a> {
+    style: &'a str,
+    direction: crate::scene_transitions::Direction,
+    softness_px: u32,
+    color: Option<crate::scene_transitions::Color>,
+    matte: Option<crate::scene_transitions::TrackMatte>,
+    easing: crate::scene_transitions::Easing,
+    shape: crate::scene_transitions::AudioShape,
+    duration: f64,
+    stinger_point: Option<u64>,
+    stinger_fade_in: Option<u64>,
+    stinger_fade_out: Option<u64>,
+}
+
+impl<'a> TransitionOptions<'a> {
+    // Defaults and requests share one parser. The clip path is request-specific.
+    fn parse(x: &'a Value) -> Result<Self, String> {
+        use crate::scene_transitions::{AudioShape, Direction, Easing, TrackMatte, TransitionKind};
+        let text = |key: &str, default: &'static str| {
+            x.get(key).map_or(Ok(default), |v| {
+                v.as_str().ok_or_else(|| format!("Invalid {key}"))
+            })
+        };
+        let style = text("style", "cross_fade")?;
+        if style != "stinger" && TransitionKind::parse(style).is_none() {
+            return Err(format!("Unknown transition style {style}"));
+        }
+        let direction = Direction::parse(text("direction", "right")?)
+            .ok_or("Unknown transition direction")?;
+        let softness_px = u32::try_from(optional_u64(x, "softness_px")?.unwrap_or(0))
+            .map_err(|_| "Invalid softness_px")?;
+        let color = x.get("color").map(|_| transition_color(field(x, "color")?)).transpose()?;
+        let matte = match text("matte", "none")? {
+            "none" => None,
+            "ramp" => Some(TrackMatte::Ramp { direction, softness_px }),
+            _ => return Err("The matte must be none or ramp".into()),
+        };
+        let easing = Easing::parse(text("easing", "linear")?).ok_or("Unknown easing")?;
+        let shape = AudioShape::parse(text("shape", "equal_power")?).ok_or("Unknown audio shape")?;
+        let duration = number(x, "duration_seconds", 1.0)?;
+        if duration < 0.0 {
+            return Err("duration_seconds must be nonnegative".into());
+        }
+        if x.get("media").is_some_and(|v| !v.is_boolean()) {
+            return Err("Invalid media flag".into());
+        }
+        if optional_u64(x, "bitrate_kbps")?.is_some_and(|rate| rate > u64::from(u32::MAX)) {
+            return Err("Invalid bitrate_kbps".into());
+        }
+        if x.get("format").is_some() {
+            let format = field(x, "format")?;
+            if crate::container_recording::RecordingContainer::parse(format).is_none() {
+                AudioFormat::parse_option(format)?;
+            }
+        }
+        Ok(Self {
+            style, direction, softness_px, color, matte, easing, shape, duration,
+            stinger_point: optional_u64(x, "stinger_point_ms")?,
+            stinger_fade_in: optional_u64(x, "stinger_fade_in_ms")?,
+            stinger_fade_out: optional_u64(x, "stinger_fade_out_ms")?,
+        })
+    }
+}
+
+pub(crate) fn validate_transition_defaults(x: &Value) -> Result<(), String> {
+    TransitionOptions::parse(x).map(|_| ())
 }
 
 /// One picture of a source, lifted into the sixteen-bit domain of the
@@ -2111,65 +2204,18 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
         }
         "scene_transitions" => {
             use crate::scene_transitions::{
-                AudioPlan, Direction, Easing, LumaMatte, SceneChange, StingerClip,
-                StingerSettings, TrackMatte, Transition, TransitionKind,
+                AudioPlan, LumaMatte, SceneChange, StingerClip,
+                StingerSettings, Transition, TransitionKind,
             };
             let first_path = field(x, "source")?;
             let second_path = field(x, "second")?;
             sources.extend([first_path.into(), second_path.into()]);
-            // Every field of the request is checked before any input is
-            // read, and the output path is refused before any file is
-            // written.
-            let style = x["style"].as_str().unwrap_or("cross_fade");
+            let TransitionOptions {
+                style, direction, softness_px, color, matte, easing, shape, duration,
+                stinger_point, stinger_fade_in, stinger_fade_out,
+            } = TransitionOptions::parse(x)?;
             let stinger_style = style == "stinger";
-            if !stinger_style {
-                TransitionKind::parse(style)
-                    .ok_or_else(|| format!("Unknown transition style {style}"))?;
-            }
-            let direction = match x.get("direction") {
-                None => Direction::Right,
-                Some(value) => Direction::parse(value.as_str().ok_or("Invalid direction")?)
-                    .ok_or_else(|| "Unknown transition direction".to_string())?,
-            };
-            let softness_px = match x.get("softness_px") {
-                None => 0,
-                Some(value) => u32::try_from(value.as_u64().ok_or("Invalid softness_px")?)
-                    .map_err(|_| "Invalid softness_px".to_string())?,
-            };
-            let color = match x.get("color") {
-                None => None,
-                Some(value) => Some(transition_color(value.as_str().ok_or("Invalid color")?)?),
-            };
-            // The track matte a stinger is revealed through: the ramp the
-            // direction and soft edge give, or none at all.
-            let matte = match x.get("matte") {
-                None => None,
-                Some(value) => match value.as_str().ok_or("Invalid matte")? {
-                    "none" => None,
-                    "ramp" => Some(TrackMatte::Ramp {
-                        direction,
-                        softness_px,
-                    }),
-                    _ => return Err("The matte must be none or ramp".into()),
-                },
-            };
-            let easing = Easing::parse(x["easing"].as_str().unwrap_or("linear"))
-                .ok_or("Unknown easing")?;
-            let shape = crate::scene_transitions::AudioShape::parse(
-                x["shape"].as_str().unwrap_or("equal_power"),
-            )
-            .ok_or("Unknown audio shape")?;
-            let duration = number(x, "duration_seconds", 1.0)?;
-            if duration < 0.0 {
-                return Err("duration_seconds must be nonnegative".into());
-            }
-            let stinger_point = optional_u64(x, "stinger_point_ms")?;
-            let stinger_fade_in = optional_u64(x, "stinger_fade_in_ms")?;
-            let stinger_fade_out = optional_u64(x, "stinger_fade_out_ms")?;
-            let stinger_path = match x.get("stinger") {
-                None => None,
-                Some(_) => Some(field(x, "stinger")?.to_string()),
-            };
+            let stinger_path = x.get("stinger").map(|_| field(x, "stinger")).transpose()?;
             if stinger_style && stinger_path.is_none() {
                 return Err("The stinger style requires a stinger clip".into());
             }
@@ -2179,14 +2225,20 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
             if !stinger_style && matte.is_some() {
                 return Err("A track matte applies to the stinger style".into());
             }
-            if let Some(path) = &stinger_path {
-                sources.push(path.clone());
+            if let Some(path) = stinger_path {
+                refuse_parent_dir_segments(path, "stinger")?;
+                sources.push(path.to_owned());
             }
+            refuse_parent_dir_segments(first_path, "source")?;
+            refuse_parent_dir_segments(second_path, "second")?;
             let output = field(x, "output")?;
-            media_container(&output)?;
-            if Path::new(&output).exists() || sources.iter().any(|source| source == &output) {
-                return Err("Output must be a new path, distinct from the sources".into());
+            let container = media_container(output)?;
+            if let Some(format) = x.get("format").and_then(Value::as_str) {
+                if format != "auto" && crate::container_recording::RecordingContainer::parse(format) != Some(container) {
+                    return Err("The video format must match the output container".into());
+                }
             }
+            validate_new_output_path(output, &sources.iter().map(String::as_str).collect::<Vec<_>>())?;
             let mut first = media_source(first_path)?;
             let second = media_source(second_path)?;
             media_match(&first, &second)?;
@@ -2201,7 +2253,6 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
             // length of the change is decided.
             let stinger_clip = if stinger_style {
                 let path = stinger_path
-                    .as_deref()
                     .ok_or("The stinger style requires a stinger clip")?;
                 let clip_source = media_source(path)?;
                 if clip_source.frames.is_empty() {
@@ -2303,17 +2354,25 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 )
                 .map_err(|_| "Transition allocation failed")?;
             frames.extend(first.frames.drain(..first.frames.len() - overlap));
-            for i in 0..overlap {
-                let from = transition_picture(&first.frames[i], first.width, first.height)?;
-                let to = transition_picture(&second.frames[i], first.width, first.height)?;
-                let elapsed_ms = ((i as f64) * frame_ms).round() as u64;
-                let change = SceneChange::new(
-                    from,
-                    to,
-                    Transition::with_easing(kind.clone(), change_ms, easing),
-                )
-                .map_err(|e| e.to_string())?;
-                frames.push(transition_frame(&change.render(elapsed_ms)));
+            let indices: Vec<_> = (0..overlap).collect();
+            let (rendered, _) = parallel_map(
+                &active_topology(true),
+                "scene_transitions",
+                &indices,
+                |&i| -> Result<Vec<u8>, String> {
+                    let from = transition_picture(&first.frames[i], first.width, first.height)?;
+                    let to = transition_picture(&second.frames[i], first.width, first.height)?;
+                    let elapsed_ms = (i as f64 * frame_ms).round() as u64;
+                    let change = SceneChange::new(
+                        from,
+                        to,
+                        Transition::with_easing(kind.clone(), change_ms, easing),
+                    )?;
+                    Ok(transition_frame(&change.render(elapsed_ms)))
+                },
+            );
+            for frame in rendered {
+                frames.push(frame?);
             }
             frames.extend(second.frames.into_iter().skip(overlap));
             let mut audio = Vec::new();
@@ -2336,14 +2395,12 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     ((frames.len() as f64 / rate) * sample_rate as f64).round() as usize;
                 let second_start = first_samples.saturating_sub(overlap_samples);
                 let mut samples = output_samples(total_samples, channels)?;
-                // The sound of the change is the engine's cross-fade plan,
-                // quantized back onto the eight-bit-scale samples.
                 let plan = AudioPlan::CrossFade(shape);
                 let audio_span_ms = ((overlap_samples as f64 / sample_rate as f64) * 1000.0)
                     .round()
                     .max(1.0) as u64;
                 for frame in 0..total_samples {
-                    let (gain_a, gain_b) = if overlap_samples == 0 || frame < second_start {
+                    let (gain_a, gain_b) = if frame < second_start {
                         (1.0, 0.0)
                     } else if frame >= first_samples {
                         (0.0, 1.0)
@@ -2748,3 +2805,49 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     media_save(x, &result, &sources)
 }
 
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn scene_transition_preserves_two_independent_soundtracks_and_picture_rate() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("scene-transition-tracks");
+        let make_clip = |name: &str, level, swap: bool| {
+            let path = data.path.join(name);
+            let track = |audible: bool| {
+                let samples = (0..16_016).map(|i| {
+                    if audible { (i as f32 * 0.08).sin() * 0.4 } else { 0.0 }
+                }).collect();
+                Soundtrack::new(48_000, 1, samples)
+            };
+            let clip = crate::footage::Clip {
+                width: 64, height: 32, fps: (30_000, 1_001),
+                frames: vec![vec![level; 64 * 32 * 3]; 10],
+                audio: vec![track(!swap), track(swap)],
+            };
+            crate::footage::write(&path, &clip, 800).unwrap();
+            path
+        };
+        let first = make_clip("first.mp4", 48, false);
+        let second = make_clip("second.mp4", 180, true);
+        let output = data.path.join("mix.mp4");
+        let request = json!({"source": first, "second": second, "output": output,
+            "style": "slide", "duration_seconds": 0.134, "bitrate_kbps": 800});
+        let receipt = crate::engine_cli::operation("scene_transitions", &request.to_string()).unwrap();
+        assert_eq!(receipt["audio_tracks"], 2);
+        let result = crate::footage::read(&output).unwrap();
+        assert_eq!(result.frames.len(), 16);
+        assert_eq!(result.fps.0 as u64 * 1001, result.fps.1 as u64 * 30_000);
+        assert_eq!(result.audio.len(), 2);
+        for (i, track) in result.audio.iter().enumerate() {
+            let peak = |range: std::ops::Range<usize>| {
+                track.samples[range.start * track.channels..range.end * track.channels]
+                    .iter().map(|v| v.abs()).fold(0.0, f32::max)
+            };
+            let (early, late) = (peak(4000..8000), peak(19_000..23_000));
+            let (active, silent) = if i == 0 { (early, late) } else { (late, early) };
+            assert!(active > 0.05 && silent < 0.01, "track {i}: {early}, {late}");
+        }
+    }
+}

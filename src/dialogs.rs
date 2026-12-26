@@ -2814,27 +2814,19 @@ impl App {
             }
             k if k.starts_with("cs_transition:") => {
                 let name = &k["cs_transition:".len()..];
-                match crate::dazzle_capture_studio_widgets::SceneTransition::parse(name) {
-                    Some(transition) => match self.capture_studio.set_transition(transition) {
-                        Ok(()) => {
-                            let _ = self.studio_settings.set_user(
-                                "video.transition_kind",
-                                crate::settings_registry::SettingValue::Text(
-                                    transition.label().to_owned(),
-                                ),
-                            );
-                            let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
-                            let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
-                            self.persist_capture_studio_widgets();
-                            self.status = format!("Scenes switch with {}.", transition.label());
-                        }
-                        Err(e) => self.status = format!("Capture error: {e}"),
-                    },
-                    None => {
-                        self.status =
-                            format!("The studio holds no transition named {name:?}.")
-                    }
+                let transition = crate::dazzle_capture_studio_widgets::SceneTransition::parse(name)
+                    .ok_or_else(|| format!("The studio holds no transition named {name:?}."))?;
+                let previous = self.capture_studio.transition();
+                self.capture_studio.set_transition(transition).map_err(|e| e.to_string())?;
+                if let Err(error) = crate::engine_cli::save_capture_studio_widgets(
+                    &self.capture_studio, &self.stream_deck, Some(transition),
+                ) {
+                    self.capture_studio.restore_transition(previous);
+                    return Err(error);
                 }
+                self.reload_studio_settings_from_disk()?;
+                self.mcp.studio_select_transition(transition.label())?;
+                self.status = format!("Scenes switch with {}.", transition.label());
             }
             "pad_page_prev" => {
                 self.pad_key_page = self.pad_key_page.saturating_sub(1);
@@ -3437,7 +3429,7 @@ impl App {
 
     fn persist_capture_studio_widgets(&mut self) {
         if let Err(e) =
-            crate::engine_cli::save_capture_studio_widgets(&self.capture_studio, &self.stream_deck)
+            crate::engine_cli::save_capture_studio_widgets(&self.capture_studio, &self.stream_deck, None)
         {
             self.status = format!("Save widget state error: {e}");
         }

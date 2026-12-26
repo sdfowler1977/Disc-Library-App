@@ -1297,11 +1297,11 @@ impl SceneTransition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cut" => Some(SceneTransition::Cut),
-            "fade" => Some(SceneTransition::Fade),
-            "swipe" => Some(SceneTransition::Swipe),
+            "fade" | "cross_fade" | "dissolve" => Some(SceneTransition::Fade),
+            "swipe" | "wipe" => Some(SceneTransition::Swipe),
             "slide" => Some(SceneTransition::Slide),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
-            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "fade_to_color" | "dip_to_black" => Some(SceneTransition::FadeToColor),
             "dip_to_white" => Some(SceneTransition::DipToWhite),
             "morph" => Some(SceneTransition::Morph),
             _ => None,
@@ -1713,6 +1713,11 @@ impl CaptureStudioState {
     /// The transition between two scenes.
     pub fn transition(&self) -> SceneTransition {
         self.transition
+    }
+
+    /// Restore a saved preference even while the professional controls are hidden.
+    pub fn restore_transition(&mut self, transition: SceneTransition) {
+        self.transition = transition;
     }
 
     /// Switch between two scenes with another transition.

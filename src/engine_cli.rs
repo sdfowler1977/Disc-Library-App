@@ -1154,6 +1154,9 @@ fn validate_strict_operation_fields(
         "scene_transitions" => {
             let allowed: &[&str] = &[
                 "source",
+                "source_path",
+                "media",
+                "format",
                 "second",
                 "output",
                 "style",
@@ -5386,6 +5389,13 @@ fn operation_defaults_inner(
             crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
         }
     }
+    if name == "scene_transitions" {
+        validate_strict_operation_fields(name, &values)?;
+        if values.contains_key("stinger") {
+            return Err("Provide the stinger clip with the operation".into());
+        }
+        crate::sound::validate_transition_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "capture_studio_widgets" {
         crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
@@ -5651,12 +5661,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "scene_transitions"
     ) {
         reject_duplicate_json_keys(input)?;
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    if name == "scene_transitions" {
+        if let Some(path) = explicit.remove("source_path") {
+            if explicit.insert("source".into(), path).is_some() {
+                return Err("Provide either source or source_path".into());
+            }
+        }
+    }
     if matches!(
         name,
         "network_delivery"
@@ -5729,7 +5746,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "scene_transitions") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5970,8 +5987,20 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     if name == "capture_studio_widgets" {
+        if let Some(transition) = configured_transition(&settings) {
+            fields.entry("state").or_insert_with(|| serde_json::json!({}))
+                [crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET]["transition"] =
+                Value::from(transition.label());
+        }
         merge_widget_state_layer(&mut fields, explicit);
     } else {
+        // A saved stinger can have a track matte. Switching styles must
+        // discard only inherited stinger controls, never explicit input.
+        if name == "scene_transitions"
+            && explicit.get("style").is_some_and(|style| style != "stinger")
+        {
+            fields.retain(|key, _| key != "matte" && !key.starts_with("stinger_"));
+        }
         fields.append(&mut explicit);
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
@@ -6370,8 +6399,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     // server - seeds the widgets from it.
     if name == "capture_studio_widgets" {
         if let Ok(out) = result.as_ref() {
-            let mut settings = runtime_settings()?;
-            persist_widget_state(&mut settings, out)?;
+            persist_capture_studio_result(out)?;
         }
     }
     result
@@ -7387,33 +7415,14 @@ fn scene_collections_operation(x: &Value) -> R<Value> {
 /// wrapped under `"state"` so the next CLI, `--serve`, or GUI load restores
 /// every saved field cleanly, and save the store to studio.json.
 fn persist_widget_state(
-    settings: &mut crate::settings_registry::SettingsRegistry,
     result: &Value,
+    selection: Option<crate::dazzle_capture_studio_widgets::SceneTransition>,
 ) -> R<()> {
     let state = result
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
-    // If the widget operation explicitly executed a `mode_set` command,
-    // propagate the new product mode to `capture.mode` in `studio.json` and
-    // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
-    let mut explicit_mode: Option<crate::settings_registry::Mode> = None;
-    if let Some(outcomes) = result.get("outcomes").and_then(Value::as_array) {
-        for entry in outcomes {
-            if entry.pointer("/outcome/outcome").and_then(Value::as_str) == Some("mode_set") {
-                if let Some(mode_str) = entry.pointer("/outcome/mode").and_then(Value::as_str) {
-                    explicit_mode = crate::settings_registry::Mode::parse(mode_str);
-                }
-            }
-        }
-    }
-    if let Some(m) = explicit_mode {
-        settings.set_mode(m);
-        let mut cfg = crate::queue::Config::load();
-        cfg.extra.capture_mode = m.key().to_owned();
-        let _ = crate::queue::save(&crate::queue::home().join("settings"), &cfg.data());
-    }
+    let (studio, _) = crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lock = File::options()
@@ -7423,19 +7432,66 @@ fn persist_widget_state(
         .open(dir.join("studio.lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    let mut settings = runtime_settings()?;
+    let mut selected = selection.map(|transition| transition.label());
+    // If the widget operation explicitly executed a `mode_set` command,
+    // propagate the new product mode to `capture.mode` in `studio.json` and
+    // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
+    let mut explicit_mode: Option<crate::settings_registry::Mode> = None;
+    if let Some(outcomes) = result.get("outcomes").and_then(Value::as_array) {
+        for entry in outcomes {
+            if entry["outcome"]["outcome"] == "transition_selected"
+                || entry["outcome"]["forwarded_command"] == "select_transition"
+            {
+                selected = Some(studio.transition().label());
+            }
+            if entry.pointer("/outcome/outcome").and_then(Value::as_str) == Some("mode_set") {
+                if let Some(mode_str) = entry.pointer("/outcome/mode").and_then(Value::as_str) {
+                    explicit_mode = crate::settings_registry::Mode::parse(mode_str);
+                }
+            }
+        }
+    }
+    if let Some(transition) = selected {
+        settings.set_user("video.transition_kind",
+            crate::settings_registry::SettingValue::Text(transition.to_owned()))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(m) = explicit_mode {
+        settings.set_mode(m);
+        let mut cfg = crate::queue::Config::load();
+        cfg.extra.capture_mode = m.key().to_owned();
+        let _ = crate::queue::save(&crate::queue::home().join("settings"), &cfg.data());
+    }
     settings
         .set_user(
             "capture_studio_widgets",
             crate::settings_registry::SettingValue::Text(wrapped.to_string()),
         )
         .map_err(|e| e.to_string())?;
-    save_studio_settings_unlocked(settings, &dir)
+    save_studio_settings_unlocked(&settings, &dir)
 }
 
 /// Persist the state produced by a capture studio widget operation result.
 pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
-    let mut settings = runtime_settings()?;
-    persist_widget_state(&mut settings, result)
+    persist_widget_state(result, None)
+}
+
+/// A deliberate studio preference outranks an older widget snapshot.
+pub(crate) fn configured_transition(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> Option<crate::dazzle_capture_studio_widgets::SceneTransition> {
+    use crate::settings_registry::Origin;
+    let (value, origin) = settings.get_with_origin("video.transition_kind").ok()?;
+    if matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
+        && settings.get_with_origin("capture_studio_widgets").is_ok_and(|(_, widget_origin)| {
+            widget_origin != Origin::BuiltInDefault
+        })
+    {
+        // Older installations stored the selection only in the widget.
+        return None;
+    }
+    crate::dazzle_capture_studio_widgets::SceneTransition::parse(value.as_text()?)
 }
 
 /// Load persisted Capture Studio and Macro Pad states from `studio.json`,
@@ -7455,18 +7511,23 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
         .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
-    if origin == Origin::BuiltInDefault {
+    let (mut studio, pad) = if origin == Origin::BuiltInDefault {
         crate::dazzle_capture_studio_widgets::states_from_document(&document)
     } else {
         crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
+    }?;
+    if let Some(transition) = configured_transition(&settings) {
+        studio.restore_transition(transition);
     }
+    Ok((studio, pad))
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
     studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
     pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    selection: Option<crate::dazzle_capture_studio_widgets::SceneTransition>,
 ) -> R<()> {
     use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
@@ -7475,7 +7536,7 @@ pub(crate) fn save_capture_studio_widgets(
             STREAM_DECK_PAD_WIDGET: pad.to_state(),
         }
     });
-    persist_capture_studio_result(&result)
+    persist_widget_state(&result, selection)
 }
 
 /// Save the audio mastering widget's target into the `audio_mastering`

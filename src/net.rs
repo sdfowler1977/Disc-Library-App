@@ -317,6 +317,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
             "multicam_sync" | "scene_transitions" | "time_remap" => {
+                if name == "scene_transitions" {
+                    props["input"] = json!({"type":["object","string"]});
+                    props["duration_seconds"]["minimum"] = json!(0);
+                }
                 props["source_path"] = json!({"type":"string"});
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});

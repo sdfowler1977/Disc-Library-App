@@ -42,6 +42,15 @@ impl Work {
         self.0.join(name)
     }
 
+    // Windows appends a recording timestamp. Each fixture owns its captures
+    // directory, so the live file can be located before capture_stop returns.
+    fn active_mp4(&self, stem: &str) -> Option<PathBuf> {
+        fs::read_dir(self.file("captures")).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.extension().is_some_and(|ext| ext == "mp4")
+                && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with(stem))
+        })
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
         cmd.env("DISC_LIBRARY_DATA", &self.0);
@@ -258,11 +267,13 @@ fn assert_ffmpeg_decodes_cleanly(path: &Path) {
     );
 }
 
+#[cfg(target_os = "linux")]
 struct XvfbSession {
     child: Child,
     display: String,
 }
 
+#[cfg(target_os = "linux")]
 impl XvfbSession {
     fn start(screen_spec: &str) -> Self {
         let mut child = Command::new("Xvfb")
@@ -294,6 +305,7 @@ impl XvfbSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for XvfbSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -333,12 +345,16 @@ fn spawn_retrying_etxtbsy(cmd: &mut Command) -> Child {
 
 fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> String {
     let bin = env!("CARGO_BIN_EXE_disc-library");
+    #[cfg(target_os = "linux")]
     let xvfb = XvfbSession::start("640x360x24");
     let mut cmd = Command::new(bin);
     cmd.env("DISC_LIBRARY_DATA", &work.0);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
-    cmd.env("DISPLAY", &xvfb.display);
-    cmd.env_remove("XAUTHORITY");
+    #[cfg(target_os = "linux")]
+    cmd.env("DISPLAY", &xvfb.display).env_remove("XAUTHORITY");
+    #[cfg(windows)]
+    cmd.env("DISC_CAPTURE_REGION", "0,0,640,360")
+        .env("DISC_CAPTURE_REGION_MODE", "manual");
     cmd.args(extra_args);
     cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
     let out = output_retrying_etxtbsy(&mut cmd);
@@ -397,11 +413,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     server.call("source_switch", json!({"kind": "media", "id": fixture_media, "scene": "HybridScene"}));
 
     server.call("capture_start", json!({"name": "hybrid_clean", "scene": "HybridScene"}));
-    let live_path = pro_work.file("captures/hybrid_clean.mp4");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut saw_live_moof = false;
     while Instant::now() < deadline {
-        if let Ok(live_bytes) = fs::read(&live_path) {
+        if let Some(live_bytes) = pro_work.active_mp4("hybrid_clean").and_then(|p| fs::read(p).ok()) {
             if live_bytes.len() > 256
                 && &live_bytes[4..8] == b"ftyp"
                 && live_bytes.windows(4).any(|w| w == b"moof")
@@ -443,19 +458,16 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     kill_server.call("source_switch", json!({"kind": "media", "id": kill_media, "scene": "KillScene"}));
     kill_server.call("capture_start", json!({"name": "hybrid_killed", "scene": "KillScene"}));
 
-    let killed_file = kill_work.file("captures/hybrid_killed.mp4");
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut flushed = false;
-    while Instant::now() < deadline {
-        if let Ok(bytes) = fs::read(&killed_file) {
-            if bytes.windows(4).filter(|w| *w == b"moof").count() >= 1 && bytes.len() > 512 {
-                flushed = true;
-                break;
+    let killed_file = loop {
+        if let Some(path) = kill_work.active_mp4("hybrid_killed") {
+            if fs::read(&path).is_ok_and(|bytes| bytes.len() > 512 && bytes.windows(4).any(|w| w == b"moof")) {
+                break path;
             }
         }
+        assert!(Instant::now() < deadline, "killed test never observed a flushed moof fragment");
         std::thread::sleep(Duration::from_millis(80));
-    }
-    assert!(flushed, "killed test never observed a flushed moof fragment");
+    };
 
     // Abruptly SIGKILL the server mid-recording without calling capture_stop!
     kill_server.child.kill().unwrap();
@@ -513,7 +525,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
                 break;
             }
-            assert!(Instant::now() < deadline, "timeout waiting for frames in {container}: {st}");
+            if Instant::now() >= deadline {
+                let stop = server.call("capture_stop", json!({}));
+                panic!("timeout waiting for frames in {container}: {stop}, {st}");
+            }
             std::thread::sleep(Duration::from_millis(60));
         }
         let stopped = server.call("capture_stop", json!({}));
@@ -1055,16 +1070,17 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
     // 2c. Relocated GUI --snapshot under Xvfb succeeds without design/ on disk,
     //     and renders real distinct Preview (Amber) and Program (Blue) monitor pictures.
+    #[cfg(target_os = "linux")]
     let xvfb = XvfbSession::start("1600x1000x24");
     for screen in ["settings", "studio", "capture"] {
         let png = snap_dir.join(format!("{screen}.png"));
         let mut snap_cmd = Command::new(&reloc_bin);
+        #[cfg(target_os = "linux")]
+        snap_cmd.env("DISPLAY", &xvfb.display).env_remove("XAUTHORITY");
         snap_cmd
             .current_dir(&run_cwd)
             .env("DISC_LIBRARY_DATA", &data_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
-            .env("DISPLAY", &xvfb.display)
-            .env_remove("XAUTHORITY")
             .args([
                 "--snapshot",
                 png.to_str().unwrap(),

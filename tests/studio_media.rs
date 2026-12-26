@@ -22,7 +22,7 @@ impl Work {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
+            .join("bloat").join("tmp")
             .join(format!("studio-media-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
@@ -158,7 +158,11 @@ fn served_watch_keeps_scanning_until_stopped() {
     let mut finished = false;
     while std::time::Instant::now() < deadline {
         let status = server.tool("render_queue", json!({"action":"watch_status"}));
-        assert_eq!(status["directory"], json!(folder), "{status}");
+        assert_eq!(
+            fs::canonicalize(status["directory"].as_str().unwrap()).unwrap(),
+            fs::canonicalize(&folder).unwrap(),
+            "{status}"
+        );
         if status["queue"]["completed"].as_u64().unwrap_or(0) == 2 {
             finished = true;
             break;
@@ -316,13 +320,22 @@ fn scene_listener_records_the_live_program_with_sound() {
     let started = std::time::Instant::now();
     loop {
         let status = receiver.call("studio_status", json!({}));
-        if status["replay"]["packet_count"].as_u64().unwrap() > 45 {
+        // The listener also records local audio during connection setup.
+        // Wait for real outgoing frames instead of counting those packets.
+        let sending = sender.call("studio_status", json!({}));
+        if sending["capture"]["frames"].as_u64().unwrap() >= 12
+            && status["replay"]["packet_count"].as_u64().unwrap() > 45
+        {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(40), "{status}");
+        if started.elapsed() >= Duration::from_secs(40) {
+            let sent = sender.call("capture_stop", json!({}));
+            let received = receiver.call("capture_stop", json!({}));
+            panic!("timed out receiving program: {sent}, {received}, {status}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    sender.call("capture_stop", json!({}));
+    let sent = sender.call("capture_stop", json!({}));
     receiver.call("capture_stop", json!({}));
     let clip = receiver.call("replay_save", json!({"duration_seconds":5,"name":"return"}));
     assert!(clip["audio_packet_count"].as_u64().unwrap() > 0, "{clip}");
@@ -342,7 +355,7 @@ fn scene_listener_records_the_live_program_with_sound() {
             "action":"render","source":clip["saved"],"output":returned,"max_attempts":1
         }),
     );
-    assert!(wave_samples(&returned).1, "The returned track is silent");
+    assert!(wave_samples(&returned).1, "The returned track is silent: {sent}");
 }
 impl Drop for Server {
     fn drop(&mut self) {
