@@ -1,20 +1,37 @@
-//! The Vulkan Video hardware H.264 decoder.
+//! The Vulkan Video hardware H.264 and AV1 decoder.
 //!
 //! Drives the dedicated `VK_QUEUE_VIDEO_DECODE_BIT_KHR` queue family using
-//! Khronos Vulkan 1.3 + `VK_KHR_video_queue` + `VK_KHR_video_decode_queue` +
-//! `VK_KHR_video_decode_h264`:
-//! - Chains `VkVideoDecodeCapabilitiesKHR` and `VkVideoDecodeH264CapabilitiesKHR`
+//! Khronos Vulkan 1.3 (`synchronization2` enabled) + `VK_KHR_video_queue` +
+//! `VK_KHR_video_decode_queue` + `VK_KHR_video_decode_h264` /
+//! `VK_KHR_video_decode_av1`:
+//! - Chains `VkVideoDecodeCapabilitiesKHR` and the codec capabilities struct
+//!   (`VkVideoDecodeH264CapabilitiesKHR` / `VkVideoDecodeAV1CapabilitiesKHR`)
 //!   when querying capabilities per `VUID-vkGetPhysicalDeviceVideoCapabilitiesKHR-pVideoProfile-07183`.
-//! - Feeds slice-only Annex-B access units with explicit `slice_count` and
-//!   `p_slice_offsets` aligned to `minBitstreamBufferSizeAlignment`.
+//! - Uses Vulkan 1.3 Synchronization2 (`vkCmdPipelineBarrier2` and
+//!   `vkQueueSubmit2`) with explicit `VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR`
+//!   and `VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR` dependencies before transfer
+//!   readback on both single-queue and split-queue topologies.
+//! - On split-queue topologies (where the decode queue family lacks
+//!   `VK_QUEUE_TRANSFER_BIT`), performs full exclusive queue-family ownership
+//!   release/acquire transfers across decode and transfer queues chained by
+//!   binary semaphores (`decode_done_sem` and `transfer_done_sem`).
 //! - Supports both `DPB_AND_OUTPUT_COINCIDE` and `DPB_AND_OUTPUT_DISTINCT`
-//!   with `VK_IMAGE_TILING_OPTIMAL` images copied out via `vkCmdCopyImageToBuffer`
-//!   into a host-visible staging buffer (explicitly handling 2-plane NV12
-//!   `G8_B8R8_2PLANE_420_UNORM` plane 0 luma and plane 1 interleaved chroma).
-//! - Resets DPB state cleanly on every IDR picture and tracks multi-reference
-//!   DPB slots and ITU-T H.264 §8.2.1 Picture Order Counts accurately.
+//!   (plus distinct output for AV1 frames with `apply_grain` enabled) with
+//!   `VK_IMAGE_TILING_OPTIMAL` NV12 (8-bit) and P010 (10-bit) images copied
+//!   into a host-visible staging buffer via `vkCmdCopyImageToBuffer`.
+//! - Implements full H.264 slice-only Annex-B submission with multi-reference
+//!   DPB + POC tracking AND full AV1 sequence/frame/tile submission with
+//!   8-slot reference buffer tracking and `show_existing_frame` readback.
 
 use super::*;
+use crate::vulkan_video::av1::{
+    Av1DecodeParser, Av1DecodeSequence, Av1ParsedFrame, StdVideoDecodeAV1PictureInfoFlags,
+    StdVideoDecodeAV1ReferenceInfo, VkVideoDecodeAV1CapabilitiesKHR,
+    VkVideoDecodeAV1DpbSlotInfoKHR, VkVideoDecodeAV1PictureInfoKHR,
+    VkVideoDecodeAV1ProfileInfoKHR, VkVideoDecodeAV1SessionParametersCreateInfoKHR,
+    STD_VIDEO_AV1_FRAME_TYPE_KEY, STD_VIDEO_AV1_NUM_REF_FRAMES, STD_VIDEO_AV1_PROFILE_MAIN,
+    STD_VIDEO_AV1_REFS_PER_FRAME, VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME,
+};
 use crate::vulkan_video::h264::{
     parse_slice_header_with_state, H264ParameterSets, H264PocState,
     StdVideoDecodeH264PictureInfo, StdVideoDecodeH264PictureInfoFlags,
@@ -247,11 +264,6 @@ pub fn extract_slice_only_bitstream(sample: &[u8]) -> Result<(Vec<u8>, Vec<u32>,
 
 /// De-interleave an NV12 (`VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`) staging buffer
 /// into planar YUV 4:2:0 (`Y`, `U`, `V`).
-///
-/// Plane 0 holds `height` rows of `width` luma bytes (`y_pitch >= width`).
-/// Plane 1 holds `height / 2` rows of `width / 2` interleaved `(U, V)` pairs
-/// (2 bytes per chroma sample, so `uv_pitch >= (width / 2) * 2`).
-/// Bounds are verified before any slice indexing so out-of-bounds reads cannot occur.
 pub fn unpack_nv12_to_yuv420p(
     buf: &[u8],
     width: usize,
@@ -311,7 +323,78 @@ pub fn unpack_nv12_to_yuv420p(
     })
 }
 
-/// Active decoded picture reference held in a Vulkan DPB slot.
+/// De-interleave a 10-bit P010 (`VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`)
+/// staging buffer into 8-bit planar YUV 4:2:0 (`Y`, `U`, `V`) with rounding.
+pub fn unpack_p010_to_yuv420p(
+    buf: &[u8],
+    width: usize,
+    height: usize,
+    y_offset: usize,
+    y_pitch: usize,
+    uv_offset: usize,
+    uv_pitch: usize,
+) -> Result<DecodedPicture, String> {
+    let chroma_w = width / 2;
+    let chroma_h = height / 2;
+    let y_row_bytes = width * 2;
+    let uv_row_bytes = chroma_w * 4;
+    if y_pitch < y_row_bytes || uv_pitch < uv_row_bytes {
+        return Err(format!(
+            "Invalid P010 plane pitch: y_pitch={y_pitch} (min {y_row_bytes}), uv_pitch={uv_pitch} (min {uv_row_bytes})"
+        ));
+    }
+    let y_end = y_offset
+        .checked_add(height.saturating_sub(1).saturating_mul(y_pitch))
+        .and_then(|v| v.checked_add(if height > 0 { y_row_bytes } else { 0 }))
+        .ok_or_else(|| "P010 luma plane bounds overflow".to_string())?;
+    let uv_end = uv_offset
+        .checked_add(chroma_h.saturating_sub(1).saturating_mul(uv_pitch))
+        .and_then(|v| v.checked_add(if chroma_h > 0 { uv_row_bytes } else { 0 }))
+        .ok_or_else(|| "P010 chroma plane bounds overflow".to_string())?;
+    if y_end > buf.len() || uv_end > buf.len() {
+        return Err(format!(
+            "P010 buffer too small: len={}, y_end={y_end}, uv_end={uv_end}",
+            buf.len()
+        ));
+    }
+
+    let mut y = vec![0u8; width * height];
+    let mut u = vec![0u8; chroma_w * chroma_h];
+    let mut v = vec![0u8; chroma_w * chroma_h];
+
+    let sample_10_to_8 = |lo: u8, hi: u8| -> u8 {
+        let s10 = u16::from_le_bytes([lo, hi]) >> 6;
+        ((s10 + 2) >> 2).min(255) as u8
+    };
+
+    for row in 0..height {
+        let src_start = y_offset + row * y_pitch;
+        let dst_row = row * width;
+        for col in 0..width {
+            let p = src_start + col * 2;
+            y[dst_row + col] = sample_10_to_8(buf[p], buf[p + 1]);
+        }
+    }
+    for row in 0..chroma_h {
+        let src_start = uv_offset + row * uv_pitch;
+        let dst_row = row * chroma_w;
+        for col in 0..chroma_w {
+            let p = src_start + col * 4;
+            u[dst_row + col] = sample_10_to_8(buf[p], buf[p + 1]);
+            v[dst_row + col] = sample_10_to_8(buf[p + 2], buf[p + 3]);
+        }
+    }
+
+    Ok(DecodedPicture {
+        width: width as u32,
+        height: height as u32,
+        y,
+        u,
+        v,
+    })
+}
+
+/// Active decoded picture reference held in a Vulkan DPB slot (H.264).
 #[derive(Clone, Copy, Debug)]
 struct ActiveDpbRef {
     slot: usize,
@@ -319,6 +402,20 @@ struct ActiveDpbRef {
     pic_order_cnt: [i32; 2],
     field_pic_flag: bool,
     bottom_field_flag: bool,
+}
+
+/// Per-session AV1 DPB & parser state owned by `VulkanVideoDecoder`.
+struct Av1DecodeState {
+    parser: Av1DecodeParser,
+    /// Maps each of the 8 AV1 logical reference buffers to its Vulkan DPB slot.
+    ref_dpb_map: [Option<usize>; STD_VIDEO_AV1_NUM_REF_FRAMES],
+    /// Per Vulkan DPB slot reference descriptor (`StdVideoDecodeAV1ReferenceInfo`).
+    slot_ref_info: Vec<Option<StdVideoDecodeAV1ReferenceInfo>>,
+    /// Per Vulkan DPB slot decoded picture cache (used for `show_existing_frame`
+    /// when `DPB_AND_OUTPUT_DISTINCT` prevents copying directly from DPB images).
+    slot_cached_pic: Vec<Option<DecodedPicture>>,
+    /// Per Vulkan DPB slot coded dimensions (for `show_existing_frame` readback).
+    slot_extent: Vec<(u32, u32)>,
 }
 
 /// The handles the decoder owns.
@@ -331,9 +428,14 @@ pub struct VulkanVideoDecoder {
     transfer_q_family: u32,
     cmd_pool: u64,
     cmd_buf: P,
+    reacquire_cmd_buf: P,
     transfer_cmd_pool: u64,
     transfer_cmd_buf: P,
     fence: u64,
+    transfer_fence: u64,
+    reacquire_fence: u64,
+    decode_done_sem: u64,
+    transfer_done_sem: u64,
     session: u64,
     session_params: u64,
     session_mems: Vec<u64>,
@@ -353,6 +455,7 @@ pub struct VulkanVideoDecoder {
     dst_view: u64,
     dst_layout_ready: bool,
     coincide: bool,
+    ten_bit: bool,
     width: u32,
     height: u32,
     min_bitstream_size_align: u64,
@@ -363,11 +466,13 @@ pub struct VulkanVideoDecoder {
     next_dpb_cursor: usize,
     active_refs: Vec<ActiveDpbRef>,
     poc_state: H264PocState,
+    av1: Option<Av1DecodeState>,
     fns: DecodeFns,
     destroy: DestroyFns,
 }
 
-// SAFETY: Vulkan Video session, command buffer, and mapped resources are exclusively owned by one decoder instance.
+// SAFETY: Vulkan Video session, command buffers, semaphores, and mapped
+// resources are exclusively owned by one decoder instance.
 unsafe impl Send for VulkanVideoDecoder {}
 
 /// The entry points the decoder calls for every picture.
@@ -376,13 +481,13 @@ struct DecodeFns {
     cmd_control_video: FnCmdControlVideo,
     cmd_decode_video: FnCmdDecodeVideo,
     cmd_end_video: FnCmdEndVideo,
-    cmd_pipeline_barrier: FnCmdPipelineBarrier,
+    cmd_pipeline_barrier2: FnCmdPipelineBarrier2,
     cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
     reset_fences: FnResetFences,
     reset_cmd_buf: FnResetCmdBuf,
     begin_cmd_buf: FnBeginCmdBuf,
     end_cmd_buf: FnEndCmdBuf,
-    queue_submit: FnQueueSubmit,
+    queue_submit2: FnQueueSubmit2,
     wait_for_fences: FnWaitForFences,
     map_mem: FnMapMem,
     unmap_mem: FnUnmapMem,
@@ -394,6 +499,7 @@ struct DestroyFns {
     destroy_device: FnDestroyDevice,
     destroy_cmd_pool: FnDestroyCmdPool,
     destroy_fence: FnDestroyFence,
+    destroy_semaphore: FnDestroySemaphore,
     destroy_buffer: FnDestroyBuffer,
     free_mem: FnFreeMem,
     destroy_image: FnDestroyImage,
@@ -408,17 +514,392 @@ fn align_up_u64(value: u64, align: u64) -> u64 {
     if rem == 0 { value } else { value + (a - rem) }
 }
 
+/// Shared Vulkan instance/device/session bootstrap used by both H.264 and AV1 decode.
+struct SelectedDecodeDevice {
+    instance: P,
+    destroy_instance: FnDestroyInstance,
+    get_mem_props: FnGetMemProps,
+    create_device: FnCreateDevice,
+    get_dev_proc: FnGetDevProc,
+    phys_dev: P,
+    device_name: String,
+    decode_q_family: u32,
+    transfer_q_family: u32,
+    caps: VkVideoCapabilitiesKHR,
+    dec_caps: VkVideoDecodeCapabilitiesKHR,
+    accepted_h264_prof: u32,
+}
+
+enum DecodeProfileSetup<'a> {
+    H264 { std_profile_idc: u32 },
+    Av1 { seq: &'a Av1DecodeSequence },
+}
+
+fn select_decode_device(
+    width: u32,
+    height: u32,
+    ten_bit: bool,
+    setup: DecodeProfileSetup<'_>,
+) -> Result<SelectedDecodeDevice, String> {
+    let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
+    let get_inst_sym =
+        vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
+    let create_inst_sym = vk_sym(lib, "vkCreateInstance").ok_or("Missing vkCreateInstance")?;
+    let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
+    let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
+
+    let app_name = CString::new("DiscLibrary").unwrap();
+    let app_info = VkApplicationInfo {
+        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        p_next: null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: app_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_3,
+    };
+    let inst_ci = VkInstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        p_application_info: &app_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: null(),
+    };
+    let mut instance = null_mut();
+    let inst_res = unsafe { create_inst(&inst_ci, null_mut(), &mut instance) };
+    if inst_res != VK_SUCCESS || instance.is_null() {
+        return Err(format!("vkCreateInstance(1.3) failed (VkResult={inst_res})"));
+    }
+
+    let destroy_name = CString::new("vkDestroyInstance").unwrap();
+    let destroy_p = unsafe { get_inst(instance, destroy_name.as_ptr()) };
+    if destroy_p.is_null() {
+        return Err("Missing vkDestroyInstance".into());
+    }
+    let destroy_instance: FnDestroyInstance = unsafe { std::mem::transmute(destroy_p) };
+
+    macro_rules! inst_fn {
+        ($name:literal, $ty:ty) => {{
+            let cname = CString::new($name).unwrap();
+            let p = unsafe { get_inst(instance, cname.as_ptr()) };
+            if p.is_null() {
+                unsafe { destroy_instance(instance, null_mut()) };
+                return Err(format!("Missing Vulkan instance symbol {}", $name));
+            }
+            unsafe { std::mem::transmute::<P, $ty>(p) }
+        }};
+    }
+    let enum_phys: FnEnumPhysDevs = inst_fn!("vkEnumeratePhysicalDevices", FnEnumPhysDevs);
+    let get_phys_props: FnGetPhysDevProps =
+        inst_fn!("vkGetPhysicalDeviceProperties", FnGetPhysDevProps);
+    let enum_dev_exts: FnEnumDevExts =
+        inst_fn!("vkEnumerateDeviceExtensionProperties", FnEnumDevExts);
+    let get_qf2: FnGetQueueFamilies2 = inst_fn!(
+        "vkGetPhysicalDeviceQueueFamilyProperties2",
+        FnGetQueueFamilies2
+    );
+    let get_mem_props: FnGetMemProps =
+        inst_fn!("vkGetPhysicalDeviceMemoryProperties", FnGetMemProps);
+    let create_device: FnCreateDevice = inst_fn!("vkCreateDevice", FnCreateDevice);
+    let get_dev_proc: FnGetDevProc = inst_fn!("vkGetDeviceProcAddr", FnGetDevProc);
+    let get_video_caps_p =
+        unsafe { get_inst(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
+    if get_video_caps_p.is_null() {
+        unsafe { destroy_instance(instance, null_mut()) };
+        return Err("Vulkan driver does not expose vkGetPhysicalDeviceVideoCapabilitiesKHR".into());
+    }
+    let get_video_caps: FnGetVideoCaps = unsafe { std::mem::transmute(get_video_caps_p) };
+
+    let (required_codec_ext, required_op_bit) = match setup {
+        DecodeProfileSetup::H264 { .. } => (
+            "VK_KHR_video_decode_h264",
+            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+        ),
+        DecodeProfileSetup::Av1 { .. } => (
+            "VK_KHR_video_decode_av1",
+            VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+        ),
+    };
+    let (_, vk_bit_depth, _) = vulkan_pixel_format_spec(ten_bit);
+    let usage_info = VkVideoDecodeUsageInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR,
+        p_next: null(),
+        video_usage_hints: VK_VIDEO_DECODE_USAGE_TRANSCODING_BIT_KHR,
+    };
+
+    let mut dev_count = 0u32;
+    let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
+    if dev_count == 0 {
+        unsafe { destroy_instance(instance, null_mut()) };
+        return Err("No Vulkan physical devices available".into());
+    }
+    let mut phys_devs = vec![null_mut(); dev_count as usize];
+    let enum_res = unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) };
+    if enum_res != VK_SUCCESS {
+        unsafe { destroy_instance(instance, null_mut()) };
+        return Err(format!("vkEnumeratePhysicalDevices failed (VkResult={enum_res})"));
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    for &pd in &phys_devs {
+        let mut raw_props = VkPhysicalDevicePropertiesRaw { bytes: [0u8; 824] };
+        unsafe { get_phys_props(pd, (&mut raw_props as *mut VkPhysicalDevicePropertiesRaw).cast()) };
+        let dev_name = raw_props.device_name();
+
+        let mut ext_count = 0u32;
+        if unsafe { enum_dev_exts(pd, null(), &mut ext_count, null_mut()) } != VK_SUCCESS
+            || ext_count == 0
+        {
+            continue;
+        }
+        let mut exts = vec![
+            VkExtensionProperties {
+                extension_name: [0; 256],
+                spec_version: 0,
+            };
+            ext_count as usize
+        ];
+        if unsafe { enum_dev_exts(pd, null(), &mut ext_count, exts.as_mut_ptr()) } != VK_SUCCESS {
+            continue;
+        }
+        let has_ext = |want: &str| {
+            exts.iter().any(|e| {
+                let end = e.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
+                std::str::from_utf8(&e.extension_name[..end]).ok() == Some(want)
+            })
+        };
+        if !has_ext("VK_KHR_video_queue")
+            || !has_ext("VK_KHR_video_decode_queue")
+            || !has_ext(required_codec_ext)
+        {
+            reasons.push(format!("{dev_name}: missing {required_codec_ext} extensions"));
+            continue;
+        }
+
+        let mut qf_count = 0u32;
+        unsafe { get_qf2(pd, &mut qf_count, null_mut()) };
+        if qf_count == 0 {
+            continue;
+        }
+        let video = vec![
+            VkQueueFamilyVideoPropertiesKHR {
+                s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR,
+                p_next: null_mut(),
+                video_codec_operations: 0,
+            };
+            qf_count as usize
+        ];
+        let mut families = vec![
+            VkQueueFamilyProperties2KHR {
+                s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+                p_next: null_mut(),
+                queue_family_properties: VkQueueFamilyProperties {
+                    queue_flags: 0,
+                    queue_count: 0,
+                    timestamp_valid_bits: 0,
+                    min_image_transfer_granularity: VkExtent3D {
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                },
+            };
+            qf_count as usize
+        ];
+        for idx in 0..qf_count as usize {
+            families[idx].p_next = (&video[idx] as *const VkQueueFamilyVideoPropertiesKHR)
+                .cast::<c_void>()
+                .cast_mut();
+        }
+        unsafe { get_qf2(pd, &mut qf_count, families.as_mut_ptr()) };
+
+        let Some(decode_qf) = families.iter().zip(video.iter()).position(|(f, v)| {
+            (f.queue_family_properties.queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
+                && (v.video_codec_operations & required_op_bit) != 0
+                && f.queue_family_properties.queue_count > 0
+        }) else {
+            reasons.push(format!(
+                "{dev_name}: no queue family exposes {required_codec_ext} decode operation"
+            ));
+            continue;
+        };
+        let decode_has_transfer = (families[decode_qf].queue_family_properties.queue_flags
+            & VK_QUEUE_TRANSFER_BIT)
+            != 0;
+        let transfer_qf = if decode_has_transfer {
+            decode_qf
+        } else if let Some(tq) = families.iter().position(|f| {
+            (f.queue_family_properties.queue_flags
+                & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+                != 0
+                && f.queue_family_properties.queue_count > 0
+        }) {
+            tq
+        } else {
+            reasons.push(format!("{dev_name}: no transfer-capable queue family"));
+            continue;
+        };
+
+        let cap_result: Option<(VkVideoCapabilitiesKHR, VkVideoDecodeCapabilitiesKHR, u32)> =
+            match setup {
+                DecodeProfileSetup::H264 { std_profile_idc } => {
+                    let mut try_profiles = vec![std_profile_idc];
+                    if std_profile_idc == 66 {
+                        try_profiles.push(77);
+                    }
+                    let mut found = None;
+                    let mut last_vk_err = VK_SUCCESS;
+                    for &prof_idc in &try_profiles {
+                        let try_h264_prof = VkVideoDecodeH264ProfileInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
+                            p_next: (&usage_info as *const VkVideoDecodeUsageInfoKHR).cast(),
+                            std_profile_idc: prof_idc,
+                            picture_layout: 0,
+                        };
+                        let try_profile = VkVideoProfileInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+                            p_next: (&try_h264_prof as *const VkVideoDecodeH264ProfileInfoKHR)
+                                .cast(),
+                            video_codec_operation: VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+                            chroma_subsampling: VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+                            luma_bit_depth: vk_bit_depth,
+                            chroma_bit_depth: vk_bit_depth,
+                        };
+                        let mut h264_caps: VkVideoDecodeH264CapabilitiesKHR =
+                            unsafe { std::mem::zeroed() };
+                        h264_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
+                        let mut dec_caps: VkVideoDecodeCapabilitiesKHR =
+                            unsafe { std::mem::zeroed() };
+                        dec_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+                        dec_caps.p_next =
+                            (&mut h264_caps as *mut VkVideoDecodeH264CapabilitiesKHR).cast();
+                        let mut caps: VkVideoCapabilitiesKHR = unsafe { std::mem::zeroed() };
+                        caps.s_type = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+                        caps.p_next = (&mut dec_caps as *mut VkVideoDecodeCapabilitiesKHR).cast();
+                        let res = unsafe { get_video_caps(pd, &try_profile, &mut caps) };
+                        if res == VK_SUCCESS {
+                            found = Some((caps, dec_caps, prof_idc));
+                            break;
+                        }
+                        last_vk_err = res;
+                    }
+                    if found.is_none() {
+                        reasons.push(format!(
+                            "{dev_name}: vkGetPhysicalDeviceVideoCapabilitiesKHR(H.264 profile {std_profile_idc}) failed (VkResult={last_vk_err})"
+                        ));
+                    }
+                    found
+                }
+                DecodeProfileSetup::Av1 { seq } => {
+                    let fg_support = u32::from(
+                        seq.header.sequence_header.flags.get(
+                            crate::vulkan_video::av1::StdVideoAV1SequenceHeaderFlags::FILM_GRAIN_PARAMS_PRESENT,
+                        ),
+                    );
+                    let av1_prof = VkVideoDecodeAV1ProfileInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
+                        p_next: (&usage_info as *const VkVideoDecodeUsageInfoKHR).cast(),
+                        std_profile: seq.header.sequence_header.seq_profile,
+                        film_grain_support: fg_support,
+                    };
+                    let try_profile = VkVideoProfileInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+                        p_next: (&av1_prof as *const VkVideoDecodeAV1ProfileInfoKHR).cast(),
+                        video_codec_operation: VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+                        chroma_subsampling: VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+                        luma_bit_depth: vk_bit_depth,
+                        chroma_bit_depth: vk_bit_depth,
+                    };
+                    let mut av1_caps: VkVideoDecodeAV1CapabilitiesKHR =
+                        unsafe { std::mem::zeroed() };
+                    av1_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR;
+                    let mut dec_caps: VkVideoDecodeCapabilitiesKHR =
+                        unsafe { std::mem::zeroed() };
+                    dec_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+                    dec_caps.p_next =
+                        (&mut av1_caps as *mut VkVideoDecodeAV1CapabilitiesKHR).cast();
+                    let mut caps: VkVideoCapabilitiesKHR = unsafe { std::mem::zeroed() };
+                    caps.s_type = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+                    caps.p_next = (&mut dec_caps as *mut VkVideoDecodeCapabilitiesKHR).cast();
+                    let res = unsafe { get_video_caps(pd, &try_profile, &mut caps) };
+                    if res == VK_SUCCESS {
+                        Some((caps, dec_caps, 0))
+                    } else {
+                        reasons.push(format!(
+                            "{dev_name}: vkGetPhysicalDeviceVideoCapabilitiesKHR(AV1 profile {}, {}-bit) failed (VkResult={res})",
+                            seq.header.sequence_header.seq_profile,
+                            seq.bit_depth
+                        ));
+                        None
+                    }
+                }
+            };
+
+        let Some((caps, dec_caps, accepted_h264_prof)) = cap_result else {
+            continue;
+        };
+        if width < caps.min_coded_extent.width
+            || height < caps.min_coded_extent.height
+            || (caps.max_coded_extent.width > 0 && width > caps.max_coded_extent.width)
+            || (caps.max_coded_extent.height > 0 && height > caps.max_coded_extent.height)
+        {
+            reasons.push(format!(
+                "{dev_name}: coded extent {width}x{height} outside driver bounds {}x{}..={}x{}",
+                caps.min_coded_extent.width,
+                caps.min_coded_extent.height,
+                caps.max_coded_extent.width,
+                caps.max_coded_extent.height
+            ));
+            continue;
+        }
+        return Ok(SelectedDecodeDevice {
+            instance,
+            destroy_instance,
+            get_mem_props,
+            create_device,
+            get_dev_proc,
+            phys_dev: pd,
+            device_name: dev_name,
+            decode_q_family: decode_qf as u32,
+            transfer_q_family: transfer_qf as u32,
+            caps,
+            dec_caps,
+            accepted_h264_prof,
+        });
+    }
+
+    unsafe { destroy_instance(instance, null_mut()) };
+    let detail = if reasons.is_empty() {
+        format!("No Vulkan physical device supports {required_codec_ext}")
+    } else {
+        reasons.join("; ")
+    };
+    Err(detail)
+}
+
 impl VulkanVideoDecoder {
     /// Open a hardware decoder for H.264 on a Vulkan Video physical device.
+    ///
+    /// For AV1 streams, call [`VulkanVideoDecoder::open_av1`] with the parsed
+    /// [`Av1DecodeSequence`].
     pub fn open(
         codec: VideoCodec,
         width: u32,
         height: u32,
         sets: &H264ParameterSets,
     ) -> Result<Self, String> {
+        if codec == VideoCodec::Av1 {
+            return Err(
+                "Use VulkanVideoDecoder::open_av1(sequence) to open an AV1 hardware decode session"
+                    .into(),
+            );
+        }
         if codec != VideoCodec::H264 {
             return Err(format!(
-                "Vulkan Video hardware decoder does not implement {:?} (H.264 only)",
+                "Vulkan Video hardware decoder does not implement {:?} (H.264 and AV1 supported)",
                 codec
             ));
         }
@@ -458,312 +939,27 @@ impl VulkanVideoDecoder {
             );
         }
 
-        let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
-        let get_inst_sym =
-            vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
-        let create_inst_sym = vk_sym(lib, "vkCreateInstance").ok_or("Missing vkCreateInstance")?;
-        let get_inst: FnGetInstProc = unsafe { std::mem::transmute(get_inst_sym) };
-        let create_inst: FnCreateInstance = unsafe { std::mem::transmute(create_inst_sym) };
-
-        let app_name = CString::new("DiscLibrary").unwrap();
-        let app_info = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: null(),
-            p_application_name: app_name.as_ptr(),
-            application_version: 1,
-            p_engine_name: app_name.as_ptr(),
-            engine_version: 1,
-            api_version: VK_API_VERSION_1_3,
-        };
-        let inst_ci = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            p_application_info: &app_info,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: null(),
-        };
-        let mut instance = null_mut();
-        let inst_res = unsafe { create_inst(&inst_ci, null_mut(), &mut instance) };
-        if inst_res != VK_SUCCESS || instance.is_null() {
-            return Err(format!("vkCreateInstance(1.3) failed (VkResult={inst_res})"));
-        }
-
-        let destroy_name = CString::new("vkDestroyInstance").unwrap();
-        let destroy_p = unsafe { get_inst(instance, destroy_name.as_ptr()) };
-        if destroy_p.is_null() {
-            return Err("Missing vkDestroyInstance".into());
-        }
-        let destroy_instance: FnDestroyInstance = unsafe { std::mem::transmute(destroy_p) };
-
-        macro_rules! inst_fn {
-            ($name:literal, $ty:ty) => {{
-                let cname = CString::new($name).unwrap();
-                let p = unsafe { get_inst(instance, cname.as_ptr()) };
-                if p.is_null() {
-                    unsafe { destroy_instance(instance, null_mut()) };
-                    return Err(format!("Missing Vulkan instance symbol {}", $name));
-                }
-                unsafe { std::mem::transmute::<P, $ty>(p) }
-            }};
-        }
-        let enum_phys: FnEnumPhysDevs = inst_fn!("vkEnumeratePhysicalDevices", FnEnumPhysDevs);
-        let get_phys_props: FnGetPhysDevProps =
-            inst_fn!("vkGetPhysicalDeviceProperties", FnGetPhysDevProps);
-        let enum_dev_exts: FnEnumDevExts =
-            inst_fn!("vkEnumerateDeviceExtensionProperties", FnEnumDevExts);
-        let get_qf2: FnGetQueueFamilies2 = inst_fn!(
-            "vkGetPhysicalDeviceQueueFamilyProperties2",
-            FnGetQueueFamilies2
-        );
-        let get_mem_props: FnGetMemProps =
-            inst_fn!("vkGetPhysicalDeviceMemoryProperties", FnGetMemProps);
-        let create_device: FnCreateDevice = inst_fn!("vkCreateDevice", FnCreateDevice);
-        let get_dev_proc: FnGetDevProc = inst_fn!("vkGetDeviceProcAddr", FnGetDevProc);
-        let get_video_caps_p =
-            unsafe { get_inst(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
-        if get_video_caps_p.is_null() {
-            unsafe { destroy_instance(instance, null_mut()) };
-            return Err("Vulkan driver does not expose vkGetPhysicalDeviceVideoCapabilitiesKHR".into());
-        }
-        let get_video_caps: FnGetVideoCaps = unsafe { std::mem::transmute(get_video_caps_p) };
-
         let std_profile_idc = match first_sps.profile_idc {
-            66 => 66,  // STD_VIDEO_H264_PROFILE_IDC_BASELINE
-            77 => 77,  // STD_VIDEO_H264_PROFILE_IDC_MAIN
-            100 => 100, // STD_VIDEO_H264_PROFILE_IDC_HIGH
+            66 => 66,
+            77 => 77,
+            100 => 100,
             _ => 77,
         };
+        let sel = select_decode_device(
+            width,
+            height,
+            false,
+            DecodeProfileSetup::H264 { std_profile_idc },
+        )?;
         let usage_info = VkVideoDecodeUsageInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR,
             p_next: null(),
             video_usage_hints: VK_VIDEO_DECODE_USAGE_TRANSCODING_BIT_KHR,
         };
-
-        let mut dev_count = 0u32;
-        let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
-        if dev_count == 0 {
-            unsafe { destroy_instance(instance, null_mut()) };
-            return Err("No Vulkan physical devices available".into());
-        }
-        let mut phys_devs = vec![null_mut(); dev_count as usize];
-        let enum_res = unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) };
-        if enum_res != VK_SUCCESS {
-            unsafe { destroy_instance(instance, null_mut()) };
-            return Err(format!("vkEnumeratePhysicalDevices failed (VkResult={enum_res})"));
-        }
-
-        let mut chosen: Option<(
-            P,
-            String,
-            u32,
-            u32,
-            VkVideoCapabilitiesKHR,
-            VkVideoDecodeCapabilitiesKHR,
-            u32,
-        )> = None;
-        let mut reasons: Vec<String> = Vec::new();
-
-        for &pd in &phys_devs {
-            let mut raw_props = VkPhysicalDevicePropertiesRaw { bytes: [0u8; 824] };
-            unsafe { get_phys_props(pd, (&mut raw_props as *mut VkPhysicalDevicePropertiesRaw).cast()) };
-            let dev_name = raw_props.device_name();
-
-            let mut ext_count = 0u32;
-            if unsafe { enum_dev_exts(pd, null(), &mut ext_count, null_mut()) } != VK_SUCCESS
-                || ext_count == 0
-            {
-                continue;
-            }
-            let mut exts = vec![
-                VkExtensionProperties {
-                    extension_name: [0; 256],
-                    spec_version: 0,
-                };
-                ext_count as usize
-            ];
-            if unsafe { enum_dev_exts(pd, null(), &mut ext_count, exts.as_mut_ptr()) } != VK_SUCCESS {
-                continue;
-            }
-            let has_ext = |want: &str| {
-                exts.iter().any(|e| {
-                    let end = e.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
-                    std::str::from_utf8(&e.extension_name[..end]).ok() == Some(want)
-                })
-            };
-            if !has_ext("VK_KHR_video_queue")
-                || !has_ext("VK_KHR_video_decode_queue")
-                || !has_ext("VK_KHR_video_decode_h264")
-            {
-                reasons.push(format!(
-                    "{dev_name}: missing VK_KHR_video_decode_h264 extensions"
-                ));
-                continue;
-            }
-
-            // Query queue families using the exact Khronos sType VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2.
-            let mut qf_count = 0u32;
-            unsafe { get_qf2(pd, &mut qf_count, null_mut()) };
-            if qf_count == 0 {
-                continue;
-            }
-            let video = vec![
-                VkQueueFamilyVideoPropertiesKHR {
-                    s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR,
-                    p_next: null_mut(),
-                    video_codec_operations: 0,
-                };
-                qf_count as usize
-            ];
-            let mut families = vec![
-                VkQueueFamilyProperties2KHR {
-                    s_type: VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
-                    p_next: null_mut(),
-                    queue_family_properties: VkQueueFamilyProperties {
-                        queue_flags: 0,
-                        queue_count: 0,
-                        timestamp_valid_bits: 0,
-                        min_image_transfer_granularity: VkExtent3D {
-                            width: 0,
-                            height: 0,
-                            depth: 0,
-                        },
-                    },
-                };
-                qf_count as usize
-            ];
-            for idx in 0..qf_count as usize {
-                families[idx].p_next = (&video[idx] as *const VkQueueFamilyVideoPropertiesKHR)
-                    .cast::<c_void>()
-                    .cast_mut();
-            }
-            unsafe { get_qf2(pd, &mut qf_count, families.as_mut_ptr()) };
-
-            let Some(decode_qf) = families.iter().zip(video.iter()).position(|(f, v)| {
-                (f.queue_family_properties.queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
-                    && (v.video_codec_operations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
-                        != 0
-                    && f.queue_family_properties.queue_count > 0
-            }) else {
-                reasons.push(format!(
-                    "{dev_name}: no queue family exposes H.264 decode operation"
-                ));
-                continue;
-            };
-            let decode_has_transfer = (families[decode_qf].queue_family_properties.queue_flags
-                & VK_QUEUE_TRANSFER_BIT)
-                != 0;
-            let transfer_qf = if decode_has_transfer {
-                decode_qf
-            } else if let Some(tq) = families.iter().position(|f| {
-                (f.queue_family_properties.queue_flags
-                    & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
-                    != 0
-                    && f.queue_family_properties.queue_count > 0
-            }) {
-                tq
-            } else {
-                reasons.push(format!("{dev_name}: no transfer-capable queue family"));
-                continue;
-            };
-
-            // Query capabilities with VkVideoDecodeCapabilitiesKHR + VkVideoDecodeH264CapabilitiesKHR
-            // chained onto caps.p_next (VUID-vkGetPhysicalDeviceVideoCapabilitiesKHR-pVideoProfile-07183).
-            let mut try_profiles = vec![std_profile_idc];
-            if std_profile_idc == 66 {
-                // Constrained Baseline is a strict subset of Main (77) for drivers
-                // that expose Main/High decode profiles.
-                try_profiles.push(77);
-            }
-            let mut cap_result: Option<(
-                VkVideoCapabilitiesKHR,
-                VkVideoDecodeCapabilitiesKHR,
-                u32,
-            )> = None;
-            let mut last_vk_err = VK_SUCCESS;
-            for &prof_idc in &try_profiles {
-                let try_h264_prof = VkVideoDecodeH264ProfileInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
-                    p_next: (&usage_info as *const VkVideoDecodeUsageInfoKHR).cast(),
-                    std_profile_idc: prof_idc,
-                    picture_layout: 0,
-                };
-                let try_profile = VkVideoProfileInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
-                    p_next: (&try_h264_prof as *const VkVideoDecodeH264ProfileInfoKHR).cast(),
-                    video_codec_operation: VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
-                    chroma_subsampling: VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
-                    luma_bit_depth: VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-                    chroma_bit_depth: VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-                };
-                let mut h264_caps: VkVideoDecodeH264CapabilitiesKHR =
-                    unsafe { std::mem::zeroed() };
-                h264_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
-                let mut dec_caps: VkVideoDecodeCapabilitiesKHR = unsafe { std::mem::zeroed() };
-                dec_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
-                dec_caps.p_next =
-                    (&mut h264_caps as *mut VkVideoDecodeH264CapabilitiesKHR).cast();
-                let mut caps: VkVideoCapabilitiesKHR = unsafe { std::mem::zeroed() };
-                caps.s_type = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
-                caps.p_next = (&mut dec_caps as *mut VkVideoDecodeCapabilitiesKHR).cast();
-                let res = unsafe { get_video_caps(pd, &try_profile, &mut caps) };
-                if res == VK_SUCCESS {
-                    cap_result = Some((caps, dec_caps, prof_idc));
-                    break;
-                }
-                last_vk_err = res;
-            }
-            let Some((caps, dec_caps, accepted_prof)) = cap_result else {
-                reasons.push(format!(
-                    "{dev_name}: vkGetPhysicalDeviceVideoCapabilitiesKHR(H.264 profile {std_profile_idc}) failed (VkResult={last_vk_err})"
-                ));
-                continue;
-            };
-
-            if width < caps.min_coded_extent.width
-                || height < caps.min_coded_extent.height
-                || (caps.max_coded_extent.width > 0 && width > caps.max_coded_extent.width)
-                || (caps.max_coded_extent.height > 0 && height > caps.max_coded_extent.height)
-            {
-                reasons.push(format!(
-                    "{dev_name}: coded extent {width}x{height} outside driver bounds {}x{}..={}x{}",
-                    caps.min_coded_extent.width,
-                    caps.min_coded_extent.height,
-                    caps.max_coded_extent.width,
-                    caps.max_coded_extent.height
-                ));
-                continue;
-            }
-
-            chosen = Some((
-                pd,
-                dev_name,
-                decode_qf as u32,
-                transfer_qf as u32,
-                caps,
-                dec_caps,
-                accepted_prof,
-            ));
-            break;
-        }
-
-        let Some((phys_dev, device_name, decode_q_family, transfer_q_family, caps, dec_caps, accepted_prof)) =
-            chosen
-        else {
-            unsafe { destroy_instance(instance, null_mut()) };
-            let detail = if reasons.is_empty() {
-                "No Vulkan physical device supports H.264 video decode".to_string()
-            } else {
-                reasons.join("; ")
-            };
-            return Err(detail);
-        };
         let h264_prof = VkVideoDecodeH264ProfileInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
             p_next: (&usage_info as *const VkVideoDecodeUsageInfoKHR).cast(),
-            std_profile_idc: accepted_prof,
+            std_profile_idc: sel.accepted_h264_prof,
             picture_layout: 0,
         };
         let profile = VkVideoProfileInfoKHR {
@@ -775,6 +971,169 @@ impl VulkanVideoDecoder {
             chroma_bit_depth: VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
         };
 
+        let requested_refs = usize::from(first_sps.max_num_ref_frames).max(1);
+        let max_active_refs = requested_refs
+            .min(sel.caps.max_active_reference_pictures.max(1) as usize)
+            .min(16);
+        let max_dpb_slots = (max_active_refs + 1)
+            .max(2)
+            .min(sel.caps.max_dpb_slots.max(1) as usize)
+            .min(17);
+
+        let add_info = VkVideoDecodeH264SessionParametersAddInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR,
+            p_next: null(),
+            std_sps_count: sets.sequence.len() as u32,
+            p_std_spss: sets.sequence.as_ptr(),
+            std_pps_count: sets.picture.len() as u32,
+            p_std_ppss: sets.picture.as_ptr(),
+        };
+        let params_ci = VkVideoDecodeH264SessionParametersCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
+            p_next: null(),
+            max_std_sps_count: sets.sequence.len().max(1) as u32,
+            max_std_pps_count: sets.picture.len().max(1) as u32,
+            p_parameters_add_info: &add_info,
+        };
+
+        Self::init_session(
+            sel,
+            VideoCodec::H264,
+            "VK_KHR_video_decode_h264",
+            &profile,
+            (&params_ci as *const VkVideoDecodeH264SessionParametersCreateInfoKHR).cast(),
+            width,
+            height,
+            false,
+            false,
+            max_active_refs,
+            max_dpb_slots,
+            None,
+        )
+    }
+
+    /// Open a hardware decoder for AV1 (`VK_KHR_video_decode_av1`) on a Vulkan
+    /// Video physical device.
+    pub fn open_av1(seq: &Av1DecodeSequence) -> Result<Self, String> {
+        let width = seq.width;
+        let height = seq.height;
+        if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+            return Err(format!(
+                "Invalid Vulkan Video AV1 decode dimensions: {width}x{height}"
+            ));
+        }
+        if seq.header.sequence_header.seq_profile != STD_VIDEO_AV1_PROFILE_MAIN
+            || seq.mono_chrome
+            || !seq.subsampling_x
+            || !seq.subsampling_y
+        {
+            return Err(format!(
+                "Vulkan Video AV1 decoder requires Main 4:2:0 streams (profile={}, mono={}, subsampling={}x{})",
+                seq.header.sequence_header.seq_profile,
+                seq.mono_chrome,
+                seq.subsampling_x,
+                seq.subsampling_y
+            ));
+        }
+        if seq.bit_depth != 8 && seq.bit_depth != 10 {
+            return Err(format!(
+                "Vulkan Video AV1 decoder supports 8-bit and 10-bit 4:2:0 (got {}-bit)",
+                seq.bit_depth
+            ));
+        }
+        let ten_bit = seq.bit_depth == 10;
+        let sel = select_decode_device(width, height, ten_bit, DecodeProfileSetup::Av1 { seq })?;
+        let (_, vk_bit_depth, _) = vulkan_pixel_format_spec(ten_bit);
+        let film_grain_present = seq.header.sequence_header.flags.get(
+            crate::vulkan_video::av1::StdVideoAV1SequenceHeaderFlags::FILM_GRAIN_PARAMS_PRESENT,
+        );
+        let usage_info = VkVideoDecodeUsageInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR,
+            p_next: null(),
+            video_usage_hints: VK_VIDEO_DECODE_USAGE_TRANSCODING_BIT_KHR,
+        };
+        let av1_prof = VkVideoDecodeAV1ProfileInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
+            p_next: (&usage_info as *const VkVideoDecodeUsageInfoKHR).cast(),
+            std_profile: seq.header.sequence_header.seq_profile,
+            film_grain_support: u32::from(film_grain_present),
+        };
+        let profile = VkVideoProfileInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+            p_next: (&av1_prof as *const VkVideoDecodeAV1ProfileInfoKHR).cast(),
+            video_codec_operation: VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+            chroma_subsampling: VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+            luma_bit_depth: vk_bit_depth,
+            chroma_bit_depth: vk_bit_depth,
+        };
+
+        let max_active_refs = STD_VIDEO_AV1_REFS_PER_FRAME
+            .min(sel.caps.max_active_reference_pictures.max(1) as usize);
+        let max_dpb_slots = (STD_VIDEO_AV1_NUM_REF_FRAMES + 1)
+            .min(sel.caps.max_dpb_slots.max(1) as usize)
+            .max(2);
+
+        let std_seq = seq.header.std_sequence_header();
+        let av1_params_ci = VkVideoDecodeAV1SessionParametersCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+            p_next: null(),
+            p_std_sequence_header: &std_seq,
+        };
+        let av1_state = Av1DecodeState {
+            parser: Av1DecodeParser::new(seq.clone()),
+            ref_dpb_map: [None; STD_VIDEO_AV1_NUM_REF_FRAMES],
+            slot_ref_info: vec![None; max_dpb_slots],
+            slot_cached_pic: vec![None; max_dpb_slots],
+            slot_extent: vec![(width, height); max_dpb_slots],
+        };
+
+        Self::init_session(
+            sel,
+            VideoCodec::Av1,
+            "VK_KHR_video_decode_av1",
+            &profile,
+            (&av1_params_ci as *const VkVideoDecodeAV1SessionParametersCreateInfoKHR).cast(),
+            width,
+            height,
+            ten_bit,
+            film_grain_present,
+            max_active_refs,
+            max_dpb_slots,
+            Some(av1_state),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_session(
+        sel: SelectedDecodeDevice,
+        codec: VideoCodec,
+        codec_ext_name: &str,
+        profile: &VkVideoProfileInfoKHR,
+        session_params_p_next: *const c_void,
+        width: u32,
+        height: u32,
+        ten_bit: bool,
+        need_distinct_dst_for_grain: bool,
+        max_active_refs: usize,
+        max_dpb_slots: usize,
+        av1_state: Option<Av1DecodeState>,
+    ) -> Result<Self, String> {
+        let SelectedDecodeDevice {
+            instance,
+            destroy_instance,
+            get_mem_props,
+            create_device,
+            get_dev_proc,
+            phys_dev,
+            device_name,
+            decode_q_family,
+            transfer_q_family,
+            caps,
+            dec_caps,
+            ..
+        } = sel;
+
+        let (vk_fmt, _, bytes_per_sample) = vulkan_pixel_format_spec(ten_bit);
         let priority = 1.0f32;
         let mut queue_cis = vec![VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -794,19 +1153,24 @@ impl VulkanVideoDecoder {
                 p_queue_priorities: &priority,
             });
         }
-        // Enable ONLY the exact video decode extensions required, keeping their
-        // CStrings alive across vkCreateDevice.
         let ext_video_queue = CString::new("VK_KHR_video_queue").unwrap();
         let ext_decode_queue = CString::new("VK_KHR_video_decode_queue").unwrap();
-        let ext_decode_h264 = CString::new("VK_KHR_video_decode_h264").unwrap();
+        let ext_decode_codec = CString::new(codec_ext_name).unwrap();
         let dev_exts = [
             ext_video_queue.as_ptr(),
             ext_decode_queue.as_ptr(),
-            ext_decode_h264.as_ptr(),
+            ext_decode_codec.as_ptr(),
         ];
+        // Vulkan 1.3 requires `VkPhysicalDeviceSynchronization2Features::synchronization2 = VK_TRUE`
+        // to invoke `vkCmdPipelineBarrier2` and `vkQueueSubmit2` with video-decode stages/accesses.
+        let mut sync2_features = VkPhysicalDeviceSynchronization2Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            p_next: null_mut(),
+            synchronization2: 1,
+        };
         let dev_ci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: null(),
+            p_next: (&mut sync2_features as *mut VkPhysicalDeviceSynchronization2Features).cast(),
             flags: 0,
             queue_create_info_count: queue_cis.len() as u32,
             p_queue_create_infos: queue_cis.as_ptr(),
@@ -821,7 +1185,7 @@ impl VulkanVideoDecoder {
         if dev_res != VK_SUCCESS || device.is_null() {
             unsafe { destroy_instance(instance, null_mut()) };
             return Err(format!(
-                "vkCreateDevice for Vulkan Video H.264 decode on {device_name} failed (VkResult={dev_res})"
+                "vkCreateDevice for Vulkan Video {codec:?} decode on {device_name} failed (VkResult={dev_res})"
             ));
         }
 
@@ -851,6 +1215,7 @@ impl VulkanVideoDecoder {
         let create_cmd_pool: FnCreateCmdPool = dev_fn!("vkCreateCommandPool", FnCreateCmdPool);
         let alloc_cmd_bufs: FnAllocCmdBufs = dev_fn!("vkAllocateCommandBuffers", FnAllocCmdBufs);
         let create_fence: FnCreateFence = dev_fn!("vkCreateFence", FnCreateFence);
+        let create_semaphore: FnCreateSemaphore = dev_fn!("vkCreateSemaphore", FnCreateSemaphore);
         let create_buffer: FnCreateBuffer = dev_fn!("vkCreateBuffer", FnCreateBuffer);
         let get_buf_reqs: FnGetBufMemReqs =
             dev_fn!("vkGetBufferMemoryRequirements", FnGetBufMemReqs);
@@ -879,18 +1244,20 @@ impl VulkanVideoDecoder {
         let cmd_decode_video: FnCmdDecodeVideo =
             dev_fn!("vkCmdDecodeVideoKHR", FnCmdDecodeVideo);
         let cmd_end_video: FnCmdEndVideo = dev_fn!("vkCmdEndVideoCodingKHR", FnCmdEndVideo);
-        let cmd_pipeline_barrier: FnCmdPipelineBarrier =
-            dev_fn!("vkCmdPipelineBarrier", FnCmdPipelineBarrier);
+        let cmd_pipeline_barrier2: FnCmdPipelineBarrier2 =
+            dev_fn!("vkCmdPipelineBarrier2", FnCmdPipelineBarrier2);
         let cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer =
             dev_fn!("vkCmdCopyImageToBuffer", FnCmdCopyImageToBuffer);
         let reset_fences: FnResetFences = dev_fn!("vkResetFences", FnResetFences);
         let reset_cmd_buf: FnResetCmdBuf = dev_fn!("vkResetCommandBuffer", FnResetCmdBuf);
         let begin_cmd_buf: FnBeginCmdBuf = dev_fn!("vkBeginCommandBuffer", FnBeginCmdBuf);
         let end_cmd_buf: FnEndCmdBuf = dev_fn!("vkEndCommandBuffer", FnEndCmdBuf);
-        let queue_submit: FnQueueSubmit = dev_fn!("vkQueueSubmit", FnQueueSubmit);
+        let queue_submit2: FnQueueSubmit2 = dev_fn!("vkQueueSubmit2", FnQueueSubmit2);
         let wait_for_fences: FnWaitForFences = dev_fn!("vkWaitForFences", FnWaitForFences);
         let destroy_cmd_pool: FnDestroyCmdPool = dev_fn!("vkDestroyCommandPool", FnDestroyCmdPool);
         let destroy_fence: FnDestroyFence = dev_fn!("vkDestroyFence", FnDestroyFence);
+        let destroy_semaphore: FnDestroySemaphore =
+            dev_fn!("vkDestroySemaphore", FnDestroySemaphore);
         let destroy_buffer: FnDestroyBuffer = dev_fn!("vkDestroyBuffer", FnDestroyBuffer);
         let destroy_image: FnDestroyImage = dev_fn!("vkDestroyImage", FnDestroyImage);
         let destroy_image_view: FnDestroyImageView =
@@ -912,14 +1279,7 @@ impl VulkanVideoDecoder {
 
         let coincide = (dec_caps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR)
             != 0;
-        let requested_refs = usize::from(first_sps.max_num_ref_frames).max(1);
-        let max_active_refs = requested_refs
-            .min(caps.max_active_reference_pictures.max(1) as usize)
-            .min(16);
-        let max_dpb_slots = (max_active_refs + 1)
-            .max(2)
-            .min(caps.max_dpb_slots.max(1) as usize)
-            .min(17);
+        let allocate_dst_img = !coincide || need_distinct_dst_for_grain;
 
         let mut decoder = VulkanVideoDecoder {
             device,
@@ -930,9 +1290,14 @@ impl VulkanVideoDecoder {
             transfer_q_family,
             cmd_pool: 0,
             cmd_buf: null_mut(),
+            reacquire_cmd_buf: null_mut(),
             transfer_cmd_pool: 0,
             transfer_cmd_buf: null_mut(),
             fence: 0,
+            transfer_fence: 0,
+            reacquire_fence: 0,
+            decode_done_sem: 0,
+            transfer_done_sem: 0,
             session: 0,
             session_params: 0,
             session_mems: Vec::new(),
@@ -952,6 +1317,7 @@ impl VulkanVideoDecoder {
             dst_view: 0,
             dst_layout_ready: false,
             coincide,
+            ten_bit,
             width,
             height,
             min_bitstream_size_align: caps.min_bitstream_buffer_size_alignment.max(1),
@@ -962,18 +1328,19 @@ impl VulkanVideoDecoder {
             next_dpb_cursor: 0,
             active_refs: Vec::with_capacity(max_active_refs + 1),
             poc_state: H264PocState::default(),
+            av1: av1_state,
             fns: DecodeFns {
                 cmd_begin_video,
                 cmd_control_video,
                 cmd_decode_video,
                 cmd_end_video,
-                cmd_pipeline_barrier,
+                cmd_pipeline_barrier2,
                 cmd_copy_image_to_buffer,
                 reset_fences,
                 reset_cmd_buf,
                 begin_cmd_buf,
                 end_cmd_buf,
-                queue_submit,
+                queue_submit2,
                 wait_for_fences,
                 map_mem,
                 unmap_mem,
@@ -983,6 +1350,7 @@ impl VulkanVideoDecoder {
                 destroy_device,
                 destroy_cmd_pool,
                 destroy_fence,
+                destroy_semaphore,
                 destroy_buffer,
                 free_mem,
                 destroy_image,
@@ -992,7 +1360,7 @@ impl VulkanVideoDecoder {
             },
         };
 
-        // Command pool, command buffer, and fence on the decode queue.
+        // Command pool, command buffer(s), fences, and split-queue semaphores.
         let cp_ci = VkCommandPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             p_next: null(),
@@ -1013,7 +1381,20 @@ impl VulkanVideoDecoder {
         if unsafe { alloc_cmd_bufs(device, &cb_ai, &mut decoder.cmd_buf) } != VK_SUCCESS {
             return Err("vkAllocateCommandBuffers for Vulkan Video decode failed".into());
         }
+        let f_ci = VkFenceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+        };
+        if unsafe { create_fence(device, &f_ci, null_mut(), &mut decoder.fence) } != VK_SUCCESS {
+            return Err("vkCreateFence for Vulkan Video decode failed".into());
+        }
         if transfer_q_family != decode_q_family {
+            if unsafe { alloc_cmd_bufs(device, &cb_ai, &mut decoder.reacquire_cmd_buf) }
+                != VK_SUCCESS
+            {
+                return Err("vkAllocateCommandBuffers for Vulkan Video reacquire failed".into());
+            }
             let tcp_ci = VkCommandPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                 p_next: null(),
@@ -1037,26 +1418,39 @@ impl VulkanVideoDecoder {
             {
                 return Err("vkAllocateCommandBuffers for Vulkan Video transfer failed".into());
             }
-        }
-        let f_ci = VkFenceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-        };
-        if unsafe { create_fence(device, &f_ci, null_mut(), &mut decoder.fence) } != VK_SUCCESS {
-            return Err("vkCreateFence for Vulkan Video decode failed".into());
+            if unsafe { create_fence(device, &f_ci, null_mut(), &mut decoder.transfer_fence) }
+                != VK_SUCCESS
+                || unsafe { create_fence(device, &f_ci, null_mut(), &mut decoder.reacquire_fence) }
+                    != VK_SUCCESS
+            {
+                return Err("vkCreateFence for split-queue Vulkan Video decode failed".into());
+            }
+            let sem_ci = VkSemaphoreCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+            };
+            if unsafe {
+                create_semaphore(device, &sem_ci, null_mut(), &mut decoder.decode_done_sem)
+            } != VK_SUCCESS
+                || unsafe {
+                    create_semaphore(device, &sem_ci, null_mut(), &mut decoder.transfer_done_sem)
+                } != VK_SUCCESS
+            {
+                return Err("vkCreateSemaphore for split-queue Vulkan Video decode failed".into());
+            }
         }
 
-        // Video session (VkVideoDecodeUsageInfoKHR is already chained inside `profile.p_next`).
+        // Video session.
         let vs_ci = VkVideoSessionCreateInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
             p_next: null(),
             queue_family_index: decode_q_family,
             flags: 0,
-            p_video_profile: &profile,
-            picture_format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            p_video_profile: profile,
+            picture_format: vk_fmt,
             max_coded_extent: VkExtent2D { width, height },
-            reference_picture_format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            reference_picture_format: vk_fmt,
             max_dpb_slots: max_dpb_slots as u32,
             max_active_reference_pictures: max_active_refs as u32,
             p_std_header_version: &caps.std_header_version,
@@ -1064,7 +1458,7 @@ impl VulkanVideoDecoder {
         let vs_res = unsafe { create_vs(device, &vs_ci, null_mut(), &mut decoder.session) };
         if vs_res != VK_SUCCESS {
             return Err(format!(
-                "vkCreateVideoSessionKHR for H.264 decode failed (VkResult={vs_res})"
+                "vkCreateVideoSessionKHR for {codec:?} decode failed (VkResult={vs_res})"
             ));
         }
 
@@ -1119,26 +1513,9 @@ impl VulkanVideoDecoder {
             }
         }
 
-        let add_info = VkVideoDecodeH264SessionParametersAddInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR,
-            p_next: null(),
-            std_sps_count: sets.sequence.len() as u32,
-            p_std_spss: sets.sequence.as_ptr(),
-            std_pps_count: sets.picture.len() as u32,
-            p_std_ppss: sets.picture.as_ptr(),
-        };
-        let params_ci = VkVideoDecodeH264SessionParametersCreateInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
-            p_next: null(),
-            max_std_sps_count: sets.sequence.len().max(1) as u32,
-            max_std_pps_count: sets.picture.len().max(1) as u32,
-            p_parameters_add_info: &add_info,
-        };
         let vsp_ci = VkVideoSessionParametersCreateInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
-            p_next: (&params_ci
-                as *const VkVideoDecodeH264SessionParametersCreateInfoKHR)
-                .cast(),
+            p_next: session_params_p_next,
             flags: 0,
             video_session_parameters_template: 0,
             video_session: decoder.session,
@@ -1146,7 +1523,7 @@ impl VulkanVideoDecoder {
         let vsp_res = unsafe { create_vsp(device, &vsp_ci, null_mut(), &mut decoder.session_params) };
         if vsp_res != VK_SUCCESS {
             return Err(format!(
-                "vkCreateVideoSessionParametersKHR for H.264 decode failed (VkResult={vsp_res})"
+                "vkCreateVideoSessionParametersKHR for {codec:?} decode failed (VkResult={vsp_res})"
             ));
         }
 
@@ -1154,7 +1531,7 @@ impl VulkanVideoDecoder {
             s_type: VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
             p_next: null(),
             profile_count: 1,
-            p_profiles: &profile,
+            p_profiles: profile,
         };
 
         // Compressed bitstream source buffer (must chain VkVideoProfileListInfoKHR).
@@ -1166,7 +1543,7 @@ impl VulkanVideoDecoder {
             flags: 0,
             size: decoder.src_size,
             usage: VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR,
-            sharing_mode: 0,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: null(),
         };
@@ -1198,9 +1575,10 @@ impl VulkanVideoDecoder {
             return Err("Allocate/bind Vulkan bitstream buffer memory failed".into());
         }
 
-        // Host-visible staging buffer for NV12 readback via vkCmdCopyImageToBuffer.
-        let y_bytes = u64::from(width) * u64::from(height);
-        let uv_bytes = u64::from((width / 2) * 2) * u64::from(height / 2);
+        // Host-visible staging buffer for NV12/P010 readback via vkCmdCopyImageToBuffer.
+        let y_bytes = u64::from(width) * u64::from(height) * (bytes_per_sample as u64);
+        let uv_bytes =
+            u64::from((width / 2) * 2) * u64::from(height / 2) * (bytes_per_sample as u64);
         decoder.staging_size = align_up_u64(y_bytes + uv_bytes, 256);
         let stg_ci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -1208,7 +1586,7 @@ impl VulkanVideoDecoder {
             flags: 0,
             size: decoder.staging_size,
             usage: VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            sharing_mode: 0,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: null(),
         };
@@ -1249,7 +1627,7 @@ impl VulkanVideoDecoder {
                 p_next: (&prof_list as *const VkVideoProfileListInfoKHR).cast(),
                 flags: 0,
                 image_type: 1, // VK_IMAGE_TYPE_2D
-                format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                format: vk_fmt,
                 extent: VkExtent3D {
                     width,
                     height,
@@ -1260,7 +1638,7 @@ impl VulkanVideoDecoder {
                 samples: 1,
                 tiling: 0, // VK_IMAGE_TILING_OPTIMAL
                 usage,
-                sharing_mode: 0,
+                sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
                 queue_family_index_count: 0,
                 p_queue_family_indices: null(),
                 initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1304,7 +1682,7 @@ impl VulkanVideoDecoder {
                 flags: 0,
                 image: img,
                 view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
-                format: VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                format: vk_fmt,
                 components: [0; 4],
                 subresource_range: VkImageSubresourceRange {
                     aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1338,7 +1716,7 @@ impl VulkanVideoDecoder {
             decoder.dpb_mems.push(mem);
             decoder.dpb_views.push(view);
         }
-        if !coincide {
+        if allocate_dst_img {
             let (img, mem, view) = create_optimal_img(
                 VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             )?;
@@ -1360,7 +1738,7 @@ impl VulkanVideoDecoder {
         &self.device_name
     }
 
-    /// Allocate a DPB slot that is not currently held by an active reference.
+    /// Allocate a DPB slot that is not currently held by an active H.264 reference.
     fn pick_dpb_slot(&mut self) -> usize {
         let count = self.dpb_imgs.len();
         for offset in 0..count {
@@ -1370,10 +1748,615 @@ impl VulkanVideoDecoder {
                 return candidate;
             }
         }
-        // All slots occupied: evict the oldest reference picture.
         let evicted = self.active_refs.remove(0).slot;
         self.next_dpb_cursor = (evicted + 1) % count;
         evicted
+    }
+
+    /// Pick a Vulkan DPB slot for an AV1 frame that is not held by any active
+    /// AV1 reference buffer (or, if a constrained driver offers <= 8 slots, a
+    /// slot not referenced by the current frame).
+    fn pick_av1_dpb_slot(&mut self, used_by_current: &[usize]) -> usize {
+        let count = self.dpb_imgs.len();
+        let ref_map = self
+            .av1
+            .as_ref()
+            .map(|a| a.ref_dpb_map)
+            .unwrap_or([None; STD_VIDEO_AV1_NUM_REF_FRAMES]);
+        for offset in 0..count {
+            let candidate = (self.next_dpb_cursor + offset) % count;
+            if !ref_map.contains(&Some(candidate)) {
+                self.next_dpb_cursor = (candidate + 1) % count;
+                return candidate;
+            }
+        }
+        for offset in 0..count {
+            let candidate = (self.next_dpb_cursor + offset) % count;
+            if !used_by_current.contains(&candidate) {
+                self.next_dpb_cursor = (candidate + 1) % count;
+                return candidate;
+            }
+        }
+        let fallback = self.next_dpb_cursor % count;
+        self.next_dpb_cursor = (fallback + 1) % count;
+        fallback
+    }
+
+    /// Upload compressed bitstream bytes + zero alignment padding into `src_mem`.
+    fn upload_bitstream(&self, bytes: &[u8]) -> Result<u64, String> {
+        let aligned_range = align_up_u64(bytes.len() as u64, self.min_bitstream_size_align);
+        if aligned_range > self.src_size {
+            return Err(format!(
+                "{:?} bitstream ({aligned_range} bytes) exceeds decode buffer ({})",
+                self.codec, self.src_size
+            ));
+        }
+        let mut ptr = null_mut();
+        if unsafe { (self.fns.map_mem)(self.device, self.src_mem, 0, aligned_range, 0, &mut ptr) }
+            != VK_SUCCESS
+            || ptr.is_null()
+        {
+            return Err("vkMapMemory(bitstream) failed".into());
+        }
+        unsafe {
+            let dst = ptr as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            let pad = aligned_range as usize - bytes.len();
+            if pad > 0 {
+                std::ptr::write_bytes(dst.add(bytes.len()), 0, pad);
+            }
+            (self.fns.unmap_mem)(self.device, self.src_mem);
+        }
+        Ok(aligned_range)
+    }
+
+    /// Record optional session reset + decode command, then execute Synchronization2
+    /// readback (single-queue or full split-queue ownership release/acquire with
+    /// binary semaphores) and unpack NV12/P010 into planar YUV 4:2:0.
+    ///
+    /// When `readback` is `None`, submits only the decode pass on the decode queue
+    /// (used for AV1 non-displayed reference frames when `coincide == true`).
+    fn execute_decode_and_readback(
+        &mut self,
+        need_reset: bool,
+        decode_op: Option<(&[VkVideoReferenceSlotInfoKHR], &VkVideoDecodeInfoKHR)>,
+        readback: Option<(u64, u32, u32, u32)>, // (output_img, output_video_layout, out_w, out_h)
+    ) -> Result<Option<DecodedPicture>, String> {
+        let beg = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: null(),
+            flags: 0x01, // ONE_TIME_SUBMIT
+            p_inheritance_info: null(),
+        };
+
+        let mut init_barriers = Vec::new();
+        for idx in 0..self.dpb_imgs.len() {
+            if !self.dpb_layout_ready[idx] {
+                init_barriers.push(decode_init_image_barrier(
+                    self.dpb_imgs[idx],
+                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+                ));
+                self.dpb_layout_ready[idx] = true;
+            }
+        }
+        if self.dst_img != 0 && !self.dst_layout_ready {
+            init_barriers.push(decode_init_image_barrier(
+                self.dst_img,
+                VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
+            ));
+            self.dst_layout_ready = true;
+        }
+
+        let copy_regions = readback.map(|(_, _, out_w, out_h)| {
+            let bps = if self.ten_bit { 2u64 } else { 1u64 };
+            let y_bytes = u64::from(out_w) * u64::from(out_h) * bps;
+            [
+                VkBufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_PLANE_0_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: out_w,
+                        height: out_h,
+                        depth: 1,
+                    },
+                },
+                VkBufferImageCopy {
+                    buffer_offset: y_bytes,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_PLANE_1_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: out_w / 2,
+                        height: out_h / 2,
+                        depth: 1,
+                    },
+                },
+            ]
+        });
+
+        let split_queue = self.decode_q_family != self.transfer_q_family;
+
+        unsafe {
+            let _ = (self.fns.reset_fences)(self.device, 1, &self.fence);
+            let _ = (self.fns.reset_cmd_buf)(self.cmd_buf, 0);
+            if (self.fns.begin_cmd_buf)(self.cmd_buf, &beg) != VK_SUCCESS {
+                return Err("vkBeginCommandBuffer failed".into());
+            }
+
+            if !init_barriers.is_empty() {
+                let dep = VkDependencyInfo {
+                    s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                    p_next: null(),
+                    dependency_flags: 0,
+                    memory_barrier_count: 0,
+                    p_memory_barriers: null(),
+                    buffer_memory_barrier_count: 0,
+                    p_buffer_memory_barriers: null(),
+                    image_memory_barrier_count: init_barriers.len() as u32,
+                    p_image_memory_barriers: init_barriers.as_ptr(),
+                };
+                (self.fns.cmd_pipeline_barrier2)(self.cmd_buf, &dep);
+            }
+
+            if need_reset {
+                let reset_begin = VkVideoBeginCodingInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                    video_session: self.session,
+                    video_session_parameters: self.session_params,
+                    reference_slot_count: 0,
+                    p_reference_slots: null(),
+                };
+                let reset_ctrl = VkVideoCodingControlInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
+                    p_next: null(),
+                    flags: VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR,
+                };
+                let reset_end = VkVideoEndCodingInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                };
+                (self.fns.cmd_begin_video)(self.cmd_buf, &reset_begin);
+                (self.fns.cmd_control_video)(self.cmd_buf, &reset_ctrl);
+                (self.fns.cmd_end_video)(self.cmd_buf, &reset_end);
+                self.session_initialized = true;
+            }
+
+            if let Some((begin_slots, decode_info)) = decode_op {
+                let begin_coding = VkVideoBeginCodingInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                    video_session: self.session,
+                    video_session_parameters: self.session_params,
+                    reference_slot_count: begin_slots.len() as u32,
+                    p_reference_slots: if begin_slots.is_empty() {
+                        null()
+                    } else {
+                        begin_slots.as_ptr()
+                    },
+                };
+                let end_coding = VkVideoEndCodingInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR,
+                    p_next: null(),
+                    flags: 0,
+                };
+                (self.fns.cmd_begin_video)(self.cmd_buf, &begin_coding);
+                (self.fns.cmd_decode_video)(self.cmd_buf, decode_info);
+                (self.fns.cmd_end_video)(self.cmd_buf, &end_coding);
+            }
+
+            if let (Some((output_img, output_video_layout, _, _)), Some(regions)) =
+                (readback, copy_regions.as_ref())
+            {
+                if !split_queue {
+                    // Single-queue Synchronization2 barrier: VIDEO_DECODE_WRITE -> TRANSFER_READ.
+                    let to_src = decode_single_queue_to_transfer_barrier(
+                        output_img,
+                        output_video_layout,
+                    );
+                    let dep_to_src = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &to_src,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.cmd_buf, &dep_to_src);
+
+                    (self.fns.cmd_copy_image_to_buffer)(
+                        self.cmd_buf,
+                        output_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        self.staging_buf,
+                        regions.len() as u32,
+                        regions.as_ptr(),
+                    );
+
+                    let back_to_video = decode_single_queue_restore_barrier(
+                        output_img,
+                        output_video_layout,
+                    );
+                    let dep_restore = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &back_to_video,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.cmd_buf, &dep_restore);
+
+                    if (self.fns.end_cmd_buf)(self.cmd_buf) != VK_SUCCESS {
+                        return Err("vkEndCommandBuffer failed".into());
+                    }
+                    let cb_info = VkCommandBufferSubmitInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                        p_next: null(),
+                        command_buffer: self.cmd_buf,
+                        device_mask: 0,
+                    };
+                    let submit = VkSubmitInfo2 {
+                        s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        p_next: null(),
+                        flags: 0,
+                        wait_semaphore_info_count: 0,
+                        p_wait_semaphore_infos: null(),
+                        command_buffer_info_count: 1,
+                        p_command_buffer_infos: &cb_info,
+                        signal_semaphore_info_count: 0,
+                        p_signal_semaphore_infos: null(),
+                    };
+                    let sub_res = (self.fns.queue_submit2)(self.queue, 1, &submit, self.fence);
+                    if sub_res != VK_SUCCESS {
+                        return Err(format!(
+                            "vkQueueSubmit2(Vulkan Video decode) failed (VkResult={sub_res})"
+                        ));
+                    }
+                    let wait_res =
+                        (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000);
+                    if wait_res != VK_SUCCESS {
+                        return Err(format!(
+                            "vkWaitForFences(Vulkan Video decode) failed (VkResult={wait_res})"
+                        ));
+                    }
+                } else {
+                    // Split-queue exclusive ownership transfer:
+                    // 1. Decode queue: video decode + release barrier -> signals decode_done_sem.
+                    let release_to_xfer = decode_split_queue_release_to_transfer(
+                        output_img,
+                        output_video_layout,
+                        self.decode_q_family,
+                        self.transfer_q_family,
+                    );
+                    let dep_rel1 = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &release_to_xfer,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.cmd_buf, &dep_rel1);
+                    if (self.fns.end_cmd_buf)(self.cmd_buf) != VK_SUCCESS {
+                        return Err("vkEndCommandBuffer(decode) failed".into());
+                    }
+
+                    // 2. Transfer queue: acquire barrier + copy + release back -> signals transfer_done_sem.
+                    let extra_fences = [self.transfer_fence, self.reacquire_fence];
+                    let _ = (self.fns.reset_fences)(self.device, 2, extra_fences.as_ptr());
+                    let _ = (self.fns.reset_cmd_buf)(self.transfer_cmd_buf, 0);
+                    if (self.fns.begin_cmd_buf)(self.transfer_cmd_buf, &beg) != VK_SUCCESS {
+                        return Err("vkBeginCommandBuffer(transfer) failed".into());
+                    }
+                    let acquire_xfer = decode_split_queue_acquire_for_transfer(
+                        output_img,
+                        output_video_layout,
+                        self.decode_q_family,
+                        self.transfer_q_family,
+                    );
+                    let dep_acq1 = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &acquire_xfer,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.transfer_cmd_buf, &dep_acq1);
+
+                    (self.fns.cmd_copy_image_to_buffer)(
+                        self.transfer_cmd_buf,
+                        output_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        self.staging_buf,
+                        regions.len() as u32,
+                        regions.as_ptr(),
+                    );
+
+                    let release_to_dec = decode_split_queue_release_to_decode(
+                        output_img,
+                        output_video_layout,
+                        self.transfer_q_family,
+                        self.decode_q_family,
+                    );
+                    let dep_rel2 = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &release_to_dec,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.transfer_cmd_buf, &dep_rel2);
+                    if (self.fns.end_cmd_buf)(self.transfer_cmd_buf) != VK_SUCCESS {
+                        return Err("vkEndCommandBuffer(transfer) failed".into());
+                    }
+
+                    // 3. Decode queue: acquire ownership back so DPB/DST stays owned by decode queue.
+                    let _ = (self.fns.reset_cmd_buf)(self.reacquire_cmd_buf, 0);
+                    if (self.fns.begin_cmd_buf)(self.reacquire_cmd_buf, &beg) != VK_SUCCESS {
+                        return Err("vkBeginCommandBuffer(reacquire) failed".into());
+                    }
+                    let acquire_dec = decode_split_queue_acquire_for_decode(
+                        output_img,
+                        output_video_layout,
+                        self.transfer_q_family,
+                        self.decode_q_family,
+                    );
+                    let dep_acq2 = VkDependencyInfo {
+                        s_type: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                        p_next: null(),
+                        dependency_flags: 0,
+                        memory_barrier_count: 0,
+                        p_memory_barriers: null(),
+                        buffer_memory_barrier_count: 0,
+                        p_buffer_memory_barriers: null(),
+                        image_memory_barrier_count: 1,
+                        p_image_memory_barriers: &acquire_dec,
+                    };
+                    (self.fns.cmd_pipeline_barrier2)(self.reacquire_cmd_buf, &dep_acq2);
+                    if (self.fns.end_cmd_buf)(self.reacquire_cmd_buf) != VK_SUCCESS {
+                        return Err("vkEndCommandBuffer(reacquire) failed".into());
+                    }
+
+                    // Submit all 3 chained stages via binary semaphores.
+                    let dec_cb = VkCommandBufferSubmitInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                        p_next: null(),
+                        command_buffer: self.cmd_buf,
+                        device_mask: 0,
+                    };
+                    let sig_dec = decode_semaphore_submit_info(
+                        self.decode_done_sem,
+                        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+                    );
+                    let sub1 = VkSubmitInfo2 {
+                        s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        p_next: null(),
+                        flags: 0,
+                        wait_semaphore_info_count: 0,
+                        p_wait_semaphore_infos: null(),
+                        command_buffer_info_count: 1,
+                        p_command_buffer_infos: &dec_cb,
+                        signal_semaphore_info_count: 1,
+                        p_signal_semaphore_infos: &sig_dec,
+                    };
+                    let r1 = (self.fns.queue_submit2)(self.queue, 1, &sub1, self.fence);
+                    if r1 != VK_SUCCESS {
+                        return Err(format!(
+                            "vkQueueSubmit2(split decode release) failed (VkResult={r1})"
+                        ));
+                    }
+
+                    let xfer_cb = VkCommandBufferSubmitInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                        p_next: null(),
+                        command_buffer: self.transfer_cmd_buf,
+                        device_mask: 0,
+                    };
+                    let wait_dec = decode_semaphore_submit_info(
+                        self.decode_done_sem,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    );
+                    let sig_xfer = decode_semaphore_submit_info(
+                        self.transfer_done_sem,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    );
+                    let sub2 = VkSubmitInfo2 {
+                        s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        p_next: null(),
+                        flags: 0,
+                        wait_semaphore_info_count: 1,
+                        p_wait_semaphore_infos: &wait_dec,
+                        command_buffer_info_count: 1,
+                        p_command_buffer_infos: &xfer_cb,
+                        signal_semaphore_info_count: 1,
+                        p_signal_semaphore_infos: &sig_xfer,
+                    };
+                    let r2 = (self.fns.queue_submit2)(
+                        self.transfer_queue,
+                        1,
+                        &sub2,
+                        self.transfer_fence,
+                    );
+                    if r2 != VK_SUCCESS {
+                        let _ = (self.fns.wait_for_fences)(
+                            self.device,
+                            1,
+                            &self.fence,
+                            1,
+                            2_000_000_000,
+                        );
+                        return Err(format!(
+                            "vkQueueSubmit2(split transfer copy) failed (VkResult={r2})"
+                        ));
+                    }
+
+                    let reacq_cb = VkCommandBufferSubmitInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                        p_next: null(),
+                        command_buffer: self.reacquire_cmd_buf,
+                        device_mask: 0,
+                    };
+                    let wait_xfer = decode_semaphore_submit_info(
+                        self.transfer_done_sem,
+                        VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+                    );
+                    let sub3 = VkSubmitInfo2 {
+                        s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        p_next: null(),
+                        flags: 0,
+                        wait_semaphore_info_count: 1,
+                        p_wait_semaphore_infos: &wait_xfer,
+                        command_buffer_info_count: 1,
+                        p_command_buffer_infos: &reacq_cb,
+                        signal_semaphore_info_count: 0,
+                        p_signal_semaphore_infos: null(),
+                    };
+                    let r3 = (self.fns.queue_submit2)(
+                        self.queue,
+                        1,
+                        &sub3,
+                        self.reacquire_fence,
+                    );
+                    if r3 != VK_SUCCESS {
+                        let partial = [self.fence, self.transfer_fence];
+                        let _ = (self.fns.wait_for_fences)(
+                            self.device,
+                            2,
+                            partial.as_ptr(),
+                            1,
+                            2_000_000_000,
+                        );
+                        return Err(format!(
+                            "vkQueueSubmit2(split decode reacquire) failed (VkResult={r3})"
+                        ));
+                    }
+
+                    let all_fences = [self.fence, self.transfer_fence, self.reacquire_fence];
+                    let wait_res = (self.fns.wait_for_fences)(
+                        self.device,
+                        all_fences.len() as u32,
+                        all_fences.as_ptr(),
+                        1,
+                        2_000_000_000,
+                    );
+                    if wait_res != VK_SUCCESS {
+                        return Err(format!(
+                            "vkWaitForFences(split Vulkan Video decode/transfer) failed (VkResult={wait_res})"
+                        ));
+                    }
+                }
+            } else {
+                // Decode-only pass (no staging transfer readback required).
+                if (self.fns.end_cmd_buf)(self.cmd_buf) != VK_SUCCESS {
+                    return Err("vkEndCommandBuffer failed".into());
+                }
+                let cb_info = VkCommandBufferSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                    p_next: null(),
+                    command_buffer: self.cmd_buf,
+                    device_mask: 0,
+                };
+                let submit = VkSubmitInfo2 {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                    p_next: null(),
+                    flags: 0,
+                    wait_semaphore_info_count: 0,
+                    p_wait_semaphore_infos: null(),
+                    command_buffer_info_count: 1,
+                    p_command_buffer_infos: &cb_info,
+                    signal_semaphore_info_count: 0,
+                    p_signal_semaphore_infos: null(),
+                };
+                let sub_res = (self.fns.queue_submit2)(self.queue, 1, &submit, self.fence);
+                if sub_res != VK_SUCCESS {
+                    return Err(format!(
+                        "vkQueueSubmit2(Vulkan Video decode) failed (VkResult={sub_res})"
+                    ));
+                }
+                let wait_res =
+                    (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000);
+                if wait_res != VK_SUCCESS {
+                    return Err(format!(
+                        "vkWaitForFences(Vulkan Video decode) failed (VkResult={wait_res})"
+                    ));
+                }
+                return Ok(None);
+            }
+        }
+
+        let Some((_, _, out_w, out_h)) = readback else {
+            return Ok(None);
+        };
+        let width = out_w as usize;
+        let height = out_h as usize;
+        let mut stg_ptr = null_mut();
+        if unsafe {
+            (self.fns.map_mem)(
+                self.device,
+                self.staging_mem,
+                0,
+                self.staging_size,
+                0,
+                &mut stg_ptr,
+            )
+        } != VK_SUCCESS
+            || stg_ptr.is_null()
+        {
+            return Err("vkMapMemory(staging decoded picture) failed".into());
+        }
+        let picture = {
+            let buf = unsafe {
+                std::slice::from_raw_parts(stg_ptr as *const u8, self.staging_size as usize)
+            };
+            if self.ten_bit {
+                let y_pitch = width * 2;
+                let uv_pitch = (width / 2) * 4;
+                unpack_p010_to_yuv420p(buf, width, height, 0, y_pitch, width * height * 2, uv_pitch)
+            } else {
+                let y_pitch = width;
+                let uv_pitch = (width / 2) * 2;
+                unpack_nv12_to_yuv420p(buf, width, height, 0, y_pitch, width * height, uv_pitch)
+            }
+        };
+        unsafe {
+            (self.fns.unmap_mem)(self.device, self.staging_mem);
+        }
+        Ok(Some(picture?))
     }
 
     /// Decode one H.264 access unit into a planar YUV 4:2:0 picture.
@@ -1382,19 +2365,16 @@ impl VulkanVideoDecoder {
         sample: &[u8],
         sets: &H264ParameterSets,
     ) -> Result<DecodedPicture, String> {
-        // Extract VCL slice NALUs only (no SPS/PPS/SEI) and record per-slice offsets.
-        let (slice_stream, slice_offsets, first_slice_nal) = extract_slice_only_bitstream(sample)?;
-        let header = parse_slice_header_with_state(&first_slice_nal, sets, &mut self.poc_state)?;
-
-        let aligned_range = align_up_u64(slice_stream.len() as u64, self.min_bitstream_size_align);
-        if aligned_range > self.src_size {
+        if self.codec != VideoCodec::H264 {
             return Err(format!(
-                "H.264 slice bitstream ({aligned_range} bytes) exceeds decode buffer ({})",
-                self.src_size
+                "VulkanVideoDecoder::decode called on a {:?} session",
+                self.codec
             ));
         }
+        let (slice_stream, slice_offsets, first_slice_nal) = extract_slice_only_bitstream(sample)?;
+        let header = parse_slice_header_with_state(&first_slice_nal, sets, &mut self.poc_state)?;
+        let aligned_range = self.upload_bitstream(&slice_stream)?;
 
-        // IDR resets the DPB cleanly so prior pictures are never referenced across IDR.
         let need_reset = !self.session_initialized || header.idr_pic_flag;
         if header.idr_pic_flag {
             self.active_refs.clear();
@@ -1403,8 +2383,6 @@ impl VulkanVideoDecoder {
 
         let setup_slot_idx = self.pick_dpb_slot();
 
-        // Build picture info and DPB reference descriptors with all backing values
-        // alive for the full duration of the command buffer recording.
         let mut std_flags = StdVideoDecodeH264PictureInfoFlags::default();
         std_flags.set(
             StdVideoDecodeH264PictureInfoFlags::FIELD_PIC_FLAG,
@@ -1434,9 +2412,6 @@ impl VulkanVideoDecoder {
             pic_order_cnt: header.pic_order_cnt,
         };
 
-        // Per Vulkan Video H.264 spec: both top_field_flag and bottom_field_flag
-        // MUST be 0 for a progressive full-frame reference; setting either bit
-        // signals field-picture reference semantics.
         let mut setup_flags = StdVideoDecodeH264ReferenceInfoFlags::default();
         if header.field_pic_flag {
             if header.bottom_field_flag {
@@ -1457,7 +2432,6 @@ impl VulkanVideoDecoder {
             p_std_reference_info: &setup_reference,
         };
 
-        // Keep all reference structs in owned Vecs so pointers remain valid through submit.
         let active_snapshot: Vec<ActiveDpbRef> = if header.idr_pic_flag {
             Vec::new()
         } else {
@@ -1551,8 +2525,6 @@ impl VulkanVideoDecoder {
             p_picture_resource: &setup_resource,
         };
 
-        // VkVideoBeginCodingInfoKHR must bind every active reference slot AND the
-        // setup slot resource (slot_index = -1 when activating a currently inactive slot).
         let mut begin_slots: Vec<VkVideoReferenceSlotInfoKHR> =
             Vec::with_capacity(ref_slots.len() + 1);
         for rs in &ref_slots {
@@ -1598,24 +2570,6 @@ impl VulkanVideoDecoder {
             },
         };
 
-        // Upload aligned slice-only bitstream into host-visible source buffer.
-        let mut ptr = null_mut();
-        if unsafe { (self.fns.map_mem)(self.device, self.src_mem, 0, aligned_range, 0, &mut ptr) }
-            != VK_SUCCESS
-            || ptr.is_null()
-        {
-            return Err("vkMapMemory(bitstream) failed".into());
-        }
-        unsafe {
-            let dst = ptr as *mut u8;
-            std::ptr::copy_nonoverlapping(slice_stream.as_ptr(), dst, slice_stream.len());
-            let pad = aligned_range as usize - slice_stream.len();
-            if pad > 0 {
-                std::ptr::write_bytes(dst.add(slice_stream.len()), 0, pad);
-            }
-            (self.fns.unmap_mem)(self.device, self.src_mem);
-        }
-
         let output_img = if self.coincide {
             self.dpb_imgs[setup_slot_idx]
         } else {
@@ -1626,396 +2580,15 @@ impl VulkanVideoDecoder {
         } else {
             VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR
         };
-        let y_bytes = u64::from(self.width) * u64::from(self.height);
-        let copy_regions = [
-            VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_PLANE_0_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
-                image_extent: VkExtent3D {
-                    width: self.width,
-                    height: self.height,
-                    depth: 1,
-                },
-            },
-            VkBufferImageCopy {
-                buffer_offset: y_bytes,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_PLANE_1_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
-                image_extent: VkExtent3D {
-                    width: self.width / 2,
-                    height: self.height / 2,
-                    depth: 1,
-                },
-            },
-        ];
 
-        unsafe {
-            let _ = (self.fns.reset_fences)(self.device, 1, &self.fence);
-            let _ = (self.fns.reset_cmd_buf)(self.cmd_buf, 0);
-            let beg = VkCommandBufferBeginInfo {
-                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: null(),
-                flags: 0x01, // ONE_TIME_SUBMIT
-                p_inheritance_info: null(),
-            };
-            if (self.fns.begin_cmd_buf)(self.cmd_buf, &beg) != VK_SUCCESS {
-                return Err("vkBeginCommandBuffer failed".into());
-            }
+        let picture = self
+            .execute_decode_and_readback(
+                need_reset,
+                Some((&begin_slots, &decode_info)),
+                Some((output_img, output_video_layout, self.width, self.height)),
+            )?
+            .ok_or_else(|| "Vulkan Video H.264 decode produced no picture".to_string())?;
 
-            // Transition uninitialized DPB/DST images into video decode layouts.
-            let mut init_barriers = Vec::new();
-            for idx in 0..self.dpb_imgs.len() {
-                if !self.dpb_layout_ready[idx] {
-                    init_barriers.push(VkImageMemoryBarrier {
-                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                        p_next: null(),
-                        src_access_mask: 0,
-                        dst_access_mask: 0,
-                        old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                        new_layout: VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
-                        src_queue_family_index: u32::MAX,
-                        dst_queue_family_index: u32::MAX,
-                        image: self.dpb_imgs[idx],
-                        subresource_range: VkImageSubresourceRange {
-                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        },
-                    });
-                    self.dpb_layout_ready[idx] = true;
-                }
-            }
-            if !self.coincide && !self.dst_layout_ready {
-                init_barriers.push(VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: null(),
-                    src_access_mask: 0,
-                    dst_access_mask: 0,
-                    old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-                    new_layout: VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image: self.dst_img,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                });
-                self.dst_layout_ready = true;
-            }
-            if !init_barriers.is_empty() {
-                (self.fns.cmd_pipeline_barrier)(
-                    self.cmd_buf,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    init_barriers.len() as u32,
-                    init_barriers.as_ptr(),
-                );
-            }
-
-            // Reset video session cleanly on first frame and on every IDR.
-            if need_reset {
-                let reset_begin = VkVideoBeginCodingInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
-                    p_next: null(),
-                    flags: 0,
-                    video_session: self.session,
-                    video_session_parameters: self.session_params,
-                    reference_slot_count: 0,
-                    p_reference_slots: null(),
-                };
-                let reset_ctrl = VkVideoCodingControlInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
-                    p_next: null(),
-                    flags: VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR,
-                };
-                let reset_end = VkVideoEndCodingInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR,
-                    p_next: null(),
-                    flags: 0,
-                };
-                (self.fns.cmd_begin_video)(self.cmd_buf, &reset_begin);
-                (self.fns.cmd_control_video)(self.cmd_buf, &reset_ctrl);
-                (self.fns.cmd_end_video)(self.cmd_buf, &reset_end);
-                self.session_initialized = true;
-            }
-
-            // Decode the picture.
-            let begin_coding = VkVideoBeginCodingInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
-                p_next: null(),
-                flags: 0,
-                video_session: self.session,
-                video_session_parameters: self.session_params,
-                reference_slot_count: begin_slots.len() as u32,
-                p_reference_slots: begin_slots.as_ptr(),
-            };
-            let end_coding = VkVideoEndCodingInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR,
-                p_next: null(),
-                flags: 0,
-            };
-            (self.fns.cmd_begin_video)(self.cmd_buf, &begin_coding);
-            (self.fns.cmd_decode_video)(self.cmd_buf, &decode_info);
-            (self.fns.cmd_end_video)(self.cmd_buf, &end_coding);
-
-            if self.decode_q_family == self.transfer_q_family {
-                // Single-queue path (NVIDIA RTX & transfer-capable decode queues):
-                // transition -> copy NV12 planes to staging -> restore video layout.
-                let to_src = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: null(),
-                    src_access_mask: 0,
-                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
-                    old_layout: output_video_layout,
-                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image: output_img,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.fns.cmd_pipeline_barrier)(
-                    self.cmd_buf,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &to_src,
-                );
-                (self.fns.cmd_copy_image_to_buffer)(
-                    self.cmd_buf,
-                    output_img,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    self.staging_buf,
-                    copy_regions.len() as u32,
-                    copy_regions.as_ptr(),
-                );
-                let back_to_video = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
-                    dst_access_mask: 0,
-                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    new_layout: output_video_layout,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image: output_img,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.fns.cmd_pipeline_barrier)(
-                    self.cmd_buf,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &back_to_video,
-                );
-            }
-
-            if (self.fns.end_cmd_buf)(self.cmd_buf) != VK_SUCCESS {
-                return Err("vkEndCommandBuffer failed".into());
-            }
-            let submit = VkSubmitInfo {
-                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                p_next: null(),
-                wait_semaphore_count: 0,
-                p_wait_semaphores: null(),
-                p_wait_dst_stage_mask: null(),
-                command_buffer_count: 1,
-                p_command_buffers: &self.cmd_buf,
-                signal_semaphore_count: 0,
-                p_signal_semaphores: null(),
-            };
-            let sub_res = (self.fns.queue_submit)(self.queue, 1, &submit, self.fence);
-            if sub_res != VK_SUCCESS {
-                return Err(format!(
-                    "vkQueueSubmit(Vulkan Video decode) failed (VkResult={sub_res})"
-                ));
-            }
-            let wait_res =
-                (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000);
-            if wait_res != VK_SUCCESS {
-                return Err(format!(
-                    "vkWaitForFences(Vulkan Video decode) failed (VkResult={wait_res})"
-                ));
-            }
-
-            // Two-queue fallback for drivers whose decode queue lacks TRANSFER_BIT.
-            if self.decode_q_family != self.transfer_q_family {
-                let _ = (self.fns.reset_fences)(self.device, 1, &self.fence);
-                let _ = (self.fns.reset_cmd_buf)(self.transfer_cmd_buf, 0);
-                if (self.fns.begin_cmd_buf)(self.transfer_cmd_buf, &beg) != VK_SUCCESS {
-                    return Err("vkBeginCommandBuffer(transfer) failed".into());
-                }
-                let to_src = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: null(),
-                    src_access_mask: 0,
-                    dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
-                    old_layout: output_video_layout,
-                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image: output_img,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.fns.cmd_pipeline_barrier)(
-                    self.transfer_cmd_buf,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &to_src,
-                );
-                (self.fns.cmd_copy_image_to_buffer)(
-                    self.transfer_cmd_buf,
-                    output_img,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    self.staging_buf,
-                    copy_regions.len() as u32,
-                    copy_regions.as_ptr(),
-                );
-                let back_to_video = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: null(),
-                    src_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
-                    dst_access_mask: 0,
-                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    new_layout: output_video_layout,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image: output_img,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.fns.cmd_pipeline_barrier)(
-                    self.transfer_cmd_buf,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &back_to_video,
-                );
-                if (self.fns.end_cmd_buf)(self.transfer_cmd_buf) != VK_SUCCESS {
-                    return Err("vkEndCommandBuffer(transfer) failed".into());
-                }
-                let t_submit = VkSubmitInfo {
-                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    p_next: null(),
-                    wait_semaphore_count: 0,
-                    p_wait_semaphores: null(),
-                    p_wait_dst_stage_mask: null(),
-                    command_buffer_count: 1,
-                    p_command_buffers: &self.transfer_cmd_buf,
-                    signal_semaphore_count: 0,
-                    p_signal_semaphores: null(),
-                };
-                if (self.fns.queue_submit)(self.transfer_queue, 1, &t_submit, self.fence)
-                    != VK_SUCCESS
-                    || (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000)
-                        != VK_SUCCESS
-                {
-                    return Err("Vulkan Video staging transfer queue submit/wait failed".into());
-                }
-            }
-        }
-
-        // Map staging buffer and unpack tightly packed NV12 into planar YUV 4:2:0.
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let mut stg_ptr = null_mut();
-        if unsafe {
-            (self.fns.map_mem)(
-                self.device,
-                self.staging_mem,
-                0,
-                self.staging_size,
-                0,
-                &mut stg_ptr,
-            )
-        } != VK_SUCCESS
-            || stg_ptr.is_null()
-        {
-            return Err("vkMapMemory(staging decoded picture) failed".into());
-        }
-        let picture = {
-            let buf = unsafe {
-                std::slice::from_raw_parts(stg_ptr as *const u8, self.staging_size as usize)
-            };
-            let y_pitch = width;
-            let uv_pitch = (width / 2) * 2;
-            unpack_nv12_to_yuv420p(buf, width, height, 0, y_pitch, width * height, uv_pitch)
-        };
-        unsafe {
-            (self.fns.unmap_mem)(self.device, self.staging_mem);
-        }
-        let picture = picture?;
-
-        // Update DPB slot state and active reference list.
         self.dpb_slot_active[setup_slot_idx] = true;
         if header.is_reference {
             self.active_refs.push(ActiveDpbRef {
@@ -2031,6 +2604,319 @@ impl VulkanVideoDecoder {
         }
 
         Ok(picture)
+    }
+
+    /// Decode one AV1 temporal unit (containing one or more coded frames and/or
+    /// `show_existing_frame` directives) on the Vulkan Video AV1 decode queue.
+    ///
+    /// Returns every displayed picture emitted by the temporal unit in output
+    /// order (empty when a temporal unit carries only non-shown reference frames).
+    pub fn decode_av1(&mut self, temporal_unit: &[u8]) -> Result<Vec<DecodedPicture>, String> {
+        if self.codec != VideoCodec::Av1 {
+            return Err(format!(
+                "VulkanVideoDecoder::decode_av1 called on a {:?} session",
+                self.codec
+            ));
+        }
+        let parsed_frames = {
+            let av1 = self
+                .av1
+                .as_mut()
+                .ok_or_else(|| "AV1 decoder state missing".to_string())?;
+            av1.parser.parse_temporal_unit(temporal_unit)?
+        };
+
+        let mut outputs = Vec::new();
+        for parsed in parsed_frames {
+            match parsed {
+                Av1ParsedFrame::ShowExisting {
+                    frame_to_show_map_idx,
+                    ..
+                } => {
+                    let (dpb_slot, out_w, out_h, cached) = {
+                        let av1 = self.av1.as_ref().unwrap();
+                        let Some(slot) = av1.ref_dpb_map[frame_to_show_map_idx] else {
+                            return Err(format!(
+                                "AV1 show_existing_frame references unmapped DPB slot {frame_to_show_map_idx}"
+                            ));
+                        };
+                        let (w, h) = av1.slot_extent[slot];
+                        (slot, w, h, av1.slot_cached_pic[slot].clone())
+                    };
+                    if self.coincide {
+                        let pic = self
+                            .execute_decode_and_readback(
+                                false,
+                                None,
+                                Some((
+                                    self.dpb_imgs[dpb_slot],
+                                    VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+                                    out_w,
+                                    out_h,
+                                )),
+                            )?
+                            .ok_or_else(|| {
+                                "AV1 show_existing_frame GPU readback returned no picture"
+                                    .to_string()
+                            })?;
+                        outputs.push(pic);
+                    } else {
+                        let pic = cached.ok_or_else(|| {
+                            format!(
+                                "AV1 show_existing_frame slot {frame_to_show_map_idx} has no cached distinct-mode picture"
+                            )
+                        })?;
+                        outputs.push(pic);
+                    }
+                }
+                Av1ParsedFrame::Coded(frame) => {
+                    if frame.frame_width > self.width
+                        || frame.frame_height > self.height
+                        || frame.frame_width < 16
+                        || frame.frame_height < 16
+                        || frame.frame_width % 2 != 0
+                        || frame.frame_height % 2 != 0
+                    {
+                        return Err(format!(
+                            "AV1 frame dimensions {}x{} incompatible with Vulkan Video session extent {}x{}",
+                            frame.frame_width, frame.frame_height, self.width, self.height
+                        ));
+                    }
+                    let aligned_range = self.upload_bitstream(&frame.bitstream)?;
+
+                    let is_key_reset = frame.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY
+                        && frame.refresh_frame_flags == 0xFF;
+                    let need_reset = !self.session_initialized || is_key_reset;
+                    if is_key_reset {
+                        self.dpb_slot_active.fill(false);
+                        if let Some(av1) = self.av1.as_mut() {
+                            av1.ref_dpb_map = [None; STD_VIDEO_AV1_NUM_REF_FRAMES];
+                            av1.slot_ref_info.fill(None);
+                            av1.slot_cached_pic.fill(None);
+                        }
+                    }
+
+                    // Map AV1 reference names (LAST_FRAME..=ALTREF_FRAME) to Vulkan DPB slots
+                    // and deduplicate slots for VkVideoDecodeInfoKHR::p_reference_slots.
+                    let mut ref_name_slot_indices = [-1i32; VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME];
+                    let mut unique_ref_slots: Vec<(usize, StdVideoDecodeAV1ReferenceInfo)> =
+                        Vec::new();
+                    if !frame.is_intra() {
+                        let av1 = self.av1.as_ref().unwrap();
+                        for name_idx in 0..STD_VIDEO_AV1_REFS_PER_FRAME {
+                            let av1_ref_buf = usize::from(frame.ref_frame_idx[name_idx]);
+                            if let Some(dpb_slot) = av1.ref_dpb_map[av1_ref_buf] {
+                                ref_name_slot_indices[name_idx] = dpb_slot as i32;
+                                if !unique_ref_slots.iter().any(|(s, _)| *s == dpb_slot) {
+                                    let rinfo =
+                                        av1.slot_ref_info[dpb_slot].unwrap_or_default();
+                                    unique_ref_slots.push((dpb_slot, rinfo));
+                                }
+                            }
+                        }
+                    }
+                    let used_dpb_slots: Vec<usize> =
+                        unique_ref_slots.iter().map(|(s, _)| *s).collect();
+                    let setup_slot_idx = self.pick_av1_dpb_slot(&used_dpb_slots);
+
+                    let std_tile_info = frame.tile_info.as_std();
+                    let std_picture = frame.std_picture_info(&std_tile_info);
+                    let setup_ref_info = frame.reference_info();
+                    let setup_dpb_info = VkVideoDecodeAV1DpbSlotInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
+                        p_next: null(),
+                        p_std_reference_info: &setup_ref_info,
+                    };
+
+                    let mut ref_resources: Vec<VkVideoPictureResourceInfoKHR> =
+                        Vec::with_capacity(unique_ref_slots.len());
+                    for &(dpb_slot, _) in &unique_ref_slots {
+                        let (rw, rh) = self.av1.as_ref().unwrap().slot_extent[dpb_slot];
+                        ref_resources.push(VkVideoPictureResourceInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+                            p_next: null(),
+                            coded_offset: VkOffset2D { x: 0, y: 0 },
+                            coded_extent: VkExtent2D {
+                                width: rw,
+                                height: rh,
+                            },
+                            base_array_layer: 0,
+                            image_view_binding: self.dpb_views[dpb_slot],
+                        });
+                    }
+                    let ref_dpb_infos: Vec<VkVideoDecodeAV1DpbSlotInfoKHR> = unique_ref_slots
+                        .iter()
+                        .map(|(_, rinfo)| VkVideoDecodeAV1DpbSlotInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
+                            p_next: null(),
+                            p_std_reference_info: rinfo as *const StdVideoDecodeAV1ReferenceInfo,
+                        })
+                        .collect();
+                    let ref_slots: Vec<VkVideoReferenceSlotInfoKHR> = unique_ref_slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(dpb_slot, _))| VkVideoReferenceSlotInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+                            p_next: (&ref_dpb_infos[i] as *const VkVideoDecodeAV1DpbSlotInfoKHR)
+                                .cast(),
+                            slot_index: dpb_slot as i32,
+                            p_picture_resource: &ref_resources[i],
+                        })
+                        .collect();
+
+                    let setup_resource = VkVideoPictureResourceInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+                        p_next: null(),
+                        coded_offset: VkOffset2D { x: 0, y: 0 },
+                        coded_extent: VkExtent2D {
+                            width: frame.frame_width,
+                            height: frame.frame_height,
+                        },
+                        base_array_layer: 0,
+                        image_view_binding: self.dpb_views[setup_slot_idx],
+                    };
+                    let apply_grain = frame
+                        .flags
+                        .get(StdVideoDecodeAV1PictureInfoFlags::APPLY_GRAIN);
+                    let use_distinct_dst = !self.coincide || apply_grain;
+                    if use_distinct_dst && self.dst_img == 0 {
+                        return Err(
+                            "AV1 frame requires distinct decode output image (film grain) that was not allocated"
+                                .into(),
+                        );
+                    }
+                    let dst_resource = if use_distinct_dst {
+                        VkVideoPictureResourceInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+                            p_next: null(),
+                            coded_offset: VkOffset2D { x: 0, y: 0 },
+                            coded_extent: VkExtent2D {
+                                width: frame.frame_width,
+                                height: frame.frame_height,
+                            },
+                            base_array_layer: 0,
+                            image_view_binding: self.dst_view,
+                        }
+                    } else {
+                        setup_resource
+                    };
+                    let setup_slot = VkVideoReferenceSlotInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+                        p_next: (&setup_dpb_info as *const VkVideoDecodeAV1DpbSlotInfoKHR).cast(),
+                        slot_index: setup_slot_idx as i32,
+                        p_picture_resource: &setup_resource,
+                    };
+
+                    let attach_setup_slot = !use_distinct_dst || frame.refresh_frame_flags != 0;
+                    let mut begin_slots: Vec<VkVideoReferenceSlotInfoKHR> =
+                        Vec::with_capacity(ref_slots.len() + 1);
+                    for rs in &ref_slots {
+                        begin_slots.push(VkVideoReferenceSlotInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+                            p_next: null(),
+                            slot_index: rs.slot_index,
+                            p_picture_resource: rs.p_picture_resource,
+                        });
+                    }
+                    if attach_setup_slot {
+                        begin_slots.push(VkVideoReferenceSlotInfoKHR {
+                            s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
+                            p_next: null(),
+                            slot_index: if self.dpb_slot_active[setup_slot_idx] && !need_reset {
+                                setup_slot_idx as i32
+                            } else {
+                                -1
+                            },
+                            p_picture_resource: &setup_resource,
+                        });
+                    }
+
+                    let av1_pic_info = VkVideoDecodeAV1PictureInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR,
+                        p_next: null(),
+                        p_std_picture_info: &std_picture,
+                        reference_name_slot_indices: ref_name_slot_indices,
+                        frame_header_offset: frame.frame_header_offset,
+                        tile_count: frame.tile_offsets.len() as u32,
+                        p_tile_offsets: frame.tile_offsets.as_ptr(),
+                        p_tile_sizes: frame.tile_sizes.as_ptr(),
+                    };
+                    let decode_info = VkVideoDecodeInfoKHR {
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR,
+                        p_next: (&av1_pic_info as *const VkVideoDecodeAV1PictureInfoKHR).cast(),
+                        flags: 0,
+                        src_buffer: self.src_buf,
+                        src_buffer_offset: 0,
+                        src_buffer_range: aligned_range,
+                        dst_picture_resource: dst_resource,
+                        p_setup_reference_slot: if attach_setup_slot {
+                            &setup_slot
+                        } else {
+                            null()
+                        },
+                        reference_slot_count: ref_slots.len() as u32,
+                        p_reference_slots: if ref_slots.is_empty() {
+                            null()
+                        } else {
+                            ref_slots.as_ptr()
+                        },
+                    };
+
+                    // In DISTINCT mode we also read back non-shown refreshed frames so a later
+                    // `show_existing_frame` can emit the GPU-decoded pixels without requiring
+                    // `TRANSFER_SRC_BIT` on DPB-only images.
+                    let need_readback =
+                        frame.show_frame || (!self.coincide && frame.refresh_frame_flags != 0);
+                    let readback_spec = if need_readback {
+                        let (out_img, out_layout) = if use_distinct_dst {
+                            (self.dst_img, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR)
+                        } else {
+                            (
+                                self.dpb_imgs[setup_slot_idx],
+                                VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+                            )
+                        };
+                        Some((out_img, out_layout, frame.frame_width, frame.frame_height))
+                    } else {
+                        None
+                    };
+
+                    let decoded_pic = self.execute_decode_and_readback(
+                        need_reset,
+                        Some((&begin_slots, &decode_info)),
+                        readback_spec,
+                    )?;
+
+                    // Update DPB slot state and AV1 logical reference map per AV1 §7.20.
+                    if frame.refresh_frame_flags != 0 {
+                        self.dpb_slot_active[setup_slot_idx] = true;
+                        let av1 = self.av1.as_mut().unwrap();
+                        av1.slot_ref_info[setup_slot_idx] = Some(setup_ref_info);
+                        av1.slot_extent[setup_slot_idx] = (frame.frame_width, frame.frame_height);
+                        av1.slot_cached_pic[setup_slot_idx] = if !self.coincide {
+                            decoded_pic.clone()
+                        } else {
+                            None
+                        };
+                        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                            if (frame.refresh_frame_flags & (1u8 << r)) != 0 {
+                                av1.ref_dpb_map[r] = Some(setup_slot_idx);
+                            }
+                        }
+                    } else {
+                        self.dpb_slot_active[setup_slot_idx] = false;
+                    }
+
+                    if frame.show_frame {
+                        let pic = decoded_pic.ok_or_else(|| {
+                            "Vulkan Video AV1 decode produced no output for show_frame=1".to_string()
+                        })?;
+                        outputs.push(pic);
+                    }
+                }
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -2084,6 +2970,18 @@ impl Drop for VulkanVideoDecoder {
                     (self.destroy.free_mem)(self.device, mem, null_mut());
                 }
             }
+            if self.decode_done_sem != 0 {
+                (self.destroy.destroy_semaphore)(self.device, self.decode_done_sem, null_mut());
+            }
+            if self.transfer_done_sem != 0 {
+                (self.destroy.destroy_semaphore)(self.device, self.transfer_done_sem, null_mut());
+            }
+            if self.reacquire_fence != 0 {
+                (self.destroy.destroy_fence)(self.device, self.reacquire_fence, null_mut());
+            }
+            if self.transfer_fence != 0 {
+                (self.destroy.destroy_fence)(self.device, self.transfer_fence, null_mut());
+            }
             if self.fence != 0 {
                 (self.destroy.destroy_fence)(self.device, self.fence, null_mut());
             }
@@ -2122,14 +3020,13 @@ mod tests {
 
     #[test]
     fn extract_slice_only_bitstream_strips_sps_pps_sei_and_tracks_slice_offsets() {
-        // AVCC access unit containing SPS (7), PPS (8), SEI (6), IDR slice 1 (5), IDR slice 2 (5)
         let mut au = Vec::new();
         for nalu in [
-            &[0x67u8, 0x4D, 0x40][..], // SPS - must be stripped
-            &[0x68u8, 0xEE][..],       // PPS - must be stripped
-            &[0x06u8, 0x05, 0x00][..], // SEI - must be stripped
-            &[0x65u8, 0x88, 0x84][..], // Slice 0 (offset 0)
-            &[0x65u8, 0x99, 0xAA, 0xBB][..], // Slice 1 (offset 7)
+            &[0x67u8, 0x4D, 0x40][..],
+            &[0x68u8, 0xEE][..],
+            &[0x06u8, 0x05, 0x00][..],
+            &[0x65u8, 0x88, 0x84][..],
+            &[0x65u8, 0x99, 0xAA, 0xBB][..],
         ] {
             au.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
             au.extend_from_slice(nalu);
@@ -2146,14 +3043,11 @@ mod tests {
 
     #[test]
     fn unpack_nv12_to_yuv420p_handles_chroma_pitch_and_rejects_short_buffers() {
-        // 4x4 picture: Y is 4x4 (16 bytes), NV12 UV plane is 2 rows x (2 chroma cols * 2 bytes = 4 bytes/row)
         let mut buf = Vec::new();
         for i in 0..16u8 {
             buf.push(10 + i);
         }
-        // Row 0 UV: (u=100,v=200), (u=101,v=201) + 2 bytes row padding
         buf.extend_from_slice(&[100, 200, 101, 201, 0xEE, 0xEE]);
-        // Row 1 UV: (u=102,v=202), (u=103,v=203) + 2 bytes row padding
         buf.extend_from_slice(&[102, 202, 103, 203, 0xEE, 0xEE]);
 
         let pic = unpack_nv12_to_yuv420p(&buf, 4, 4, 0, 4, 16, 6).expect("valid NV12 unpacks");
@@ -2161,9 +3055,26 @@ mod tests {
         assert_eq!(pic.u, vec![100, 101, 102, 103]);
         assert_eq!(pic.v, vec![200, 201, 202, 203]);
 
-        // Truncated buffer must return Err instead of reading out of bounds.
         assert!(unpack_nv12_to_yuv420p(&buf[..20], 4, 4, 0, 4, 16, 6).is_err());
-        // Pitch smaller than chroma row bytes must return Err.
         assert!(unpack_nv12_to_yuv420p(&buf, 4, 4, 0, 4, 16, 2).is_err());
+    }
+
+    #[test]
+    fn unpack_p010_to_yuv420p_converts_10bit_samples_with_rounding() {
+        let mut buf = Vec::new();
+        for i in 0..16u16 {
+            let s10 = (16 + i * 4) << 6;
+            buf.extend_from_slice(&s10.to_le_bytes());
+        }
+        // 2x2 chroma: U = 512 (>>2 = 128), V = 768 (>>2 = 192)
+        for _ in 0..4 {
+            buf.extend_from_slice(&(512u16 << 6).to_le_bytes());
+            buf.extend_from_slice(&(768u16 << 6).to_le_bytes());
+        }
+        let pic = unpack_p010_to_yuv420p(&buf, 4, 4, 0, 8, 32, 8).expect("valid P010 unpacks");
+        assert_eq!(pic.y[0], 4);
+        assert_eq!(pic.y[1], 5);
+        assert_eq!(pic.u, vec![128; 4]);
+        assert_eq!(pic.v, vec![192; 4]);
     }
 }

@@ -35,6 +35,7 @@ pub const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 pub const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
 pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+pub const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
@@ -43,6 +44,29 @@ pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+
+// Vulkan 1.3 core synchronization2 (VK_KHR_synchronization2)
+pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1_000_314_002;
+pub const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
+pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1_000_314_004;
+pub const VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_314_005;
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: u32 = 1_000_314_006;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: u32 = 1_000_314_007;
+
+pub const VK_PIPELINE_STAGE_2_NONE: u64 = 0;
+pub const VK_PIPELINE_STAGE_2_TRANSFER_BIT: u64 = 0x0000_1000;
+pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 0x0001_0000;
+pub const VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR: u64 = 0x0400_0000;
+pub const VK_PIPELINE_STAGE_2_COPY_BIT: u64 = 0x0000_0001_0000_0000;
+
+pub const VK_ACCESS_2_NONE: u64 = 0;
+pub const VK_ACCESS_2_TRANSFER_READ_BIT: u64 = 0x0000_0800;
+pub const VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR: u64 = 0x0000_0008_0000_0000;
+pub const VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR: u64 = 0x0000_0010_0000_0000;
+
+pub const VK_QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
+pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
+pub const VK_SHARING_MODE_CONCURRENT: u32 = 1;
 
 // VK_KHR_video_queue (extension 24)
 pub const VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR: u32 = 1_000_023_000;
@@ -68,6 +92,14 @@ pub const VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR: u32 = 0x00
 
 // VK_KHR_video_decode_h264 (extension 41)
 pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR: u32 = 1_000_040_000;
+
+// VK_KHR_video_decode_av1 (extension 513)
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR: u32 = 1_000_512_000;
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR: u32 = 1_000_512_001;
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR: u32 = 1_000_512_003;
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR: u32 =
+    1_000_512_004;
+pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR: u32 = 1_000_512_005;
 
 // VK_KHR_video_encode_queue (extension 300)
 pub const VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR: u32 = 1_000_299_000;
@@ -208,6 +240,285 @@ pub struct VkImageSubresourceLayers {
     pub mip_level: u32,
     pub base_array_layer: u32,
     pub layer_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VkImageSubresourceRange {
+    pub aspect_mask: u32,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkPhysicalDeviceSynchronization2Features {
+    pub s_type: u32,
+    pub p_next: *mut std::ffi::c_void,
+    pub synchronization2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkSemaphoreCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkImageMemoryBarrier2 {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub src_stage_mask: u64,
+    pub src_access_mask: u64,
+    pub dst_stage_mask: u64,
+    pub dst_access_mask: u64,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub src_queue_family_index: u32,
+    pub dst_queue_family_index: u32,
+    pub image: u64,
+    pub subresource_range: VkImageSubresourceRange,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkDependencyInfo {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub dependency_flags: u32,
+    pub memory_barrier_count: u32,
+    pub p_memory_barriers: *const std::ffi::c_void,
+    pub buffer_memory_barrier_count: u32,
+    pub p_buffer_memory_barriers: *const std::ffi::c_void,
+    pub image_memory_barrier_count: u32,
+    pub p_image_memory_barriers: *const VkImageMemoryBarrier2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkSemaphoreSubmitInfo {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub semaphore: u64,
+    pub value: u64,
+    pub stage_mask: u64,
+    pub device_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkCommandBufferSubmitInfo {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub command_buffer: *mut std::ffi::c_void,
+    pub device_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkSubmitInfo2 {
+    pub s_type: u32,
+    pub p_next: *const std::ffi::c_void,
+    pub flags: u32,
+    pub wait_semaphore_info_count: u32,
+    pub p_wait_semaphore_infos: *const VkSemaphoreSubmitInfo,
+    pub command_buffer_info_count: u32,
+    pub p_command_buffer_infos: *const VkCommandBufferSubmitInfo,
+    pub signal_semaphore_info_count: u32,
+    pub p_signal_semaphore_infos: *const VkSemaphoreSubmitInfo,
+}
+
+const fn full_color_subresource_range() -> VkImageSubresourceRange {
+    VkImageSubresourceRange {
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
+/// Build the initial `UNDEFINED -> video_layout` Synchronization2 barrier for
+/// a decode DPB or output image on the decode queue family.
+pub fn decode_init_image_barrier(image: u64, new_layout: u32) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_NONE,
+        src_access_mask: VK_ACCESS_2_NONE,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+        dst_access_mask: VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR
+            | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+        old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the single-queue post-decode barrier from video decode writes to
+/// transfer-read (`vkCmdCopyImageToBuffer`).
+pub fn decode_single_queue_to_transfer_barrier(
+    image: u64,
+    video_layout: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+        src_access_mask: VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_access_mask: VK_ACCESS_2_TRANSFER_READ_BIT,
+        old_layout: video_layout,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the single-queue barrier restoring the output image from
+/// `TRANSFER_SRC_OPTIMAL` back to its video decode layout for subsequent frames.
+pub fn decode_single_queue_restore_barrier(
+    image: u64,
+    video_layout: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        src_access_mask: VK_ACCESS_2_TRANSFER_READ_BIT,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+        dst_access_mask: VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR
+            | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+        old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        new_layout: video_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the split-queue release barrier executed on `decode_q_family` after
+/// `vkCmdDecodeVideoKHR` to hand ownership of an exclusive image to
+/// `transfer_q_family` with a video-decode write dependency.
+pub fn decode_split_queue_release_to_transfer(
+    image: u64,
+    video_layout: u32,
+    decode_q_family: u32,
+    transfer_q_family: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+        src_access_mask: VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_NONE,
+        dst_access_mask: VK_ACCESS_2_NONE,
+        old_layout: video_layout,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: decode_q_family,
+        dst_queue_family_index: transfer_q_family,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the matching split-queue acquire barrier executed on `transfer_q_family`
+/// before `vkCmdCopyImageToBuffer` (paired with a semaphore from the decode
+/// submission).
+pub fn decode_split_queue_acquire_for_transfer(
+    image: u64,
+    video_layout: u32,
+    decode_q_family: u32,
+    transfer_q_family: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_NONE,
+        src_access_mask: VK_ACCESS_2_NONE,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        dst_access_mask: VK_ACCESS_2_TRANSFER_READ_BIT,
+        old_layout: video_layout,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: decode_q_family,
+        dst_queue_family_index: transfer_q_family,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the split-queue release barrier executed on `transfer_q_family` after
+/// `vkCmdCopyImageToBuffer` to return ownership of an exclusive image back to
+/// `decode_q_family`.
+pub fn decode_split_queue_release_to_decode(
+    image: u64,
+    video_layout: u32,
+    transfer_q_family: u32,
+    decode_q_family: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        src_access_mask: VK_ACCESS_2_TRANSFER_READ_BIT,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_NONE,
+        dst_access_mask: VK_ACCESS_2_NONE,
+        old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        new_layout: video_layout,
+        src_queue_family_index: transfer_q_family,
+        dst_queue_family_index: decode_q_family,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build the matching split-queue acquire barrier executed on `decode_q_family`
+/// after the transfer submission signals its completion semaphore.
+pub fn decode_split_queue_acquire_for_decode(
+    image: u64,
+    video_layout: u32,
+    transfer_q_family: u32,
+    decode_q_family: u32,
+) -> VkImageMemoryBarrier2 {
+    VkImageMemoryBarrier2 {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        p_next: std::ptr::null(),
+        src_stage_mask: VK_PIPELINE_STAGE_2_NONE,
+        src_access_mask: VK_ACCESS_2_NONE,
+        dst_stage_mask: VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+        dst_access_mask: VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR
+            | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+        old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        new_layout: video_layout,
+        src_queue_family_index: transfer_q_family,
+        dst_queue_family_index: decode_q_family,
+        image,
+        subresource_range: full_color_subresource_range(),
+    }
+}
+
+/// Build a `VkSemaphoreSubmitInfo` for a binary semaphore wait or signal at
+/// the specified Synchronization2 pipeline stage.
+pub fn decode_semaphore_submit_info(semaphore: u64, stage_mask: u64) -> VkSemaphoreSubmitInfo {
+    VkSemaphoreSubmitInfo {
+        s_type: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        semaphore,
+        value: 0,
+        stage_mask,
+        device_index: 0,
+    }
 }
 
 #[repr(C)]
@@ -684,15 +995,6 @@ mod linux_impl {
     }
 
     #[repr(C)]
-    struct VkImageSubresourceRange {
-        aspect_mask: u32,
-        base_mip_level: u32,
-        level_count: u32,
-        base_array_layer: u32,
-        layer_count: u32,
-    }
-
-    #[repr(C)]
     struct VkImageViewCreateInfo {
         s_type: u32,
         p_next: *const c_void,
@@ -816,7 +1118,11 @@ mod linux_impl {
     type FnDestroyFence = unsafe extern "C" fn(P, u64, P);
     type FnResetFences = unsafe extern "C" fn(P, u32, *const u64) -> i32;
     type FnWaitForFences = unsafe extern "C" fn(P, u32, *const u64, u32, u64) -> i32;
+    type FnCreateSemaphore =
+        unsafe extern "C" fn(P, *const VkSemaphoreCreateInfo, P, *mut u64) -> i32;
+    type FnDestroySemaphore = unsafe extern "C" fn(P, u64, P);
     type FnQueueSubmit = unsafe extern "C" fn(P, u32, *const VkSubmitInfo, u64) -> i32;
+    type FnQueueSubmit2 = unsafe extern "C" fn(P, u32, *const VkSubmitInfo2, u64) -> i32;
     type FnCreateBuffer = unsafe extern "C" fn(P, *const VkBufferCreateInfo, P, *mut u64) -> i32;
     type FnDestroyBuffer = unsafe extern "C" fn(P, u64, P);
     type FnGetBufMemReqs = unsafe extern "C" fn(P, u64, *mut VkMemoryRequirements);
@@ -854,6 +1160,7 @@ mod linux_impl {
         u32,
         *const VkImageMemoryBarrier,
     );
+    type FnCmdPipelineBarrier2 = unsafe extern "C" fn(P, *const VkDependencyInfo);
     type FnCmdCopyImageToBuffer =
         unsafe extern "C" fn(P, u64, u32, u64, u32, *const VkBufferImageCopy);
     type FnCreateVideoSession =
@@ -2671,6 +2978,119 @@ mod tests {
             VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR
                 & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
             0
+        );
+    }
+
+    #[test]
+    fn vulkan_sync2_and_av1_decode_constants_and_barrier_dependencies_match_spec() {
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, 9);
+        assert_eq!(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, 1_000_314_002);
+        assert_eq!(VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 1_000_314_003);
+        assert_eq!(VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 1_000_314_004);
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, 1_000_314_005);
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 1_000_314_006);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            1_000_314_007
+        );
+        assert_eq!(VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, 1u64 << 26);
+        assert_eq!(VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR, 1u64 << 35);
+        assert_eq!(VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, 1u64 << 36);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR, 1_000_512_000);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, 1_000_512_001);
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, 1_000_512_003);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+            1_000_512_004
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR, 1_000_512_005);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<VkPhysicalDeviceSynchronization2Features>(), 24);
+            assert_eq!(size_of::<VkSemaphoreCreateInfo>(), 24);
+            assert_eq!(size_of::<VkImageMemoryBarrier2>(), 96);
+            assert_eq!(size_of::<VkDependencyInfo>(), 64);
+            assert_eq!(size_of::<VkSemaphoreSubmitInfo>(), 48);
+            assert_eq!(size_of::<VkCommandBufferSubmitInfo>(), 32);
+            assert_eq!(size_of::<VkSubmitInfo2>(), 64);
+        }
+
+        // Single-queue barrier must carry VIDEO_DECODE_BIT_KHR -> TRANSFER_BIT
+        // with VIDEO_DECODE_WRITE_BIT_KHR -> TRANSFER_READ_BIT.
+        let sq = decode_single_queue_to_transfer_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
+        assert_eq!(sq.src_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(sq.src_access_mask, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+        assert_eq!(sq.dst_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        assert_eq!(sq.dst_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
+        assert_eq!(sq.src_queue_family_index, VK_QUEUE_FAMILY_IGNORED);
+        assert_eq!(sq.dst_queue_family_index, VK_QUEUE_FAMILY_IGNORED);
+
+        let restore = decode_single_queue_restore_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
+        assert_eq!(restore.src_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        assert_eq!(restore.src_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
+        assert_eq!(restore.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(
+            restore.dst_access_mask,
+            VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR
+        );
+
+        // Split-queue release/acquire pair must match layouts and queue families
+        // exactly, carry VIDEO_DECODE_WRITE on release, and zero invalid cross-queue stages.
+        let rel = decode_split_queue_release_to_transfer(
+            0x5678,
+            VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+            3,
+            1,
+        );
+        let acq = decode_split_queue_acquire_for_transfer(
+            0x5678,
+            VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+            3,
+            1,
+        );
+        assert_eq!(rel.src_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(rel.src_access_mask, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
+        assert_eq!(rel.dst_stage_mask, VK_PIPELINE_STAGE_2_NONE);
+        assert_eq!(rel.dst_access_mask, VK_ACCESS_2_NONE);
+        assert_eq!(acq.src_stage_mask, VK_PIPELINE_STAGE_2_NONE);
+        assert_eq!(acq.src_access_mask, VK_ACCESS_2_NONE);
+        assert_eq!(acq.dst_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        assert_eq!(acq.dst_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
+        assert_eq!((rel.old_layout, rel.new_layout), (acq.old_layout, acq.new_layout));
+        assert_eq!(
+            (rel.src_queue_family_index, rel.dst_queue_family_index),
+            (3, 1)
+        );
+        assert_eq!(
+            (acq.src_queue_family_index, acq.dst_queue_family_index),
+            (3, 1)
+        );
+
+        let ret_rel = decode_split_queue_release_to_decode(
+            0x5678,
+            VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+            1,
+            3,
+        );
+        let ret_acq = decode_split_queue_acquire_for_decode(
+            0x5678,
+            VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+            1,
+            3,
+        );
+        assert_eq!(ret_rel.src_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        assert_eq!(ret_rel.src_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
+        assert_eq!(ret_rel.dst_stage_mask, VK_PIPELINE_STAGE_2_NONE);
+        assert_eq!(ret_acq.src_stage_mask, VK_PIPELINE_STAGE_2_NONE);
+        assert_eq!(ret_acq.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(
+            (ret_rel.src_queue_family_index, ret_rel.dst_queue_family_index),
+            (1, 3)
+        );
+        assert_eq!(
+            (ret_acq.src_queue_family_index, ret_acq.dst_queue_family_index),
+            (1, 3)
         );
     }
 }

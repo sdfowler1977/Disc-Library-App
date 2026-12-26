@@ -804,6 +804,16 @@ impl RbspWriter {
         }
         ebsp
     }
+
+    /// Zero-pad the current partial byte to a byte boundary without appending a
+    /// stop bit or emulation-prevention bytes (used by AV1 `byte_alignment()`).
+    pub fn finish_byte_aligned(mut self) -> Vec<u8> {
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
 }
 
 /// Build an ISO/IEC 14496-10 Annex-B H.264 Main Profile SPS NAL unit (`00 00 00 01 67 ...`)
@@ -1071,18 +1081,34 @@ pub fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.bytes
 }
 
-/// The AV1 level a picture size and rate needs, as the sequence header index.
+/// The AV1 level a picture size and rate needs, as the sequence header index
+/// (`seq_level_idx` per AOMedia AV1 Specification Annex A).
+///
+/// Checks `MaxPicSize`, `MaxHSize`, `MaxVSize`, and `MaxDisplayRate` across
+/// levels 4.0 through 6.2, falling back to `31` (maximum parameters) when a
+/// stream exceeds level 6.2 limits.
 pub fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
-    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
-    if pixels_per_sec > 267_386_880 {
-        13 // Level 5.1 (4K60)
-    } else if pixels_per_sec > 133_693_440 {
-        12 // Level 5.0 (4K30)
-    } else if pixels_per_sec > 66_846_720 {
-        9 // Level 4.1 (1080p60)
-    } else {
-        8 // Level 4.0 (1080p30)
+    let w = u64::from(width.max(1));
+    let h = u64::from(height.max(1));
+    let pic_size = w.saturating_mul(h);
+    let display_rate = pic_size.saturating_mul(u64::from(fps.max(1)));
+    // (seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate)
+    const LEVELS: &[(u32, u64, u64, u64, u64)] = &[
+        (8, 2_359_296, 6_144, 3_456, 70_778_880),       // 4.0 (1080p30)
+        (9, 2_359_296, 6_144, 3_456, 141_557_760),      // 4.1 (1080p60)
+        (12, 8_912_896, 8_192, 4_352, 267_386_880),     // 5.0 (4K30)
+        (13, 8_912_896, 8_192, 4_352, 534_773_760),     // 5.1 (4K60)
+        (14, 8_912_896, 8_192, 4_352, 1_069_547_520),   // 5.2 (4K120)
+        (16, 35_651_584, 16_384, 8_704, 1_069_547_520), // 6.0 (8K30)
+        (17, 35_651_584, 16_384, 8_704, 2_139_095_040), // 6.1 (8K60)
+        (18, 35_651_584, 16_384, 8_704, 4_278_190_080), // 6.2 (8K120)
+    ];
+    for &(idx, max_pic, max_h, max_v, max_rate) in LEVELS {
+        if pic_size <= max_pic && w <= max_h && h <= max_v && display_rate <= max_rate {
+            return idx;
+        }
     }
+    31 // Maximum parameters (exceeds level 6.2)
 }
 
 /// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload)
@@ -1363,5 +1389,20 @@ mod tests {
         assert_eq!(av1c10[0], 0x81);
         assert_eq!(av1c10[1], 13, "Profile 0, Level 5.1 (13) for 4K60");
         assert_ne!(av1c10[2] & 0x40, 0, "10-bit high_bitdepth=1");
+    }
+
+    #[test]
+    fn av1_level_idx_signals_annex_a_levels_above_5_1_accurately() {
+        assert_eq!(av1_level_idx(1280, 720, 24), 8); // 4.0
+        assert_eq!(av1_level_idx(1920, 1080, 30), 8); // 4.0
+        assert_eq!(av1_level_idx(1920, 1080, 60), 9); // 4.1
+        assert_eq!(av1_level_idx(3840, 2160, 10), 12); // 5.0 (MaxPicSize > 4.x)
+        assert_eq!(av1_level_idx(3840, 2160, 30), 12); // 5.0
+        assert_eq!(av1_level_idx(3840, 2160, 60), 13); // 5.1
+        assert_eq!(av1_level_idx(3840, 2160, 120), 14); // 5.2
+        assert_eq!(av1_level_idx(7680, 4320, 30), 16); // 6.0
+        assert_eq!(av1_level_idx(7680, 4320, 60), 17); // 6.1
+        assert_eq!(av1_level_idx(7680, 4320, 120), 18); // 6.2
+        assert_eq!(av1_level_idx(15360, 8640, 30), 31); // Maximum parameters
     }
 }

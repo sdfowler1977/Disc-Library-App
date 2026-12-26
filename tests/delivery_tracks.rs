@@ -5,6 +5,10 @@
 #[path = "../src/media_pipeline/h264_cabac.rs"] mod h264_cabac;
 #[path = "../src/media_pipeline/h264_deblock.rs"] mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"] mod h264;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_cdf.rs"] mod av1_cdf;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"] mod av1;
 // The hardware decoder travels with the analysis module it serves; this
 // harness exercises the analysis path, so the dead-code lint is scoped off
 // for this compilation of it.

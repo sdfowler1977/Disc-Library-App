@@ -56,6 +56,10 @@ pub mod media_pipeline {
     pub mod analysis;
     #[path = "audio_sync.rs"]
     pub mod audio_sync;
+    #[path = "av1.rs"]
+    pub mod av1;
+    #[path = "av1_cdf.rs"]
+    pub mod av1_cdf;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]

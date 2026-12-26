@@ -2673,17 +2673,8 @@ impl VaapiLiveVideoEncoder {
                 let main10 = self.pixel_format == PixelFormat::P010;
                 let order_hint = if is_idr { 0u8 } else { (self.frame_idx & 0x7F) as u8 };
                 let refresh_flags: u8 = if is_idr { 0xFF } else { 0x01 };
-                let pixels_per_sec =
-                    u64::from(self.width) * u64::from(self.height) * u64::from(self.fps.max(1));
-                let seq_level_idx: u8 = if pixels_per_sec > 267_386_880 {
-                    13
-                } else if pixels_per_sec > 133_693_440 {
-                    12
-                } else if pixels_per_sec > 66_846_720 {
-                    9
-                } else {
-                    8
-                };
+                let seq_level_idx: u8 =
+                    crate::h264_annexb::av1_level_idx(self.width, self.height, self.fps) as u8;
                 if is_idr {
                     let seq_obu = crate::h264_annexb::build_vaapi_av1_seq_header_obu(
                         main10,

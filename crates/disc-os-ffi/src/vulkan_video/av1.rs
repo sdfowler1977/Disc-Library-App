@@ -10,6 +10,11 @@
 use crate::h264_annexb::{av1_level_idx, finish_av1_obu_bits, write_obu_leb128, RbspWriter};
 use std::ptr::null;
 
+/// Khronos `VK_KHR_video_decode_av1` ABI structures and bitstream parser.
+#[path = "av1_decode.rs"]
+pub mod decode;
+pub use decode::*;
+
 /// The number of reference names a frame carries.
 pub const STD_VIDEO_AV1_REFS_PER_FRAME: usize = 7;
 /// The number of reference frames the decoder keeps.
@@ -1584,6 +1589,11 @@ mod tests {
         for &(w, h, fps, ten_bit, expected_level) in &[
             (1920u32, 1080u32, 60u32, false, 9u8),
             (3840, 2160, 30, true, 12),
+            (3840, 2160, 60, false, 13),
+            (3840, 2160, 120, false, 14),
+            (7680, 4320, 30, true, 16),
+            (7680, 4320, 60, false, 17),
+            (7680, 4320, 120, false, 18),
             (1280, 720, 24, false, 8),
         ] {
             let header = av1_sequence_header(w, h, fps, ten_bit);

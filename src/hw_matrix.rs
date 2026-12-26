@@ -533,6 +533,32 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 }),
             }
         };
+        let live_av1_open = if quick {
+            json!({"skipped": true})
+        } else {
+            match crate::media_pipeline::hardware_decode::live_av1_decode_probe() {
+                Ok(receipt) => json!({
+                    "ok": receipt.pixel_verified,
+                    "decoder": receipt.decoder,
+                    "device": receipt.device,
+                    "codec": receipt.codec,
+                    "interface": "VulkanVideo",
+                    "width": receipt.width,
+                    "height": receipt.height,
+                    "frames_decoded": receipt.frames_decoded,
+                    "mad_y": receipt.mad_y,
+                    "mad_u": receipt.mad_u,
+                    "mad_v": receipt.mad_v,
+                    "pixel_verified": receipt.pixel_verified,
+                    "elapsed_ms": receipt.elapsed_ms,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "fallback": "pure_rust_multicore_av1",
+                    "reason": e,
+                }),
+            }
+        };
         // Only advertise codecs that this product actually implements in hardware.
         let mut families: Vec<Value> = Vec::new();
         if support
@@ -545,6 +571,16 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 "execution_receipt": live_hw_open,
             }));
         }
+        if support
+            .decode
+            .contains(&disc_os_ffi::media_linux::VideoCodec::Av1)
+        {
+            families.push(json!({
+                "codec": "AV1",
+                "interface": "VulkanVideo",
+                "execution_receipt": live_av1_open,
+            }));
+        }
         let driver_advertised: Vec<Value> = support
             .decode
             .iter()
@@ -552,7 +588,11 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 json!({
                     "codec": codec_name(codec),
                     "interface": "VulkanVideo",
-                    "implemented_by_product": codec == disc_os_ffi::media_linux::VideoCodec::H264,
+                    "implemented_by_product": matches!(
+                        codec,
+                        disc_os_ffi::media_linux::VideoCodec::H264
+                            | disc_os_ffi::media_linux::VideoCodec::Av1
+                    ),
                 })
             })
             .collect();
@@ -561,6 +601,7 @@ fn probe_platform_decoders(quick: bool) -> Value {
             "families": families,
             "driver_advertised_decode_codecs": driver_advertised,
             "live_hw_decoder_probe": live_hw_open,
+            "live_av1_hw_decoder_probe": live_av1_open,
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -596,9 +637,11 @@ mod tests {
             .and_then(|f| f.as_array())
             .expect("the implemented hardware decoders are listed");
         for entry in families {
-            assert_eq!(
-                entry.get("codec").and_then(|c| c.as_str()),
-                Some("H.264"),
+            assert!(
+                matches!(
+                    entry.get("codec").and_then(|c| c.as_str()),
+                    Some("H.264") | Some("AV1")
+                ),
                 "only implemented hardware decoders may be advertised in families"
             );
             assert!(
