@@ -1034,9 +1034,11 @@ fn run(
     let mut count = 0u64;
     if settings.automation.start || settings.automation.crop {
         pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
-        if let Some(input) = audio.as_mut() {
-            let _ = input.read_inputs();
-        }
+    }
+    // Discard pre-roll audio accumulated while outputs/links were connecting so
+    // frame 0 carries live PCM rather than a multi-second backlog burst.
+    if let Some(input) = audio.as_mut() {
+        let _ = input.read_inputs();
     }
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
