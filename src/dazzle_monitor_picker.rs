@@ -907,6 +907,16 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
 
 /// Validate one declaration document against the product contract.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    bind_source(source, true)
+}
+
+/// Runtime uses the embedded control tree. The file digest belongs to the
+/// declaration audit and cannot prevent unrelated pages from opening.
+pub fn embedded_controls() -> Result<Declaration, BindingError> {
+    bind_source(DECLARATION, false)
+}
+
+fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -980,17 +990,19 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
             )));
         }
     }
-    let declared = object
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
+    if verify_digest {
+        let declared = object
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
     let nodes = walk
         .nodes
         .into_iter()
@@ -2667,6 +2679,16 @@ mod tests {
     /// Read the embedded declaration.
     fn parse_declaration() -> Value {
         parse_json(DECLARATION).expect("the declaration reads")
+    }
+
+    #[test]
+    fn picker_controls_bind_without_a_development_digest() {
+        let mut document = parse_declaration();
+        document.as_object_mut().unwrap().remove("content_digest");
+        let text = canonical(&document);
+        assert!(validate_source(&text).is_err());
+        let controls = bind_source(&text, false).unwrap();
+        assert_eq!(controls.actions, embedded_controls().unwrap().actions);
     }
 
     /// Re-seal a mutated document so the intended check fires, not the

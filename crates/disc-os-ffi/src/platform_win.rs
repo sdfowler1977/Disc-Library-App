@@ -2,6 +2,7 @@
 //! Windowing logic lives in src/win_platform.rs.
 #![allow(non_snake_case)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub type H = isize;
 
@@ -69,6 +70,7 @@ extern "system" {
     fn DefWindowProcW(w: H, m: u32, a: usize, b: H) -> H;
     fn ShowWindow(w: H, n: i32) -> i32;
     fn GetClientRect(w: H, r: *mut Rect) -> i32;
+    fn GetWindowRect(w: H, r: *mut Rect) -> i32;
     fn PeekMessageW(m: *mut Msg, w: H, x: u32, y: u32, f: u32) -> i32;
     fn TranslateMessage(m: *const Msg) -> i32;
     fn DispatchMessageW(m: *const Msg) -> H;
@@ -89,6 +91,8 @@ extern "system" {
     fn SetClipboardData(f: u32, h: H) -> H;
     fn GetClipboardData(f: u32) -> H;
     fn DestroyWindow(w: H) -> i32;
+    fn ValidateRect(w: H, r: *const Rect) -> i32;
+    fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn SetForegroundWindow(w: H) -> i32;
     fn GetForegroundWindow() -> H;
     fn SetFocus(w: H) -> H;
@@ -186,6 +190,166 @@ pub fn dvd_window_proc() -> WindowProc {
     dvd_proc
 }
 
+/// Per-HWND state tracked for native Win32 projector windows.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ProjectorWinEvents {
+    pub close_requested: bool,
+    pub needs_repaint: bool,
+    pub moved: Option<(i32, i32)>,
+    pub resized: Option<(u32, u32)>,
+}
+
+/// Unpack signed 16-bit `(x, y)` coordinates from a Win32 `WM_MOVE` `lParam`.
+pub fn unpack_signed_lparam_coords(lparam: H) -> (i32, i32) {
+    let x = ((lparam as usize) & 0xFFFF) as u16 as i16 as i32;
+    let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+#[derive(Clone, Copy)]
+struct ProjectorWinEntry {
+    hwnd: H,
+    hide_cursor: bool,
+    events: ProjectorWinEvents,
+}
+
+fn projector_windows() -> &'static Mutex<Vec<ProjectorWinEntry>> {
+    static ENTRIES: OnceLock<Mutex<Vec<ProjectorWinEntry>>> = OnceLock::new();
+    ENTRIES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register per-HWND cursor and event tracking for a projector window.
+pub fn register_projector_window(hwnd: H, hide_cursor: bool) {
+    if let Ok(mut list) = projector_windows().lock() {
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == hwnd) {
+            entry.hide_cursor = hide_cursor;
+        } else {
+            list.push(ProjectorWinEntry {
+                hwnd,
+                hide_cursor,
+                events: ProjectorWinEvents::default(),
+            });
+        }
+    }
+}
+
+/// Remove per-HWND tracking for a closed projector window.
+pub fn unregister_projector_window(hwnd: H) {
+    if let Ok(mut list) = projector_windows().lock() {
+        list.retain(|e| e.hwnd != hwnd);
+    }
+}
+
+/// Whether `hwnd` has `hide_cursor` enabled.
+pub fn projector_window_hides_cursor(hwnd: H) -> bool {
+    projector_windows()
+        .lock()
+        .ok()
+        .and_then(|list| list.iter().find(|e| e.hwnd == hwnd).map(|e| e.hide_cursor))
+        .unwrap_or(false)
+}
+
+/// Drain pending Win32 events recorded by `projector_proc` for `hwnd`.
+pub fn take_projector_events(hwnd: H) -> ProjectorWinEvents {
+    projector_windows()
+        .lock()
+        .ok()
+        .and_then(|mut list| {
+            list.iter_mut()
+                .find(|e| e.hwnd == hwnd)
+                .map(|e| std::mem::take(&mut e.events))
+        })
+        .unwrap_or_default()
+}
+
+/// The window procedure of a projector window: honors per-window cursor
+/// hiding over the client area, avoids background flicker, and records
+/// close, Escape, move, resize, and paint events for the projector event loop.
+unsafe extern "system" fn projector_proc(w: H, m: u32, a: usize, b: H) -> H {
+    match m {
+        // WM_SETCURSOR: hide the pointer only over the client area (HTCLIENT == 1)
+        // and only when this window asked for `hide_cursor`.
+        0x0020 => {
+            let hit_test = (b as usize) & 0xFFFF;
+            if hit_test == 1 {
+                if projector_window_hides_cursor(w) {
+                    SetCursor(0);
+                } else {
+                    // IDC_ARROW (32512) restores the standard pointer when the class cursor is null.
+                    SetCursor(LoadCursorW(0, 32512));
+                }
+                return 1;
+            }
+            def_window_proc(w, m, a, b)
+        }
+        // WM_ERASEBKGND: the window paints every pixel itself.
+        0x0014 => 1,
+        // WM_MOVE: record outer window origin matching CreateWindowExW / SetWindowPos,
+        // falling back to signed client coordinates from lParam if GetWindowRect fails.
+        0x0003 => {
+            let coords = get_window_rect(w)
+                .map(|r| (r.l, r.t))
+                .unwrap_or_else(|| unpack_signed_lparam_coords(b));
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.moved = Some(coords);
+                }
+            }
+            0
+        }
+        // WM_PAINT: validate the dirty region and signal the presenter to re-blit.
+        0x000F => {
+            ValidateRect(w, std::ptr::null());
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.needs_repaint = true;
+                }
+            }
+            0
+        }
+        // WM_SIZE: record new client dimensions.
+        0x0005 => {
+            let cw = ((b as usize) & 0xFFFF) as u32;
+            let ch = (((b as usize) >> 16) & 0xFFFF) as u32;
+            if cw > 0 && ch > 0 {
+                if let Ok(mut list) = projector_windows().lock() {
+                    if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                        entry.events.resized = Some((cw, ch));
+                        entry.events.needs_repaint = true;
+                    }
+                }
+            }
+            0
+        }
+        // WM_CLOSE or WM_KEYDOWN(VK_ESCAPE): mark close requested for the projector loop.
+        0x0010 => {
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.close_requested = true;
+                }
+            }
+            0
+        }
+        0x0100 if a == 0x1B => {
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.close_requested = true;
+                }
+            }
+            0
+        }
+        // WM_NCDESTROY: release per-window tracking.
+        0x0082 => {
+            unregister_projector_window(w);
+            def_window_proc(w, m, a, b)
+        }
+        _ => def_window_proc(w, m, a, b),
+    }
+}
+pub fn projector_window_proc() -> WindowProc {
+    projector_proc
+}
+
 pub fn def_window_proc(w: H, m: u32, a: usize, b: H) -> H {
     // SAFETY: forwards the message parameters exactly as Windows delivered them to the window procedure.
     unsafe { DefWindowProcW(w, m, a, b) }
@@ -195,6 +359,11 @@ pub fn def_window_proc(w: H, m: u32, a: usize, b: H) -> H {
 pub fn peek_message(m: &mut Msg) -> bool {
     // SAFETY: m is a valid writable Msg pointer; null HWND and 0..0 filter inspect the calling thread's queue with PM_REMOVE (1).
     unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
+}
+/// Remove one pending message for a specific window on the calling thread.
+pub fn peek_window_message(hwnd: H, m: &mut Msg) -> bool {
+    // SAFETY: m is a valid writable Msg pointer; PM_REMOVE (1) dequeues one message for hwnd.
+    unsafe { PeekMessageW(m, hwnd, 0, 0, 1) != 0 }
 }
 pub fn get_key_state(k: i32) -> i16 {
     // SAFETY: GetKeyState accepts any virtual-key code and takes no pointers.
@@ -219,6 +388,13 @@ pub fn get_client_rect(w: H) -> Rect {
         GetClientRect(w, &mut r);
     }
     r
+}
+/// Read the outer screen bounding rectangle of a window.
+pub fn get_window_rect(w: H) -> Option<Rect> {
+    let mut r = Rect::default();
+    // SAFETY: r is a valid writable Rect pointer; Win32 returns 0 on failure without writing out of bounds.
+    let ok = unsafe { GetWindowRect(w, &mut r) };
+    (ok != 0).then_some(r)
 }
 pub fn post_key_message(hwnd: H, key: usize) -> bool {
     // SAFETY: WM_KEYDOWN (0x100) takes only scalar wParam/lParam values and no pointers.
@@ -307,10 +483,26 @@ pub fn create_window(
     parent: H,
     inst: H,
 ) -> H {
+    create_window_ex(0, class, title, style, x, y, w, h, parent, inst)
+}
+/// Creates a window with the extended style the caller asks for.
+#[allow(clippy::too_many_arguments)]
+pub fn create_window_ex(
+    ex_style: u32,
+    class: &[u16],
+    title: &[u16],
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: H,
+    inst: H,
+) -> H {
     // SAFETY: class and title are NUL-terminated UTF-16 buffers alive for the call; other arguments are scalars or handles.
     unsafe {
         CreateWindowExW(
-            0,
+            ex_style,
             class.as_ptr(),
             title.as_ptr(),
             style,
@@ -323,6 +515,18 @@ pub fn create_window(
             inst,
             0,
         )
+    }
+}
+/// Places a window above or below the others, and moves it to a place.
+pub fn set_window_pos(w: H, after: H, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 {
+    // SAFETY: SetWindowPos takes handles, coordinates and flags; no pointers into this process are read.
+    unsafe { SetWindowPos(w, after, x, y, width, height, flags) }
+}
+/// Hides the pointer over the window the caller owns.
+pub fn hide_cursor() {
+    // SAFETY: SetCursor accepts a null handle and takes no pointers.
+    unsafe {
+        SetCursor(0);
     }
 }
 pub fn dwm_set_u32(w: H, attr: u32, value: u32) {
@@ -624,5 +828,177 @@ pub fn draw_text(dc: H, s: &[u16], r: &mut Rect, flags: u32) {
     // SAFETY: s is a NUL-terminated UTF-16 buffer and r is a valid writable Rect.
     unsafe {
         DrawTextW(dc, s.as_ptr(), -1, r, flags);
+    }
+}
+/// Resize a top-level Win32 window so its client area matches `cw x ch` pixels.
+pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
+    if w == 0 || cw <= 0 || ch <= 0 {
+        return;
+    }
+    let mut r = Rect { l: 0, t: 0, r: cw, b: ch };
+    // SAFETY: r is a valid writable Rect; SetWindowPos resizes without moving or changing z-order.
+    unsafe {
+        AdjustWindowRect(&mut r, style, 0);
+        let swp_nomove = 0x0002;
+        let swp_nozorder = 0x0004;
+        let swp_noactivate = 0x0010;
+        SetWindowPos(
+            w,
+            0,
+            0,
+            0,
+            r.r - r.l,
+            r.b - r.t,
+            swp_nomove | swp_nozorder | swp_noactivate,
+        );
+    }
+}
+
+#[repr(C)]
+struct DataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const DataBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        p_data_in: *const DataBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+
+/// Encrypt secret bytes for the current Windows user with DPAPI (`CryptProtectData`).
+pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(plain.len()).map_err(|_| "Secret payload exceeds DPAPI size bound")?;
+    let input = DataBlob {
+        cb_data: len,
+        pb_data: plain.as_ptr() as *mut u8,
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    // SAFETY: `input` points to `plain` for the duration of the call; `output` is initialized
+    // by `CryptProtectData` and freed unconditionally with `LocalFree` when non-null.
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptProtectData failed".into());
+    }
+    let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `CryptProtectData` succeeded and returned `cb_data` valid bytes at `pb_data`.
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let copied = slice.to_vec();
+        // SAFETY: `output.pb_data` was allocated by `CryptProtectData` and must be freed via `LocalFree`.
+        unsafe {
+            LocalFree(output.pb_data.cast());
+        }
+        copied
+    };
+    Ok(bytes)
+}
+
+/// Decrypt secret bytes protected with [`dpapi_protect`] (`CryptUnprotectData`).
+pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(cipher.len()).map_err(|_| "Encrypted payload exceeds DPAPI size bound")?;
+    let input = DataBlob {
+        cb_data: len,
+        pb_data: cipher.as_ptr() as *mut u8,
+    };
+    let mut output = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    // SAFETY: `input` points to `cipher` for the duration of the call; `output` is allocated
+    // by `CryptUnprotectData` and freed unconditionally with `LocalFree` when non-null.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptUnprotectData failed".into());
+    }
+    let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `CryptUnprotectData` succeeded and returned `cb_data` valid bytes at `pb_data`.
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let copied = slice.to_vec();
+        // SAFETY: `output.pb_data` was allocated by `CryptUnprotectData` and must be freed via `LocalFree`.
+        unsafe {
+            LocalFree(output.pb_data.cast());
+        }
+        copied
+    };
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod win_projector_tests {
+    use super::*;
+
+    #[test]
+    fn unpack_signed_lparam_coords_preserves_negative_multimonitor_positions() {
+        let pack = |x: i16, y: i16| -> H {
+            (((y as u16 as usize) << 16) | (x as u16 as usize)) as H
+        };
+        assert_eq!(unpack_signed_lparam_coords(pack(0, 0)), (0, 0));
+        assert_eq!(unpack_signed_lparam_coords(pack(1440, 900)), (1440, 900));
+        assert_eq!(unpack_signed_lparam_coords(pack(-1920, -120)), (-1920, -120));
+        assert_eq!(unpack_signed_lparam_coords(pack(-1, 250)), (-1, 250));
+    }
+
+    #[test]
+    fn projector_proc_records_wm_move_for_registered_window() {
+        let fake_hwnd: H = 0x1234_5678;
+        register_projector_window(fake_hwnd, false);
+        let lparam: H = ((((-120i16) as u16 as usize) << 16) | ((-1920i16) as u16 as usize)) as H;
+        // SAFETY: fake_hwnd is unregistered with Win32 so GetWindowRect returns 0 and projector_proc
+        // falls back cleanly to unpacking signed lParam coordinates without dereferencing any pointer.
+        let handled = unsafe { projector_proc(fake_hwnd, 0x0003, 0, lparam) };
+        assert_eq!(handled, 0);
+        let ev = take_projector_events(fake_hwnd);
+        assert_eq!(ev.moved, Some((-1920, -120)));
+        unregister_projector_window(fake_hwnd);
     }
 }

@@ -27,10 +27,8 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("legacy-intake-e2e-scratch")
-            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let path = std::env::temp_dir()
+            .join(format!("intake-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
         Scratch(path)
@@ -64,7 +62,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn command(data: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-    command.args(args).env("DISC_LIBRARY_DATA", data);
+    command.current_dir(data).args(args).env("DISC_LIBRARY_DATA", data);
     command
 }
 
@@ -380,10 +378,13 @@ fn riff_index_entry(ckid: &[u8; 4], keyframe: bool, offset: u32, size: u32) -> V
 /// A real interleaved file whose movi list carries two picture payloads and
 /// one PCM sound payload, with the index pointing at those actual bytes.
 fn build_avi() -> Vec<u8> {
-    let video_payloads = [
+    let mut video_payloads = [
         b"\xFF\xD8\xFF\xE0MJPG-FRAME-ONE-0123456789ABCDEF".to_vec(),
         b"\xFF\xD8\xFF\xE0MJPG-FRAME-TWO-0123456789ABCDEF".to_vec(),
     ];
+    // The second raw index offset exceeds the entire header. It is still
+    // relative to movi, just like the zero offset for the first picture.
+    video_payloads[0].resize(1024, 0x42);
     let mut avih = Vec::new();
     avih.extend_from_slice(&40_000u32.to_le_bytes());
     avih.extend_from_slice(&0u32.to_le_bytes());
@@ -697,6 +698,10 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     assert_eq!(avi_probe["packets"], json!(3));
     assert_eq!(avi_probe["video_packets"], json!(2));
     assert_eq!(avi_probe["audio_packets"], json!(1));
+    let index = intake_cli(&data, json!({"action":"inspect","source":avi}));
+    let audio_offset = index["packet_list"][2]["offset"].as_u64().unwrap() as usize;
+    let bytes = fs::read(&avi).unwrap();
+    assert_eq!(&bytes[audio_offset..audio_offset + AUDIO_PAYLOAD.len()], AUDIO_PAYLOAD);
 
     let avi_demux_dir = scratch.path().join("avi-demux");
     let avi_demux = intake_cli(
@@ -726,6 +731,7 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
         }),
     );
     assert_eq!(wav_converted["container"], json!("wav"));
+    assert_eq!(wav_converted["video_packets"], json!(0));
     assert_eq!(wav_converted["audio_packets"], json!(1));
     let wav_bytes = fs::read(&avi_wav).expect("the WAV is written");
     assert_eq!(&wav_bytes[..4], b"RIFF");
@@ -745,6 +751,12 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     let flac_bytes = fs::read(&avi_flac).expect("the FLAC is written");
     assert_eq!(&flac_bytes[..4], b"fLaC");
     assert!(flac_bytes.len() > 42);
+    let decoded = disc_library::audio_codecs::flac::decode_flac(&flac_bytes).unwrap();
+    assert_eq!(decoded.channels, 2);
+    let audio: Vec<_> = decoded.samples.iter()
+        .flat_map(|s| ((*s * 32768.0).round() as i16).to_le_bytes())
+        .collect();
+    assert_eq!(audio, AUDIO_PAYLOAD);
 
     let avi_mp4 = scratch.path().join("interleaved.mp4");
     let avi_mp4_converted = intake_cli(
@@ -960,7 +972,7 @@ fn served_rpc_and_settings_runtime_effects() {
             "surprise": true,
         }),
     );
-    assert!(schema_refusal.contains("Invalid surprise"));
+    assert!(schema_refusal.contains("Unknown legacy_intake field \"surprise\""), "{schema_refusal}");
     let engine_refusal = server.fails(
         "legacy_intake",
         json!({
@@ -1136,6 +1148,153 @@ fn served_rpc_and_settings_runtime_effects() {
 // ---------------------------------------------------------------------------
 // Operations UI declaration and canonical digest
 // ---------------------------------------------------------------------------
+
+#[test]
+fn transport_demux_extracts_elementary_payloads_for_both_packet_sizes() {
+    fn packet(pid: u16, payload: &[u8]) -> [u8; 188] {
+        let mut bytes = [0xff; 188];
+        bytes[..6].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30,
+            (183 - payload.len()) as u8, 0]);
+        bytes[188 - payload.len()..].copy_from_slice(payload);
+        bytes
+    }
+    let scratch = Scratch::new("transport");
+    let data = scratch.data();
+    let pat = [0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+    let pmt = [0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0,
+        2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0, 0, 0, 0];
+    let picture = [0, 0, 1, 0xb3, 0x2d, 1, 0xe0, 0x34, 0x00, 0, 0x20, 0];
+    let audio = [0xff, 0xf1, 0x50, 0x80, 0x01, 0x5f, 0xfc, 1, 2, 3];
+    let mut video_pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+    video_pes.extend_from_slice(&picture);
+    let mut audio_pes = vec![0, 0, 1, 0xc0, 0, 0, 0x80, 0, 0];
+    audio_pes.extend_from_slice(&audio);
+    for ext in ["ts", "m2ts"] {
+        let mut bytes = Vec::new();
+        for part in [packet(0, &pat), packet(256, &pmt), packet(257, &video_pes), packet(258, &audio_pes)] {
+            if ext == "m2ts" {
+                bytes.extend_from_slice(&[0; 4]);
+            }
+            bytes.extend_from_slice(&part);
+        }
+        let source = scratch.path().join(format!("clip.{ext}"));
+        let out = scratch.path().join(ext);
+        fs::write(&source, bytes).unwrap();
+        intake_cli(&data, json!({"action":"demux","source":source,"output_dir":out}));
+        assert_eq!(fs::read(out.join("video_000000.bin")).unwrap(), picture);
+        assert_eq!(fs::read(out.join("audio_t0_000000.bin")).unwrap(), audio);
+    }
+}
+
+#[test]
+fn iec_dv_keeps_frame_geometry_and_extracts_audio_in_sample_order() {
+    let scratch = Scratch::new("iec");
+    let data = scratch.data();
+    for (standard, sequences, audio_frames) in [("pal", 12, 1896), ("ntsc", 10, 1580)] {
+        let mut frame = vec![0u8; sequences * 12_000];
+        for segment in frame.chunks_exact_mut(12_000) {
+            segment[..2].copy_from_slice(&[0x1f, 0x07]);
+            segment[3] = if standard == "pal" { 0x80 } else { 0 };
+            segment[80] = 0x3f;
+            segment[240] = 0x56;
+            segment[480] = 0x76;
+            segment[483] = 0x50;
+            segment[488..490].copy_from_slice(&1234i16.to_be_bytes());
+        }
+        let source = scratch.path().join(format!("{standard}.dv"));
+        fs::write(&source, &frame).unwrap();
+        let result = intake_cli(&data, json!({"action":"inspect","source":source}));
+        assert_eq!(result["tv_system"], standard);
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["audio_packets"], 1);
+        let out = scratch.path().join(standard);
+        intake_cli(&data, json!({"action":"demux","source":source,"output_dir":out}));
+        let audio = fs::read(out.join("audio_t0_000000.bin")).unwrap();
+        assert_eq!(audio.len(), audio_frames * 4);
+        assert_eq!(&audio[..2], &1234i16.to_le_bytes());
+        let wav = out.join("sound.wav");
+        intake_cli(&data, json!({"action":"convert","source":source,"output":wav}));
+        assert_eq!(&fs::read(wav).unwrap()[44..], audio);
+        frame.pop();
+        fs::write(&source, &frame).unwrap();
+        intake_cli_fails(&data, json!({"action":"probe","source":source}));
+    }
+}
+
+#[test]
+fn action_arguments_and_request_preferences_override_defaults() {
+    let scratch = Scratch::new("defaults");
+    let data = scratch.data();
+    let (dv, _, _) = write_fixtures(&scratch);
+    cli_ok(&data, &["--settings-set", "legacy_intake.default_tv_system=ntsc"]);
+    let positional = cli_ok(&data, &["--legacy-intake", dv.to_str().unwrap()]);
+    assert_eq!(positional["files"][0]["tv_system"], "ntsc");
+    let single = intake_cli(&data, json!({"source":dv}));
+    assert_eq!(single["family"], single["files"][0]["survey"]["family"]);
+    assert_eq!(single["packets"], single["files"][0]["demux"]["packets"]);
+    let explicit = json!({"source":dv,"action":"probe","tv_system":"auto"});
+    let text = explicit.to_string();
+    let answer = cli_ok(&data, &["--legacy-intake", "probe", &text]);
+    assert_eq!(answer["tv_system"], "pal");
+    cli_fails(&data, &["--legacy-intake", "convert", &text]);
+    let output = command(&data, &["--legacy-intake", "inspect", &json!({"source":dv}).to_string()])
+        .env("DISC_LIBRARY_LEGACY_INTAKE_DEFAULT_TV_SYSTEM", "pal")
+        .output().unwrap();
+    assert!(output.status.success(), "{}", combined(&output));
+    let inspected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inspected["tv_system"], "pal");
+    assert_eq!(inspected["packet_list"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn batch_intake_preserves_good_files_and_recovers_after_refusal() {
+    let scratch = Scratch::new("batch");
+    let data = scratch.data();
+    let (dv, _, avi) = write_fixtures(&scratch);
+    let missing = scratch.path().join("missing.dv");
+    // Stale design files in a working directory cannot disable media intake
+    // or keep the local interoperability server from starting.
+    let widgets = data.join("design/widgets");
+    fs::create_dir_all(&widgets).unwrap();
+    fs::write(widgets.join("widget.disc-library.vhs-restore.dzv3"), "{}").unwrap();
+    let request = json!({"action":"inspect", "source":dv, "sources":[missing, avi]});
+    let survey = intake_cli(&data, request.clone());
+    assert_eq!(survey["sources"], 3);
+    assert_eq!(survey["files"][0]["survey"]["family"], "dv");
+    assert!(survey["files"][1]["error"].is_string());
+    assert_eq!(survey["files"][2]["demux"]["audio_packets"], 1);
+    assert_eq!(survey["files"][2]["demux"]["packet_list"].as_array().unwrap().len(), 3);
+    let server = Server::start(&data);
+    server.handshake();
+    let bad = server.rpc("tools/call", json!({"name":"legacy_intake","arguments":{"source":missing}}));
+    assert_eq!(bad["isError"], true);
+    assert_eq!(server.call("legacy_intake", request), survey);
+    assert_eq!(server.call("legacy_intake", json!({"input": {"source": dv}}))["files"][0]["demux"]["packets"], 2);
+    assert!(server.call("get_capabilities", json!({}))["tools"].as_array().unwrap()
+        .iter().any(|tool| tool == "vhs_restore"));
+}
+
+#[test]
+fn intake_writes_are_exclusive_and_never_redirect_a_batch() {
+    let scratch = Scratch::new("output");
+    let data = scratch.data();
+    let (dv, _, avi) = write_fixtures(&scratch);
+    let output = scratch.path().join("keep.mp4");
+    fs::write(&output, b"keep").unwrap();
+    intake_cli_fails(&data, json!({"action":"convert","source":dv,"output":output}));
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+    let packet = scratch.path().join("video_000000.bin");
+    fs::write(&packet, b"clip").unwrap();
+    intake_cli_fails(&data, json!({"action":"demux","source":avi,"output_dir":scratch.path()}));
+    assert_eq!(fs::read(&packet).unwrap(), b"clip");
+    assert!(!scratch.path().join("manifest.json").exists());
+    let target = scratch.path().join("batch.mov");
+    intake_cli_fails(&data, json!({"action":"remux","source":avi,"sources":[dv],"output":target}));
+    assert!(!target.exists());
+    let answer = intake_cli(&data, json!({"action":"remux","source_path":avi,"destination":target}));
+    assert_eq!(answer["action"], "remux");
+    assert_eq!(answer["output_bytes"], fs::metadata(target).unwrap().len());
+}
 
 #[test]
 fn operations_widget_declares_legacy_intake_with_valid_digest() {
