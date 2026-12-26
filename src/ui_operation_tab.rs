@@ -3951,6 +3951,15 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "photo_slideshow" {
+            let mut lines = vec![format!("{} {}   ·   {:.2} seconds   ·   {} × {}   ·   {}",
+                resp["images"], if resp["images"] == 1 { "photo" } else { "photos" },
+                resp["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.,
+                resp["width"], resp["height"],
+                if resp["audio_tracks"] == 1 { "With soundtrack" } else { "Silent" })];
+            push_wrapped(&mut lines, format!("Saved to {}", resp["output"].as_str().unwrap_or_default()));
+            return Some((lines, "Movie"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4147,6 +4156,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "radio_hub"
@@ -4302,6 +4312,7 @@ struct OperationPanel {
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
     progress: Option<crate::disc_mastering::MasteringProgress>,
+    movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
 }
 impl Default for OperationPanel {
     fn default() -> Self {
@@ -4347,13 +4358,20 @@ impl Default for OperationPanel {
             receiver: None,
             progress_rx: None,
             progress: None,
+            movie: None,
         }
     }
 }
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
-        if self.kind == "dvd_nav" {
+        if self.kind == "photo_slideshow" {
+            if self.field("controls") != "professional" {
+                fields.truncate(6);
+            } else if self.field("motion") != "manual" {
+                fields.retain(|f| !matches!(f.split(':').next(), Some("zoom_start" | "zoom_end" | "pan_x" | "pan_y")));
+            }
+        } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         } else if self.kind == "library_catalog" {
@@ -4711,6 +4729,9 @@ impl OperationPanel {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
+            if self.kind == "photo_slideshow" && key == "controls" {
+                continue;
+            }
             if self.kind == "render_queue" {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
@@ -5197,6 +5218,10 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-movie" {
+            if let Some(movie) = &self.operation.movie { movie.cancel(); }
+            return Ok(());
+        }
         if self.operation.running && !key.starts_with("op:jobs:") {
             self.operation.result = "An operation is running".into();
             return Ok(());
@@ -5672,6 +5697,16 @@ impl App {
             self.operation.refreshing = false;
             self.operation.height.clear();
             self.operation.bitrate.clear();
+            if value == "photo_slideshow" {
+                self.operation.output.clear();
+                let controls = if self.is_professional() { "professional" } else { "auto" };
+                self.operation.fields.insert("controls".into(), controls.into());
+                let options = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, v) in options.as_object().into_iter().flatten() {
+                    let text = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                    if let Some(field) = self.operation.field_mut(key) { *field = text; }
+                }
+            }
             if value == "streaming_outputs" {
                 self.operation.id.clear();
             }
@@ -5890,14 +5925,21 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let folder = matches!(
+            let movie = self.operation.kind == "photo_slideshow" && field == "output";
+            let folder = movie || matches!(
                 field,
-                "directory" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
+                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
+            let title = if movie { "Choose the movie folder".into() } else { format!("Choose {field}") };
+            if let Some(mut path) = pick(self.win, folder, &title) {
+                if movie {
+                    let mov = self.operation.field("container") == "mov"
+                        || self.operation.field("codec") == "prores";
+                    path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
+                }
                 if let Some(target) = self.operation.field_mut(field) {
                     *target = path.to_string_lossy().into_owned();
                 }
@@ -5933,7 +5975,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "disc_mastering" {
+            if name == "photo_slideshow" {
+                let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
+                self.operation.movie = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_photo_slideshow(&payload, &progress));
+                });
+            } else if name == "disc_mastering" {
                 let (prog_tx, prog_rx) = mpsc::channel();
                 self.operation.progress_rx = Some(prog_rx);
                 thread::spawn(move || {
@@ -5979,7 +6027,8 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let entry_width = if path_field && key != "output" {
+        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
+        let entry_width = if browse {
             w - 76
         } else {
             w
@@ -6000,7 +6049,7 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
-        if path_field && key != "output" {
+        if browse {
             self.btn(
                 c,
                 x + w - 70,
@@ -6014,6 +6063,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(movie) = &self.operation.movie {
+            self.operation.result = movie.status();
+        }
         if let Some(prx) = &self.operation.progress_rx {
             while let Ok(update) = prx.try_recv() {
                 self.operation.progress = Some(update);
@@ -6029,6 +6081,7 @@ impl App {
             };
             if let Some(result) = result {
                 self.operation.running = false;
+                self.operation.movie = None;
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
@@ -6248,7 +6301,12 @@ impl App {
                 let top = 170 + (i / 3) as i32 * 76;
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
-                c.txt(left, top, col, &name.replace('_', " "), 14, true, SOFT);
+                let label = match (self.operation.kind, *name) {
+                    ("photo_slideshow", "path") => "Photo".into(),
+                    ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
+                    _ => name.replace('_', " "),
+                };
+                c.txt(left, top, col, &label, 14, true, SOFT);
                 if let Some(opts) = kind.strip_prefix("choice:") {
                     let choices: Vec<&str> = opts.split(',').collect();
                     let shown = if value.is_empty() {
@@ -6364,7 +6422,9 @@ impl App {
             x + 24,
             140,
             width - 48,
-            "Choose an operation. Run it now or add a step for the next render or recording.",
+            if self.operation.kind == "photo_slideshow" {
+                "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo."
+            } else { "Choose an operation. Run it now or add a step for the next render or recording." },
             14,
             false,
             SOFT,
@@ -6524,6 +6584,15 @@ impl App {
             274
         };
         let col = (width - 64) / 3;
+        if self.operation.kind == "photo_slideshow" {
+            let hint = match (self.operation.field("controls"), self.operation.field_page) {
+                ("auto", _) => "Choose where to save your movie. Short soundtracks repeat to the end.",
+                (_, 0) => "Each photo includes its transition. Set individual times in the photo list.",
+                (_, 1) => "Manual motion uses percentages. Set both dimensions to zero for Auto.",
+                _ => "Auto chooses H.264 for MP4 and 10-bit ProRes for MOV. Fades use milliseconds.",
+            };
+            c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
+        }
         let mut fields = self.operation.visible_fields();
         if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
@@ -6570,7 +6639,8 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let label = if self.operation.kind == "photo_slideshow" { "Photos in order".into() } else { key.replace('_', " ") };
+                c.txt(fx, fy, col, &label, 14, true, SOFT);
                 self.btn(
                     c,
                     fx,
@@ -6602,7 +6672,16 @@ impl App {
                     },
                 );
             } else if kind == "choice" {
-                c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let label = match (self.operation.kind, key) {
+                    ("photo_slideshow", "fit") => "Framing".into(),
+                    ("photo_slideshow", "controls") => "Controls".into(),
+                    ("photo_slideshow", "transition") => "Transition".into(),
+                    ("photo_slideshow", "motion") => "Motion".into(),
+                    ("photo_slideshow", "codec") => "Video codec".into(),
+                    ("photo_slideshow", "container") => "Container".into(),
+                    _ => key.replace('_', " "),
+                };
+                c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
                 if key == "output_format" {
                     // The format cycle presents the codec layer's canonical
@@ -6667,7 +6746,15 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "scene_collections"
+                    let choice_label = if self.operation.kind == "photo_slideshow" {
+                        match *choice {
+                            "auto" => "Auto", "professional" => "Professional",
+                            "fit" => "Fit", "fill" => "Fill", "still" => "Still",
+                            "gentle" => "Gentle", "manual" => "Manual",
+                            "prores" => "ProRes", "h264" => "H.264",
+                            "mp4" => "MP4", "mov" => "MOV", other => other,
+                        }
+                    } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
                         match *choice {
@@ -6694,7 +6781,17 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "photo_slideshow" {
+                    match key {
+                        "output" => "Movie file (.mp4 or .mov)", "folder" => "Photo folder",
+                        "soundtrack" => "Soundtrack (optional)", "duration_ms" => "Time per photo (ms)",
+                        "transition_ms" => "Transition length (ms)", "zoom_start" => "Starting zoom (%)",
+                        "zoom_end" => "Ending zoom (%)", "pan_x" => "Horizontal travel (%)",
+                        "pan_y" => "Vertical travel (%)", "fps" => "Frames per second",
+                        "denominator" => "Rate denominator", "width" => "Width (pixels)", "height" => "Height (pixels)",
+                        "fade_in_ms" => "Sound fade in (ms)", "fade_out_ms" => "Sound fade out (ms)", other => other,
+                    }.to_owned()
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -6752,12 +6849,16 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "photo_slideshow" {
+                "Export movie"
             } else {
                 "Run operation"
             },
             1,
         );
-        if self.operation.menu_frame.is_some() {
+        if self.operation.movie.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
+        } else if self.operation.menu_frame.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
         } else if self.operation.preview.is_some() {
             self.btn(
@@ -6787,7 +6888,9 @@ impl App {
                 0,
             );
         }
-        self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
+        if self.operation.kind != "photo_slideshow" {
+            self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
+        }
         let result_y = submit_y + 48;
         let result_bottom = if self.operation.kind == "scene_collections" {
             h - 44
@@ -7931,6 +8034,69 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn photo_slideshow_controls_export_and_recover() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("photo-movie");
+        let photo = data.path.join("winter.ppm");
+        fs::write(&photo, b"P6\n1 1\n255\n\x40\x90\xc0").unwrap();
+        fs::write(data.path.join("studio.json"), r#"{"overrides":{"slideshow.width":64,"slideshow.height":32,"slideshow.fps":10}}"#).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:photo_slideshow").unwrap();
+        app.draw(&mut canvas);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_SLIDESHOW_TEST_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+            }
+        };
+        snapshot(&mut canvas, "auto.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:pick:folder"));
+        assert!(app.hits.iter().any(|h| h.action == "op:pick:output"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:fps"));
+        assert!(!app.operation.payload().unwrap().contains("codec"));
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.starts_with("Error:"));
+        app.action("op:list:images").unwrap();
+        app.action("op:cell:path").unwrap();
+        app.input(photo.to_str().unwrap());
+        app.action("op:cell:duration_ms").unwrap();
+        app.input("300");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let movie = data.path.join("winter.mp4");
+        app.action("op:field:output").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-movie").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.running {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(!movie.exists());
+        app.action("op:choice:controls:professional").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.action("op:choice:motion:manual").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "professional.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:field:zoom_end"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:codec:h264"));
+        app.action("op:choice:codec:h264").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 64);
+        assert_eq!(app.operation.preview.as_ref(), Some(&movie));
+        assert_eq!(crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(), 3);
+        snapshot(&mut canvas, "result.png");
+    }
+
     #[test]
     fn dvd_menu_controls_render_the_chosen_button_and_recover_from_invalid_input() {
         let _lock = crate::overrides::test_env_lock();

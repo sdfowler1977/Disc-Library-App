@@ -127,14 +127,14 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
 /// Execute deterministic row-band work across `workers` scoped threads (or
 /// inline when `workers <= 1`), handing each worker its starting row index and
 /// a disjoint mutable byte slice covering its rows.
-pub(crate) fn run_row_bands<F>(
-    out: &mut [u8],
+pub(crate) fn run_row_bands<T: Send, F>(
+    out: &mut [T],
     row_bytes: usize,
     rows: usize,
     workers: usize,
     work: F,
 ) where
-    F: Fn(usize, &mut [u8]) + Sync,
+    F: Fn(usize, &mut [T]) + Sync,
 {
     if rows == 0 || row_bytes == 0 {
         return;

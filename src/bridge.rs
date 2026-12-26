@@ -6497,6 +6497,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "output_projector"
+                            | "photo_slideshow"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"

@@ -9,10 +9,13 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
+
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
@@ -44,20 +47,9 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The serve bridge only answers peers once MCP is enabled in the settings.
-fn enable_mcp_settings(data_dir: &Path) {
-    let mut rows = [""; 11];
-    rows[9] = "true";
-    fs::write(data_dir.join("settings"), rows.join("\n")).expect("the settings write");
-}
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+use movie_rpc::*;
 
 fn run_cli_args(data_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
@@ -186,82 +178,6 @@ fn open_windowed(data: &Path, targets: &Value, width: u32, height: u32) -> Value
 // ---------------------------------------------------------------------------
 // The served MCP surface
 // ---------------------------------------------------------------------------
-
-/// Start `--serve` on a free port with an isolated data directory and return
-/// the child guard, the port and the pairing key.
-fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port is found")
-        .local_addr()
-        .expect("the port reads")
-        .port();
-    let mut child = ChildGuard(
-        Command::new(BIN)
-            .args(["--serve", &port.to_string()])
-            .env("DISC_LIBRARY_DATA", data_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn --serve"),
-    );
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("the serve output reads");
-    assert!(
-        line.contains("/mcp"),
-        "--serve failed to advertise /mcp (got {line:?})"
-    );
-    let key = fs::read_to_string(data_dir.join("server.key"))
-        .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
-    (child, port, key.trim().to_owned())
-}
-
-fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
-    rpc_reply(port, key, method, params)["result"].clone()
-}
-
-/// Call one JSON-RPC method and return the whole reply, so a refusal can
-/// be read from the error member.
-fn rpc_reply(port: u16, key: &str, method: &str, params: Value) -> Value {
-    let body =
-        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .expect("the read timeout sets");
-    write!(
-        stream,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .expect("the request writes");
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("the reply reads");
-    serde_json::from_str(
-        response
-            .split_once("\r\n\r\n")
-            .unwrap_or_else(|| panic!("bad RPC reply: {response}"))
-            .1,
-    )
-    .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"))
-}
-
-/// Call one operation over the RPC and return its structured content.
-fn tool_call(port: u16, key: &str, name: &str, arguments: Value) -> Value {
-    let result = rpc_call(
-        port,
-        key,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    );
-    assert_eq!(
-        result["isError"],
-        json!(false),
-        "the tool call for {name} failed: {result}"
-    );
-    result["structuredContent"].clone()
-}
 
 /// Call one operation over the RPC and return the refusal text.
 fn tool_fails(port: u16, key: &str, name: &str, arguments: Value) -> String {
