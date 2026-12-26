@@ -209,7 +209,7 @@ fn quoted_field(line: &str, key: &str) -> String {
 
 /// Parse the SETTINGS_INVENTORY table out of the catalog source.
 fn parse_inventory() -> Vec<ParsedRow> {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     let start = text
         .find("pub const SETTINGS_INVENTORY")
         .expect("the inventory const exists");
@@ -267,7 +267,7 @@ fn parse_inventory() -> Vec<ParsedRow> {
 /// carries the kind, field, group and source set the product documents.
 #[test]
 fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     assert!(
         text.contains("numbers rows 1 to 67"),
         "the inventory doc must state that it numbers rows 1 to 67"

@@ -22,8 +22,13 @@
 pub enum EncodeRateControl {
     /// The encoder holds a constant rate.
     ConstantBitrate,
-    /// The encoder may spend freely between picture groups up to the rate.
+    /// The encoder may spend freely between picture groups up to the rate (1-pass VBR).
     VariableBitrate,
+    /// Two-pass variable bitrate: Pass 1 analyzes complexity and Pass 2 allocates
+    /// bits globally against target and maximum bitrate.
+    VariableBitrate2Pass,
+    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
+    ConstantRateFactor,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
@@ -37,6 +42,8 @@ impl EncodeRateControl {
         match self {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
+            Self::VariableBitrate2Pass => "vbr_2pass",
+            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
             Self::Lossless => "lossless",
         }
@@ -46,7 +53,9 @@ impl EncodeRateControl {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ConstantBitrate => "CBR",
-            Self::VariableBitrate => "VBR",
+            Self::VariableBitrate => "VBR 1-Pass",
+            Self::VariableBitrate2Pass => "VBR 2-Pass",
+            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
             Self::Lossless => "Lossless",
         }
@@ -56,7 +65,13 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "variable" | "variablebitrate" => Some(Self::VariableBitrate),
+            "vbr" | "vbr_1pass" | "vbr1pass" | "1pass" | "variable" | "variablebitrate" => {
+                Some(Self::VariableBitrate)
+            }
+            "vbr_2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => {
+                Some(Self::VariableBitrate2Pass)
+            }
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
             "lossless" => Some(Self::Lossless),
             _ => None,
@@ -64,9 +79,11 @@ impl EncodeRateControl {
     }
 
     /// Every mode, in the order the product offers them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ConstantBitrate,
         Self::VariableBitrate,
+        Self::VariableBitrate2Pass,
+        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
         Self::Lossless,
     ];

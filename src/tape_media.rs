@@ -3211,6 +3211,19 @@ pub fn write_mp4_output(
     frames: &[(&[u8], &[u8], &[u8])],
     audio_tracks: &[PreservedAudio],
 ) -> R<Vec<WrittenAudioTrack>> {
+    write_scaled_mp4_output(output, (width, height), (width, height), fps, frames, audio_tracks, None)
+}
+
+/// Keep only the current resampled picture resident, even for long captures.
+pub(crate) fn write_scaled_mp4_output(
+    output: &Path,
+    source: (usize, usize),
+    (width, height): (usize, usize),
+    fps: (u32, u32),
+    frames: &[(&[u8], &[u8], &[u8])],
+    audio_tracks: &[PreservedAudio],
+    requested_rate: Option<u32>,
+) -> R<Vec<WrittenAudioTrack>> {
     if frames.is_empty() {
         return Err("Cannot write an MP4 output with no pictures".into());
     }
@@ -3226,6 +3239,7 @@ pub fn write_mp4_output(
         / 2500)
         .max(1500)
         .min(u64::from(u32::MAX)) as u32;
+    let bitrate_kbps = requested_rate.unwrap_or(bitrate_kbps);
     validate_new_output_path(output, None)?;
     let topology = crate::media_pipeline::active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
@@ -3363,6 +3377,15 @@ pub fn write_mp4_output(
     for (i, &(y, u, v)) in frames.iter().enumerate() {
         let keyframe = i % 30 == 0;
         let pts_us = ((i as u128) * 1_000_000 * u128::from(fps_den) / u128::from(fps_num)) as u64;
+        let scaled;
+        let (y, u, v) = if source != (width, height) {
+            use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
+            scaled = rescale_yuv420p(&topology, Resampler::Lanczos, y, u, v,
+                source.0, source.1, width, height);
+            (&scaled.0[..], &scaled.1[..], &scaled.2[..])
+        } else {
+            (y, u, v)
+        };
         let (encoded, _) = encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
     }
