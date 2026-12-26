@@ -265,6 +265,7 @@ fn configure_inner(
     let resolved = read_options(&next)?;
     if persistent {
         crate::overrides::save_accelerator_options(accelerator, tile, halo, budget_ms)?;
+        crate::overrides::remove_cli_override("accelerator");
     }
     guard.options = resolved;
     guard.configuration_error = None;
@@ -373,6 +374,14 @@ pub fn probe() -> Value {
 pub fn devices() -> Vec<Value> {
     let c = compute_report();
     inventory(Some(&c), Some(signal_report()))
+}
+
+/// Non-blocking cached accelerator inventory for UI paint and click paths.
+/// Never initiates a hardware probe or blocks on `Local\DiscLibraryHexagonHtpMutex`
+/// while an active background render holds the NPU session.
+pub fn cached_devices() -> Vec<Value> {
+    let c = cached_compute_report();
+    inventory(c.as_ref(), SIGNAL.get())
 }
 
 fn inventory(

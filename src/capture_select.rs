@@ -1251,8 +1251,7 @@ fn encode_ppm(frame: &GrabbedFrame) -> Vec<u8> {
 /// Encode top-down BGRA as a genuine single-frame H.264 MP4 container.
 fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
     use crate::media_pipeline::{
-        color::rgb24_to_yuv420p, compute::ComputeTopology, h264::RealH264Encoder, mp4::Mp4Writer,
-        types::MemoryPolicy,
+        color::rgb24_to_yuv420p, h264::RealH264Encoder, mp4::Mp4Writer,
     };
     let w = (frame.width as usize) & !1;
     let h = (frame.height as usize) & !1;
@@ -1269,7 +1268,7 @@ fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
         }
     }
     let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
     let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
     let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
     let result = (|| -> R<()> {

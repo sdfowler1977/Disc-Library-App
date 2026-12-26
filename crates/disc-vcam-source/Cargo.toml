@@ -1,0 +1,16 @@
+[package]
+name = "disc-vcam-source"
+version = "0.4.41"
+edition = "2021"
+
+[lib]
+name = "disc_vcam_source"
+crate-type = ["cdylib"]
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = "thin"
+
+[dependencies]
+disc-os-ffi = { path = "../disc-os-ffi" }

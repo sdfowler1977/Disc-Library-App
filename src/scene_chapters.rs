@@ -1441,7 +1441,7 @@ pub fn cli(a: &[String]) -> Option<String> {
     let chapters = build(&pictures, Some(&audio), &settings, &timing);
     let facts = ChapterFacts::collect(label_of(&path), chapters);
     let home = crate::queue::home();
-    let verified = match ai_providers::Registry::read(&ai_providers::config_path(&home)) {
+    let verified = match crate::engine_cli::peer_registry(&home).map(|(_, registry)| registry) {
         Ok(registry) => {
             let transport = ai_providers::HttpTransport;
             let ai = AiRouter::new(&registry, &transport);

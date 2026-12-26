@@ -319,6 +319,113 @@ fn the_settings_supply_what_the_operation_omits() {
     remove(&dir);
 }
 
+#[test]
+fn persisted_switch_beats_seed_and_invalid_input_cannot_change_it() {
+    let dir = scratch("peer-precedence");
+    let custom = dir.join("chosen.json");
+    let set_path = format!("ai_providers.path={}", custom.display());
+    cli(&dir, &["--settings-set", &set_path]);
+    cli(&dir, &["--settings-set", "ai_providers.enabled=true"]);
+    let seed = r#"ai_providers.peers=[{"id":"one","kind":"chat","url":"http://localhost:9"}]"#;
+    cli(&dir, &["--settings-set", seed]);
+    assert_eq!(
+        cli(&dir, &["--providers"])["selection"]["text"]["provider"],
+        "one"
+    );
+    assert!(!custom.exists());
+    cli(&dir, &["--ai-providers", "disable"]);
+    assert_eq!(cli(&dir, &["--providers"])["ai_enabled"], false);
+    assert_eq!(operation(&dir, json!({"enabled":true}))["ai_enabled"], true);
+    assert_eq!(operation(&dir, json!({}))["ai_enabled"], false);
+    let before = fs::read(&custom).unwrap();
+    for bad in [
+        json!({"action":"enable","id":null}),
+        json!({"action":"enable","id":" "}),
+        json!({"action":"enable","enabled":"true"}),
+        json!({"action":"enable","path":7}),
+        json!({"action":"register","provider":{"kind":"chat","id":"bad","url":"http://localhost","priority":-1}}),
+        json!({"action":"register","provider":{"kind":"chat","id":"bad","url":"http://localhost","protocols":false}}),
+    ] {
+        refused_operation(&dir, bad);
+    }
+    refused(
+        &dir,
+        &["--ai-providers", r#"{"action":"list","action":"enable"}"#],
+    );
+    refused(&dir, &["--settings-set", "ai_providers.peers=broken"]);
+    refused(
+        &dir,
+        &["--settings-set", r#"ai_providers={"action":"enable"}"#],
+    );
+    refused(
+        &dir,
+        &[
+            "--settings-set",
+            r#"ai_providers.peers=[{"id":"a","kind":"chat","url":"http://localhost","key":"private"}]"#,
+        ],
+    );
+    assert_eq!(fs::read(&custom).unwrap(), before);
+    assert!(!dir.join("providers.json").exists());
+    let env = process(&dir)
+        .env("DISC_LIBRARY_AI_PROVIDERS_ENABLED", "true")
+        .args(["--ai-providers", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&env.stdout).unwrap()["ai_enabled"],
+        true
+    );
+    assert_eq!(
+        cli(&dir, &["--memory-budget", "status"])["mode"],
+        "Standard"
+    );
+    remove(&dir);
+}
+
+#[test]
+fn edits_preserve_external_secrets_extensions_and_concurrent_registrations() {
+    let dir = scratch("peer-edits");
+    let path = dir.join("providers.json");
+    fs::write(dir.join("key"), "private-key").unwrap();
+    fs::write(
+        dir.join("token"),
+        r#"{"access_token":"private-access","refresh_token":"private-refresh"}"#,
+    )
+    .unwrap();
+    let original = json!({"enabled":true, "extension": [1,2], "providers":[
+        {"id":"keyed","kind":"api-key","url":"http://localhost:9","key_file":"key","extra":32},
+        {"id":"token","kind":"oauth","url":"http://localhost:9","token_file":"token"}
+    ]});
+    fs::write(&path, original.to_string()).unwrap();
+    let mut children = Vec::new();
+    for i in 0..4 {
+        let fields =
+            json!({"provider":{"id":format!("peer-{i}"),"kind":"chat","url":"http://localhost:9"}});
+        children.push(
+            process(&dir)
+                .args(["--ai-providers", "register", &fields.to_string()])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private-"));
+    }
+    operation(&dir, json!({"action":"disable","id":"keyed"}));
+    let loaded = fs::read_to_string(&path).unwrap();
+    assert!(!loaded.contains("private-"));
+    let saved: Value = serde_json::from_str(&loaded).unwrap();
+    assert_eq!(saved["extension"], original["extension"]);
+    assert_eq!(saved["providers"][0]["extra"], 32);
+    assert_eq!(saved["providers"][0]["key_file"], "key");
+    assert_eq!(saved["providers"][1], original["providers"][1]);
+    assert_eq!(saved["providers"].as_array().unwrap().len(), 6);
+    remove(&dir);
+}
+
 /// A peer answers over a real socket. The credential the configuration
 /// carries travels on the wire, and the report never prints it.
 #[test]
@@ -496,12 +603,9 @@ fn the_serve_surface_answers_the_same_operation() {
     let dir = scratch("ai-serve-surface");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("settings"), SERVE_SETTINGS).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let mut child = process(&dir)
         .arg("--serve")
-        .arg(port.to_string())
+        .arg("0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -514,7 +618,9 @@ fn the_serve_surface_answers_the_same_operation() {
         address.starts_with("http://127.0.0.1:"),
         "unexpected serve output: {address:?}"
     );
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let port = address.trim().strip_prefix("http://127.0.0.1:").unwrap()
+        .split('/').next().unwrap().parse::<u16>().unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap().trim().to_owned();
     let mut server = Serve { child, port, key };
 
     let listed = server.call("tools/list", json!({}));
@@ -539,7 +645,7 @@ fn the_serve_surface_answers_the_same_operation() {
     assert_eq!(status["ai_enabled"], json!(false));
     assert_eq!(status["note"], json!("AI is switched off"));
     assert_eq!(
-        status["path"].as_str().unwrap().rsplit_once('/').unwrap().1,
+        Path::new(status["path"].as_str().unwrap()).file_name().unwrap(),
         "providers.json"
     );
 
@@ -550,7 +656,8 @@ fn the_serve_surface_answers_the_same_operation() {
         "http://127.0.0.1:9405",
         &["image"],
     );
-    server.call("ai_providers", json!({"input": {"action": "enable"}}));
+    let enabled = server.structured("ai_providers", json!({"input": {"action": "enable"}}));
+    assert_eq!(enabled["ai_enabled"], true);
     let selected = server.structured(
         "ai_providers",
         json!({"action": "select", "capability": "image"}),

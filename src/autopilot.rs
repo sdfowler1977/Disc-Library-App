@@ -1449,8 +1449,7 @@ fn report(
 
 /// The user's own peers, when there are any.
 fn peer(home: &Path) -> R<(ai_providers::Registry, ai_providers::HttpTransport)> {
-    let path = ai_providers::config_path(home);
-    let registry = ai_providers::Registry::read(&path)?;
+    let (_, registry) = crate::engine_cli::peer_registry(home)?;
     Ok((registry, ai_providers::HttpTransport))
 }
 

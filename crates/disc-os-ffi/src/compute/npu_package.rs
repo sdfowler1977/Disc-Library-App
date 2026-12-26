@@ -99,9 +99,13 @@ const ERROR_MORE_DATA: i32 = 234;
 const REG_SZ: u32 = 1;
 #[cfg(windows)]
 const REG_EXPAND_SZ: u32 = 2;
+const HKCU: Handle = (i32::MIN + 1) as Handle;
 const HKLM: Handle = (i32::MIN + 2) as Handle;
 #[cfg(windows)]
 const KEY_READ: u32 = 0x0002_0019;
+#[cfg(windows)]
+const USER_REPOSITORY_PACKAGES_KEY: &str =
+    "SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
 #[cfg(windows)]
 const APPX_APPLICATIONS_KEY: &str =
     "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications";
@@ -240,15 +244,15 @@ fn registry_subkey_name(key: Handle, index: u32) -> Result<String, String> {
     }
 }
 
-/// The subkey names of one registry key under HKLM.
+/// The subkey names of one registry key under the given hive.
 #[cfg(windows)]
-fn registry_subkeys(root: &str) -> Result<Vec<String>, String> {
+fn registry_subkeys(hive: Handle, root: &str) -> Result<Vec<String>, String> {
     let root_wide = wide(OsStr::new(root));
     let mut key = null_mut();
-    // SAFETY: HKLM is the machine-root pseudo-handle and root_wide is a
-    // NUL-terminated wide subkey name; RegOpenKeyExW writes the output
-    // handle only on success.
-    let opened = unsafe { RegOpenKeyExW(HKLM, root_wide.as_ptr(), 0, KEY_READ, &mut key) };
+    // SAFETY: `hive` is a valid predefined registry root pseudo-handle and
+    // `root_wide` is a NUL-terminated wide subkey name; RegOpenKeyExW writes
+    // the output handle only on success.
+    let opened = unsafe { RegOpenKeyExW(hive, root_wide.as_ptr(), 0, KEY_READ, &mut key) };
     if opened != ERROR_SUCCESS {
         return Err(format!("RegOpenKeyExW({root}) failed: {opened}"));
     }
@@ -292,16 +296,21 @@ fn registry_subkeys(root: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Every installed Appx package full name in either Windows package store
-/// whose name matches a Qualcomm QNN execution provider family: the
-/// per-user Appx application store and the machine-wide AppModel
-/// repository. Entries are deduplicated across both stores.
+/// Every installed Appx package full name in the Windows package stores
+/// whose name matches a Qualcomm QNN execution provider family: the current-user
+/// WinML AppModel repository (where modern Windows ML QNN EP v2+ packages with
+/// v73/v79/v81+ stubs register), the per-user/all-user Appx store, and the
+/// machine-wide AppModel repository. Entries are deduplicated across all stores.
 #[cfg(windows)]
 fn registry_packages() -> (Vec<String>, Vec<String>) {
     let mut names = Vec::new();
     let mut errors = Vec::new();
-    for root in [APPX_APPLICATIONS_KEY, REPOSITORY_PACKAGES_KEY] {
-        match registry_subkeys(root) {
+    for (hive, root) in [
+        (HKCU, USER_REPOSITORY_PACKAGES_KEY),
+        (HKLM, APPX_APPLICATIONS_KEY),
+        (HKLM, REPOSITORY_PACKAGES_KEY),
+    ] {
+        match registry_subkeys(hive, root) {
             Ok(subkeys) => {
                 for name in subkeys {
                     if is_qnn_family(&name) && !names.contains(&name) {
@@ -315,22 +324,18 @@ fn registry_packages() -> (Vec<String>, Vec<String>) {
     (names, errors)
 }
 
-/// Read the InstallLocation value the AppModel repository records for a
-/// package. Used when GetPackagePathByFullName cannot resolve a package
-/// that is registered but not deployed to the current user.
 #[cfg(windows)]
-fn registry_install_location(full_name: &str) -> Result<PathBuf, String> {
-    let sub_key = format!("{REPOSITORY_PACKAGES_KEY}\\{full_name}");
-    let sub_wide = wide(OsStr::new(&sub_key));
+fn registry_string_value(hive: Handle, sub_key: &str, value: &str) -> Result<PathBuf, String> {
+    let sub_wide = wide(OsStr::new(sub_key));
     let mut key = null_mut();
-    // SAFETY: HKLM is the machine-root pseudo-handle and sub_wide is a
-    // NUL-terminated wide subkey name; RegOpenKeyExW writes the output
-    // handle only on success.
-    let opened = unsafe { RegOpenKeyExW(HKLM, sub_wide.as_ptr(), 0, KEY_READ, &mut key) };
+    // SAFETY: `hive` is a valid predefined registry root pseudo-handle and
+    // `sub_wide` is a NUL-terminated wide subkey name; RegOpenKeyExW writes
+    // the output handle only on success.
+    let opened = unsafe { RegOpenKeyExW(hive, sub_wide.as_ptr(), 0, KEY_READ, &mut key) };
     if opened != ERROR_SUCCESS {
         return Err(format!("RegOpenKeyExW({sub_key}) failed: {opened}"));
     }
-    let value_name = wide(OsStr::new("InstallLocation"));
+    let value_name = wide(OsStr::new(value));
     let mut data_type = 0;
     let mut size = 0;
     // SAFETY: key is the handle opened above; the sizing call writes only
@@ -348,15 +353,13 @@ fn registry_install_location(full_name: &str) -> Result<PathBuf, String> {
     if status != ERROR_SUCCESS || size == 0 {
         // SAFETY: key is closed exactly once on every exit path.
         unsafe { RegCloseKey(key) };
-        return Err(format!(
-            "InstallLocation of {full_name} unavailable: {status}"
-        ));
+        return Err(format!("{value} of {sub_key} unavailable: {status}"));
     }
     if data_type != REG_SZ && data_type != REG_EXPAND_SZ {
         // SAFETY: key is closed exactly once on every exit path.
         unsafe { RegCloseKey(key) };
         return Err(format!(
-            "InstallLocation of {full_name} has unexpected type {data_type}"
+            "{value} of {sub_key} has unexpected type {data_type}"
         ));
     }
     let mut chars = vec![0u16; size as usize / 2 + 1];
@@ -375,11 +378,11 @@ fn registry_install_location(full_name: &str) -> Result<PathBuf, String> {
     // SAFETY: key is closed exactly once on every exit path.
     unsafe { RegCloseKey(key) };
     if status != ERROR_SUCCESS {
-        return Err(format!(
-            "InstallLocation read of {full_name} failed: {status}"
-        ));
+        return Err(format!("{value} read of {sub_key} failed: {status}"));
     }
-    let mut text = String::from_utf16_lossy(&chars[..(size as usize) / 2]);
+    let mut text = String::from_utf16_lossy(&chars[..(size as usize) / 2])
+        .trim_end_matches('\0')
+        .to_string();
     // A REG_EXPAND_SZ value may still carry percent-form environment
     // references; expand them so the root is a real absolute path.
     if text.contains('%') {
@@ -407,6 +410,22 @@ fn registry_install_location(full_name: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(PathBuf::from(text))
+}
+
+/// Read the package root path recorded by either the current-user WinML
+/// AppModel repository (`PackageRootFolder` / `InstallLocation`) or the
+/// machine AppModel repository (`InstallLocation`). Used when
+/// `GetPackagePathByFullName` cannot resolve a registered package.
+#[cfg(windows)]
+fn registry_install_location(full_name: &str) -> Result<PathBuf, String> {
+    let user_key = format!("{USER_REPOSITORY_PACKAGES_KEY}\\{full_name}");
+    if let Ok(path) = registry_string_value(HKCU, &user_key, "PackageRootFolder")
+        .or_else(|_| registry_string_value(HKCU, &user_key, "InstallLocation"))
+    {
+        return Ok(path);
+    }
+    let machine_key = format!("{REPOSITORY_PACKAGES_KEY}\\{full_name}");
+    registry_string_value(HKLM, &machine_key, "InstallLocation")
 }
 
 /// The installed package full names of one family. FindPackagesByPackageFamily
@@ -584,6 +603,7 @@ type FileStamp = (u64, Option<SystemTime>);
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ProviderFingerprint {
+    user_repo_store: Option<(u32, u64)>,
     appx_store: Option<(u32, u64)>,
     repo_store: Option<(u32, u64)>,
     qnn_dll: Option<(PathBuf, Option<FileStamp>)>,
@@ -595,6 +615,7 @@ pub(super) struct ProviderFingerprint {
 struct CachedWinner {
     qnn_dll: PathBuf,
     cdsp_dll: PathBuf,
+    user_repo_store: Option<(u32, u64)>,
     appx_store: Option<(u32, u64)>,
     repo_store: Option<(u32, u64)>,
     qnn_stamp: FileStamp,
@@ -611,6 +632,7 @@ pub(super) enum PreparedProvider {
         cdsp_dll: Result<PathBuf, String>,
         candidates: Vec<PathBuf>,
         failures: Vec<String>,
+        user_repo_store: Option<(u32, u64)>,
         appx_store: Option<(u32, u64)>,
         repo_store: Option<(u32, u64)>,
     },
@@ -628,12 +650,13 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 #[cfg(windows)]
-fn registry_key_stamp(root: &str) -> Option<(u32, u64)> {
+fn registry_key_stamp(hive: Handle, root: &str) -> Option<(u32, u64)> {
     let root_wide = wide(OsStr::new(root));
     let mut key = null_mut();
-    // SAFETY: HKLM is the machine-root pseudo-handle and root_wide is a
-    // NUL-terminated wide subkey name; RegOpenKeyExW writes `key` on success.
-    let opened = unsafe { RegOpenKeyExW(HKLM, root_wide.as_ptr(), 0, KEY_READ, &mut key) };
+    // SAFETY: `hive` is a valid predefined registry root pseudo-handle and
+    // `root_wide` is a NUL-terminated wide subkey name; RegOpenKeyExW writes
+    // `key` on success.
+    let opened = unsafe { RegOpenKeyExW(hive, root_wide.as_ptr(), 0, KEY_READ, &mut key) };
     if opened != ERROR_SUCCESS {
         return None;
     }
@@ -663,20 +686,23 @@ fn registry_key_stamp(root: &str) -> Option<(u32, u64)> {
 
 #[cfg(windows)]
 pub(super) fn current_fingerprint() -> ProviderFingerprint {
-    let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
-    let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
+    let user_repo_store = registry_key_stamp(HKCU, USER_REPOSITORY_PACKAGES_KEY);
+    let appx_store = registry_key_stamp(HKLM, APPX_APPLICATIONS_KEY);
+    let repo_store = registry_key_stamp(HKLM, REPOSITORY_PACKAGES_KEY);
     let cached = RESOLVED_PACKAGE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     match cached {
         Some(winner) => ProviderFingerprint {
+            user_repo_store,
             appx_store,
             repo_store,
             qnn_dll: Some((winner.qnn_dll.clone(), file_stamp(&winner.qnn_dll))),
             cdsp_dll: Some((winner.cdsp_dll.clone(), file_stamp(&winner.cdsp_dll))),
         },
         None => ProviderFingerprint {
+            user_repo_store,
             appx_store,
             repo_store,
             qnn_dll: None,
@@ -737,14 +763,16 @@ fn open_with_cdsp(path: &Path, cdsp_dll: &Path) -> Result<Library, String> {
 /// extends the cross-process HTP mutex critical section.
 #[cfg(windows)]
 pub(super) fn prepare() -> Result<PreparedProvider, String> {
-    let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
-    let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
+    let user_repo_store = registry_key_stamp(HKCU, USER_REPOSITORY_PACKAGES_KEY);
+    let appx_store = registry_key_stamp(HKLM, APPX_APPLICATIONS_KEY);
+    let repo_store = registry_key_stamp(HKLM, REPOSITORY_PACKAGES_KEY);
     {
         let guard = RESOLVED_PACKAGE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(winner) = guard.as_ref() {
-            if winner.appx_store == appx_store
+            if winner.user_repo_store == user_repo_store
+                && winner.appx_store == appx_store
                 && winner.repo_store == repo_store
                 && file_stamp(&winner.qnn_dll) == Some(winner.qnn_stamp)
                 && file_stamp(&winner.cdsp_dll) == Some(winner.cdsp_stamp)
@@ -756,11 +784,12 @@ pub(super) fn prepare() -> Result<PreparedProvider, String> {
             }
         }
     }
-    prepare_uncached(appx_store, repo_store)
+    prepare_uncached(user_repo_store, appx_store, repo_store)
 }
 
 #[cfg(windows)]
 fn prepare_uncached(
+    user_repo_store: Option<(u32, u64)>,
     appx_store: Option<(u32, u64)>,
     repo_store: Option<(u32, u64)>,
 ) -> Result<PreparedProvider, String> {
@@ -792,7 +821,7 @@ fn prepare_uncached(
     if candidates.is_empty() {
         return if failures.is_empty() {
             Err(format!(
-                "no Qualcomm QNN execution provider packages discovered in the {APPX_APPLICATIONS_KEY} and {REPOSITORY_PACKAGES_KEY} package stores"
+                "no Qualcomm QNN execution provider packages discovered in the {USER_REPOSITORY_PACKAGES_KEY}, {APPX_APPLICATIONS_KEY}, and {REPOSITORY_PACKAGES_KEY} package stores"
             ))
         } else {
             Err(format!(
@@ -806,6 +835,7 @@ fn prepare_uncached(
         cdsp_dll,
         candidates,
         failures,
+        user_repo_store,
         appx_store,
         repo_store,
     })
@@ -827,9 +857,10 @@ pub(super) fn load_prepared(prepared: &PreparedProvider) -> Result<Library, Stri
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *guard = None;
             }
-            let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
-            let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
-            let fresh = prepare_uncached(appx_store, repo_store)?;
+            let user_repo_store = registry_key_stamp(HKCU, USER_REPOSITORY_PACKAGES_KEY);
+            let appx_store = registry_key_stamp(HKLM, APPX_APPLICATIONS_KEY);
+            let repo_store = registry_key_stamp(HKLM, REPOSITORY_PACKAGES_KEY);
+            let fresh = prepare_uncached(user_repo_store, appx_store, repo_store)?;
             load_discovered(&fresh)
         }
         PreparedProvider::Discovered { .. } => load_discovered(prepared),
@@ -842,6 +873,7 @@ fn load_discovered(prepared: &PreparedProvider) -> Result<Library, String> {
         cdsp_dll,
         candidates,
         failures: initial_failures,
+        user_repo_store,
         appx_store,
         repo_store,
     } = prepared
@@ -876,6 +908,7 @@ fn load_discovered(prepared: &PreparedProvider) -> Result<Library, String> {
                     *guard = Some(CachedWinner {
                         qnn_dll: candidate.clone(),
                         cdsp_dll: cdsp_path.clone(),
+                        user_repo_store: *user_repo_store,
                         appx_store: *appx_store,
                         repo_store: *repo_store,
                         qnn_stamp,
@@ -904,6 +937,63 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    #[ignore = "inspects live Windows QNN WinML package discovery without acquiring HTP device"]
+    fn live_windows_discovers_newest_winml_qnn_package_and_provider_version() {
+        let prepared = prepare().expect("prepare failed");
+        let PreparedProvider::Discovered {
+            candidates,
+            cdsp_dll,
+            ..
+        } = prepared
+        else {
+            panic!("expected fresh Discovered provider list");
+        };
+        assert!(!candidates.is_empty(), "no QnnHtp.dll candidates found");
+        eprintln!("[LIVE WINML QNN CANDIDATES]");
+        for (i, c) in candidates.iter().enumerate() {
+            eprintln!("  [{i}] {}", c.display());
+        }
+        let cdsp = cdsp_dll.expect("cdsp dll missing");
+        let lib = open_with_cdsp(&candidates[0], &cdsp).expect("open_with_cdsp failed on #1 candidate");
+        type GetProviders =
+            unsafe extern "C" fn(*mut *const *const std::ffi::c_void, *mut u32) -> u64;
+        let get: GetProviders = unsafe { std::mem::transmute(lib.providers) };
+        let mut table: *const *const std::ffi::c_void = std::ptr::null();
+        let mut count: u32 = 0;
+        let status = unsafe { get(&mut table, &mut count) };
+        assert_eq!(status, 0, "QnnInterface_getProviders failed: {status:#x}");
+        assert!(count > 0 && !table.is_null());
+        #[repr(C)]
+        struct RawProvider {
+            backend_id: u32,
+            _name: *const i8,
+            versions: [u32; 6],
+        }
+        let mut cands = Vec::new();
+        for i in 0..count as usize {
+            let p = unsafe { *table.add(i) };
+            if !p.is_null() {
+                let raw = unsafe { &*(p as *const RawProvider) };
+                cands.push(super::super::npu_provider::Candidate {
+                    index: i,
+                    header: super::super::npu_provider::Header {
+                        backend_id: raw.backend_id,
+                        versions: raw.versions,
+                    },
+                });
+            }
+        }
+        let winner = super::super::npu_provider::negotiate(&cands, count)
+            .expect("no compatible HTP provider negotiated");
+        let v = cands.iter().find(|c| c.index == winner).unwrap().header.versions;
+        eprintln!(
+            "[LIVE WINML QNN LOADED] path={} core={}.{}.{} backend={}.{}.{} (providers={count})",
+            lib.path, v[0], v[1], v[2], v[3], v[4], v[5]
+        );
+    }
+
+    #[test]
     fn package_names_match_qualcomm_qnn_families() {
         assert!(is_qnn_family(
             "WindowsWorkload.EP.Qualcomm.QNN.1.8_8wekyb3d8bbwe"
@@ -911,6 +1001,15 @@ mod tests {
         assert!(is_qnn_family(
             "Microsoft.WinML.Qualcomm.QNN.EP.Framework.2_8wekyb3d8bbwe"
         ));
+        assert_eq!(
+            order_packages(vec![
+                "WindowsWorkload.EP.Qualcomm.QNN.Framework.1.8_1.8.46.0_arm64__8wekyb3d8bbwe"
+                    .to_string(),
+                "Microsoft.WinML.Qualcomm.QNN.EP.Framework.2_2.2510.57.0_arm64__8wekyb3d8bbwe"
+                    .to_string(),
+            ])[0],
+            "Microsoft.WinML.Qualcomm.QNN.EP.Framework.2_2.2510.57.0_arm64__8wekyb3d8bbwe"
+        );
         assert!(is_qnn_family(
             "windowsworkload.ep.qualcomm.qnn.3.1_x64__8wekyb3d8bbwe"
         ));

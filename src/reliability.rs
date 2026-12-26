@@ -208,6 +208,9 @@ pub fn phase(j: &Job, phase: &str, note: &str) {
         ) {
             v["issue"] = json!(issue(note, &j.phase));
             v["block"] = json!(block(note));
+            if !note.is_empty() {
+                v["message"] = json!(note);
+            }
         }
         record(v);
     }
@@ -247,6 +250,7 @@ pub fn step(j: &Job, event: &str, note: &str) {
         if !note.is_empty() {
             v["issue"] = json!(issue(note, &j.phase));
             v["block"] = json!(block(note));
+            v["message"] = json!(note);
         }
         record(v);
     }

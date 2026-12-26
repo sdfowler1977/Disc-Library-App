@@ -948,7 +948,7 @@ pub fn frame(frame: &Frame<'_>, settings: &Settings) -> VerifiedProposal<Crop> {
     };
     let baseline = FramingAdvisor::propose_deterministic(&facts);
     let home = crate::queue::home();
-    let registry = match ai_providers::Registry::read(&ai_providers::config_path(&home)) {
+    let registry = match crate::engine_cli::peer_registry(&home).map(|(_, registry)| registry) {
         Ok(registry) => registry,
         Err(fault) => return keep(baseline, fault),
     };

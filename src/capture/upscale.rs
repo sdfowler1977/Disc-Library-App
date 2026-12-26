@@ -8,7 +8,90 @@
 //! end up at the same quality.
 
 use super::frame::{Frame, R};
-use crate::sr_engine::{bicubic_resize_chw, SrModel};
+use crate::sr_engine::{bicubic_resize_chw, ModelBackend, SrModel};
+use crate::vsr_engine::{VsrArchitecture, VsrConfig, VsrSession};
+use std::sync::Arc;
+
+/// Stateful live-capture VSR upscaler shared identically by BOTH Basic Mode
+/// (automated capture) and Professional Studio Mode (OBS-grade live streaming).
+///
+/// Runs the exact same unified pure-Rust multi-architecture `VsrSession`
+/// (`RecurrentMultiFrame`, `DeformableMamba`, `StreamingDiffusion`, `SrvggCompact`)
+/// in strictly causal 0-lookahead mode with real-time latency-budget protection
+/// so live OBS streams never drop frames while matching Disc/File SOTA quality.
+pub struct LiveVsrUpscaler {
+    model: Option<Arc<SrModel>>,
+    session: VsrSession,
+    live_vsr_enabled: bool,
+}
+
+impl LiveVsrUpscaler {
+    /// Build a live capture VSR upscaler from active `studio.json` settings
+    /// without blocking on NPU hardware probes.
+    pub fn from_runtime(model: Option<SrModel>) -> Self {
+        let pro = crate::temporal_vsr::ProTuning::load_active();
+        let profile = disc_os_ffi::compute::cached_hardware_profile();
+        let live_vsr_enabled = pro.capture_live_vsr;
+        let model_arc = model.map(Arc::new);
+        let backend = if profile.has_discrete_gpu() {
+            ModelBackend::Gpu
+        } else if profile.has_npu {
+            ModelBackend::Npu
+        } else {
+            ModelBackend::Cpu
+        };
+        let cfg = VsrConfig::from_pro(&pro, true);
+        let session = VsrSession::new(
+            cfg,
+            profile,
+            model_arc.clone(),
+            pro.weights_path.as_deref(),
+            backend,
+            None,
+        );
+        Self {
+            model: model_arc,
+            session,
+            live_vsr_enabled,
+        }
+    }
+
+    /// Update the loaded neural SR model (rebuilds the underlying VSR session
+    /// cleanly while preserving live-capture causal latency budgets).
+    pub fn set_model(&mut self, model: Option<SrModel>) {
+        *self = Self::from_runtime(model);
+    }
+
+    /// Clear temporal feedback & rolling KV-cache state (e.g. on scene cut or stop).
+    pub fn reset(&mut self) {
+        self.session.reset();
+    }
+
+    /// Currently active VSR architecture on this live capture pipeline.
+    pub fn active_architecture(&self) -> VsrArchitecture {
+        self.session.effective_architecture()
+    }
+
+    /// Upscale one live captured BGRA frame causally (0-frame lookahead).
+    /// Frames already at or above `target_height` pass through untouched.
+    pub fn upscale_frame(&mut self, frame: &Frame, target_height: Option<u32>) -> R<Frame> {
+        let Some((ow, oh)) = plan_dimensions(frame.width, frame.height, target_height)? else {
+            return Ok(frame.clone());
+        };
+        if !self.live_vsr_enabled {
+            return upscale_frame(frame, target_height, self.model.as_deref());
+        }
+        let rgb = bgra_to_rgb24(frame);
+        let res = self.session.process_frame(
+            &rgb,
+            frame.width as usize,
+            frame.height as usize,
+            ow as usize,
+            oh as usize,
+        )?;
+        Frame::from_bgra(ow, oh, frame.pts_ms, rgb24_to_bgra(&res.rgb))
+    }
+}
 
 /// How a captured frame will be upscaled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,5 +385,22 @@ mod tests {
         let wild = [300.0f32, -20.0, 127.5];
         let clamped = chw_to_rgb24(&wild, 1, 1);
         assert_eq!(&clamped[..], &[255, 0, 128][..]);
+    }
+
+    #[test]
+    fn live_vsr_upscaler_runs_causally_and_preserves_solid_frames_and_geometry() {
+        let mut live = LiveVsrUpscaler::from_runtime(Some(mini_model()));
+        let solid = Frame::solid([40, 120, 210, 255], 64, 48, 0);
+        let out = live.upscale_frame(&solid, Some(96)).unwrap();
+        assert_eq!((out.width, out.height), (128, 96));
+        assert_eq!(out.pixel(64, 48), [40, 120, 210, 255]);
+        // Non-upscaling target passes through untouched
+        let same = live.upscale_frame(&solid, Some(48)).unwrap();
+        assert_eq!(same, solid);
+        // Second sequential frame advances causal temporal state cleanly
+        let grad = gradient(64, 48);
+        let out2 = live.upscale_frame(&grad, Some(96)).unwrap();
+        assert_eq!((out2.width, out2.height), (128, 96));
+        live.reset();
     }
 }
