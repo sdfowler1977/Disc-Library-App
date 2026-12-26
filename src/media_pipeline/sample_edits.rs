@@ -1,8 +1,30 @@
 //! Lossless selection of decode-order samples from a finalized movie.
-//! Keep sample descriptions (including codec private data, colour and geometry)
-//! verbatim. Rebuild tables, offsets, durations and chapter data on the new clock.
+//! Keep sample descriptions (including codec private data, colour, subtitle
+//! styles/palettes, and geometry) verbatim. Rebuild tables, offsets, edit
+//! lists, durations and chapter data on the new clock.
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
+
+/// One output sample for an MP4 track copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SampleEntry {
+    /// Copy sample `index` from the source track, optionally overriding its
+    /// `stts` duration (used when trimming subtitle intervals across cuts).
+    Copy { index: usize, duration: Option<u32> },
+    /// Write a synthetic sample payload (such as a 2-byte clear subtitle
+    /// sample when every cue on a subtitle track was removed by cuts).
+    Synthetic { data: Vec<u8>, duration: u32 },
+}
+
+/// Sample selection and recomputed `elst` timing for one MP4 track.
+#[derive(Clone, Debug)]
+pub struct TrackEdit {
+    pub samples: Vec<SampleEntry>,
+    /// Recomputed `elst` media start in track timescale ticks.
+    pub media_start: u64,
+    /// Recomputed `elst` empty-edit delay in movie timescale ticks (`mvhd`).
+    pub delay_movie: u64,
+}
 
 fn required<'a>(data: &'a [u8], id: &[u8; 4]) -> R<&'a [u8]> {
     find_box(data, id).ok_or_else(|| format!("Missing {} in movie", String::from_utf8_lossy(id)))
@@ -48,10 +70,90 @@ fn timing(id: &[u8; 4], version: u8, values: impl Iterator<Item = u32>) -> Vec<u
     full_box(id, version, 0, &body)
 }
 
+/// Validate that a source `edts`/`elst` box (if present) represents a single
+/// linear media edit (optionally preceded by one or more empty edits at 1.0x
+/// rate) rather than a multi-segment non-linear edit list.
+fn validate_source_elst(trak: &[u8]) -> R<()> {
+    let Some(edts) = find_box(trak, b"edts") else {
+        return Ok(());
+    };
+    let list = required(edts, b"elst")?;
+    let count = u32::from_be_bytes(
+        list.get(4..8)
+            .ok_or("Invalid edit list")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if count == 0 {
+        return Ok(());
+    }
+    let width = match list[0] {
+        0 => 12,
+        1 => 20,
+        _ => return Err("Unsupported edit list version".into()),
+    };
+    let payload = list.get(8..).ok_or("Truncated edit list")?;
+    if payload.len() < count * width {
+        return Err("Truncated edit list".into());
+    }
+    let mut saw_media = false;
+    for entry in payload.chunks_exact(width).take(count) {
+        let (media_time, rate) = if width == 12 {
+            (
+                i64::from(i32::from_be_bytes(entry[4..8].try_into().unwrap())),
+                u32::from_be_bytes(entry[8..12].try_into().unwrap()),
+            )
+        } else {
+            (
+                i64::from_be_bytes(entry[8..16].try_into().unwrap()),
+                u32::from_be_bytes(entry[16..20].try_into().unwrap()),
+            )
+        };
+        if media_time < 0 {
+            if saw_media {
+                return Err(
+                    "Multiple source edits require a flattened movie before sample copying".into(),
+                );
+            }
+        } else {
+            if saw_media || rate != 0x0001_0000 {
+                return Err(
+                    "Multiple source edits require a flattened movie before sample copying".into(),
+                );
+            }
+            saw_media = true;
+        }
+    }
+    if !saw_media {
+        return Err("Multiple source edits require a flattened movie before sample copying".into());
+    }
+    Ok(())
+}
+
+fn entry_duration(t: &Mp4Track, entry: &SampleEntry) -> R<u32> {
+    let d = match *entry {
+        SampleEntry::Copy { index, duration } => duration.unwrap_or(t.sample_durations[index]),
+        SampleEntry::Synthetic { duration, .. } => duration,
+    };
+    if d == 0 {
+        return Err("Sample has zero duration".into());
+    }
+    Ok(d)
+}
+
+fn entry_size(t: &Mp4Track, entry: &SampleEntry) -> R<u32> {
+    match entry {
+        SampleEntry::Copy { index, .. } => Ok(t.sizes[*index]),
+        SampleEntry::Synthetic { data, .. } => {
+            u32::try_from(data.len()).map_err(|_| "Synthetic sample exceeds 32-bit size".into())
+        }
+    }
+}
+
 fn track_body(
     trak: &[u8],
     t: &Mp4Track,
-    kept: &[usize],
+    edit: &TrackEdit,
     offset: u64,
     movie_clock: u64,
 ) -> R<(Vec<u8>, u64)> {
@@ -62,38 +164,72 @@ fn track_body(
     if stsd.get(4..8) != Some(&1u32.to_be_bytes()) || find_box(stbl, b"senc").is_some() {
         return Err("Sample changes or protected samples cannot be spliced".into());
     }
-    let mut tables = box_wrap(b"stsd", stsd);
-    tables.extend(timing(
-        b"stts",
-        0,
-        kept.iter().map(|&i| t.sample_durations[i]),
-    ));
-    if !t.composition_offsets.is_empty() {
-        if t.composition_offsets.len() != t.sizes.len() {
-            return Err("Incomplete composition times".into());
+    validate_source_elst(trak)?;
+
+    let mut durations = Vec::with_capacity(edit.samples.len());
+    let mut sizes = Vec::with_capacity(edit.samples.len());
+    let mut ticks = 0u64;
+    let mut max_cts_end = 0u64;
+    let has_ctts = !t.composition_offsets.is_empty();
+    if has_ctts && t.composition_offsets.len() != t.sizes.len() {
+        return Err("Incomplete composition times".into());
+    }
+    for entry in &edit.samples {
+        let d = entry_duration(t, entry)?;
+        let ctts = if has_ctts {
+            match *entry {
+                SampleEntry::Copy { index, .. } => i128::from(t.composition_offsets[index]),
+                SampleEntry::Synthetic { .. } => 0,
+            }
+        } else {
+            0
+        };
+        let end = i128::from(ticks) + i128::from(d) + ctts;
+        if end > 0 {
+            let end_u64 = u64::try_from(end).map_err(|_| "Track composition overflow")?;
+            max_cts_end = max_cts_end.max(end_u64);
         }
+        durations.push(d);
+        sizes.push(entry_size(t, entry)?);
+        ticks = ticks
+            .checked_add(u64::from(d))
+            .ok_or("Track tick duration overflow")?;
+    }
+
+    let mut tables = box_wrap(b"stsd", stsd);
+    tables.extend(timing(b"stts", 0, durations.iter().copied()));
+    if has_ctts {
+        let ctts_vals: Vec<i32> = edit
+            .samples
+            .iter()
+            .map(|entry| match *entry {
+                SampleEntry::Copy { index, .. } => t.composition_offsets[index],
+                SampleEntry::Synthetic { .. } => 0,
+            })
+            .collect();
         tables.extend(timing(
             b"ctts",
-            u8::from(t.composition_offsets.iter().any(|&v| v < 0)),
-            kept.iter().map(|&i| t.composition_offsets[i] as u32),
+            u8::from(ctts_vals.iter().any(|&v| v < 0)),
+            ctts_vals.into_iter().map(|v| v as u32),
         ));
     }
     if !t.sync_samples.is_empty() {
         let mut sync = vec![0u8; 4];
-        for (pos, &i) in kept.iter().enumerate() {
-            if t.sync_samples.binary_search(&(i as u32 + 1)).is_ok() {
-                sync.extend((pos as u32 + 1).to_be_bytes());
+        for (pos, entry) in edit.samples.iter().enumerate() {
+            if let SampleEntry::Copy { index, .. } = *entry {
+                if t.sync_samples.binary_search(&(index as u32 + 1)).is_ok() {
+                    sync.extend((pos as u32 + 1).to_be_bytes());
+                }
             }
         }
         let count = (sync.len() / 4 - 1) as u32;
         sync[..4].copy_from_slice(&count.to_be_bytes());
         tables.extend(full_box(b"stss", 0, 0, &sync));
     }
-    tables.extend(write_stsc_single_chunk(kept.len() as u32));
-    tables.extend(write_stsz(
-        &kept.iter().map(|&i| t.sizes[i]).collect::<Vec<_>>(),
-    ));
+    tables.extend(write_stsc_single_chunk(edit.samples.len() as u32));
+    tables.extend(write_stsz(&sizes));
     tables.extend(write_stco_or_co64(offset, true));
+
     let mut info = Vec::new();
     for (id, (a, b)) in boxes(minf) {
         if &id == b"stbl" {
@@ -102,31 +238,30 @@ fn track_body(
             info.extend(box_wrap(&id, &minf[a..b]));
         }
     }
-    let ticks: u64 = kept.iter().map(|&i| u64::from(t.sample_durations[i])).sum();
-    let mut media = timed_header(b"mdhd", required(mdia, b"mdhd")?, ticks)?;
-    media.extend(box_wrap(b"hdlr", required(mdia, b"hdlr")?));
-    media.extend(box_wrap(b"minf", &info));
-    let (start, delay) = edit_start(trak).unwrap_or_default();
-    if let Some(edts) = find_box(trak, b"edts") {
-        let list = required(edts, b"elst")?;
-        let count = u32::from_be_bytes(
-            list.get(4..8)
-                .ok_or("Invalid edit list")?
-                .try_into()
-                .unwrap(),
-        );
-        if count != 1 + u32::from(delay > 0) || edit_start(trak).is_none() {
-            return Err(
-                "Multiple source edits require a flattened movie before sample copying".into(),
-            );
+    let mut media = Vec::new();
+    for (id, (a, b)) in boxes(mdia) {
+        if &id == b"mdhd" {
+            media.extend(timed_header(b"mdhd", &mdia[a..b], ticks)?);
+        } else if &id == b"minf" {
+            media.extend(box_wrap(b"minf", &info));
+        } else {
+            media.extend(box_wrap(&id, &mdia[a..b]));
         }
     }
-    let duration = ticks
+
+    let start = edit.media_start;
+    let delay = edit.delay_movie;
+    if start > i64::MAX as u64 {
+        return Err("Edit media start exceeds MP4 range".into());
+    }
+    let end_ticks = if has_ctts { max_cts_end } else { ticks };
+    let play_ticks = end_ticks
         .checked_sub(start)
-        .ok_or("Edit removes the entire track")?
-        .checked_mul(movie_clock)
-        .ok_or("Track duration overflow")?
-        .div_ceil(u64::from(t.timescale));
+        .ok_or("Edit removes the entire track")?;
+    let scaled = (u128::from(play_ticks) * u128::from(movie_clock) + u128::from(t.timescale) / 2)
+        / u128::from(t.timescale);
+    let duration = u64::try_from(scaled).map_err(|_| "Track duration overflow")?;
+    let duration = if play_ticks > 0 { duration.max(1) } else { 0 };
     let track_duration = duration.checked_add(delay).ok_or("Track delay overflow")?;
     let mut body = timed_header(b"tkhd", required(trak, b"tkhd")?, track_duration)?;
     if delay != 0 || start != 0 {
@@ -145,13 +280,15 @@ fn track_body(
     Ok((box_wrap(b"trak", &body), track_duration))
 }
 
-/// Samples are selected independently on each track's original time base.
-/// The caller owns publication and supplies a newly created, empty file.
+/// Samples are selected independently on each track's original time base, with
+/// recomputed `elst` edit lists and optional duration overrides for trimmed
+/// subtitle intervals. The caller owns publication and supplies a newly
+/// created, empty file.
 pub fn copy_selection(
     source: &Path,
     output: File,
     tracks: &[Mp4Track],
-    selection: &[Vec<usize>],
+    edits: &[TrackEdit],
     chapters: &[Chapter],
 ) -> R<()> {
     let moov = top_level_box(source, b"moov")?;
@@ -160,7 +297,7 @@ pub fn copy_selection(
         .filter(|(id, _)| id == b"trak")
         .collect();
     if tracks.len() != original.len()
-        || tracks.len() != selection.len()
+        || tracks.len() != edits.len()
         || find_box(&moov, b"mvex").is_some()
     {
         return Err("Sample copying needs complete, finalized tracks".into());
@@ -182,23 +319,46 @@ pub fn copy_selection(
     let ftyp = box_wrap(b"ftyp", &top_level_box(source, b"ftyp")?);
     write(&ftyp)?;
     let mut size = 16u64;
-    for (t, kept) in tracks.iter().zip(selection) {
-        if kept.is_empty()
-            || t.timescale == 0
-            || t.sizes.len() != t.sample_durations.len()
-            || !kept.windows(2).all(|p| p[0] < p[1])
-        {
+    for (t, edit) in tracks.iter().zip(edits) {
+        if edit.samples.is_empty() {
+            if t.is_subtitle() {
+                continue;
+            }
             return Err("Missing samples or invalid track clock".into());
         }
-        for (pos, &i) in kept.iter().enumerate() {
-            let bytes = *t.sizes.get(i).ok_or("Invalid sample index")?;
-            if t.is_video()
-                && (pos == 0 || kept[pos - 1] + 1 != i)
-                && !t.sync_samples.is_empty()
-                && t.sync_samples.binary_search(&(i as u32 + 1)).is_err()
-            {
-                return Err("Video must resume on a sync sample".into());
-            }
+        if t.timescale == 0 || t.sizes.len() != t.sample_durations.len() {
+            return Err("Missing samples or invalid track clock".into());
+        }
+        let mut prev_copy: Option<usize> = None;
+        for (pos, entry) in edit.samples.iter().enumerate() {
+            let bytes = match entry {
+                SampleEntry::Copy { index, duration } => {
+                    if let Some(prev) = prev_copy {
+                        if *index <= prev {
+                            return Err("Missing samples or invalid track clock".into());
+                        }
+                    }
+                    let sz = *t.sizes.get(*index).ok_or("Invalid sample index")?;
+                    if duration.is_some_and(|d| d == 0) || t.sample_durations[*index] == 0 {
+                        return Err("Missing samples or invalid track clock".into());
+                    }
+                    if t.is_video()
+                        && (pos == 0 || prev_copy != Some(index.wrapping_sub(1)))
+                        && !t.sync_samples.is_empty()
+                        && t.sync_samples.binary_search(&(*index as u32 + 1)).is_err()
+                    {
+                        return Err("Video must resume on a sync sample".into());
+                    }
+                    prev_copy = Some(*index);
+                    sz
+                }
+                SampleEntry::Synthetic { data, duration } => {
+                    if !t.is_subtitle() || *duration == 0 {
+                        return Err("Synthetic samples are only valid for subtitle tracks".into());
+                    }
+                    u32::try_from(data.len()).map_err(|_| "Movie size overflow")?
+                }
+            };
             size = size
                 .checked_add(u64::from(bytes))
                 .ok_or("Movie size overflow")?;
@@ -210,14 +370,25 @@ pub fn copy_selection(
     let mut bodies = Vec::new();
     let mut max_duration = 0;
     let mut buf = Vec::new();
-    for ((t, kept), (_, (a, b))) in tracks.iter().zip(selection).zip(original) {
-        let (trak, duration) = track_body(&moov[a..b], t, kept, offset, clock)?;
+    for ((t, edit), (_, (a, b))) in tracks.iter().zip(edits).zip(original) {
+        if edit.samples.is_empty() && t.is_subtitle() {
+            continue;
+        }
+        let (trak, duration) = track_body(&moov[a..b], t, edit, offset, clock)?;
         max_duration = max_duration.max(duration);
         bodies.extend(trak);
-        for &i in kept {
-            read_sample_into(&mut reader, t, i, &mut buf)?;
-            write(&buf)?;
-            offset += buf.len() as u64;
+        for entry in &edit.samples {
+            match entry {
+                SampleEntry::Copy { index, .. } => {
+                    read_sample_into(&mut reader, t, *index, &mut buf)?;
+                    write(&buf)?;
+                    offset += buf.len() as u64;
+                }
+                SampleEntry::Synthetic { data, .. } => {
+                    write(data)?;
+                    offset += data.len() as u64;
+                }
+            }
         }
     }
     let mut header = timed_header(b"mvhd", mvhd, max_duration)?;

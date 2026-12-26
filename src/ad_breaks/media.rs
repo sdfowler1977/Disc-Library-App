@@ -10,7 +10,11 @@ use crate::media_pipeline::{
     compute::parallel_map,
     ffv1::Ffv1Encoder,
     h264::BaselineH264Decoder,
-    mkv, mp4,
+    mkv,
+    mp4::{
+        self,
+        sample_edits::{SampleEntry, TrackEdit},
+    },
     mpeg2::{DecodedFrame, Mpeg2Reader},
     source,
     types::{MarkerKind, MarkerSpan},
@@ -20,8 +24,27 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
+struct SubtitleStream {
+    codec_id: String,
+    codec_private: Vec<u8>,
+    language: [u8; 3],
+    name: String,
+    blocks: Vec<mkv::MkvBlock>,
+}
+
+struct OutSubtitleBlock {
+    track_number: u64,
+    pts_ms: u64,
+    duration_ms: Option<u64>,
+    data: Vec<u8>,
+}
+
 enum Media {
-    Movie(Vec<mp4::Mp4Track>),
+    Movie {
+        tracks: Vec<mp4::Mp4Track>,
+        movie_clock: u64,
+        edits: Vec<(u64, u64)>,
+    },
     Native(crate::vhs_restore::Container),
     Wave,
     Tape(Clip),
@@ -34,6 +57,7 @@ pub(super) struct Recording {
     sound: Option<Soundtrack>,
     delay: u64,
     media: Media,
+    subtitles: Vec<SubtitleStream>,
     // Display times suitable for a splice, in source order.
     starts: Vec<u64>,
     resumes: Vec<u64>,
@@ -43,7 +67,49 @@ fn ms(samples: u64, rate: u32) -> u64 {
     ((samples as u128 * 1000 + u128::from(rate) / 2) / u128::from(rate)) as u64
 }
 
-fn clock(track: &mp4::Mp4Track) -> R<Vec<u64>> {
+fn scale_round(value: u64, num: u64, den: u64) -> R<u64> {
+    if den == 0 {
+        return Err("Invalid clock denominator".into());
+    }
+    u64::try_from((u128::from(value) * u128::from(num) + u128::from(den) / 2) / u128::from(den))
+        .map_err(|_| "Timestamp scaling overflow".into())
+}
+
+fn map_ms(t: u64, cuts: &[Cut]) -> u64 {
+    let mut removed = 0u64;
+    for c in cuts {
+        if t <= c.start_ms {
+            break;
+        }
+        removed += t.min(c.end_ms) - c.start_ms;
+    }
+    t - removed
+}
+
+fn map_ticks(t: u64, cuts: &[(u64, u64)]) -> u64 {
+    let mut removed = 0u64;
+    for &(start, end) in cuts {
+        if t <= start {
+            break;
+        }
+        removed += t.min(end) - start;
+    }
+    t - removed
+}
+
+fn has_reordering(track: &mp4::Mp4Track) -> bool {
+    let Some(&first) = track.composition_offsets.first() else {
+        return false;
+    };
+    track.composition_offsets.iter().any(|&v| v != first)
+}
+
+fn track_clock(
+    track: &mp4::Mp4Track,
+    orig_media_start: u64,
+    orig_delay_movie: u64,
+    movie_clock: u64,
+) -> R<(Vec<u64>, Vec<u64>)> {
     if track.timescale == 0
         || track.sizes.len() != track.sample_durations.len()
         || track.sample_durations.contains(&0)
@@ -51,15 +117,226 @@ fn clock(track: &mp4::Mp4Track) -> R<Vec<u64>> {
     {
         return Err("Incomplete sample timing".into());
     }
+    let delay_ms = scale_round(orig_delay_movie, 1000, movie_clock)?;
     let mut ticks = 0u64;
+    let mut decode_ticks = Vec::with_capacity(track.sizes.len());
     let mut times = Vec::with_capacity(track.sizes.len());
-    for &d in &track.sample_durations {
-        times.push(
-            ms(ticks.saturating_sub(track.media_start), track.timescale) + track.start_delay_ms,
-        );
-        ticks += u64::from(d);
+    for (i, &d) in track.sample_durations.iter().enumerate() {
+        decode_ticks.push(ticks);
+        let ctts = i128::from(track.composition_offsets.get(i).copied().unwrap_or(0));
+        let pts = i128::from(ticks) + ctts - i128::from(orig_media_start);
+        times.push(ms(pts.max(0) as u64, track.timescale) + delay_ms);
+        ticks = ticks
+            .checked_add(u64::from(d))
+            .ok_or("Track duration overflow")?;
     }
-    Ok(times)
+    Ok((decode_ticks, times))
+}
+
+fn track_duration_ms(
+    track: &mp4::Mp4Track,
+    orig_media_start: u64,
+    orig_delay_movie: u64,
+    movie_clock: u64,
+) -> R<u64> {
+    let delay_ms = scale_round(orig_delay_movie, 1000, movie_clock)?;
+    if track.composition_offsets.is_empty() {
+        return Ok(ms(
+            track.duration_ticks.saturating_sub(orig_media_start),
+            track.timescale,
+        ) + delay_ms);
+    }
+    let mut ticks = 0u64;
+    let mut max_end = 0u64;
+    for (i, &d) in track.sample_durations.iter().enumerate() {
+        let ctts = i128::from(track.composition_offsets.get(i).copied().unwrap_or(0));
+        let end = i128::from(ticks) + i128::from(d) + ctts - i128::from(orig_media_start);
+        if end > 0 {
+            max_end = max_end.max(end as u64);
+        }
+        ticks = ticks
+            .checked_add(u64::from(d))
+            .ok_or("Track duration overflow")?;
+    }
+    Ok(ms(max_end, track.timescale) + delay_ms)
+}
+
+fn sample_index_at(track: &mp4::Mp4Track, times: &[u64], target_ms: u64, min_idx: usize) -> usize {
+    if track.is_video() && has_reordering(track) && !track.sync_samples.is_empty() {
+        if target_ms == 0 && min_idx == 0 {
+            return 0;
+        }
+        for &sync_one_based in &track.sync_samples {
+            let idx = (sync_one_based as usize).saturating_sub(1);
+            if idx >= min_idx && idx < times.len() && times[idx] >= target_ms {
+                return idx;
+            }
+        }
+        return times.len();
+    }
+    min_idx + times[min_idx..].partition_point(|&v| v < target_ms)
+}
+
+fn recompute_track_elst(
+    track: &mp4::Mp4Track,
+    orig_media_start: u64,
+    orig_delay_movie: u64,
+    movie_clock: u64,
+    first_kept: usize,
+    first_decode_tick: u64,
+    cuts_before_first: &[Cut],
+) -> R<(u64, u64)> {
+    if cuts_before_first.is_empty() && first_kept == 0 {
+        return Ok((orig_media_start, orig_delay_movie));
+    }
+    let scale = u64::from(track.timescale);
+    let c0 = i128::from(
+        track
+            .composition_offsets
+            .get(first_kept)
+            .copied()
+            .unwrap_or(0),
+    );
+    let orig_delay_track = i128::from(scale_round(orig_delay_movie, scale, movie_clock)?);
+    let orig_pts_track =
+        orig_delay_track + i128::from(first_decode_tick) + c0 - i128::from(orig_media_start);
+
+    let removed_ms: u64 = cuts_before_first.iter().map(|c| c.end_ms - c.start_ms).sum();
+    let removed_track = i128::from(scale_round(removed_ms, scale, 1000)?);
+
+    if let Some(last_cut) = cuts_before_first.last() {
+        let cut_end_track = i128::from(scale_round(last_cut.end_ms, scale, 1000)?);
+        if orig_pts_track < cut_end_track {
+            let trim_track = cut_end_track - orig_pts_track;
+            let resume_ms = last_cut.end_ms.saturating_sub(removed_ms);
+            let new_delay_movie = scale_round(resume_ms, movie_clock, 1000)?;
+            let media_start = c0 + trim_track;
+            if media_start >= 0 {
+                return Ok((
+                    u64::try_from(media_start).map_err(|_| "Media start overflow")?,
+                    new_delay_movie,
+                ));
+            }
+            let extra_delay = scale_round(
+                u64::try_from(-media_start).map_err(|_| "Delay overflow")?,
+                movie_clock,
+                scale,
+            )?;
+            return Ok((
+                0,
+                new_delay_movie
+                    .checked_add(extra_delay)
+                    .ok_or("Track delay overflow")?,
+            ));
+        }
+    }
+
+    let target_pts_track = orig_pts_track - removed_track;
+    if target_pts_track >= 0 && c0 >= 0 {
+        let new_delay_movie = scale_round(
+            u64::try_from(target_pts_track).map_err(|_| "Delay overflow")?,
+            movie_clock,
+            scale,
+        )?;
+        let new_media_start = u64::try_from(c0).map_err(|_| "Media start overflow")?;
+        Ok((new_media_start, new_delay_movie))
+    } else {
+        let offset = target_pts_track - c0;
+        if offset >= 0 {
+            let new_delay_movie = scale_round(
+                u64::try_from(offset).map_err(|_| "Delay overflow")?,
+                movie_clock,
+                scale,
+            )?;
+            Ok((0, new_delay_movie))
+        } else {
+            let new_media_start =
+                u64::try_from(-offset).map_err(|_| "Media start overflow")?;
+            Ok((new_media_start, 0))
+        }
+    }
+}
+
+fn is_pgs_clear(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + 3 <= data.len() {
+        let seg_type = data[pos];
+        let seg_len = u16::from_be_bytes([data[pos + 1], data[pos + 2]]) as usize;
+        let body_start = pos + 3;
+        let body_end = body_start + seg_len;
+        if body_end > data.len() {
+            break;
+        }
+        if seg_type == 0x16 && seg_len >= 11 {
+            return data[body_start + 10] == 0;
+        }
+        pos = body_end;
+    }
+    false
+}
+
+fn trim_mkv_subtitles(
+    track_number: u64,
+    stream: &SubtitleStream,
+    cuts: &[Cut],
+    source_duration: u64,
+) -> Vec<OutSubtitleBlock> {
+    let mut blocks = stream.blocks.clone();
+    blocks.sort_by_key(|b| b.pts_ms);
+    let mut out = Vec::new();
+    let is_pgs = stream.codec_id == "S_HDMV/PGS";
+    let mut pgs_active = false;
+
+    for (idx, blk) in blocks.iter().enumerate() {
+        if let Some(dur) = blk.duration_ms {
+            let out_start = map_ms(blk.pts_ms, cuts);
+            let out_end = map_ms(blk.pts_ms.saturating_add(dur), cuts);
+            if out_end > out_start {
+                out.push(OutSubtitleBlock {
+                    track_number,
+                    pts_ms: out_start,
+                    duration_ms: Some(out_end - out_start),
+                    data: blk.data.clone(),
+                });
+            }
+        } else if is_pgs {
+            let next_pts = blocks
+                .get(idx + 1)
+                .map_or(source_duration.max(blk.pts_ms.saturating_add(1)), |b| {
+                    b.pts_ms.max(blk.pts_ms)
+                });
+            let out_start = map_ms(blk.pts_ms, cuts);
+            let out_end = map_ms(next_pts, cuts);
+            let visible = out_end > out_start
+                || (idx + 1 == blocks.len() && retained_time(blk.pts_ms, cuts).is_some());
+            if !visible {
+                continue;
+            }
+            let clear = is_pgs_clear(&blk.data);
+            if clear {
+                if !pgs_active {
+                    continue;
+                }
+                pgs_active = false;
+            } else {
+                pgs_active = true;
+            }
+            out.push(OutSubtitleBlock {
+                track_number,
+                pts_ms: out_start,
+                duration_ms: None,
+                data: blk.data.clone(),
+            });
+        } else if let Some(out_pts) = retained_time(blk.pts_ms, cuts) {
+            out.push(OutSubtitleBlock {
+                track_number,
+                pts_ms: out_pts,
+                duration_ms: None,
+                data: blk.data.clone(),
+            });
+        }
+    }
+    out
 }
 
 const W: usize = 80;
@@ -134,6 +411,8 @@ fn tape_batches(path: &Path, mut visit: impl FnMut(&[DecodedFrame]) -> R<()>) ->
 fn movie_pictures(
     file: &mut File,
     track: &mp4::Mp4Track,
+    orig_media_start: u64,
+    elst_delay_ms: u64,
     cfg: &Thresholds,
 ) -> R<Vec<(u64, Visual)>> {
     let mut decoder = BaselineH264Decoder::from_avcc(&track.avcc_record)?;
@@ -145,18 +424,20 @@ fn movie_pictures(
     for (i, &duration) in track.sample_durations.iter().enumerate() {
         mp4::read_sample_into(file, track, i, &mut buf)?;
         let frame = decoder.decode_avcc_sample(&buf)?;
-        batch.push(thumbnail(
-            frame.width,
-            frame.height,
-            &frame.y,
-            &frame.u,
-            &frame.v,
-        )?);
         let pts = ticks + i128::from(track.composition_offsets.get(i).copied().unwrap_or(0))
-            - i128::from(track.media_start);
-        times.push(ms(pts.max(0) as u64, track.timescale) + track.start_delay_ms);
-        ticks += duration as i128;
-        if batch.len() == 256 || i + 1 == track.sizes.len() {
+            - i128::from(orig_media_start);
+        if pts + i128::from(duration) > 0 {
+            batch.push(thumbnail(
+                frame.width,
+                frame.height,
+                &frame.y,
+                &frame.u,
+                &frame.v,
+            )?);
+            times.push(ms(pts.max(0) as u64, track.timescale) + elst_delay_ms);
+        }
+        ticks += i128::from(duration);
+        if batch.len() == 256 || (i + 1 == track.sizes.len() && !batch.is_empty()) {
             result.extend(times.drain(..).zip(analysis::pictures(&batch, cfg)));
             batch.clear();
         }
@@ -200,6 +481,7 @@ impl Recording {
             sound: None,
             delay: 0,
             media: Media::Wave,
+            subtitles: Vec::new(),
             starts: Vec::new(),
             resumes: Vec::new(),
         };
@@ -282,8 +564,14 @@ impl Recording {
             });
         } else if &head[4..8] == b"ftyp" || kind == Some(source::SourceKind::Mp4) {
             let tracks = mp4::read_tracks(path)?;
-            if let Some(v) = tracks.iter().find(|t| t.is_video()) {
-                let times = clock(v)?;
+            let (movie_clock, edits) = mp4::read_track_edits(path)?;
+            if tracks.len() != edits.len() {
+                return Err("Track edit list count mismatch".into());
+            }
+            if let Some((v_idx, v)) = tracks.iter().enumerate().find(|(_, t)| t.is_video()) {
+                let (v_media_start, v_delay_movie) = edits[v_idx];
+                let v_delay_ms = scale_round(v_delay_movie, 1000, movie_clock)?;
+                let (_, times) = track_clock(v, v_media_start, v_delay_movie, movie_clock)?;
                 let sync: Vec<_> = times
                     .iter()
                     .enumerate()
@@ -293,51 +581,81 @@ impl Recording {
                     })
                     .map(|(_, &t)| t)
                     .collect();
-                recording.duration =
-                    ms(v.duration_ticks.saturating_sub(v.media_start), v.timescale)
-                        + v.start_delay_ms;
+                recording.duration = track_duration_ms(v, v_media_start, v_delay_movie, movie_clock)?;
                 recording.pictures = if matches!(v.codec.as_str(), "avc1" | "avc3") {
-                    movie_pictures(&mut file, v, cfg)?
+                    movie_pictures(&mut file, v, v_media_start, v_delay_ms, cfg)?
                 } else {
                     let mut display = times.clone();
-                    for (time, &offset) in display.iter_mut().zip(&v.composition_offsets) {
-                        *time = time.saturating_add_signed(
-                            i64::from(offset) * 1000 / i64::from(v.timescale),
-                        );
-                    }
                     display.sort_unstable();
                     clip_pictures(&footage::read_picture_only(path)?, &display, cfg)?
                 };
-                recording.starts = if v.composition_offsets.iter().any(|&v| v != 0) {
+                recording.starts = if has_reordering(v) {
                     sync.clone()
                 } else {
                     times
                 };
                 recording.resumes = sync;
             }
-            if let Some(a) = tracks
+            if let Some((a_idx, a)) = tracks
                 .iter()
-                .filter(|t| t.is_audio())
-                .min_by_key(|t| !t.enabled)
+                .enumerate()
+                .filter(|(_, t)| t.is_audio())
+                .min_by_key(|(_, t)| !t.enabled)
             {
-                let times = clock(a)?;
+                let (a_media_start, a_delay_movie) = edits[a_idx];
+                let (_, times) = track_clock(a, a_media_start, a_delay_movie, movie_clock)?;
                 let mut sound = footage::mp4_sound(&mut file, a)?;
-                let skip = (a.media_start as u128 * u128::from(sound.sample_rate)
+                let skip = (a_media_start as u128 * u128::from(sound.sample_rate)
                     / u128::from(a.timescale)) as usize;
                 if skip >= sound.frames() {
                     return Err("Audio edit exceeds the decoded recording".into());
                 }
                 sound.samples.drain(..skip * sound.channels);
-                recording.delay = a.start_delay_ms;
+                recording.delay = scale_round(a_delay_movie, 1000, movie_clock)?;
                 recording.sound = Some(sound);
                 if recording.pictures.is_empty() {
                     recording.starts = times.clone();
                     recording.resumes = times;
                 }
             }
-            recording.media = Media::Movie(tracks);
+            recording.media = Media::Movie {
+                tracks,
+                movie_clock,
+                edits,
+            };
         } else {
             let mut clip = footage::read(path)?;
+            if kind == Some(source::SourceKind::Matroska) {
+                if let Ok(demux) = mkv::read_mkv_media(path) {
+                    for tr in demux.tracks.into_iter().filter(|t| t.track_type == 17) {
+                        let blocks: Vec<mkv::MkvBlock> = demux
+                            .blocks
+                            .iter()
+                            .filter(|b| b.track_number == tr.track_number)
+                            .cloned()
+                            .collect();
+                        recording.subtitles.push(SubtitleStream {
+                            codec_id: tr.codec_id,
+                            codec_private: tr.codec_private,
+                            language: tr.language,
+                            name: tr.name,
+                            blocks,
+                        });
+                    }
+                }
+            } else if kind == Some(source::SourceKind::TransportStream) {
+                if let Ok(subs) = mkv::read_transport_subtitles(path) {
+                    for (tr, blocks) in subs {
+                        recording.subtitles.push(SubtitleStream {
+                            codec_id: tr.codec_id,
+                            codec_private: tr.codec_private,
+                            language: tr.language,
+                            name: tr.name,
+                            blocks,
+                        });
+                    }
+                }
+            }
             if !clip.frames.is_empty() {
                 let (num, den) = clip.fps;
                 if num == 0 || den == 0 {
@@ -380,7 +698,7 @@ impl Recording {
     pub fn extension(&self, source: &Path) -> String {
         match &self.media {
             Media::Native(_) => "disctape".into(),
-            Media::Movie(_) => source
+            Media::Movie { .. } => source
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("mp4")
@@ -441,54 +759,144 @@ impl Recording {
                 }
                 crate::vhs_restore::write_container(path, &tape)
             }
-            Media::Movie(ref tracks) => {
+            Media::Movie {
+                ref tracks,
+                movie_clock,
+                ref edits,
+            } => {
                 if tracks.iter().filter(|t| t.is_video()).count() > 1
-                    || tracks.iter().any(|t| !t.is_audio() && !t.is_video())
+                    || tracks
+                        .iter()
+                        .any(|t| !t.is_audio() && !t.is_video() && !t.is_subtitle())
                 {
-                    return Err("Sample copying requires one picture angle and audio tracks only. Chapter export remains available.".into());
+                    return Err("Sample copying requires one picture angle, audio, and subtitle tracks only. Chapter export remains available.".into());
                 }
-                let mut selection = Vec::new();
-                for t in tracks {
-                    let times = clock(t)?;
+                let mut track_edits = Vec::with_capacity(tracks.len());
+                for (track_idx, t) in tracks.iter().enumerate() {
+                    let (orig_media_start, orig_delay_movie) = edits[track_idx];
+                    if t.is_subtitle() {
+                        track_edits.push(build_subtitle_track_edit(
+                            t,
+                            orig_media_start,
+                            orig_delay_movie,
+                            movie_clock,
+                            cuts,
+                            duration,
+                        )?);
+                        continue;
+                    }
+                    let (decode_ticks, times) =
+                        track_clock(t, orig_media_start, orig_delay_movie, movie_clock)?;
                     let mut kept = Vec::new();
-                    let mut start = 0;
-                    // Round the cumulative removed time on each audio clock, so
-                    // fractional packet differences do not accumulate at joins.
-                    let mut error = 0i64;
-                    for cut in cuts {
-                        let a = times.partition_point(|&v| v < cut.start_ms);
-                        let target = cut.end_ms.saturating_add_signed(error);
-                        let mut b = times.partition_point(|&v| v < target);
-                        if cut.end_ms == self.duration {
-                            b = times.len();
-                        } else if t.is_audio()
+                    let mut cuts_before_first: Vec<Cut> = Vec::new();
+                    let mut start = 0usize;
+                    let mut out_ticks_written = 0u64;
+                    let mut first_elst: Option<(u64, u64)> = None;
+                    let mut removed_ms_so_far = 0u64;
+                    for &cut in cuts {
+                        let a = sample_index_at(t, &times, cut.start_ms, start);
+                        if a < start {
+                            return Err("Cuts overlap on the sample clock".into());
+                        }
+                        if a > start {
+                            if kept.is_empty() {
+                                first_elst = Some(recompute_track_elst(
+                                    t,
+                                    orig_media_start,
+                                    orig_delay_movie,
+                                    movie_clock,
+                                    start,
+                                    decode_ticks[start],
+                                    &cuts_before_first,
+                                )?);
+                            }
+                            for idx in start..a {
+                                kept.push(idx);
+                                out_ticks_written += u64::from(t.sample_durations[idx]);
+                            }
+                        }
+                        if kept.is_empty() {
+                            cuts_before_first.push(cut);
+                        }
+                        removed_ms_so_far += cut.end_ms - cut.start_ms;
+                        let target_ms = if t.is_audio() && !kept.is_empty() {
+                            let (ms_start, d_movie) = first_elst.unwrap();
+                            let delay_track =
+                                scale_round(d_movie, u64::from(t.timescale), movie_clock)?;
+                            let out_end_track = i128::from(delay_track)
+                                + i128::from(out_ticks_written)
+                                - i128::from(ms_start);
+                            let out_end_ms = if out_end_track <= 0 {
+                                0i64
+                            } else {
+                                ms(out_end_track as u64, t.timescale) as i64
+                            };
+                            let desired_out_ms = (cut.end_ms - removed_ms_so_far) as i64;
+                            let drift_ms = out_end_ms - desired_out_ms;
+                            cut.end_ms.saturating_add_signed(drift_ms)
+                        } else {
+                            cut.end_ms
+                        };
+                        let mut b = if cut.end_ms == self.duration {
+                            times.len()
+                        } else {
+                            sample_index_at(t, &times, target_ms, a)
+                        };
+                        if cut.end_ms != self.duration
+                            && t.is_audio()
                             && b > a
                             && b < times.len()
-                            && times[b - 1].abs_diff(target) < times[b].abs_diff(target)
+                            && times[b - 1].abs_diff(target_ms) < times[b].abs_diff(target_ms)
                         {
                             b -= 1;
                         }
-                        if b < a || a < start {
+                        if b < a {
                             return Err("Cuts overlap on the sample clock".into());
-                        }
-                        kept.extend(start..a);
-                        if t.is_audio() && b < times.len() && a < times.len() {
-                            error +=
-                                (cut.end_ms - cut.start_ms) as i64 - (times[b] - times[a]) as i64;
                         }
                         start = b;
                     }
-                    kept.extend(start..t.sizes.len());
-                    selection.push(kept);
+                    if start < t.sizes.len() {
+                        if kept.is_empty() {
+                            first_elst = Some(recompute_track_elst(
+                                t,
+                                orig_media_start,
+                                orig_delay_movie,
+                                movie_clock,
+                                start,
+                                decode_ticks[start],
+                                &cuts_before_first,
+                            )?);
+                        }
+                        kept.extend(start..t.sizes.len());
+                    }
+                    let (media_start, delay_movie) =
+                        first_elst.unwrap_or((orig_media_start, orig_delay_movie));
+                    track_edits.push(TrackEdit {
+                        samples: kept
+                            .into_iter()
+                            .map(|index| SampleEntry::Copy {
+                                index,
+                                duration: None,
+                            })
+                            .collect(),
+                        media_start,
+                        delay_movie,
+                    });
                 }
+                let expected_counts: Vec<usize> = tracks
+                    .iter()
+                    .zip(&track_edits)
+                    .filter(|(t, e)| !(t.is_subtitle() && e.samples.is_empty()))
+                    .map(|(_, e)| e.samples.len())
+                    .collect();
                 let output = File::create(path).map_err(|e| e.to_string())?;
-                mp4::sample_edits::copy_selection(source, output, tracks, &selection, chapters)?;
+                mp4::sample_edits::copy_selection(source, output, tracks, &track_edits, chapters)?;
                 let delivered = mp4::read_tracks(path)?;
-                if delivered.len() != tracks.len()
+                if delivered.len() != expected_counts.len()
                     || delivered
                         .iter()
-                        .zip(&selection)
-                        .any(|(t, k)| t.sizes.len() != k.len())
+                        .zip(&expected_counts)
+                        .any(|(t, &count)| t.sizes.len() != count)
                 {
                     return Err("Incomplete copied movie".into());
                 }
@@ -587,8 +995,39 @@ impl Recording {
                 },
             });
         }
+        let first_sub_track = audio.len() as u64 + 2;
+        let mut sub_events = Vec::new();
+        for (i, sub) in self.subtitles.iter().enumerate() {
+            let track_number = first_sub_track + i as u64;
+            tracks.push(mkv::MkvTrackSpec {
+                track_number,
+                codec_id: sub.codec_id.clone(),
+                codec_private: sub.codec_private.clone(),
+                language: sub.language,
+                name: sub.name.clone(),
+                default_track: false,
+                kind: mkv::MkvTrackKind::Subtitle,
+            });
+            sub_events.extend(trim_mkv_subtitles(track_number, sub, cuts, self.duration));
+        }
+        sub_events.sort_by_key(|e| (e.pts_ms, e.track_number));
+        let mut sub_cursor = 0usize;
+
         let mut writer = mkv::MkvWriter::create(path, "", &tracks)?;
         let mut block = |i: usize, pts: u64, pixels: &[u8]| -> R<()> {
+            while let Some(ev) = sub_events.get(sub_cursor) {
+                if ev.pts_ms > pts {
+                    break;
+                }
+                writer.write_block_with_duration(
+                    ev.track_number,
+                    ev.pts_ms,
+                    ev.duration_ms,
+                    true,
+                    &ev.data,
+                )?;
+                sub_cursor += 1;
+            }
             let start = self.starts[i];
             let end = self.starts.get(i + 1).copied().unwrap_or(self.duration);
             writer.write_block(1, pts, true, pixels)?;
@@ -661,6 +1100,16 @@ impl Recording {
                 block(i, pts, &pixels)?;
             }
         }
+        while let Some(ev) = sub_events.get(sub_cursor) {
+            writer.write_block_with_duration(
+                ev.track_number,
+                ev.pts_ms,
+                ev.duration_ms,
+                true,
+                &ev.data,
+            )?;
+            sub_cursor += 1;
+        }
         let marks: Vec<_> = chapters
             .iter()
             .enumerate()
@@ -673,6 +1122,85 @@ impl Recording {
             .collect();
         writer.finish_with_chapters(Some(duration), &marks)
     }
+}
+
+fn build_subtitle_track_edit(
+    track: &mp4::Mp4Track,
+    orig_media_start: u64,
+    orig_delay_movie: u64,
+    movie_clock: u64,
+    cuts: &[Cut],
+    retained_duration_ms: u64,
+) -> R<TrackEdit> {
+    if track.timescale == 0 || track.sizes.len() != track.sample_durations.len() {
+        return Err("Incomplete subtitle sample timing".into());
+    }
+    let scale = u64::from(track.timescale);
+    let mut cut_ticks = Vec::with_capacity(cuts.len());
+    for c in cuts {
+        cut_ticks.push((
+            scale_round(c.start_ms, scale, 1000)?,
+            scale_round(c.end_ms, scale, 1000)?,
+        ));
+    }
+    let orig_delay_track = i128::from(scale_round(orig_delay_movie, scale, movie_clock)?);
+    let mut samples = Vec::new();
+    let mut first_out_start: Option<u64> = None;
+    let mut decode_tick = 0u64;
+    for (i, &dur) in track.sample_durations.iter().enumerate() {
+        let d_start = decode_tick;
+        let d_end = decode_tick
+            .checked_add(u64::from(dur))
+            .ok_or("Subtitle track duration overflow")?;
+        decode_tick = d_end;
+        if dur == 0 {
+            continue;
+        }
+        let p_start = orig_delay_track + i128::from(d_start) - i128::from(orig_media_start);
+        let p_end = orig_delay_track + i128::from(d_end) - i128::from(orig_media_start);
+        if p_end <= 0 {
+            continue;
+        }
+        let vis_start = p_start.max(0) as u64;
+        let vis_end = p_end as u64;
+        let out_start = map_ticks(vis_start, &cut_ticks);
+        let out_end = map_ticks(vis_end, &cut_ticks);
+        if out_end <= out_start {
+            continue;
+        }
+        let new_dur =
+            u32::try_from(out_end - out_start).map_err(|_| "Subtitle duration overflow")?;
+        first_out_start.get_or_insert(out_start);
+        samples.push(SampleEntry::Copy {
+            index: i,
+            duration: Some(new_dur),
+        });
+    }
+    if samples.is_empty() {
+        if matches!(track.codec.as_str(), "tx3g" | "mp4s" | "text") {
+            let retained_ticks = scale_round(retained_duration_ms, scale, 1000)?
+                .clamp(1, u64::from(u32::MAX)) as u32;
+            samples.push(SampleEntry::Synthetic {
+                data: vec![0x00, 0x00],
+                duration: retained_ticks,
+            });
+        }
+        return Ok(TrackEdit {
+            samples,
+            media_start: 0,
+            delay_movie: 0,
+        });
+    }
+    let delay_movie = if cuts.is_empty() && orig_media_start == 0 {
+        orig_delay_movie
+    } else {
+        scale_round(first_out_start.unwrap_or(0), movie_clock, scale)?
+    };
+    Ok(TrackEdit {
+        samples,
+        media_start: 0,
+        delay_movie,
+    })
 }
 
 fn sample_at(sound: &Soundtrack, time: u64) -> usize {

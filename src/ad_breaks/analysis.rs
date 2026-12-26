@@ -287,7 +287,78 @@ pub(super) struct Detection {
     cues: Vec<&'static str>,
 }
 
-fn candidate(bins: &[Bin], left: Gap, right: Gap, cfg: &Thresholds) -> Option<Detection> {
+#[derive(Default)]
+struct Prefix {
+    audio_count: Vec<u64>,
+    audio_db: Vec<i64>,
+    audio_bands: Vec<[u64; BANDS]>,
+    scene_count: Vec<usize>,
+    repeated_count: Vec<usize>,
+}
+
+impl Prefix {
+    fn build(bins: &[Bin], cfg: &Thresholds) -> Self {
+        let len = bins.len() + 1;
+        let mut audio_count = Vec::with_capacity(len);
+        let mut audio_db = Vec::with_capacity(len);
+        let mut audio_bands = Vec::with_capacity(len);
+        let mut scene_count = Vec::with_capacity(len);
+        let mut repeated_count = Vec::with_capacity(len);
+        audio_count.push(0);
+        audio_db.push(0);
+        audio_bands.push([0; BANDS]);
+        scene_count.push(0);
+        repeated_count.push(0);
+        for b in bins {
+            let mut ac = *audio_count.last().unwrap();
+            let mut db = *audio_db.last().unwrap();
+            let mut bands = *audio_bands.last().unwrap();
+            if let Some(a) = b.audio.filter(|a| a.db > cfg.silence_db) {
+                ac += 1;
+                db += i64::from(a.db);
+                for (sum, v) in bands.iter_mut().zip(a.bands) {
+                    *sum += u64::from(v);
+                }
+            }
+            audio_count.push(ac);
+            audio_db.push(db);
+            audio_bands.push(bands);
+            scene_count.push(scene_count.last().unwrap() + usize::from(b.scene && !b.black()));
+            repeated_count.push(repeated_count.last().unwrap() + usize::from(b.repeated));
+        }
+        Self {
+            audio_count,
+            audio_db,
+            audio_bands,
+            scene_count,
+            repeated_count,
+        }
+    }
+
+    fn average(&self, start: usize, end: usize) -> Option<Audio> {
+        let count = self.audio_count[end] - self.audio_count[start];
+        if count == 0 {
+            return None;
+        }
+        let db = self.audio_db[end] - self.audio_db[start];
+        let mut bands = [0u8; BANDS];
+        for k in 0..BANDS {
+            bands[k] = ((self.audio_bands[end][k] - self.audio_bands[start][k]) / count) as u8;
+        }
+        Some(Audio {
+            db: (db / count as i64) as i32,
+            bands,
+        })
+    }
+}
+
+fn candidate(
+    bins: &[Bin],
+    prefix: &Prefix,
+    left: Gap,
+    right: Gap,
+    cfg: &Thresholds,
+) -> Option<Detection> {
     let start = left.end_ms.div_ceil(BIN) as usize;
     let end = (right.start_ms / BIN) as usize;
     if start >= end {
@@ -295,9 +366,11 @@ fn candidate(bins: &[Bin], left: Gap, right: Gap, cfg: &Thresholds) -> Option<De
     }
     let l = (left.start_ms / BIN) as usize;
     let r = right.end_ms.div_ceil(BIN) as usize;
-    let before = &bins[l.saturating_sub(30)..l];
+    let before_start = l.saturating_sub(30);
+    let after_end = (r + 30).min(bins.len());
+    let before = &bins[before_start..l];
     let inside = &bins[start..end];
-    let after = &bins[r..(r + 30).min(bins.len())];
+    let after = &bins[r..after_end];
     if before.len() < 3 || after.len() < 3 {
         return None;
     }
@@ -313,9 +386,9 @@ fn candidate(bins: &[Bin], left: Gap, right: Gap, cfg: &Thresholds) -> Option<De
     }
     let mut changed = false;
     if let (Some(a), Some(b), Some(c)) = (
-        average(before, cfg),
-        average(inside, cfg),
-        average(after, cfg),
+        prefix.average(before_start, l),
+        prefix.average(start, end),
+        prefix.average(r, after_end),
     ) {
         let (l1, s1) = difference(a, b);
         let (l2, s2) = difference(c, b);
@@ -336,17 +409,13 @@ fn candidate(bins: &[Bin], left: Gap, right: Gap, cfg: &Thresholds) -> Option<De
         cues.push("logo");
         changed = true;
     }
-    let count = inside
-        .iter()
-        .skip(1)
-        .filter(|b| b.scene && !b.black())
-        .count();
+    let count = prefix.scene_count[end] - prefix.scene_count[start + 1];
     if count >= 3 && count * 30 >= inside.len() {
         score += 20;
         cues.push("scene");
         changed = true;
     }
-    let repeated = inside.iter().filter(|b| b.repeated).count();
+    let repeated = prefix.repeated_count[end] - prefix.repeated_count[start];
     if repeated * 2 >= inside.len() {
         score += 45;
         cues.push("repeat");
@@ -459,12 +528,13 @@ pub(super) fn detect(
         });
     }
     edges.sort_by_key(|g| g.split_ms);
+    let prefix = Prefix::build(&bins, cfg);
     let mut pairs = Vec::new();
     for list in [&gaps, &edges] {
         for (i, &start) in list.iter().enumerate() {
             let later = &list[i + 1..];
             let first = later.partition_point(|end| end.split_ms - start.split_ms < cfg.min_ad_ms);
-            for &end in later[first..].iter().take(6) {
+            for &end in &later[first..] {
                 let elapsed = end.split_ms - start.split_ms;
                 if elapsed > cfg.max_ad_ms {
                     break;
@@ -479,7 +549,7 @@ pub(super) fn detect(
         &active_topology(false),
         "Commercial intervals",
         &pairs,
-        |(a, b)| candidate(&bins, *a, *b, cfg),
+        |(a, b)| candidate(&bins, &prefix, *a, *b, cfg),
     );
     let mut choices: Vec<_> = scored.into_iter().flatten().collect();
     choices.sort_by_key(|d| (std::cmp::Reverse(d.score), d.cut.start_ms, d.cut.end_ms));
@@ -589,5 +659,43 @@ mod tests {
         }
         cfg.score = 66;
         assert!(detect(20000, Some((&track, 0)), vec![], &cfg).1.is_empty());
+    }
+
+    #[test]
+    fn multi_gap_ad_pod_with_more_than_six_gaps_is_fully_detected() {
+        // 10s program, then 9 consecutive 10s commercial spots separated by 10
+        // one-second silence gaps (100s ad pod spanning 10 gaps > old 6-gap cap),
+        // followed by 10s returning program.
+        let sr = 8000usize;
+        let total_s = 120usize;
+        let mut samples = Vec::with_capacity(total_s * sr);
+        for s in 0..total_s {
+            let is_gap = s >= 10 && s <= 110 && (s - 10) % 10 == 0;
+            let is_ad = (10..110).contains(&s) && !is_gap;
+            for i in 0..sr {
+                let v = if is_gap {
+                    0.0
+                } else if is_ad {
+                    if i % 4 < 2 { 0.8 } else { -0.8 }
+                } else if i % 64 < 32 {
+                    0.08
+                } else {
+                    -0.08
+                };
+                samples.push(v);
+            }
+        }
+        let track = Soundtrack::new(sr as u32, 1, samples);
+        let cfg = config();
+        let (gaps, decisions) = detect((total_s as u64) * 1000, Some((&track, 0)), vec![], &cfg);
+        assert_eq!(gaps.len(), 11, "expected 11 silence gaps across 10-spot pod");
+        assert_eq!(decisions.len(), 1, "entire multi-gap ad pod must be detected as one break: {decisions:?}");
+        assert_eq!(
+            decisions[0].cut,
+            Cut {
+                start_ms: 10500,
+                end_ms: 110500,
+            }
+        );
     }
 }

@@ -334,6 +334,17 @@ impl MkvWriter {
         keyframe: bool,
         payload: &[u8],
     ) -> R<()> {
+        self.write_block_with_duration(track_number, pts_ms, None, keyframe, payload)
+    }
+
+    pub fn write_block_with_duration(
+        &mut self,
+        track_number: u64,
+        pts_ms: u64,
+        duration_ms: Option<u64>,
+        keyframe: bool,
+        payload: &[u8],
+    ) -> R<()> {
         if !self.tracks_written || payload.is_empty() {
             return Ok(());
         }
@@ -355,12 +366,26 @@ impl MkvWriter {
         let mut block = Vec::with_capacity(payload.len() + 8);
         write_vint_track_num(&mut block, track_number);
         block.extend_from_slice(&rel.to_be_bytes());
-        block.push(if keyframe { 0x80 } else { 0x00 });
-        block.extend_from_slice(payload);
-        let elem = elem_bytes(0xA3, &block); // SimpleBlock
-        self.cluster_buf.extend_from_slice(&elem);
-        if pts_ms > self.max_ts_ms {
-            self.max_ts_ms = pts_ms;
+        if let Some(dur) = duration_ms {
+            block.push(0x00);
+            block.extend_from_slice(payload);
+            let mut grp = Vec::with_capacity(block.len() + 24);
+            grp.extend_from_slice(&elem_bytes(0xA1, &block)); // Block
+            grp.extend_from_slice(&elem_uint(0x9B, dur)); // BlockDuration
+            let elem = elem_bytes(0xA0, &grp); // BlockGroup
+            self.cluster_buf.extend_from_slice(&elem);
+            let end_ms = pts_ms.saturating_add(dur);
+            if end_ms > self.max_ts_ms {
+                self.max_ts_ms = end_ms;
+            }
+        } else {
+            block.push(if keyframe { 0x80 } else { 0x00 });
+            block.extend_from_slice(payload);
+            let elem = elem_bytes(0xA3, &block); // SimpleBlock
+            self.cluster_buf.extend_from_slice(&elem);
+            if pts_ms > self.max_ts_ms {
+                self.max_ts_ms = pts_ms;
+            }
         }
         Ok(())
     }
@@ -1619,6 +1644,221 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
         chapters,
         duration_ms,
     })
+}
+
+/// Extract all HDMV PGS (`0x90`, `S_HDMV/PGS`) subtitle streams and their
+/// Display Sets (aligned to the stream's earliest PTS) from an MPEG-TS / `.m2ts`
+/// transport stream.
+pub fn read_transport_subtitles(path: &Path) -> R<Vec<(MkvDemuxTrack, Vec<MkvBlock>)>> {
+    let total_bytes = std::fs::metadata(path)
+        .map_err(|e| format!("Stat {}: {e}", path.display()))?
+        .len();
+    if total_bytes < 188 {
+        return Ok(Vec::new());
+    }
+    let mut head_file = File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
+    let probe_len = (total_bytes as usize).min(8 * 1024 * 1024);
+    let mut probe_buf = vec![0u8; probe_len];
+    head_file
+        .read_exact(&mut probe_buf)
+        .map_err(|e| format!("Read transport header: {e}"))?;
+    drop(head_file);
+
+    let Some((pkt_size, pkt_prefix)) = super::transport::packet_layout(&probe_buf) else {
+        return Ok(Vec::new());
+    };
+
+    let mut pmt_pid: Option<u16> = None;
+    let mut discovered: BTreeMap<u16, (TsStreamKind, [u8; 3])> = BTreeMap::new();
+    let mut head_pes: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut first_pts_90k: Option<u64> = None;
+
+    for pkt in probe_buf.chunks_exact(pkt_size) {
+        let p = &pkt[pkt_prefix..pkt_prefix + 188];
+        if p[0] != 0x47 || (p[1] & 0x80) != 0 {
+            continue;
+        }
+        let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+        let start = (p[1] & 0x40) != 0;
+        let ctrl = (p[3] >> 4) & 3;
+        if (ctrl & 1) == 0 {
+            continue;
+        }
+        let off = if (ctrl & 2) != 0 {
+            5 + usize::from(p[4])
+        } else {
+            4
+        };
+        let Some(payload) = p.get(off..) else {
+            continue;
+        };
+        if pid == 0 && start && payload.len() >= 13 {
+            let ptr = usize::from(payload[0]);
+            if let Some(sec) = payload.get(1 + ptr..) {
+                if sec.len() >= 12 && sec[0] == 0 {
+                    let slen = ((usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2])) + 3;
+                    let end = slen.min(sec.len()).saturating_sub(4);
+                    for entry in sec[8..end].chunks_exact(4) {
+                        if u16::from_be_bytes([entry[0], entry[1]]) != 0 {
+                            pmt_pid = Some((u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]));
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if Some(pid) == pmt_pid && start && payload.len() >= 17 {
+            let ptr = usize::from(payload[0]);
+            if let Some(sec) = payload.get(1 + ptr..) {
+                let slen = ((usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2])) + 3;
+                if slen <= sec.len() {
+                    for (spid, kind, lang) in parse_pmt_streams(&sec[..slen]) {
+                        discovered.entry(spid).or_insert((kind, lang));
+                    }
+                }
+            }
+        } else if discovered.contains_key(&pid) {
+            if start {
+                if let Some(prev) = head_pes.remove(&pid) {
+                    if let Some((Some(t), _)) = parse_pes_pts_and_payload(&prev) {
+                        first_pts_90k = Some(first_pts_90k.map_or(t, |cur| cur.min(t)));
+                    }
+                }
+                head_pes.insert(pid, payload.to_vec());
+            } else if let Some(buf) = head_pes.get_mut(&pid) {
+                if buf.len() < 1 << 20 {
+                    buf.extend_from_slice(payload);
+                }
+            }
+        }
+    }
+    for (_, prev) in head_pes {
+        if let Some((Some(t), _)) = parse_pes_pts_and_payload(&prev) {
+            first_pts_90k = Some(first_pts_90k.map_or(t, |cur| cur.min(t)));
+        }
+    }
+
+    let sub_pids: BTreeMap<u16, [u8; 3]> = discovered
+        .iter()
+        .filter(|(_, (kind, _))| kind.is_subtitle())
+        .map(|(&pid, &(_, lang))| (pid, lang))
+        .collect();
+    if sub_pids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let origin_90k = first_pts_90k.unwrap_or(0);
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?,
+    );
+    let mut chunk = vec![0u8; pkt_size * 20_000];
+    let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut assemblers: BTreeMap<u16, crate::pgs_subtitles::PgsAssembler> = BTreeMap::new();
+    let mut last_pts_ms: BTreeMap<u16, u64> = BTreeMap::new();
+
+    let flush_sub = |pid: u16,
+                     pes: &[u8],
+                     assemblers: &mut BTreeMap<u16, crate::pgs_subtitles::PgsAssembler>,
+                     last_pts_ms: &mut BTreeMap<u16, u64>| {
+        let Some((pts_opt, payload)) = parse_pes_pts_and_payload(pes) else {
+            return;
+        };
+        let pts_ms = match pts_opt {
+            Some(p) => p.saturating_sub(origin_90k) / 90,
+            None => *last_pts_ms.get(&pid).unwrap_or(&0),
+        };
+        last_pts_ms.insert(pid, pts_ms);
+        if !payload.is_empty() {
+            assemblers.entry(pid).or_default().push_pes_payload(pts_ms, payload);
+        }
+    };
+
+    loop {
+        let mut filled = 0usize;
+        while filled < chunk.len() {
+            let n = reader
+                .read(&mut chunk[filled..])
+                .map_err(|e| format!("Read transport stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled < pkt_size {
+            break;
+        }
+        let aligned = (filled / pkt_size) * pkt_size;
+        for pkt in chunk[..aligned].chunks_exact(pkt_size) {
+            let p = &pkt[pkt_prefix..pkt_prefix + 188];
+            if p[0] != 0x47 || (p[1] & 0x80) != 0 {
+                continue;
+            }
+            let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+            if !sub_pids.contains_key(&pid) {
+                continue;
+            }
+            let start = (p[1] & 0x40) != 0;
+            let ctrl = (p[3] >> 4) & 3;
+            if (ctrl & 1) == 0 {
+                continue;
+            }
+            let off = if (ctrl & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let Some(payload) = p.get(off..) else {
+                continue;
+            };
+            if start {
+                if let Some(prev) = pending.remove(&pid) {
+                    flush_sub(pid, &prev, &mut assemblers, &mut last_pts_ms);
+                }
+                pending.insert(pid, payload.to_vec());
+            } else if let Some(buf) = pending.get_mut(&pid) {
+                buf.extend_from_slice(payload);
+            }
+        }
+    }
+    for (pid, prev) in pending {
+        flush_sub(pid, &prev, &mut assemblers, &mut last_pts_ms);
+    }
+
+    let mut out = Vec::new();
+    for (idx, (&pid, &language)) in sub_pids.iter().enumerate() {
+        let track_number = idx as u64 + 1;
+        let sets = assemblers.remove(&pid).map_or_else(Vec::new, |a| a.finish());
+        if sets.is_empty() {
+            continue;
+        }
+        let blocks = sets
+            .into_iter()
+            .map(|ds| MkvBlock {
+                track_number,
+                pts_ms: ds.pts_ms,
+                duration_ms: None,
+                keyframe: true,
+                data: ds.raw_segments,
+            })
+            .collect();
+        out.push((
+            MkvDemuxTrack {
+                track_number,
+                track_type: 17,
+                codec_id: "S_HDMV/PGS".into(),
+                codec_private: Vec::new(),
+                language,
+                name: "Blu-ray PGS".into(),
+                default_duration_ns: 0,
+                width: 0,
+                height: 0,
+                sample_rate: 0,
+                channels: 0,
+            },
+            blocks,
+        ));
+    }
+    Ok(out)
 }
 
 /// Losslessly remuxes a Matroska (`.mkv`) file holding H.264 video + AC-3/AAC
