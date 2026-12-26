@@ -3590,6 +3590,18 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
+mod streaming_backend {
+    pub(crate) fn publish_live_recorder_vcam_frame(
+        _sequence: u64,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _pts_ms: u64,
+        _bgra: &[u8],
+    ) {}
+}
+
+#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
 #[cfg(windows)]

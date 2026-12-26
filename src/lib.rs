@@ -15,7 +15,7 @@ pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;
 pub mod dazzle_monitor_picker;
 pub mod dazzle_scaling_widgets;
-pub mod dazzle_studio_mixer_widgets;
+pub mod studio_mixer_widgets;
 pub mod dazzle_studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;

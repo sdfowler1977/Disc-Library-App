@@ -972,7 +972,7 @@ impl App {
         let ix = x + 8;
         let iw = w - 16;
 
-        let foot_h = 30;
+        let foot_h = 56;
         let row_h = 44;
         let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
         let pages = tracks.len().div_ceil(visible_rows).max(1);
@@ -1049,6 +1049,7 @@ impl App {
         }
 
         let fy = y + h - foot_h + 2;
+        let fy2 = fy + 28;
         let eq = self.studio_settings.get_bool("audio.eq_enabled").unwrap_or(false);
         let gate = self.studio_settings.get_bool("audio.noise_gate_enabled").unwrap_or(false);
         let comp = self.studio_settings.get_bool("audio.compressor_enabled").unwrap_or(false);
@@ -1091,20 +1092,46 @@ impl App {
         } else {
             format!("{track_count}ch · {}", active_stages.join(" "))
         };
+        let mon_active = self.pro_monitor_stream.is_some();
         c.txt(
             ix,
             fy + 6,
-            (iw - 278).max(32),
+            (iw - 160).max(32),
             &rack_summary,
             11,
             false,
             MUTED,
         );
-        self.btn(c, ix + iw - 274, fy, 68, 24, "pro:cycle_mixer_preset", preset_lbl, if preset != "none" { 2 } else { 0 });
-        self.btn(c, ix + iw - 202, fy, 74, 24, "pro:cycle_audio_restore", ar_lbl, if ar != "off" { 2 } else { 0 });
-        self.btn(c, ix + iw - 124, fy, 64, 24, "cfg:open_audio", "Audio", 0);
-        self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
-        self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
+        self.btn(
+            c,
+            ix + iw - 156,
+            fy,
+            50,
+            24,
+            "pro:monitor_mix",
+            if mon_active { "Mon:On" } else { "Monitor" },
+            if mon_active { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            ix + iw - 102,
+            fy,
+            46,
+            24,
+            "pro:reset_mixer_controls",
+            "Reset",
+            0,
+        );
+        self.btn(c, ix + iw - 52, fy, 24, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 24, fy, 24, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
+
+        let gap2 = 4;
+        let bw1 = ((iw - gap2 * 2) * 34) / 100;
+        let bw2 = ((iw - gap2 * 2) * 34) / 100;
+        let bw3 = iw - bw1 - bw2 - gap2 * 2;
+        self.btn(c, ix, fy2, bw1, 24, "pro:cycle_mixer_preset", preset_lbl, if preset != "none" { 2 } else { 0 });
+        self.btn(c, ix + bw1 + gap2, fy2, bw2, 24, "pro:cycle_audio_restore", ar_lbl, if ar != "off" { 2 } else { 0 });
+        self.btn(c, ix + bw1 + bw2 + gap2 * 2, fy2, bw3, 24, "cfg:open_audio", "Audio", 0);
     }
 
     fn draw_pro_controls_dock(
@@ -1747,6 +1774,70 @@ impl App {
                 self.pro_mixer_page = self.pro_mixer_page.saturating_add(1);
                 Some(Ok(()))
             }
+            "pro:monitor_mix" => {
+                if self.pro_monitor_stream.is_some() {
+                    self.pro_monitor_stream = None;
+                    let _ = crate::sound::operation(
+                        "mixer_widgets",
+                        &serde_json::json!({"action": "stop_monitor"}),
+                    );
+                    self.status = "Audio monitoring stopped.".into();
+                    Some(Ok(()))
+                } else {
+                    let dev = self
+                        .studio_settings
+                        .get_text("audio.monitoring_device")
+                        .unwrap_or_else(|_| "Default".into());
+                    match crate::sound::operation(
+                        "mixer_widgets",
+                        &serde_json::json!({"action": "monitor_mix", "monitor_device": dev}),
+                    ) {
+                        Ok(val) => {
+                            let resolved_name = val["monitor_device"]
+                                .as_str()
+                                .unwrap_or("Default")
+                                .to_owned();
+                            let resolved_id = val["monitor_device_id"]
+                                .as_str()
+                                .unwrap_or(&resolved_name);
+                            match disc_os_ffi::audio_output::MonitorOutputStream::open(Some(
+                                resolved_id,
+                            )) {
+                                Ok(stream) => {
+                                    self.pro_monitor_stream = Some(stream);
+                                    self.status = format!(
+                                        "Live audio monitoring active on {resolved_name}."
+                                    );
+                                    Some(Ok(()))
+                                }
+                                Err(err) => Some(Err(err)),
+                            }
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+            }
+            "pro:reset_mixer_controls" => {
+                self.pro_monitor_stream = None;
+                self.pro_solo_tracks.clear();
+                let (_, existing_tracks) = self.mcp.studio_audio_snapshot();
+                for (tid, _, _) in existing_tracks {
+                    let _ = self.mcp.studio_audio_gain(tid, 0.0);
+                    let _ = self.mcp.studio_audio_mute(tid, Some(false));
+                    let _ = self.mcp.studio_audio_solo(tid, Some(false));
+                }
+                match crate::sound::operation(
+                    "mixer_widgets",
+                    &serde_json::json!({"action": "reset_mixer_controls"}),
+                ) {
+                    Ok(_) => {
+                        let _ = self.reload_studio_settings_from_disk();
+                        self.status = "Audio mixer controls reset to defaults.".into();
+                        Some(Ok(()))
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            }
             "pro:replay_toggle" => {
                 let next = !self
                     .studio_settings
@@ -1850,6 +1941,94 @@ mod pro_workspace_tests {
     fn poll_after_external_write(app: &mut App) {
         thread::sleep(STUDIO_SETTINGS_CHECK_INTERVAL + Duration::from_millis(60));
         app.poll();
+    }
+
+    #[test]
+    fn pro_audio_mixer_dock_wires_monitor_mix_and_reset_actions_with_clean_geometry() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("pro-mixer-dock-actions");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 720);
+        let dock_x = 100;
+        let dock_y = 100;
+        let dock_w = 310;
+        let dock_h = 176;
+        let tracks = vec![(1u64, false, -3.0f64), (2u64, false, 1.5f64)];
+        let levels = std::collections::BTreeMap::new();
+        app.hits.clear();
+        app.draw_pro_audio_mixer_dock(
+            &mut canvas,
+            dock_x,
+            dock_y,
+            dock_w,
+            dock_h,
+            2,
+            &tracks,
+            &levels,
+        );
+        // Verify both declared widget actions are drawn inside the dock bounds with zero overlap.
+        let mut has_monitor = false;
+        let mut has_reset = false;
+        for (idx, h) in app.hits.iter().enumerate() {
+            assert!(
+                h.x >= dock_x
+                    && h.y >= dock_y
+                    && h.x + h.w <= dock_x + dock_w
+                    && h.y + h.h <= dock_y + dock_h,
+                "hit {:?} overflows dock bounds ({dock_x},{dock_y},{dock_w},{dock_h}): ({},{},{},{})",
+                h.action, h.x, h.y, h.w, h.h
+            );
+            assert!(h.h >= 24, "hit {:?} shorter than 24px: {}", h.action, h.h);
+            if h.action == "pro:monitor_mix" {
+                has_monitor = true;
+            }
+            if h.action == "pro:reset_mixer_controls" {
+                has_reset = true;
+            }
+            for other in app.hits.iter().skip(idx + 1) {
+                let overlaps = h.x < other.x + other.w
+                    && other.x < h.x + h.w
+                    && h.y < other.y + other.h
+                    && other.y < h.y + h.h;
+                assert!(
+                    !overlaps,
+                    "buttons {:?} and {:?} overlap in mixer dock",
+                    h.action, other.action
+                );
+            }
+        }
+        assert!(has_monitor, "pro:monitor_mix button must be drawn in mixer dock");
+        assert!(has_reset, "pro:reset_mixer_controls button must be drawn in mixer dock");
+
+        // Exercise live monitor toggle and reset actions end-to-end.
+        let has_os_audio = !disc_os_ffi::audio_output::enumerate_output_devices().is_empty();
+        if has_os_audio {
+            app.action("pro:monitor_mix").expect("start live monitor_mix");
+            assert!(
+                app.pro_monitor_stream.is_some(),
+                "pro:monitor_mix must open live hardware MonitorOutputStream"
+            );
+            let state = crate::sound::operation(
+                "mixer_widgets",
+                &serde_json::json!({"action": "state"}),
+            )
+            .unwrap();
+            assert_eq!(state["monitoring"], true);
+        }
+
+        // Mutate a track and reset via pro:reset_mixer_controls.
+        let _ = app.mcp.studio_audio_gain(1, -6.0);
+        app.action("pro:reset_mixer_controls")
+            .expect("reset_mixer_controls");
+        assert!(app.pro_monitor_stream.is_none());
+        let state = crate::sound::operation(
+            "mixer_widgets",
+            &serde_json::json!({"action": "state"}),
+        )
+        .unwrap();
+        assert_eq!(state["state"], "idle");
+        assert_eq!(state["monitoring"], false);
+        assert_eq!(state["track_count"], 0);
     }
 
     /// The Professional Mode dock must follow `studio.json` writes made

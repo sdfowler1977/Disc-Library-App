@@ -1367,6 +1367,18 @@ fn validate_strict_operation_fields(
         }
         "studio_audio_mixer" | "mixer_widgets" => {
             const ALL_FIELDS: &[&str] = &[
+                "action",
+                "mode",
+                "add_track",
+                "add_tracks",
+                "track_index",
+                "fader_db",
+                "muted",
+                "equalizer",
+                "noise_gate",
+                "monitor_device",
+                "monitor_to_device",
+                "monitor_duration_ms",
                 "source",
                 "tracks",
                 "output",
@@ -1374,6 +1386,8 @@ fn validate_strict_operation_fields(
                 "media",
                 "bitrate_kbps",
                 "name",
+                "source_layout",
+                "spatial_object",
                 "input_trim_db",
                 "polarity_invert",
                 "stereo_width",
@@ -1391,6 +1405,11 @@ fn validate_strict_operation_fields(
                 "eq",
                 "eq_bands",
                 "dynamic_eq",
+                "spectral_dynamic_eq",
+                "phase_mode",
+                "eq_phase_mode",
+                "linear_phase_taps",
+                "eq_linear_phase_taps",
                 "eq_high_pass_hz",
                 "eq_high_pass_slope",
                 "eq_low_pass_hz",
@@ -1405,6 +1424,7 @@ fn validate_strict_operation_fields(
                 "compressor",
                 "sidechain",
                 "de_esser",
+                "plugins",
                 "limiter",
                 "monitor_limiter",
                 "output_limiter",
@@ -1413,6 +1433,9 @@ fn validate_strict_operation_fields(
                 "bus",
                 "bus_level_db",
                 "automation",
+                "compute_backend",
+                "disable_accelerators",
+                "disabled_accelerators",
                 "resource_mode",
                 "resource_policy",
                 "yolo",
@@ -1478,6 +1501,34 @@ fn validate_strict_operation_fields(
                 "release_ms",
                 "channel",
             ];
+            const SPECTRAL_DYNAMIC_EQ_BAND_FIELDS: &[&str] = &[
+                "frequency_hz",
+                "q",
+                "threshold_db",
+                "ratio",
+                "range_db",
+                "attack_ms",
+                "release_ms",
+                "tilt_db_per_oct",
+                "channel",
+            ];
+            const SPATIAL_OBJECT_FIELDS: &[&str] = &[
+                "enabled",
+                "azimuth_deg",
+                "elevation_deg",
+                "distance",
+                "spread",
+                "lfe_send_db",
+                "binaural",
+            ];
+            const DOWNMIX_FIELDS: &[&str] = &[
+                "mode",
+                "center_mix_db",
+                "surround_mix_db",
+                "height_mix_db",
+                "lfe_policy",
+            ];
+            const PLUGIN_SLOT_FIELDS: &[&str] = &["id", "path", "bypass", "mix", "params"];
             const TRANSIENT_SHAPER_FIELDS: &[&str] = &[
                 "enabled",
                 "attack_db",
@@ -1513,6 +1564,8 @@ fn validate_strict_operation_fields(
                 "high_pass_slope",
                 "low_pass_hz",
                 "low_pass_slope",
+                "phase_mode",
+                "linear_phase_taps",
             ];
             const GATE_FIELDS: &[&str] = &[
                 "enabled",
@@ -1575,6 +1628,7 @@ fn validate_strict_operation_fields(
                 "name",
                 "destination",
                 "channels",
+                "layout",
                 "input_trim_db",
                 "polarity_invert",
                 "stereo_width",
@@ -1583,17 +1637,23 @@ fn validate_strict_operation_fields(
                 "mute",
                 "eq",
                 "dynamic_eq",
+                "spectral_dynamic_eq",
                 "transient_shaper",
                 "multiband",
                 "compressor",
                 "limiter",
                 "aux_fx",
+                "plugins",
+                "downmix",
+                "ambisonics_rotation_deg",
                 "routes",
                 "automation",
             ];
             const TRACK_FIELDS: &[&str] = &[
                 "source",
                 "name",
+                "source_layout",
+                "spatial_object",
                 "input_trim_db",
                 "polarity_invert",
                 "stereo_width",
@@ -1610,6 +1670,11 @@ fn validate_strict_operation_fields(
                 "eq",
                 "eq_bands",
                 "dynamic_eq",
+                "spectral_dynamic_eq",
+                "phase_mode",
+                "eq_phase_mode",
+                "linear_phase_taps",
+                "eq_linear_phase_taps",
                 "eq_high_pass_hz",
                 "eq_high_pass_slope",
                 "eq_low_pass_hz",
@@ -1624,6 +1689,7 @@ fn validate_strict_operation_fields(
                 "compressor",
                 "sidechain",
                 "de_esser",
+                "plugins",
                 "routes",
                 "bus",
                 "bus_level_db",
@@ -1710,6 +1776,42 @@ fn validate_strict_operation_fields(
                 }
                 Ok(())
             };
+            let check_spectral_dynamic_eq = |spec_eq: &Value| -> R<()> {
+                if let Some(arr) = spec_eq.as_array() {
+                    for b in arr {
+                        reject_unknown_fields(
+                            b,
+                            "studio_audio_mixer spectral_dynamic_eq",
+                            SPECTRAL_DYNAMIC_EQ_BAND_FIELDS,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            let check_plugins = |plugins: &Value| -> R<()> {
+                if let Some(arr) = plugins.as_array() {
+                    for p in arr {
+                        reject_unknown_fields(p, "studio_audio_mixer plugin", PLUGIN_SLOT_FIELDS)?;
+                    }
+                }
+                Ok(())
+            };
+            let check_spatial_object = |obj: &Value| -> R<()> {
+                if obj.is_object() {
+                    reject_unknown_fields(
+                        obj,
+                        "studio_audio_mixer spatial_object",
+                        SPATIAL_OBJECT_FIELDS,
+                    )?;
+                }
+                Ok(())
+            };
+            let check_downmix = |dm: &Value| -> R<()> {
+                if dm.is_object() {
+                    reject_unknown_fields(dm, "studio_audio_mixer downmix", DOWNMIX_FIELDS)?;
+                }
+                Ok(())
+            };
             let check_multiband = |mb: &Value| -> R<()> {
                 if mb.is_object() {
                     reject_unknown_fields(mb, "studio_audio_mixer multiband", MULTIBAND_FIELDS)?;
@@ -1747,6 +1849,15 @@ fn validate_strict_operation_fields(
                 }
                 if let Some(dyn_eq) = obj.get("dynamic_eq") {
                     check_dynamic_eq(dyn_eq)?;
+                }
+                if let Some(spec_eq) = obj.get("spectral_dynamic_eq") {
+                    check_spectral_dynamic_eq(spec_eq)?;
+                }
+                if let Some(sp) = obj.get("spatial_object") {
+                    check_spatial_object(sp)?;
+                }
+                if let Some(plugins) = obj.get("plugins") {
+                    check_plugins(plugins)?;
                 }
                 if let Some(gate) = obj.get("gate") {
                     if gate.is_object() {
@@ -1806,6 +1917,15 @@ fn validate_strict_operation_fields(
                     }
                     if let Some(dyn_eq) = bus.get("dynamic_eq") {
                         check_dynamic_eq(dyn_eq)?;
+                    }
+                    if let Some(spec_eq) = bus.get("spectral_dynamic_eq") {
+                        check_spectral_dynamic_eq(spec_eq)?;
+                    }
+                    if let Some(plugins) = bus.get("plugins") {
+                        check_plugins(plugins)?;
+                    }
+                    if let Some(dm) = bus.get("downmix") {
+                        check_downmix(dm)?;
                     }
                     if let Some(ts) = bus.get("transient_shaper") {
                         if ts.is_object() {

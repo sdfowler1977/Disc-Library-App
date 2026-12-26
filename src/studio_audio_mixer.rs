@@ -35,10 +35,12 @@
 //! across the cores the machine has, and the results are put back together in
 //! a fixed order, so the same input always produces the same output.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::thread;
+use std::time::Instant;
 
 /// The loudness offset the recommendation applies to every measurement, in
 /// loudness units.
@@ -209,55 +211,197 @@ impl EqKind {
     }
 }
 
-/// The roll-off slope of a high-pass or low-pass filter, built from cascaded
-/// maximally flat Butterworth biquad sections.
+/// The phase processing mode of the parametric equalizer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EqSlope {
-    /// Second-order Butterworth: 12 dB per octave (1 biquad section).
+pub enum EqPhaseMode {
+    /// Minimum-phase cascaded IIR biquads with zero lookahead latency.
     #[default]
-    Db12,
-    /// Fourth-order Butterworth: 24 dB per octave (2 cascaded sections).
-    Db24,
-    /// Eighth-order Butterworth: 48 dB per octave (4 cascaded sections).
-    Db48,
+    ZeroLatency,
+    /// 2x oversampled minimum-phase IIR with polyphase half-band filtering to
+    /// preserve analog high-frequency magnitude and phase accuracy near Nyquist.
+    NaturalPhase,
+    /// Zero-phase-distortion symmetric FIR convolution synthesized from the
+    /// exact combined equalizer magnitude response, compensated automatically
+    /// via Plugin Delay Compensation (PDC).
+    LinearPhase,
 }
 
-impl EqSlope {
-    /// Slope steepness in decibels per octave.
-    pub fn db_per_octave(self) -> u8 {
+impl EqPhaseMode {
+    /// Canonical lowercase key name.
+    pub fn key(self) -> &'static str {
         match self {
-            EqSlope::Db12 => 12,
-            EqSlope::Db24 => 24,
-            EqSlope::Db48 => 48,
+            EqPhaseMode::ZeroLatency => "zero_latency",
+            EqPhaseMode::NaturalPhase => "natural_phase",
+            EqPhaseMode::LinearPhase => "linear_phase",
         }
     }
 
-    /// Parse a slope specified in decibels per octave (`12`, `24`, or `48`).
+    /// Parse an EQ phase mode name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "zero_latency" | "zero" | "minimum_phase" | "min_phase" => Some(EqPhaseMode::ZeroLatency),
+            "natural_phase" | "natural" => Some(EqPhaseMode::NaturalPhase),
+            "linear_phase" | "linear" => Some(EqPhaseMode::LinearPhase),
+            _ => None,
+        }
+    }
+}
+
+/// The roll-off slope of a high-pass or low-pass filter, supporting first-order
+/// 6 dB/oct through 96 dB/oct, Brickwall, and arbitrary fractional slopes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EqSlope {
+    /// First-order filter: 6 dB per octave.
+    Db6,
+    /// Second-order Butterworth: 12 dB per octave (1 biquad section).
+    #[default]
+    Db12,
+    /// Third-order Butterworth: 18 dB per octave (1st-order + 1 biquad section).
+    Db18,
+    /// Fourth-order Butterworth: 24 dB per octave (2 cascaded sections).
+    Db24,
+    /// Fifth-order Butterworth: 30 dB per octave.
+    Db30,
+    /// Sixth-order Butterworth: 36 dB per octave (3 cascaded sections).
+    Db36,
+    /// Eighth-order Butterworth: 48 dB per octave (4 cascaded sections).
+    Db48,
+    /// Twelfth-order Butterworth: 72 dB per octave (6 cascaded sections).
+    Db72,
+    /// Sixteenth-order Butterworth: 96 dB per octave (8 cascaded sections).
+    Db96,
+    /// Ultra-steep brickwall cut (24th-order / 144 dB/oct cascade or sharp FIR wall).
+    Brickwall,
+    /// Fractional slope in tenths of a dB per octave (e.g., `155` = `15.5 dB/oct`).
+    Fractional(u16),
+}
+
+impl EqSlope {
+    /// Slope steepness in decibels per octave (rounded to nearest u8 for compact reports).
+    pub fn db_per_octave(self) -> u8 {
+        match self {
+            EqSlope::Db6 => 6,
+            EqSlope::Db12 => 12,
+            EqSlope::Db18 => 18,
+            EqSlope::Db24 => 24,
+            EqSlope::Db30 => 30,
+            EqSlope::Db36 => 36,
+            EqSlope::Db48 => 48,
+            EqSlope::Db72 => 72,
+            EqSlope::Db96 => 96,
+            EqSlope::Brickwall => 144,
+            EqSlope::Fractional(tenths) => ((u32::from(tenths) + 5) / 10).min(255) as u8,
+        }
+    }
+
+    /// Exact slope steepness in decibels per octave as `f64`.
+    pub fn db_per_octave_f64(self) -> f64 {
+        match self {
+            EqSlope::Fractional(tenths) => f64::from(tenths) * 0.1,
+            other => f64::from(other.db_per_octave()),
+        }
+    }
+
+    /// Parse a slope specified in integer decibels per octave.
     pub fn from_db_per_octave(db: u64) -> Option<Self> {
         match db {
+            6 => Some(EqSlope::Db6),
             12 => Some(EqSlope::Db12),
+            18 => Some(EqSlope::Db18),
             24 => Some(EqSlope::Db24),
+            30 => Some(EqSlope::Db30),
+            36 => Some(EqSlope::Db36),
             48 => Some(EqSlope::Db48),
+            72 => Some(EqSlope::Db72),
+            96 => Some(EqSlope::Db96),
+            144 => Some(EqSlope::Brickwall),
+            v if (3..=144).contains(&v) => Some(EqSlope::Fractional((v * 10) as u16)),
             _ => None,
         }
     }
 
-    /// Exact Butterworth pole Q values for each cascaded second-order stage.
-    fn butterworth_qs(self) -> &'static [f64] {
-        match self {
-            EqSlope::Db12 => &[std::f64::consts::FRAC_1_SQRT_2],
-            EqSlope::Db24 => &[0.541_196_100_146_197, 1.306_562_964_876_376_6],
-            EqSlope::Db48 => &[
-                0.509_795_579_104_159_2,
-                0.601_344_886_935_045_3,
-                0.899_976_223_136_415_6,
-                2.562_915_447_741_506,
-            ],
+    /// Parse a floating-point or fractional slope (`3.0..=144.0` dB/oct).
+    pub fn from_db_per_octave_f64(db: f64) -> Option<Self> {
+        if !db.is_finite() || !(3.0..=144.0).contains(&db) {
+            return None;
         }
+        let tenths = (db * 10.0).round() as u16;
+        match tenths {
+            60 => Some(EqSlope::Db6),
+            120 => Some(EqSlope::Db12),
+            180 => Some(EqSlope::Db18),
+            240 => Some(EqSlope::Db24),
+            300 => Some(EqSlope::Db30),
+            360 => Some(EqSlope::Db36),
+            480 => Some(EqSlope::Db48),
+            720 => Some(EqSlope::Db72),
+            960 => Some(EqSlope::Db96),
+            1440 => Some(EqSlope::Brickwall),
+            other => Some(EqSlope::Fractional(other)),
+        }
+    }
+
+    /// Parse a string slope token (`"6"`, `"12"`, `"18"`, `"24"`, `"30"`, `"36"`,
+    /// `"48"`, `"72"`, `"96"`, `"brickwall"`, or a fractional decimal like `"15.5"`).
+    pub fn parse_str(text: &str) -> Option<Self> {
+        let trimmed = text.trim().to_ascii_lowercase();
+        if trimmed == "brickwall" {
+            return Some(EqSlope::Brickwall);
+        }
+        let cleaned = trimmed
+            .trim_end_matches("db/oct")
+            .trim_end_matches("db")
+            .trim();
+        if let Ok(int_db) = cleaned.parse::<u64>() {
+            return Self::from_db_per_octave(int_db);
+        }
+        cleaned
+            .parse::<f64>()
+            .ok()
+            .and_then(Self::from_db_per_octave_f64)
+    }
+
+    /// Butterworth order `N` (number of poles; `1` = 6 dB/oct, `2` = 12 dB/oct, etc.)
+    /// for integer or rounded filter cascade design.
+    fn butterworth_order(self) -> usize {
+        match self {
+            EqSlope::Db6 => 1,
+            EqSlope::Db12 => 2,
+            EqSlope::Db18 => 3,
+            EqSlope::Db24 => 4,
+            EqSlope::Db30 => 5,
+            EqSlope::Db36 => 6,
+            EqSlope::Db48 => 8,
+            EqSlope::Db72 => 12,
+            EqSlope::Db96 => 16,
+            EqSlope::Brickwall => 24,
+            EqSlope::Fractional(tenths) => {
+                ((f64::from(tenths) * 0.1) / 6.0).round().clamp(1.0, 24.0) as usize
+            }
+        }
+    }
+
+    /// Whether this slope needs a first-order real pole section in addition to
+    /// second-order Butterworth biquad sections.
+    fn has_first_order_stage(self) -> bool {
+        self.butterworth_order() % 2 == 1
+    }
+
+    /// Exact Butterworth pole Q values for each cascaded second-order stage.
+    fn butterworth_qs(self) -> Vec<f64> {
+        let order = self.butterworth_order();
+        let pairs = order / 2;
+        let mut qs = Vec::with_capacity(pairs);
+        for k in 0..pairs {
+            let angle = std::f64::consts::PI * (2.0 * k as f64 + 1.0) / (2.0 * order as f64);
+            let q = 1.0 / (2.0 * angle.cos()).max(1e-9);
+            qs.push(q);
+        }
+        qs
     }
 }
 
-/// Target channel routing for a parametric or dynamic EQ band.
+/// Target channel routing for a parametric, dynamic, or spectral EQ band.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EqChannelTarget {
     /// Process all channels identically (standard linked stereo / multichannel).
@@ -267,33 +411,74 @@ pub enum EqChannelTarget {
     Mid,
     /// Process only the Side (`(L-R)/sqrt(2)`) component of a stereo signal.
     Side,
-    /// Process only the Left channel of a stereo signal.
+    /// Process only the Left channel (`ch 0`).
     Left,
-    /// Process only the Right channel of a stereo signal.
+    /// Process only the Right channel (`ch 1`).
     Right,
+    /// Process only the Center channel (`ch 2` in LCR / 5.1 / 7.1 / immersive beds).
+    Center,
+    /// Process only the LFE channel (`ch 3` in 5.1 / 7.1 / immersive beds).
+    Lfe,
+    /// Process only surround ear-level channels (`ch 4..8` in 5.1 / 7.1 / immersive beds).
+    Surround,
+    /// Process only overhead height channels (`ch >= 8` in 7.1.2 / 7.1.4 / 9.1.6 beds).
+    Height,
+    /// Process a single explicit zero-based channel index.
+    Channel(usize),
 }
 
 impl EqChannelTarget {
     /// Canonical lowercase key name.
-    pub fn key(self) -> &'static str {
+    pub fn key(self) -> String {
         match self {
-            EqChannelTarget::Stereo => "stereo",
-            EqChannelTarget::Mid => "mid",
-            EqChannelTarget::Side => "side",
-            EqChannelTarget::Left => "left",
-            EqChannelTarget::Right => "right",
+            EqChannelTarget::Stereo => "stereo".to_owned(),
+            EqChannelTarget::Mid => "mid".to_owned(),
+            EqChannelTarget::Side => "side".to_owned(),
+            EqChannelTarget::Left => "left".to_owned(),
+            EqChannelTarget::Right => "right".to_owned(),
+            EqChannelTarget::Center => "center".to_owned(),
+            EqChannelTarget::Lfe => "lfe".to_owned(),
+            EqChannelTarget::Surround => "surround".to_owned(),
+            EqChannelTarget::Height => "height".to_owned(),
+            EqChannelTarget::Channel(idx) => format!("ch{idx}"),
         }
     }
 
     /// Parse a channel target name.
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
+        let low = name.trim().to_ascii_lowercase();
+        match low.as_str() {
             "stereo" | "linked" | "all" => Some(EqChannelTarget::Stereo),
             "mid" | "m" => Some(EqChannelTarget::Mid),
             "side" | "s" => Some(EqChannelTarget::Side),
             "left" | "l" => Some(EqChannelTarget::Left),
             "right" | "r" => Some(EqChannelTarget::Right),
-            _ => None,
+            "center" | "centre" | "c" => Some(EqChannelTarget::Center),
+            "lfe" | "sub" => Some(EqChannelTarget::Lfe),
+            "surround" | "surrounds" => Some(EqChannelTarget::Surround),
+            "height" | "heights" | "overhead" | "top" => Some(EqChannelTarget::Height),
+            other => {
+                let digits = other
+                    .strip_prefix("channel:")
+                    .or_else(|| other.strip_prefix("ch:"))
+                    .or_else(|| other.strip_prefix("ch"))?;
+                digits.parse::<usize>().ok().map(EqChannelTarget::Channel)
+            }
+        }
+    }
+
+    /// Return the multichannel indices targeted by non-stereo/non-M/S targets.
+    fn matching_channels(self, total_channels: usize) -> Vec<usize> {
+        match self {
+            EqChannelTarget::Stereo => (0..total_channels).collect(),
+            EqChannelTarget::Left => (0..total_channels.min(1)).collect(),
+            EqChannelTarget::Right => if total_channels >= 2 { vec![1] } else { Vec::new() },
+            EqChannelTarget::Center => if total_channels >= 3 { vec![2] } else { Vec::new() },
+            EqChannelTarget::Lfe => if total_channels >= 4 { vec![3] } else { Vec::new() },
+            EqChannelTarget::Surround => (4..total_channels.min(8)).collect(),
+            EqChannelTarget::Height => (8..total_channels).collect(),
+            EqChannelTarget::Channel(idx) => if idx < total_channels { vec![idx] } else { Vec::new() },
+            EqChannelTarget::Mid | EqChannelTarget::Side => (0..total_channels.min(2)).collect(),
         }
     }
 }
@@ -416,12 +601,17 @@ pub struct EqSettings {
     pub bands: Vec<EqBand>,
     /// The high-pass filter corner, in hertz, when active.
     pub high_pass_hz: Option<f64>,
-    /// The high-pass Butterworth slope (12, 24, or 48 dB/octave).
+    /// The high-pass slope (6..96 dB/oct, Brickwall, or fractional).
     pub high_pass_slope: EqSlope,
     /// The low-pass filter corner, in hertz, when active.
     pub low_pass_hz: Option<f64>,
-    /// The low-pass Butterworth slope (12, 24, or 48 dB/octave).
+    /// The low-pass slope (6..96 dB/oct, Brickwall, or fractional).
     pub low_pass_slope: EqSlope,
+    /// Phase processing mode (`ZeroLatency`, `NaturalPhase`, or `LinearPhase`).
+    pub phase_mode: EqPhaseMode,
+    /// Odd FIR tap count used when `phase_mode == EqPhaseMode::LinearPhase`
+    /// (`65..=4097`, defaults to `513`).
+    pub linear_phase_taps: usize,
 }
 
 impl Default for EqSettings {
@@ -436,6 +626,8 @@ impl Default for EqSettings {
             high_pass_slope: EqSlope::Db12,
             low_pass_hz: None,
             low_pass_slope: EqSlope::Db12,
+            phase_mode: EqPhaseMode::ZeroLatency,
+            linear_phase_taps: 513,
         }
     }
 }
@@ -444,23 +636,74 @@ impl EqSettings {
     /// Exact steady-state magnitude response of this equalizer at
     /// `frequency_hz` and `sample_rate`, in decibels.
     pub fn magnitude_db(&self, frequency_hz: f64, sample_rate: u32) -> f64 {
+        let mag = self.magnitude_linear(frequency_hz, sample_rate);
+        20.0 * mag.max(1e-15).log10()
+    }
+
+    /// Exact steady-state linear magnitude response `|H(f)|` of this equalizer,
+    /// supporting arbitrary fractional slopes and brickwall transitions.
+    pub fn magnitude_linear(&self, frequency_hz: f64, sample_rate: u32) -> f64 {
         let rate = sample_rate.max(1) as f64;
-        let omega = 2.0 * std::f64::consts::PI * frequency_hz.clamp(0.0, rate * 0.5) / rate;
+        let eval_rate = match self.phase_mode {
+            EqPhaseMode::NaturalPhase => rate * 2.0,
+            _ => rate,
+        };
+        let clamped_f = frequency_hz.clamp(0.0, rate * 0.5);
+        let omega = 2.0 * std::f64::consts::PI * clamped_f / eval_rate;
         let mut mag_sq = 1.0f64;
         if let Some(hp) = self.high_pass_hz.filter(|f| f.is_finite() && *f > 0.0) {
-            for &q in self.high_pass_slope.butterworth_qs() {
-                mag_sq *= biquad_high_pass_q_coefficients(hp, q, rate).magnitude_squared(omega);
-            }
+            mag_sq *= slope_high_pass_mag_sq(hp, self.high_pass_slope, clamped_f, omega, eval_rate);
         }
         for band in &self.bands {
-            mag_sq *= band_coefficients(*band, rate).magnitude_squared(omega);
+            mag_sq *= band_coefficients(*band, eval_rate).magnitude_squared(omega);
         }
         if let Some(lp) = self.low_pass_hz.filter(|f| f.is_finite() && *f > 0.0) {
-            for &q in self.low_pass_slope.butterworth_qs() {
-                mag_sq *= biquad_low_pass_q_coefficients(lp, q, rate).magnitude_squared(omega);
-            }
+            mag_sq *= slope_low_pass_mag_sq(lp, self.low_pass_slope, clamped_f, omega, eval_rate);
         }
-        10.0 * mag_sq.max(1e-30).log10()
+        mag_sq.max(1e-30).sqrt()
+    }
+}
+
+/// One STFT per-bin spectral dynamic EQ band.
+///
+/// Tracks per-bin energy inside the band's frequency region and attenuates or
+/// expands only the individual resonant/exceeding spectral bins while leaving
+/// adjacent frequencies untouched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpectralDynamicEqBand {
+    /// Center frequency of the spectral region, in hertz.
+    pub frequency_hz: f64,
+    /// Bandwidth Q controlling the Gaussian frequency selectivity around `frequency_hz`.
+    pub q: f64,
+    /// Per-bin threshold in dBFS above which spectral dynamics engage.
+    pub threshold_db: f64,
+    /// Dynamic slope ratio (`>= 1.0`).
+    pub ratio: f64,
+    /// Maximum per-bin gain excursion in dB (negative = attenuation, positive = expansion).
+    pub range_db: f64,
+    /// Per-bin attack smoothing time constant, in milliseconds.
+    pub attack_ms: f64,
+    /// Per-bin release smoothing time constant, in milliseconds.
+    pub release_ms: f64,
+    /// Optional spectral tilt weighting (dB/octave around 1 kHz; default `3.0` dB/oct pink tilt).
+    pub tilt_db_per_oct: f64,
+    /// Target channel / Mid-Side / immersive speaker subset.
+    pub channel: EqChannelTarget,
+}
+
+impl Default for SpectralDynamicEqBand {
+    fn default() -> Self {
+        SpectralDynamicEqBand {
+            frequency_hz: 3500.0,
+            q: 1.4,
+            threshold_db: -32.0,
+            ratio: 3.5,
+            range_db: -9.0,
+            attack_ms: 8.0,
+            release_ms: 90.0,
+            tilt_db_per_oct: 3.0,
+            channel: EqChannelTarget::Stereo,
+        }
     }
 }
 
@@ -879,6 +1122,498 @@ pub enum AutomationTarget {
         /// Destination bus index of the automated send.
         bus: usize,
     },
+    /// 3D spatial object azimuth in degrees (`-180.0..=180.0`, 0 = front).
+    SpatialAzimuthDeg,
+    /// 3D spatial object elevation in degrees (`-90.0..=90.0`, +90 = zenith).
+    SpatialElevationDeg,
+    /// 3D spatial object distance factor (`0.1..=10.0`).
+    SpatialDistance,
+}
+
+/// Speaker bed, Ambisonics soundfield, or binaural spatial layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerLayout {
+    /// 1.0 Mono (`C`).
+    Mono,
+    /// 2.0 Stereo (`L, R`).
+    Stereo,
+    /// 3.0 Front LCR (`L, R, C`).
+    Lcr,
+    /// 4.0 Quadraphonic (`L, R, Ls, Rs`).
+    Quad,
+    /// 5.1 Surround (`L, R, C, LFE, Ls, Rs`).
+    Surround51,
+    /// 7.1 Surround (`L, R, C, LFE, Ls, Rs, Lrs, Rrs`).
+    Surround71,
+    /// 7.1.2 Immersive bed (`7.1 + Ltf, Rtf`).
+    Immersive712,
+    /// 7.1.4 Immersive bed (`7.1 + Ltf, Rtf, Ltr, Rtr`).
+    Immersive714,
+    /// 9.1.6 Immersive bed (`7.1 + Lw, Rw + Ltf, Rtf, Ltm, Rtm, Ltr, Rtr`).
+    Immersive916,
+    /// First-Order Ambisonics (ACN/SN3D, 4 channels: `W, Y, Z, X`).
+    AmbisonicsFoa,
+    /// Third-Order Ambisonics (ACN/SN3D, 16 channels).
+    AmbisonicsHoa3,
+    /// 2-channel Binaural HRTF headphone mix (`L_ear, R_ear`).
+    Binaural,
+}
+
+impl SpeakerLayout {
+    /// Exact channel count carried by this spatial layout.
+    pub const fn channels(self) -> usize {
+        match self {
+            SpeakerLayout::Mono => 1,
+            SpeakerLayout::Stereo | SpeakerLayout::Binaural => 2,
+            SpeakerLayout::Lcr => 3,
+            SpeakerLayout::Quad | SpeakerLayout::AmbisonicsFoa => 4,
+            SpeakerLayout::Surround51 => 6,
+            SpeakerLayout::Surround71 => 8,
+            SpeakerLayout::Immersive712 => 10,
+            SpeakerLayout::Immersive714 => 12,
+            SpeakerLayout::Immersive916 | SpeakerLayout::AmbisonicsHoa3 => 16,
+        }
+    }
+
+    /// Canonical lowercase key name used in JSON and reports.
+    pub const fn key(self) -> &'static str {
+        match self {
+            SpeakerLayout::Mono => "mono",
+            SpeakerLayout::Stereo => "stereo",
+            SpeakerLayout::Lcr => "lcr",
+            SpeakerLayout::Quad => "quad",
+            SpeakerLayout::Surround51 => "5.1",
+            SpeakerLayout::Surround71 => "7.1",
+            SpeakerLayout::Immersive712 => "7.1.2",
+            SpeakerLayout::Immersive714 => "7.1.4",
+            SpeakerLayout::Immersive916 => "9.1.6",
+            SpeakerLayout::AmbisonicsFoa => "foa",
+            SpeakerLayout::AmbisonicsHoa3 => "hoa3",
+            SpeakerLayout::Binaural => "binaural",
+        }
+    }
+
+    /// Parse a canonical or alias speaker layout name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "mono" | "1.0" => Some(SpeakerLayout::Mono),
+            "stereo" | "2.0" => Some(SpeakerLayout::Stereo),
+            "lcr" | "3.0" => Some(SpeakerLayout::Lcr),
+            "quad" | "4.0" => Some(SpeakerLayout::Quad),
+            "5.1" | "surround_51" | "surround51" => Some(SpeakerLayout::Surround51),
+            "7.1" | "surround_71" | "surround71" => Some(SpeakerLayout::Surround71),
+            "7.1.2" | "bed_712" | "immersive_712" => Some(SpeakerLayout::Immersive712),
+            "7.1.4" | "bed_714" | "immersive_714" => Some(SpeakerLayout::Immersive714),
+            "9.1.6" | "bed_916" | "immersive_916" => Some(SpeakerLayout::Immersive916),
+            "foa" | "ambisonics_foa" | "ambisonics_1" | "bformat" => {
+                Some(SpeakerLayout::AmbisonicsFoa)
+            }
+            "hoa3" | "ambisonics_hoa3" | "ambisonics_3" | "hoa" => {
+                Some(SpeakerLayout::AmbisonicsHoa3)
+            }
+            "binaural" | "hrtf" | "headphones" => Some(SpeakerLayout::Binaural),
+            _ => None,
+        }
+    }
+
+    /// Infer a default speaker layout from a raw channel count when no explicit
+    /// layout was specified.
+    pub const fn from_channels(channels: usize) -> Option<Self> {
+        match channels {
+            1 => Some(SpeakerLayout::Mono),
+            2 => Some(SpeakerLayout::Stereo),
+            3 => Some(SpeakerLayout::Lcr),
+            4 => Some(SpeakerLayout::Quad),
+            6 => Some(SpeakerLayout::Surround51),
+            8 => Some(SpeakerLayout::Surround71),
+            10 => Some(SpeakerLayout::Immersive712),
+            12 => Some(SpeakerLayout::Immersive714),
+            16 => Some(SpeakerLayout::Immersive916),
+            _ => None,
+        }
+    }
+
+    /// True for Ambisonics B-format (ACN/SN3D) layouts.
+    pub const fn is_ambisonics(self) -> bool {
+        matches!(self, SpeakerLayout::AmbisonicsFoa | SpeakerLayout::AmbisonicsHoa3)
+    }
+
+    /// Ambisonics order (`1` for FOA, `3` for HOA3).
+    pub const fn ambisonics_order(self) -> usize {
+        match self {
+            SpeakerLayout::AmbisonicsFoa => 1,
+            SpeakerLayout::AmbisonicsHoa3 => 3,
+            _ => 0,
+        }
+    }
+
+    /// ITU-R BS.2051 speaker angular coordinates `(azimuth_deg, elevation_deg, is_lfe)`
+    /// for every channel in a speaker bed layout (`azimuth < 0` is left, `> 0` is right).
+    pub fn speaker_positions(self) -> &'static [(f64, f64, bool)] {
+        match self {
+            SpeakerLayout::Mono => &[(0.0, 0.0, false)],
+            SpeakerLayout::Stereo | SpeakerLayout::Binaural => {
+                &[(-30.0, 0.0, false), (30.0, 0.0, false)]
+            }
+            SpeakerLayout::Lcr => &[(-30.0, 0.0, false), (30.0, 0.0, false), (0.0, 0.0, false)],
+            SpeakerLayout::Quad => &[
+                (-45.0, 0.0, false),
+                (45.0, 0.0, false),
+                (-135.0, 0.0, false),
+                (135.0, 0.0, false),
+            ],
+            SpeakerLayout::Surround51 => &[
+                (-30.0, 0.0, false),  // L
+                (30.0, 0.0, false),   // R
+                (0.0, 0.0, false),    // C
+                (0.0, -15.0, true),   // LFE
+                (-110.0, 0.0, false), // Ls
+                (110.0, 0.0, false),  // Rs
+            ],
+            SpeakerLayout::Surround71 => &[
+                (-30.0, 0.0, false),  // L
+                (30.0, 0.0, false),   // R
+                (0.0, 0.0, false),    // C
+                (0.0, -15.0, true),   // LFE
+                (-90.0, 0.0, false),  // Ls
+                (90.0, 0.0, false),   // Rs
+                (-150.0, 0.0, false), // Lrs
+                (150.0, 0.0, false),  // Rrs
+            ],
+            SpeakerLayout::Immersive712 => &[
+                (-30.0, 0.0, false),
+                (30.0, 0.0, false),
+                (0.0, 0.0, false),
+                (0.0, -15.0, true),
+                (-90.0, 0.0, false),
+                (90.0, 0.0, false),
+                (-150.0, 0.0, false),
+                (150.0, 0.0, false),
+                (-45.0, 45.0, false), // Ltf
+                (45.0, 45.0, false),  // Rtf
+            ],
+            SpeakerLayout::Immersive714 => &[
+                (-30.0, 0.0, false),
+                (30.0, 0.0, false),
+                (0.0, 0.0, false),
+                (0.0, -15.0, true),
+                (-90.0, 0.0, false),
+                (90.0, 0.0, false),
+                (-150.0, 0.0, false),
+                (150.0, 0.0, false),
+                (-45.0, 45.0, false),  // Ltf
+                (45.0, 45.0, false),   // Rtf
+                (-135.0, 45.0, false), // Ltr
+                (135.0, 45.0, false),  // Rtr
+            ],
+            SpeakerLayout::Immersive916 => &[
+                (-30.0, 0.0, false),
+                (30.0, 0.0, false),
+                (0.0, 0.0, false),
+                (0.0, -15.0, true),
+                (-90.0, 0.0, false),
+                (90.0, 0.0, false),
+                (-150.0, 0.0, false),
+                (150.0, 0.0, false),
+                (-60.0, 0.0, false),   // Lw
+                (60.0, 0.0, false),    // Rw
+                (-45.0, 45.0, false),  // Ltf
+                (45.0, 45.0, false),   // Rtf
+                (-90.0, 45.0, false),  // Ltm
+                (90.0, 45.0, false),   // Rtm
+                (-135.0, 45.0, false), // Ltr
+                (135.0, 45.0, false),  // Rtr
+            ],
+            SpeakerLayout::AmbisonicsFoa | SpeakerLayout::AmbisonicsHoa3 => &[],
+        }
+    }
+}
+
+/// 3D spatial audio object positioning attached to a track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialObjectSettings {
+    /// Horizontal azimuth angle in degrees (`-180..=180`, `0` = front, `-90` = left, `+90` = right).
+    pub azimuth_deg: f64,
+    /// Vertical elevation angle in degrees (`-90..=90`, `0` = ear level, `+90` = overhead).
+    pub elevation_deg: f64,
+    /// Source distance relative to listening sweet spot (`0.1..=10.0`, default `1.0`).
+    pub distance: f64,
+    /// Angular spread / diffusivity (`0.0` = point source, `1.0` = diffuse across bed).
+    pub spread: f64,
+    /// Dedicated LFE send level in dB (`-inf` disables LFE send).
+    pub lfe_send_db: f64,
+    /// When true, renders through binaural HRTF even onto a generic 2-channel bus.
+    pub binaural: bool,
+}
+
+impl Default for SpatialObjectSettings {
+    fn default() -> Self {
+        SpatialObjectSettings {
+            azimuth_deg: 0.0,
+            elevation_deg: 0.0,
+            distance: 1.0,
+            spread: 0.0,
+            lfe_send_db: f64::NEG_INFINITY,
+            binaural: false,
+        }
+    }
+}
+
+/// Stereo fold-down matrix style for layout-aware downmixing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownmixMode {
+    /// Standard ITU-R BS.775 Lo/Ro stereo downmix.
+    #[default]
+    LoRo,
+    /// Matrix-compatible Lt/Rt stereo downmix with surround phase shift.
+    LtRt,
+    /// Binaural HRTF virtual-speaker headphone rendering.
+    Binaural,
+}
+
+impl DownmixMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            DownmixMode::LoRo => "lo_ro",
+            DownmixMode::LtRt => "lt_rt",
+            DownmixMode::Binaural => "binaural",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lo_ro" | "loro" | "standard" | "itu" => Some(DownmixMode::LoRo),
+            "lt_rt" | "ltrt" | "matrix" => Some(DownmixMode::LtRt),
+            "binaural" | "hrtf" => Some(DownmixMode::Binaural),
+            _ => None,
+        }
+    }
+}
+
+/// How the LFE channel is handled during layout-aware downmix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LfeDownmixPolicy {
+    /// Drop LFE when folding into layouts without an LFE channel (ITU-R BS.775 default).
+    #[default]
+    Drop,
+    /// Fold LFE into front L/R attenuated by -10 dB.
+    FoldMinus10Db,
+    /// Preserve LFE at -3 dB into front L/R.
+    FoldMinus3Db,
+}
+
+impl LfeDownmixPolicy {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "drop" | "off" | "exclude" => Some(LfeDownmixPolicy::Drop),
+            "fold_minus_10db" | "fold_10" | "minus_10db" => Some(LfeDownmixPolicy::FoldMinus10Db),
+            "fold_minus_3db" | "fold_3" | "minus_3db" => Some(LfeDownmixPolicy::FoldMinus3Db),
+            _ => None,
+        }
+    }
+}
+
+/// Configurable layout-aware downmix parameters attached to a bus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DownmixSettings {
+    /// Downmix fold-down style (`LoRo`, `LtRt`, or `Binaural`).
+    pub mode: DownmixMode,
+    /// Center-to-L/R fold-down gain in dB (default `-3.0` dB).
+    pub center_mix_db: f64,
+    /// Surround-to-front fold-down gain in dB (default `-3.0` dB).
+    pub surround_mix_db: f64,
+    /// Height-to-bed fold-down gain in dB (default `-3.0` dB).
+    pub height_mix_db: f64,
+    /// LFE handling policy when folding down to a layout without an LFE channel.
+    pub lfe_policy: LfeDownmixPolicy,
+}
+
+impl Default for DownmixSettings {
+    fn default() -> Self {
+        DownmixSettings {
+            mode: DownmixMode::LoRo,
+            center_mix_db: -3.0,
+            surround_mix_db: -3.0,
+            height_mix_db: -3.0,
+            lfe_policy: LfeDownmixPolicy::Drop,
+        }
+    }
+}
+
+/// One insert plugin slot on a track or bus (built-in native Rust DSP module
+/// OR an explicitly user-supplied local CLAP / native C-ABI plugin binary).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSlotSettings {
+    /// Built-in module identifier (e.g. `"builtin:tape_saturator"`) or `"external"`.
+    pub id: String,
+    /// Optional explicit local file path for a user-supplied CLAP or native C-ABI library.
+    pub path: Option<String>,
+    /// Bypass this plugin slot cleanly without removing it from the rack.
+    pub bypass: bool,
+    /// Parallel wet/dry blend (`1.0` = 100% wet, `0.0` = 100% dry).
+    pub mix: f64,
+    /// Named floating-point parameters passed to the plugin slot.
+    pub params: BTreeMap<String, f64>,
+}
+
+impl Default for PluginSlotSettings {
+    fn default() -> Self {
+        PluginSlotSettings {
+            id: "builtin:tape_saturator".to_owned(),
+            path: None,
+            bypass: false,
+            mix: 1.0,
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+/// Execution telemetry recorded for one active plugin slot during a mix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginExecutionReport {
+    pub owner: String,
+    pub id: String,
+    pub name: String,
+    pub abi: String,
+    pub bypassed: bool,
+    pub latency_frames: usize,
+}
+
+/// Catalog of built-in pure-Rust DSP rack plugins (zero external runtime dependency).
+pub fn builtin_plugins_json() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "id": "builtin:tape_saturator",
+            "name": "Tape Saturator",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["drive", "bias", "tone_hz"]
+        }),
+        serde_json::json!({
+            "id": "builtin:stereo_imager",
+            "name": "Multiband Stereo Imager",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["width", "mono_below_hz"]
+        }),
+        serde_json::json!({
+            "id": "builtin:chorus_ensemble",
+            "name": "Chorus Ensemble",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["rate_hz", "depth_ms", "voices"]
+        }),
+        serde_json::json!({
+            "id": "builtin:harmonic_exciter",
+            "name": "Harmonic Exciter",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["cutoff_hz", "drive", "harmonics"]
+        }),
+        serde_json::json!({
+            "id": "builtin:convolution_reverb",
+            "name": "Convolution Room Reverb",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["decay_seconds", "damping", "pre_delay_ms"]
+        }),
+        serde_json::json!({
+            "id": "builtin:dc_blocker",
+            "name": "DC Blocker & Sub Phase Align",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["cutoff_hz"]
+        }),
+    ]
+}
+
+/// User compute backend selection preference for mixer DSP execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComputeBackendPreference {
+    /// Discover and negotiate all supported host compute devices automatically.
+    #[default]
+    Auto,
+    /// Execute exclusively on the multicore CPU SIMD baseline.
+    Cpu,
+    /// Prefer a discovered GPU accelerator when compatible, with truthful CPU fallback.
+    Gpu,
+    /// Prefer a discovered dedicated NPU accelerator when compatible, with truthful CPU fallback.
+    Npu,
+    /// Prefer a discovered CDSP/signal processor when compatible, with truthful CPU fallback.
+    Dsp,
+}
+
+impl ComputeBackendPreference {
+    pub fn key(self) -> &'static str {
+        match self {
+            ComputeBackendPreference::Auto => "auto",
+            ComputeBackendPreference::Cpu => "cpu",
+            ComputeBackendPreference::Gpu => "gpu",
+            ComputeBackendPreference::Npu => "npu",
+            ComputeBackendPreference::Dsp => "dsp",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(ComputeBackendPreference::Auto),
+            "cpu" => Some(ComputeBackendPreference::Cpu),
+            "gpu" => Some(ComputeBackendPreference::Gpu),
+            "npu" => Some(ComputeBackendPreference::Npu),
+            "dsp" | "cdsp" => Some(ComputeBackendPreference::Dsp),
+            _ => None,
+        }
+    }
+}
+
+/// Per-mixer compute policy allowing explicit accelerator opt-out without
+/// disabling unrelated devices or the multicore CPU baseline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComputePolicy {
+    pub preferred_backend: ComputeBackendPreference,
+    pub disabled_accelerators: Vec<String>,
+}
+
+/// One OS-discovered heterogeneous compute accelerator (GPU, NPU, or DSP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredAccelerator {
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_bytes: u64,
+    pub shared_bytes: u64,
+    pub unified_memory: bool,
+    pub compute_capable: bool,
+    pub ml_engine_count: usize,
+    pub enabled: bool,
+}
+
+/// Measured execution receipt reporting the actual compute device, memory
+/// residency, zero-copy/transfer bytes, timing, precision, and any fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComputeExecutionReceipt {
+    pub executed_device: String,
+    pub executed_engine: String,
+    pub requested_backend: String,
+    pub memory_residency: String,
+    pub unified_memory: bool,
+    pub system_memory_bytes: u64,
+    pub accelerator_dedicated_bytes: u64,
+    pub accelerator_shared_bytes: u64,
+    pub effective_memory_bytes: u64,
+    pub bytes_processed: u64,
+    pub transfer_bytes: u64,
+    pub execution_time_us: u64,
+    pub precision: &'static str,
+    pub cpu_arch: &'static str,
+    pub simd_backend: &'static str,
+    pub vector_width_bits: u32,
+    pub vector_extensions: Vec<&'static str>,
+    pub matrix_extensions: Vec<&'static str>,
+    pub discovered_accelerators: Vec<DiscoveredAccelerator>,
+    pub fallback_reason: Option<String>,
 }
 
 /// One timestamped automation keyframe.
@@ -983,6 +1718,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db24,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: Some(GateSettings {
                 threshold_db: -45.0,
@@ -1038,6 +1775,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db12,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: None,
             compressor: Some(CompressorSettings {
@@ -1074,6 +1813,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db12,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: None,
             compressor: Some(CompressorSettings {
@@ -1110,6 +1851,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db12,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: None,
             compressor: Some(CompressorSettings {
@@ -1147,6 +1890,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db24,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: Some(GateSettings {
                 threshold_db: -42.0,
@@ -1202,6 +1947,8 @@ pub fn preset_chains() -> Vec<PresetChain> {
                 high_pass_slope: EqSlope::Db24,
                 low_pass_hz: None,
                 low_pass_slope: EqSlope::Db12,
+                phase_mode: EqPhaseMode::ZeroLatency,
+                linear_phase_taps: 513,
             },
             gate: Some(GateSettings {
                 threshold_db: -44.0,
@@ -1424,6 +2171,8 @@ pub struct TrackSettings {
     pub eq: EqSettings,
     /// Optional dynamic EQ bands applied after static EQ.
     pub dynamic_eq: Vec<DynamicEqBand>,
+    /// Optional STFT per-bin spectral dynamic EQ bands.
+    pub spectral_dynamic_eq: Vec<SpectralDynamicEqBand>,
     /// The gate of the track, when it has one.
     pub gate: Option<GateSettings>,
     /// Optional dual-envelope transient shaper.
@@ -1436,6 +2185,12 @@ pub struct TrackSettings {
     pub sidechain: Option<SidechainSettings>,
     /// The de-esser of the track, when it has one.
     pub de_esser: Option<DeEsserSettings>,
+    /// Optional insert plugin slots (built-in DSP modules or user-supplied CLAP/C-ABI).
+    pub plugins: Vec<PluginSlotSettings>,
+    /// Optional 3D spatial audio object positioning for immersive beds, Ambisonics, and binaural mixes.
+    pub spatial_object: Option<SpatialObjectSettings>,
+    /// Explicit source speaker layout for bed-to-bed or bed-to-binaural routing.
+    pub source_layout: Option<SpeakerLayout>,
     /// The sends of the track.
     pub routes: Vec<Route>,
     /// Timeline parameter automation envelopes for this track.
@@ -1468,12 +2223,16 @@ impl Default for TrackSettings {
             sync_offset_ms: 0.0,
             eq: EqSettings::default(),
             dynamic_eq: Vec::new(),
+            spectral_dynamic_eq: Vec::new(),
             gate: None,
             transient_shaper: None,
             multiband: None,
             compressor: None,
             sidechain: None,
             de_esser: None,
+            plugins: Vec::new(),
+            spatial_object: None,
+            source_layout: None,
             routes: Vec::new(),
             automation: Vec::new(),
         }
@@ -1481,7 +2240,7 @@ impl Default for TrackSettings {
 }
 
 /// The settings of one bus, including optional per-bus DSP effects rack,
-/// Aux FX return processor, and submix routing.
+/// Aux FX return processor, immersive spatial layout, and submix routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BusSettings {
     /// The name the desk shows for the bus.
@@ -1490,6 +2249,12 @@ pub struct BusSettings {
     pub destination: Destination,
     /// The channel count of the bus.
     pub channels: usize,
+    /// Optional explicit speaker bed, Ambisonics, or binaural layout.
+    pub layout: Option<SpeakerLayout>,
+    /// Optional layout-aware downmix configuration when receiving wider beds.
+    pub downmix: Option<DownmixSettings>,
+    /// Optional Ambisonics 3D soundfield rotation `[yaw_deg, pitch_deg, roll_deg]`.
+    pub ambisonics_rotation_deg: Option<[f64; 3]>,
     /// Pre-chain input trim gain, in decibels.
     pub input_trim_db: f64,
     /// Invert bus polarity (`Ø`).
@@ -1506,6 +2271,8 @@ pub struct BusSettings {
     pub eq: Option<EqSettings>,
     /// Optional per-bus dynamic EQ bands.
     pub dynamic_eq: Vec<DynamicEqBand>,
+    /// Optional per-bus STFT spectral dynamic EQ bands.
+    pub spectral_dynamic_eq: Vec<SpectralDynamicEqBand>,
     /// Optional per-bus transient shaper.
     pub transient_shaper: Option<TransientShaperSettings>,
     /// Optional per-bus 3-band LR4 multiband dynamics processor.
@@ -1516,6 +2283,8 @@ pub struct BusSettings {
     pub limiter: Option<LimiterSettings>,
     /// Optional Aux FX return processor (reverb or stereo delay).
     pub aux_fx: Option<AuxFxSettings>,
+    /// Optional per-bus insert plugin slots.
+    pub plugins: Vec<PluginSlotSettings>,
     /// Optional bus-to-bus submix / Aux return sends to downstream buses.
     pub routes: Vec<Route>,
     /// Timeline parameter automation envelopes for this bus.
@@ -1528,6 +2297,9 @@ impl Default for BusSettings {
             name: "Bus".to_string(),
             destination: Destination::Output,
             channels: 2,
+            layout: None,
+            downmix: None,
+            ambisonics_rotation_deg: None,
             input_trim_db: 0.0,
             polarity_invert: false,
             stereo_width: 1.0,
@@ -1536,11 +2308,13 @@ impl Default for BusSettings {
             mute: false,
             eq: None,
             dynamic_eq: Vec::new(),
+            spectral_dynamic_eq: Vec::new(),
             transient_shaper: None,
             multiband: None,
             compressor: None,
             limiter: None,
             aux_fx: None,
+            plugins: Vec::new(),
             routes: Vec::new(),
             automation: Vec::new(),
         }
@@ -1641,6 +2415,24 @@ pub struct MixReport {
     pub pdc_latency_frames: usize,
     /// Active runtime-dispatched SIMD kernel backend used for this mix.
     pub simd_backend: &'static str,
+    /// Actual peak worker count admitted and executed across parallel stages of this mix.
+    pub active_workers: usize,
+    /// Workers actually admitted for the parallel track processing stage.
+    pub track_workers_admitted: usize,
+    /// Maximum workers actually admitted across topological bus processing layers.
+    pub bus_workers_admitted: usize,
+    /// Workers actually admitted for output/monitor lookahead limiting.
+    pub limiter_workers_admitted: usize,
+    /// Policy CPU core capacity available on this host.
+    pub worker_capacity: usize,
+    /// Measured compute device, residency, accelerator topology, and fallback receipt.
+    pub compute_receipt: ComputeExecutionReceipt,
+    /// Execution reports for every active insert plugin slot across tracks and buses.
+    pub plugin_reports: Vec<PluginExecutionReport>,
+    /// Resolved spatial speaker layout of the program output mix, when defined.
+    pub spatial_output_layout: Option<SpeakerLayout>,
+    /// Resolved spatial speaker layout of the monitor mix, when defined.
+    pub spatial_monitor_layout: Option<SpeakerLayout>,
 }
 
 /// What the rack refuses.
@@ -1868,49 +2660,98 @@ fn apply_input_stage(signal: &mut [Vec<f64>], input_trim_db: f64, polarity_inver
     }
 }
 
-/// Cascaded equalizer state shared by tracks, buses, and real-time strips.
+/// Half-length of the 31-tap Kaiser-windowed half-band FIR filter used for
+/// 2x oversampled Natural Phase EQ (15 frames of causal latency at base rate).
+const NATURAL_PHASE_LATENCY_FRAMES: usize = 15;
+
+/// Cascaded equalizer state shared by tracks, buses, and real-time strips,
+/// supporting Zero-Latency IIR, 2x-oversampled Natural Phase IIR, and
+/// symmetric-FIR Linear Phase modes with full multichannel channel targeting.
 struct EqState {
     channels: usize,
+    sample_rate: u32,
+    phase_mode: EqPhaseMode,
     high_pass: Vec<Biquad>,
     bands: Vec<Biquad>,
     band_targets: Vec<EqChannelTarget>,
     low_pass: Vec<Biquad>,
+    /// Linear-phase symmetric FIR kernel(s) per target group: `(target, taps, history_per_channel)`.
+    linear_kernels: Vec<(EqChannelTarget, Vec<f64>, Vec<Vec<f64>>)>,
+    /// 2x oversampling half-band history for Natural Phase mode.
+    nat_up_hist: Vec<Vec<f64>>,
+    nat_down_hist: Vec<Vec<f64>>,
 }
 
 impl EqState {
     fn new(channels: usize) -> Self {
         EqState {
             channels,
+            sample_rate: 48_000,
+            phase_mode: EqPhaseMode::ZeroLatency,
             high_pass: Vec::new(),
             bands: Vec::new(),
             band_targets: Vec::new(),
             low_pass: Vec::new(),
+            linear_kernels: Vec::new(),
+            nat_up_hist: Vec::new(),
+            nat_down_hist: Vec::new(),
         }
     }
 
+    /// Causal latency introduced by this equalizer stage, in sample frames.
+    fn latency_frames(&self) -> usize {
+        match self.phase_mode {
+            EqPhaseMode::ZeroLatency => 0,
+            EqPhaseMode::NaturalPhase => {
+                if self.has_active_filters() {
+                    NATURAL_PHASE_LATENCY_FRAMES
+                } else {
+                    0
+                }
+            }
+            EqPhaseMode::LinearPhase => self
+                .linear_kernels
+                .iter()
+                .map(|(_, k, _)| k.len() / 2)
+                .sum(),
+        }
+    }
+
+    fn has_active_filters(&self) -> bool {
+        !self.high_pass.is_empty()
+            || !self.low_pass.is_empty()
+            || self.bands.iter().any(|b| !b.is_unity_bypass())
+    }
+
     fn apply(&mut self, settings: &EqSettings, channels: usize, sample_rate: u32) {
-        let rate = sample_rate.max(1) as f64;
-        if self.channels != channels {
+        let base_rate = sample_rate.max(1);
+        self.sample_rate = base_rate;
+        let phase_changed = self.phase_mode != settings.phase_mode;
+        self.phase_mode = settings.phase_mode;
+        if self.channels != channels || phase_changed {
             self.channels = channels;
             self.high_pass.clear();
             self.bands.clear();
             self.band_targets.clear();
             self.low_pass.clear();
+            self.linear_kernels.clear();
+            self.nat_up_hist = vec![vec![0.0; 31]; channels];
+            self.nat_down_hist = vec![vec![0.0; 31]; channels];
         }
-        // High-pass cascaded Butterworth stages
+
+        let iir_rate = match settings.phase_mode {
+            EqPhaseMode::NaturalPhase => base_rate as f64 * 2.0,
+            _ => base_rate as f64,
+        };
+
+        // High-pass cascaded stages (supports 6..96 dB/oct, Brickwall, Fractional)
         let hp_coeffs: Vec<BiquadCoefficients> = settings
             .high_pass_hz
             .filter(|f| f.is_finite() && *f > 0.0)
-            .map(|f| {
-                settings
-                    .high_pass_slope
-                    .butterworth_qs()
-                    .iter()
-                    .map(|&q| biquad_high_pass_q_coefficients(f, q, rate))
-                    .collect()
-            })
+            .map(|f| slope_high_pass_biquads(f, settings.high_pass_slope, iir_rate))
             .unwrap_or_default();
-        self.high_pass.resize_with(hp_coeffs.len(), || Biquad::new(channels));
+        self.high_pass
+            .resize_with(hp_coeffs.len(), || Biquad::new(channels));
         for (stage, coeff) in self.high_pass.iter_mut().zip(hp_coeffs) {
             stage.set(coeff);
         }
@@ -1920,41 +2761,114 @@ impl EqState {
             .resize_with(settings.bands.len(), || Biquad::new(channels));
         self.band_targets.clear();
         for (stage, &band) in self.bands.iter_mut().zip(&settings.bands) {
-            stage.set(band_coefficients(band, rate));
+            stage.set(band_coefficients(band, iir_rate));
             self.band_targets.push(band.channel);
         }
 
-        // Low-pass cascaded Butterworth stages
+        // Low-pass cascaded stages
         let lp_coeffs: Vec<BiquadCoefficients> = settings
             .low_pass_hz
             .filter(|f| f.is_finite() && *f > 0.0)
-            .map(|f| {
-                settings
-                    .low_pass_slope
-                    .butterworth_qs()
-                    .iter()
-                    .map(|&q| biquad_low_pass_q_coefficients(f, q, rate))
-                    .collect()
-            })
+            .map(|f| slope_low_pass_biquads(f, settings.low_pass_slope, iir_rate))
             .unwrap_or_default();
-        self.low_pass.resize_with(lp_coeffs.len(), || Biquad::new(channels));
+        self.low_pass
+            .resize_with(lp_coeffs.len(), || Biquad::new(channels));
         for (stage, coeff) in self.low_pass.iter_mut().zip(lp_coeffs) {
             stage.set(coeff);
+        }
+
+        // Linear-phase FIR kernel synthesis (one symmetric kernel per distinct channel target)
+        self.linear_kernels.clear();
+        if settings.phase_mode == EqPhaseMode::LinearPhase {
+            let taps = sanitize_linear_taps(settings.linear_phase_taps);
+            let mut targets: Vec<EqChannelTarget> = Vec::new();
+            let has_global = settings.high_pass_hz.is_some()
+                || settings.low_pass_hz.is_some()
+                || settings
+                    .bands
+                    .iter()
+                    .any(|b| b.channel == EqChannelTarget::Stereo);
+            if has_global {
+                targets.push(EqChannelTarget::Stereo);
+            }
+            for band in &settings.bands {
+                if band.channel != EqChannelTarget::Stereo && !targets.contains(&band.channel) {
+                    targets.push(band.channel);
+                }
+            }
+            for target in targets {
+                let kernel = design_linear_phase_fir(settings, target, base_rate, taps);
+                let is_impulse = kernel.len() == taps
+                    && (kernel[taps / 2] - 1.0).abs() < 1e-6
+                    && kernel
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &v)| i == taps / 2 || v.abs() < 1e-6);
+                if !is_impulse {
+                    let hist = vec![vec![0.0; taps.saturating_sub(1)]; channels];
+                    self.linear_kernels.push((target, kernel, hist));
+                }
+            }
         }
     }
 
     fn process(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
+        if signal.is_empty() || signal[0].is_empty() {
+            return;
+        }
+        match self.phase_mode {
+            EqPhaseMode::ZeroLatency => self.process_iir(signal, already_ms),
+            EqPhaseMode::NaturalPhase => {
+                if !self.has_active_filters() {
+                    return;
+                }
+                let channels = signal.len();
+                let frames = signal[0].len();
+                if self.nat_up_hist.len() != channels {
+                    self.nat_up_hist = vec![vec![0.0; 31]; channels];
+                    self.nat_down_hist = vec![vec![0.0; 31]; channels];
+                }
+                let hb = halfband_31_kernel();
+                let mut over = vec![vec![0.0; frames * 2]; channels];
+                for ch in 0..channels {
+                    upsample_2x_halfband(&signal[ch], &mut self.nat_up_hist[ch], hb, &mut over[ch]);
+                }
+                self.process_iir(&mut over, already_ms);
+                for ch in 0..channels {
+                    downsample_2x_halfband(&over[ch], &mut self.nat_down_hist[ch], hb, &mut signal[ch]);
+                }
+            }
+            EqPhaseMode::LinearPhase => {
+                for (target, kernel, history) in &mut self.linear_kernels {
+                    apply_fir_with_target(signal, *target, kernel, history, already_ms);
+                }
+            }
+        }
+    }
+
+    fn process_iir(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
         for stage in &mut self.high_pass {
             stage.process(signal);
         }
         for (band, &target) in self.bands.iter_mut().zip(&self.band_targets) {
-            if signal.len() != 2 || target == EqChannelTarget::Stereo {
+            if band.is_unity_bypass() {
+                continue;
+            }
+            if target == EqChannelTarget::Stereo {
                 band.process(signal);
-            } else {
+            } else if signal.len() == 2
+                && matches!(
+                    target,
+                    EqChannelTarget::Left
+                        | EqChannelTarget::Right
+                        | EqChannelTarget::Mid
+                        | EqChannelTarget::Side
+                )
+            {
                 let target_ch = match target {
                     EqChannelTarget::Left | EqChannelTarget::Mid => 0,
                     EqChannelTarget::Right | EqChannelTarget::Side => 1,
-                    EqChannelTarget::Stereo => unreachable!(),
+                    _ => unreachable!(),
                 };
                 let needs_transform =
                     matches!(target, EqChannelTarget::Mid | EqChannelTarget::Side) ^ already_ms;
@@ -1980,6 +2894,12 @@ impl EqState {
                         c1[i] = (fa - fb) * s;
                     }
                 }
+            } else {
+                for ch_idx in target.matching_channels(signal.len()) {
+                    for sample in signal[ch_idx].iter_mut() {
+                        *sample = band.process_sample(ch_idx, *sample);
+                    }
+                }
             }
         }
         for stage in &mut self.low_pass {
@@ -1993,12 +2913,14 @@ struct Track {
     settings: TrackSettings,
     eq_state: EqState,
     dynamic_eq: Vec<DynamicEqBandState>,
+    spectral_dynamic_eq: Option<SpectralDynamicEqState>,
     gate: Option<GateState>,
     transient_shaper: Option<TransientShaperState>,
     multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
     de_esser: Option<DeEsserState>,
+    plugins: Vec<PluginSlotState>,
     peak_db: f64,
     rms_db: f64,
     gate_reduction_db: f64,
@@ -2008,17 +2930,19 @@ struct Track {
 }
 
 impl Track {
-    fn new(settings: &TrackSettings, sample_rate: u32) -> Self {
+    fn new(settings: &TrackSettings, sample_rate: u32) -> Result<Self, MixerError> {
         let mut track = Track {
             settings: settings.clone(),
             eq_state: EqState::new(settings.channels),
             dynamic_eq: Vec::new(),
+            spectral_dynamic_eq: None,
             gate: None,
             transient_shaper: None,
             multiband: None,
             compressor: None,
             sidechain: None,
             de_esser: None,
+            plugins: Vec::new(),
             peak_db: -240.0,
             rms_db: -240.0,
             gate_reduction_db: 0.0,
@@ -2026,18 +2950,30 @@ impl Track {
             sidechain_reduction_db: 0.0,
             de_esser_reduction_db: 0.0,
         };
-        track.apply(settings, sample_rate);
-        track
+        track.apply(settings, sample_rate)?;
+        Ok(track)
     }
 
-    /// Lookahead latency introduced by this track's DSP chain, in frames.
+    /// Total causal latency introduced by this track's DSP chain (EQ phase mode,
+    /// gate lookahead, and active insert plugins), in frames.
     fn latency_frames(&self) -> usize {
-        self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+        self.eq_state.latency_frames()
+            + self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+            + self
+                .plugins
+                .iter()
+                .filter(|p| !p.settings.bypass)
+                .map(PluginSlotState::latency_frames)
+                .sum::<usize>()
     }
 
     /// Takes the settings and updates the chain around them, preserving filter
     /// state on unchanged bands.
-    fn apply(&mut self, settings: &TrackSettings, sample_rate: u32) {
+    fn apply(&mut self, settings: &TrackSettings, sample_rate: u32) -> Result<(), MixerError> {
+        let mut built_plugins = Vec::with_capacity(settings.plugins.len());
+        for slot in &settings.plugins {
+            built_plugins.push(PluginSlotState::new(slot, settings.channels, sample_rate)?);
+        }
         self.eq_state
             .apply(&settings.eq, settings.channels, sample_rate);
         self.dynamic_eq = settings
@@ -2045,6 +2981,15 @@ impl Track {
             .iter()
             .map(|band| DynamicEqBandState::new(band, settings.channels, sample_rate))
             .collect();
+        self.spectral_dynamic_eq = if settings.spectral_dynamic_eq.is_empty() {
+            None
+        } else {
+            Some(SpectralDynamicEqState::new(
+                &settings.spectral_dynamic_eq,
+                settings.channels,
+                sample_rate,
+            ))
+        };
         self.gate = settings
             .gate
             .map(|gate| GateState::new(&gate, settings.channels, sample_rate));
@@ -2063,39 +3008,62 @@ impl Track {
         self.de_esser = settings
             .de_esser
             .map(|de_esser| DeEsserState::new(&de_esser, settings.channels, sample_rate));
+        self.plugins = built_plugins;
+        Ok(())
     }
 }
 
-/// One bus: its settings and optional per-bus DSP rack and Aux FX state.
+/// One bus: its settings and optional per-bus DSP rack, plugins, and Aux FX state.
 struct Bus {
     settings: BusSettings,
     eq_state: Option<EqState>,
     dynamic_eq: Vec<DynamicEqBandState>,
+    spectral_dynamic_eq: Option<SpectralDynamicEqState>,
     transient_shaper: Option<TransientShaperState>,
     multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     limiter: Option<LimiterState>,
     aux_fx: Option<AuxFxState>,
+    plugins: Vec<PluginSlotState>,
 }
 
 impl Bus {
-    fn new(settings: BusSettings, sample_rate: u32) -> Self {
+    fn new(settings: BusSettings, sample_rate: u32) -> Result<Self, MixerError> {
         let mut bus = Bus {
             settings,
             eq_state: None,
             dynamic_eq: Vec::new(),
+            spectral_dynamic_eq: None,
             transient_shaper: None,
             multiband: None,
             compressor: None,
             limiter: None,
             aux_fx: None,
+            plugins: Vec::new(),
         };
-        bus.rebuild(sample_rate);
-        bus
+        bus.rebuild(sample_rate)?;
+        Ok(bus)
     }
 
-    fn rebuild(&mut self, sample_rate: u32) {
+    fn latency_frames(&self) -> usize {
+        self.eq_state
+            .as_ref()
+            .map(EqState::latency_frames)
+            .unwrap_or(0)
+            + self
+                .plugins
+                .iter()
+                .filter(|p| !p.settings.bypass)
+                .map(PluginSlotState::latency_frames)
+                .sum::<usize>()
+    }
+
+    fn rebuild(&mut self, sample_rate: u32) -> Result<(), MixerError> {
         let channels = self.settings.channels.max(1);
+        let mut built_plugins = Vec::with_capacity(self.settings.plugins.len());
+        for slot in &self.settings.plugins {
+            built_plugins.push(PluginSlotState::new(slot, channels, sample_rate)?);
+        }
         self.eq_state = self.settings.eq.as_ref().map(|eq| {
             let mut state = EqState::new(channels);
             state.apply(eq, channels, sample_rate);
@@ -2107,6 +3075,15 @@ impl Bus {
             .iter()
             .map(|band| DynamicEqBandState::new(band, channels, sample_rate))
             .collect();
+        self.spectral_dynamic_eq = if self.settings.spectral_dynamic_eq.is_empty() {
+            None
+        } else {
+            Some(SpectralDynamicEqState::new(
+                &self.settings.spectral_dynamic_eq,
+                channels,
+                sample_rate,
+            ))
+        };
         self.transient_shaper = self
             .settings
             .transient_shaper
@@ -2127,6 +3104,8 @@ impl Bus {
             .settings
             .aux_fx
             .map(|fx| AuxFxState::new(&fx, channels, sample_rate));
+        self.plugins = built_plugins;
+        Ok(())
     }
 }
 
@@ -2143,12 +3122,14 @@ pub struct RealTimeStrip {
     mid_side: bool,
     eq_state: EqState,
     dynamic_eq: Vec<DynamicEqBandState>,
+    spectral_dynamic_eq: Option<SpectralDynamicEqState>,
     gate: Option<GateState>,
     transient_shaper: Option<TransientShaperState>,
     multiband: Option<MultibandState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
     de_esser: Option<DeEsserState>,
+    plugins: Vec<PluginSlotState>,
     limiter: Option<StreamingLimiterState>,
     scratch_signal: Vec<Vec<f64>>,
 }
@@ -2166,6 +3147,11 @@ impl RealTimeStrip {
         let mut eq_state = EqState::new(channels);
         eq_state.apply(&settings.eq, channels, rate);
         let scratch_signal = (0..channels).map(|_| Vec::with_capacity(4096)).collect();
+        let plugins: Vec<PluginSlotState> = settings
+            .plugins
+            .iter()
+            .filter_map(|slot| PluginSlotState::new(slot, channels, rate).ok())
+            .collect();
         RealTimeStrip {
             sample_rate: rate,
             channels,
@@ -2179,6 +3165,15 @@ impl RealTimeStrip {
                 .iter()
                 .map(|b| DynamicEqBandState::new(b, channels, rate))
                 .collect(),
+            spectral_dynamic_eq: if settings.spectral_dynamic_eq.is_empty() {
+                None
+            } else {
+                Some(SpectralDynamicEqState::new(
+                    &settings.spectral_dynamic_eq,
+                    channels,
+                    rate,
+                ))
+            },
             gate: settings
                 .gate
                 .map(|g| GateState::new(&g, channels, rate)),
@@ -2197,6 +3192,7 @@ impl RealTimeStrip {
             de_esser: settings
                 .de_esser
                 .map(|d| DeEsserState::new(&d, channels, rate)),
+            plugins,
             limiter: limiter.map(|l| StreamingLimiterState::new(l, channels, rate)),
             scratch_signal,
         }
@@ -2204,7 +3200,14 @@ impl RealTimeStrip {
 
     /// Total causal lookahead latency of this streaming strip, in frames.
     pub fn latency_frames(&self) -> usize {
-        self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+        self.eq_state.latency_frames()
+            + self.gate.as_ref().map(|g| g.lookahead_frames).unwrap_or(0)
+            + self
+                .plugins
+                .iter()
+                .filter(|p| !p.settings.bypass)
+                .map(PluginSlotState::latency_frames)
+                .sum::<usize>()
             + self.limiter.as_ref().map(|l| l.latency_frames()).unwrap_or(0)
     }
 
@@ -2239,6 +3242,9 @@ impl RealTimeStrip {
         for dyn_band in &mut self.dynamic_eq {
             dyn_band.process(&mut self.scratch_signal, already_ms);
         }
+        if let Some(spectral) = &mut self.spectral_dynamic_eq {
+            spectral.process(&mut self.scratch_signal, already_ms);
+        }
         if let Some(gate) = &mut self.gate {
             let _ = gate.process(&mut self.scratch_signal);
         }
@@ -2256,6 +3262,9 @@ impl RealTimeStrip {
         }
         if let Some(de_esser) = &mut self.de_esser {
             let _ = de_esser.process(&mut self.scratch_signal);
+        }
+        for plugin in &mut self.plugins {
+            plugin.process(&mut self.scratch_signal, self.sample_rate);
         }
         if self.mid_side && channels == 2 {
             decode_mid_side(&mut self.scratch_signal);
@@ -2286,6 +3295,7 @@ pub struct Mixer {
     monitor_meter: LoudnessMeter,
     output_meter: LoudnessMeter,
     resource_mode: Option<crate::memory_budget::ResourceMode>,
+    compute_policy: ComputePolicy,
 }
 
 impl Mixer {
@@ -2305,6 +3315,7 @@ impl Mixer {
             monitor_meter: LoudnessMeter::new(1, sample_rate),
             output_meter: LoudnessMeter::new(1, sample_rate),
             resource_mode: None,
+            compute_policy: ComputePolicy::default(),
         }
     }
 
@@ -2312,6 +3323,16 @@ impl Mixer {
     /// desk follows the active shared budget policy.
     pub fn set_resource_mode(&mut self, mode: crate::memory_budget::ResourceMode) {
         self.resource_mode = Some(mode);
+    }
+
+    /// Configure heterogeneous accelerator selection and opt-out rules for this desk.
+    pub fn set_compute_policy(&mut self, policy: ComputePolicy) {
+        self.compute_policy = policy;
+    }
+
+    /// Active heterogeneous compute policy for this desk.
+    pub fn compute_policy(&self) -> &ComputePolicy {
+        &self.compute_policy
     }
 
     /// The compute topology and memory ceiling this desk works under.
@@ -2389,7 +3410,7 @@ impl Mixer {
             .tracks
             .get_mut(index)
             .ok_or(MixerError::UnknownTrack { index })?;
-        track.apply(&settings, self.sample_rate);
+        track.apply(&settings, self.sample_rate)?;
         track.settings = settings;
         Ok(())
     }
@@ -2406,8 +3427,11 @@ impl Mixer {
     pub fn set_bus_settings(
         &mut self,
         index: usize,
-        settings: BusSettings,
+        mut settings: BusSettings,
     ) -> Result<(), MixerError> {
+        if let Some(layout) = settings.layout {
+            settings.channels = layout.channels();
+        }
         if settings.channels == 0 {
             return Err(MixerError::InvalidSetting {
                 field: "bus channels",
@@ -2419,7 +3443,7 @@ impl Mixer {
             .get_mut(index)
             .ok_or(MixerError::UnknownBus { index })?;
         bus.settings = settings;
-        bus.rebuild(self.sample_rate);
+        bus.rebuild(self.sample_rate)?;
         Ok(())
     }
 
@@ -2431,19 +3455,22 @@ impl Mixer {
                 reason: "a track carries at least one channel",
             });
         }
-        self.tracks.push(Track::new(&settings, self.sample_rate));
+        self.tracks.push(Track::new(&settings, self.sample_rate)?);
         Ok(self.tracks.len() - 1)
     }
 
     /// Adds a bus and returns its index.
-    pub fn add_bus(&mut self, settings: BusSettings) -> Result<usize, MixerError> {
+    pub fn add_bus(&mut self, mut settings: BusSettings) -> Result<usize, MixerError> {
+        if let Some(layout) = settings.layout {
+            settings.channels = layout.channels();
+        }
         if settings.channels == 0 {
             return Err(MixerError::InvalidSetting {
                 field: "bus channels",
                 reason: "a bus carries at least one channel",
             });
         }
-        self.buses.push(Bus::new(settings, self.sample_rate));
+        self.buses.push(Bus::new(settings, self.sample_rate)?);
         Ok(self.buses.len() - 1)
     }
 
@@ -2523,19 +3550,23 @@ impl Mixer {
             }
         }
 
+        let mix_started = Instant::now();
+
         // Compute topological layers for bus-to-bus submix and Aux FX routing,
         // rejecting any directed cycle cleanly.
         let bus_count = self.buses.len();
         let topo_levels = topological_bus_levels(&self.buses)?;
 
         // Compute automatic Plugin Delay Compensation (PDC) latencies across
-        // tracks and cascaded buses so parallel paths always sum phase-aligned.
+        // tracks and cascaded buses (including Linear/Natural Phase EQ, gate
+        // lookahead, and active plugins) so parallel paths sum phase-aligned.
         let track_latencies: Vec<usize> = self
             .tracks
             .iter()
             .map(Track::latency_frames)
             .collect();
-        let mut bus_latencies = vec![0usize; bus_count];
+        let mut bus_arrival_latencies = vec![0usize; bus_count];
+        let mut bus_exit_latencies = vec![0usize; bus_count];
         for level in &topo_levels {
             for &b in level {
                 let mut arrival = 0usize;
@@ -2546,10 +3577,11 @@ impl Mixer {
                 }
                 for (u_idx, upstream) in self.buses.iter().enumerate() {
                     if upstream.settings.routes.iter().any(|r| r.bus == b) {
-                        arrival = arrival.max(bus_latencies[u_idx]);
+                        arrival = arrival.max(bus_exit_latencies[u_idx]);
                     }
                 }
-                bus_latencies[b] = arrival;
+                bus_arrival_latencies[b] = arrival;
+                bus_exit_latencies[b] = arrival + self.buses[b].latency_frames();
             }
         }
 
@@ -2559,12 +3591,12 @@ impl Mixer {
         let keys = self.measure_keys(sources, frames, &track_latencies);
 
         // Every track is processed on its own. The tracks are independent, so
-        // they are spread over the cores the machine has.
-        let signals = self.process_tracks(sources, &keys, frames);
+        // they are spread over the admitted workers.
+        let (signals, track_workers_admitted) = self.process_tracks(sources, &keys, frames);
 
         // Evaluate buses in topological layers so upstream submix and Aux FX
         // buses finish before downstream buses they feed, while parallelizing
-        // independent buses within each layer across discovered CPU cores.
+        // independent buses within each layer across admitted CPU workers.
         let mut bus_signals: Vec<Vec<Vec<f64>>> = (0..bus_count)
             .map(|b| vec![vec![0.0; frames]; self.buses[b].settings.channels])
             .collect();
@@ -2573,14 +3605,11 @@ impl Mixer {
         let topology = self.topology();
         let sample_rate = self.sample_rate;
         let inv_rate = 1.0 / sample_rate.max(1) as f64;
+        let mut bus_workers_admitted = 0usize;
 
         for level in &topo_levels {
-            // Prepare accumulated inputs (with PDC alignment) for every bus in
-            // this topological layer sequentially so persistent PDC delay tails
-            // update deterministically, then execute per-bus DSP racks & meters
-            // in parallel across CPU cores.
             for &b in level {
-                let arrival = bus_latencies[b];
+                let arrival = bus_arrival_latencies[b];
                 accumulate_bus_with_pdc(
                     b,
                     &mut bus_signals[b],
@@ -2594,16 +3623,14 @@ impl Mixer {
                     frames,
                     sample_rate,
                 );
-                // Also accumulate any upstream buses (submix / Aux returns) routed into bus `b`.
-                // `bus_signals[u]` already carries bus `u`'s post-fader, post-automation,
-                // post-mute signal, while `bus_pre_fader_signals[u]` holds the pre-fader/pre-mute
-                // buffer captured after bus `u`'s DSP rack and limiter.
+                // Also accumulate any upstream buses (submix / Aux returns / bed-to-monitor
+                // spatial fold-down) routed into bus `b`.
                 for u in 0..bus_count {
                     if u == b {
                         continue;
                     }
                     let u_settings = &self.buses[u].settings;
-                    let pad = arrival.saturating_sub(bus_latencies[u]);
+                    let pad = arrival.saturating_sub(bus_exit_latencies[u]);
                     let has_pre = u_settings
                         .routes
                         .iter()
@@ -2648,7 +3675,20 @@ impl Mixer {
                     let send_auto = u_settings.automation.iter().find(|l| {
                         l.target == AutomationTarget::SendLevelDb { bus: b } && !l.points.is_empty()
                     });
-                    let dst_ch = self.buses[b].settings.channels;
+                    let dst_settings = &self.buses[b].settings;
+                    let dst_ch = dst_settings.channels;
+                    let src_layout = u_settings
+                        .layout
+                        .or_else(|| SpeakerLayout::from_channels(u_settings.channels));
+                    let dst_layout = dst_settings
+                        .layout
+                        .or_else(|| SpeakerLayout::from_channels(dst_ch));
+                    let needs_layout_convert = match (src_layout, dst_layout) {
+                        (Some(sl), Some(dl)) => {
+                            sl != dl || dst_settings.downmix.is_some()
+                        }
+                        _ => false,
+                    };
                     for route in &u_settings.routes {
                         if route.bus != b {
                             continue;
@@ -2663,7 +3703,24 @@ impl Mixer {
                                 None => continue,
                             },
                         };
-                        let src_ch = upstream_sig.len();
+                        let converted_storage;
+                        let feed_sig: &[Vec<f64>] = if needs_layout_convert {
+                            if let (Some(sl), Some(dl)) = (src_layout, dst_layout) {
+                                converted_storage = convert_layout(
+                                    upstream_sig,
+                                    sl,
+                                    dl,
+                                    dst_settings.downmix.unwrap_or_default(),
+                                    sample_rate,
+                                );
+                                &converted_storage
+                            } else {
+                                upstream_sig
+                            }
+                        } else {
+                            upstream_sig
+                        };
+                        let src_ch = feed_sig.len();
                         if let Some(lane) = send_auto {
                             for frame in 0..frames {
                                 let send_db = lane
@@ -2676,7 +3733,7 @@ impl Mixer {
                                 place_into(
                                     &mut bus_signals[b],
                                     frame,
-                                    upstream_sig,
+                                    feed_sig,
                                     src_ch,
                                     dst_ch,
                                     0.0,
@@ -2688,16 +3745,26 @@ impl Mixer {
                             if gain == 0.0 {
                                 continue;
                             }
-                            for frame in 0..frames {
-                                place_into(
-                                    &mut bus_signals[b],
-                                    frame,
-                                    upstream_sig,
-                                    src_ch,
-                                    dst_ch,
-                                    0.0,
-                                    gain,
-                                );
+                            if src_ch == dst_ch {
+                                for c in 0..dst_ch {
+                                    disc_os_ffi::audio_simd::scale_accumulate(
+                                        &mut bus_signals[b][c],
+                                        &feed_sig[c],
+                                        gain,
+                                    );
+                                }
+                            } else {
+                                for frame in 0..frames {
+                                    place_into(
+                                        &mut bus_signals[b],
+                                        frame,
+                                        feed_sig,
+                                        src_ch,
+                                        dst_ch,
+                                        0.0,
+                                        gain,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2713,15 +3780,24 @@ impl Mixer {
                         .sum::<usize>(),
                 )
                 .saturating_mul(std::mem::size_of::<f64>() * 2);
-            let workers = topology.workers(level.len(), layer_bytes).max(1);
-            let chunk_size = level.len().div_ceil(workers).max(1);
+            let workers = if frames == 0 || level.is_empty() {
+                0
+            } else {
+                topology.workers(level.len(), layer_bytes).max(1)
+            };
+            let chunk_size = if workers == 0 {
+                1
+            } else {
+                level.len().div_ceil(workers).max(1)
+            };
 
             // Temporarily extract the buses and signals belonging to this layer
             // so `thread::scope` can process each bus mutably with zero unsafe code.
             let mut layer_items: Vec<(usize, Option<Bus>, Vec<Vec<f64>>)> = level
                 .iter()
                 .map(|&b| {
-                    let placeholder = Bus::new(BusSettings::default(), sample_rate);
+                    let placeholder =
+                        Bus::new(BusSettings::default(), sample_rate).expect("default bus");
                     let bus = std::mem::replace(&mut self.buses[b], placeholder);
                     let sig = std::mem::take(&mut bus_signals[b]);
                     (b, Some(bus), sig)
@@ -2730,24 +3806,28 @@ impl Mixer {
 
             let mut completed_levels: Vec<(usize, BusLevel, Option<Vec<Vec<f64>>>)> =
                 Vec::with_capacity(level.len());
-            thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in layer_items.chunks_mut(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for (b_idx, bus_slot, signal) in chunk.iter_mut() {
-                            let bus = bus_slot.as_mut().expect("bus present");
-                            let (level_report, pre_fader_sig) =
-                                process_bus_dsp(bus, signal, frames, sample_rate);
-                            out.push((*b_idx, level_report, pre_fader_sig));
-                        }
-                        out
-                    }));
-                }
-                for handle in handles {
-                    completed_levels.extend(handle.join().expect("a bus worker finished"));
-                }
-            });
+            if workers > 0 {
+                let actual_spawned = layer_items.chunks_mut(chunk_size).len();
+                bus_workers_admitted = bus_workers_admitted.max(actual_spawned);
+                thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(actual_spawned);
+                    for chunk in layer_items.chunks_mut(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (b_idx, bus_slot, signal) in chunk.iter_mut() {
+                                let bus = bus_slot.as_mut().expect("bus present");
+                                let (level_report, pre_fader_sig) =
+                                    process_bus_dsp(bus, signal, frames, sample_rate);
+                                out.push((*b_idx, level_report, pre_fader_sig));
+                            }
+                            out
+                        }));
+                    }
+                    for handle in handles {
+                        completed_levels.extend(handle.join().expect("a bus worker finished"));
+                    }
+                });
+            }
 
             for (b_idx, bus_slot, sig) in layer_items {
                 self.buses[b_idx] = bus_slot.expect("bus present");
@@ -2778,6 +3858,18 @@ impl Mixer {
             })
             .collect();
 
+        let mut plugin_reports = Vec::new();
+        for track in &self.tracks {
+            for plugin in &track.plugins {
+                plugin_reports.push(plugin.report(&format!("track:{}", track.settings.name)));
+            }
+        }
+        for bus in &self.buses {
+            for plugin in &bus.plugins {
+                plugin_reports.push(plugin.report(&format!("bus:{}", bus.settings.name)));
+            }
+        }
+
         // The two final mixes collect their destination buses with cross-bus PDC alignment.
         let monitor_channels = self
             .buses
@@ -2793,12 +3885,24 @@ impl Mixer {
             .map(|bus| bus.settings.channels)
             .max()
             .unwrap_or(0);
+        let spatial_output_layout = self
+            .buses
+            .iter()
+            .filter(|bus| bus.settings.destination == Destination::Output)
+            .find_map(|bus| bus.settings.layout)
+            .or_else(|| SpeakerLayout::from_channels(output_channels));
+        let spatial_monitor_layout = self
+            .buses
+            .iter()
+            .filter(|bus| bus.settings.destination == Destination::Monitor)
+            .find_map(|bus| bus.settings.layout)
+            .or_else(|| SpeakerLayout::from_channels(monitor_channels));
         let max_monitor_latency = self
             .buses
             .iter()
             .enumerate()
             .filter(|(_, bus)| bus.settings.destination == Destination::Monitor)
-            .map(|(idx, _)| bus_latencies[idx])
+            .map(|(idx, _)| bus_exit_latencies[idx])
             .max()
             .unwrap_or(0);
         let max_output_latency = self
@@ -2806,7 +3910,7 @@ impl Mixer {
             .iter()
             .enumerate()
             .filter(|(_, bus)| bus.settings.destination == Destination::Output)
-            .map(|(idx, _)| bus_latencies[idx])
+            .map(|(idx, _)| bus_exit_latencies[idx])
             .max()
             .unwrap_or(0);
         let mut monitor = vec![vec![0.0; frames]; monitor_channels];
@@ -2814,7 +3918,7 @@ impl Mixer {
         for (index, bus) in self.buses.iter().enumerate() {
             match bus.settings.destination {
                 Destination::Monitor => {
-                    let pad = max_monitor_latency.saturating_sub(bus_latencies[index]);
+                    let pad = max_monitor_latency.saturating_sub(bus_exit_latencies[index]);
                     if pad > 0 {
                         let tail = self
                             .pdc_tails
@@ -2827,7 +3931,7 @@ impl Mixer {
                     }
                 }
                 Destination::Output => {
-                    let pad = max_output_latency.saturating_sub(bus_latencies[index]);
+                    let pad = max_output_latency.saturating_sub(bus_exit_latencies[index]);
                     if pad > 0 {
                         let tail = self
                             .pdc_tails
@@ -2844,13 +3948,38 @@ impl Mixer {
         }
 
         // Each mix carries its own limiter and its own meters.
-        let monitor_gain_reduction_db = self.apply_limiter(Destination::Monitor, &mut monitor);
-        let output_gain_reduction_db = self.apply_limiter(Destination::Output, &mut output);
+        let (monitor_gain_reduction_db, mon_lim_workers) =
+            self.apply_limiter(Destination::Monitor, &mut monitor);
+        let (output_gain_reduction_db, out_lim_workers) =
+            self.apply_limiter(Destination::Output, &mut output);
+        let limiter_workers_admitted = mon_lim_workers.max(out_lim_workers);
         self.monitor_meter
             .ensure(monitor_channels, self.sample_rate);
         self.output_meter.ensure(output_channels, self.sample_rate);
         self.monitor_meter.feed(&monitor);
         self.output_meter.feed(&output);
+
+        let active_workers = track_workers_admitted
+            .max(bus_workers_admitted)
+            .max(limiter_workers_admitted);
+        let total_samples_processed: u64 = self
+            .tracks
+            .iter()
+            .map(|t| (frames * t.settings.channels) as u64)
+            .sum::<u64>()
+            + self
+                .buses
+                .iter()
+                .map(|b| (frames * b.settings.channels) as u64)
+                .sum::<u64>();
+        let bytes_processed = total_samples_processed.saturating_mul(std::mem::size_of::<f64>() as u64);
+        let elapsed_us = mix_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let compute_receipt = build_compute_receipt(
+            &topology,
+            &self.compute_policy,
+            bytes_processed,
+            elapsed_us,
+        );
 
         Ok(MixReport {
             monitor_rms_db: signal_rms_db(&monitor),
@@ -2875,17 +4004,35 @@ impl Mixer {
             track_reductions,
             pdc_latency_frames: max_output_latency,
             simd_backend: simd_backend_name(),
+            active_workers,
+            track_workers_admitted,
+            bus_workers_admitted,
+            limiter_workers_admitted,
+            worker_capacity: topology.cores,
+            compute_receipt,
+            plugin_reports,
+            spatial_output_layout,
+            spatial_monitor_layout,
         })
     }
 
-    /// Runs every track's chain over its source.
+    /// Runs every track's chain over its source and returns `(signals, workers_admitted)`.
     fn process_tracks(
         &mut self,
         sources: &[Block],
         keys: &[Option<Vec<f64>>],
         frames: usize,
-    ) -> Vec<Vec<Vec<f64>>> {
+    ) -> (Vec<Vec<Vec<f64>>>, usize) {
         let sample_rate = self.sample_rate;
+        let track_count = self.tracks.len();
+        if track_count == 0 || frames == 0 {
+            let empty = self
+                .tracks
+                .iter()
+                .map(|t| vec![vec![0.0; frames]; t.settings.channels])
+                .collect();
+            return (empty, 0);
+        }
         let bytes_per_worker = self
             .tracks
             .iter()
@@ -2898,7 +4045,6 @@ impl Mixer {
             .unwrap_or(0);
         let topology = self.topology();
         let tracks = &mut self.tracks;
-        let track_count = tracks.len();
         let workers = topology.workers(track_count, bytes_per_worker).max(1);
         let chunk_size = track_count.div_ceil(workers).max(1);
         let mut chunks: Vec<(usize, &mut [Track])> = Vec::new();
@@ -2907,9 +4053,10 @@ impl Mixer {
             chunks.push((base, chunk));
             base += chunk_size;
         }
+        let actual_workers = chunks.len();
         let mut signals: Vec<Vec<Vec<f64>>> = Vec::with_capacity(track_count);
         thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunks.len());
+            let mut handles = Vec::with_capacity(actual_workers);
             for (base, chunk) in chunks {
                 handles.push(scope.spawn(move || {
                     let mut produced = Vec::with_capacity(chunk.len());
@@ -2931,32 +4078,38 @@ impl Mixer {
                 signals.extend(produced);
             }
         });
-        signals
+        (signals, actual_workers)
     }
 
-    /// Runs the limiter of a mix, when the mix has one.
-    fn apply_limiter(&mut self, destination: Destination, signal: &mut [Vec<f64>]) -> f64 {
+    /// Runs the limiter of a mix when present, returning `(reduction_db, workers_admitted)`.
+    fn apply_limiter(&mut self, destination: Destination, signal: &mut [Vec<f64>]) -> (f64, usize) {
         let settings = match destination {
             Destination::Monitor => self.monitor_limiter,
             Destination::Output => self.output_limiter,
-            Destination::Submix | Destination::Aux => return 0.0,
+            Destination::Submix | Destination::Aux => return (0.0, 0),
         };
         let Some(settings) = settings else {
-            return 0.0;
+            return (0.0, 0);
         };
         let channels = signal.len().max(1);
         let frames = signal.first().map(Vec::len).unwrap_or(0);
+        if frames == 0 {
+            return (0.0, 0);
+        }
         let bytes_per_worker = frames
             .saturating_mul(channels)
             .saturating_mul(std::mem::size_of::<f64>());
-        let workers = self.topology().workers(4.min(frames / 8192 + 1), bytes_per_worker).max(1);
+        let workers = self
+            .topology()
+            .workers(4.min(frames / 8192 + 1), bytes_per_worker)
+            .max(1);
         let state = match destination {
             Destination::Monitor => &mut self.monitor_limiter_state,
             Destination::Output => &mut self.output_limiter_state,
-            Destination::Submix | Destination::Aux => return 0.0,
+            Destination::Submix | Destination::Aux => return (0.0, 0),
         };
         state.ensure(settings, channels, self.sample_rate);
-        state.process(signal, workers)
+        (state.process(signal, workers), workers)
     }
 
     /// Measures the sidechain keys of the tracks that have one, aligning the
@@ -3094,6 +4247,9 @@ fn process_bus_dsp(
     for dyn_band in &mut bus.dynamic_eq {
         dyn_band.process(signal, already_ms);
     }
+    if let Some(spectral) = &mut bus.spectral_dynamic_eq {
+        spectral.process(signal, already_ms);
+    }
     if let Some(ts) = &mut bus.transient_shaper {
         ts.process(signal);
     }
@@ -3107,6 +4263,18 @@ fn process_bus_dsp(
     };
     if let Some(fx) = &mut bus.aux_fx {
         fx.process(signal);
+    }
+    for plugin in &mut bus.plugins {
+        plugin.process(signal, sample_rate);
+    }
+    if let Some([yaw, pitch, roll]) = bus.settings.ambisonics_rotation_deg {
+        if bus
+            .settings
+            .layout
+            .is_some_and(SpeakerLayout::is_ambisonics)
+        {
+            rotate_ambisonics(signal, yaw, pitch, roll);
+        }
     }
     if already_ms {
         decode_mid_side(signal);
@@ -3201,6 +4369,9 @@ fn process_track(
     for dyn_band in &mut track.dynamic_eq {
         dyn_band.process(&mut signal, already_ms);
     }
+    if let Some(spectral) = &mut track.spectral_dynamic_eq {
+        spectral.process(&mut signal, already_ms);
+    }
     track.gate_reduction_db = 0.0;
     if let Some(gate) = &mut track.gate {
         track.gate_reduction_db = gate.process(&mut signal);
@@ -3222,6 +4393,9 @@ fn process_track(
     track.de_esser_reduction_db = 0.0;
     if let Some(de_esser) = &mut track.de_esser {
         track.de_esser_reduction_db = de_esser.process(&mut signal);
+    }
+    for plugin in &mut track.plugins {
+        plugin.process(&mut signal, sample_rate);
     }
     if track.settings.mid_side && channels == 2 {
         decode_mid_side(&mut signal);
@@ -3355,17 +4529,137 @@ fn accumulate_bus_with_pdc(
         let send_auto = track.settings.automation.iter().find(|l| {
             l.target == AutomationTarget::SendLevelDb { bus: index } && !l.points.is_empty()
         });
-        let has_auto = gain_auto.is_some() || pan_auto.is_some() || send_auto.is_some();
+        let az_auto = track
+            .settings
+            .automation
+            .iter()
+            .find(|l| l.target == AutomationTarget::SpatialAzimuthDeg && !l.points.is_empty());
+        let el_auto = track
+            .settings
+            .automation
+            .iter()
+            .find(|l| l.target == AutomationTarget::SpatialElevationDeg && !l.points.is_empty());
+        let dist_auto = track
+            .settings
+            .automation
+            .iter()
+            .find(|l| l.target == AutomationTarget::SpatialDistance && !l.points.is_empty());
+        let has_auto = gain_auto.is_some()
+            || pan_auto.is_some()
+            || send_auto.is_some()
+            || az_auto.is_some()
+            || el_auto.is_some()
+            || dist_auto.is_some();
 
         let base_fader = if vca_muted {
             0.0
         } else {
             db_to_gain(track.settings.gain_db + vca_gain_db)
         };
+        let target_layout = settings
+            .layout
+            .or_else(|| SpeakerLayout::from_channels(bus_channels));
+
         for route in &track.settings.routes {
             if route.bus != index {
                 continue;
             }
+            // Path A: 3D spatial audio object rendering into speaker bed, Ambisonics, or Binaural HRTF
+            if let Some(obj) = track.settings.spatial_object {
+                let effective_layout = if obj.binaural && bus_channels == 2 {
+                    SpeakerLayout::Binaural
+                } else {
+                    target_layout.unwrap_or(SpeakerLayout::Stereo)
+                };
+                render_spatial_object_into_bus(
+                    bus,
+                    signal,
+                    obj,
+                    effective_layout,
+                    route.tap,
+                    route.level_db,
+                    track.settings.gain_db,
+                    vca_gain_db,
+                    vca_muted,
+                    gain_auto,
+                    send_auto,
+                    az_auto,
+                    el_auto,
+                    dist_auto,
+                    frames,
+                    sample_rate,
+                );
+                continue;
+            }
+
+            // Path B: Layout-aware bed-to-bed / bed-to-binaural / Ambisonics conversion
+            let src_layout = track
+                .settings
+                .source_layout
+                .or_else(|| SpeakerLayout::from_channels(source_channels));
+            let use_layout_convert = match (src_layout, target_layout) {
+                (Some(sl), Some(dl)) => {
+                    (sl != dl && (sl.channels() > 2 || dl.channels() > 2 || dl == SpeakerLayout::Binaural || sl.is_ambisonics() || dl.is_ambisonics()))
+                        || (settings.downmix.is_some() && sl != dl)
+                }
+                _ => false,
+            };
+            if use_layout_convert {
+                if let (Some(sl), Some(dl)) = (src_layout, target_layout) {
+                    let converted = convert_layout(
+                        signal,
+                        sl,
+                        dl,
+                        settings.downmix.unwrap_or_default(),
+                        sample_rate,
+                    );
+                    if !has_auto {
+                        let send = db_to_gain(route.level_db);
+                        let gain = match route.tap {
+                            Tap::PreFader => send,
+                            Tap::PostFader => send * base_fader,
+                        };
+                        if gain != 0.0 {
+                            for c in 0..bus_channels.min(converted.len()) {
+                                disc_os_ffi::audio_simd::scale_accumulate(
+                                    &mut bus[c],
+                                    &converted[c],
+                                    gain,
+                                );
+                            }
+                        }
+                    } else {
+                        for frame in 0..frames {
+                            let t = frame as f64 * inv_rate;
+                            let send = db_to_gain(
+                                send_auto.and_then(|l| l.evaluate(t)).unwrap_or(route.level_db),
+                            );
+                            let fader = if vca_muted {
+                                0.0
+                            } else if let Some(lane) = gain_auto {
+                                db_to_gain(
+                                    lane.evaluate(t).unwrap_or(track.settings.gain_db)
+                                        + vca_gain_db,
+                                )
+                            } else {
+                                base_fader
+                            };
+                            let gain = match route.tap {
+                                Tap::PreFader => send,
+                                Tap::PostFader => send * fader,
+                            };
+                            if gain != 0.0 {
+                                for c in 0..bus_channels.min(converted.len()) {
+                                    bus[c][frame] += converted[c][frame] * gain;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Path C: Direct mono/stereo/matched-channel panning & summing
             if !has_auto {
                 let send = db_to_gain(route.level_db);
                 let gain = match route.tap {
@@ -3583,11 +4877,11 @@ fn db_to_gain(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
-/// The compute topology the mixer runs on.
+/// The compute and memory topology the mixer runs on.
 ///
-/// The core count comes from the host, and the resident-memory ceiling
-/// follows the active shared R16 budget policy, so switching between
-/// Standard, Performance, and YOLO updates worker admission dynamically.
+/// Combines the host CPU core count, runtime-detected vector/matrix ISA width,
+/// OS-discovered GPU/NPU/DSP accelerators, single-counted coherent/unified
+/// physical memory accounting, and the active R16 resource budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MixerTopology {
     /// Active R16 resource mode governing worker and memory admission.
@@ -3600,12 +4894,25 @@ pub struct MixerTopology {
     pub software_caps_lifted: bool,
     /// True when accelerator dispatch caps are lifted under the active policy.
     pub accelerators_uncapped: bool,
+    /// True when discovered GPU/NPU/DSP shares coherent/unified physical RAM with CPU.
+    pub unified_memory: bool,
+    /// Combined usable memory counting coherent/unified physical memory once.
+    pub effective_memory_bytes: u64,
+    /// Active CPU SIMD register width in bits (`512`, `256`, `128`, or `64`).
+    pub vector_width_bits: u32,
+    /// Number of OS-discovered GPU compute adapters.
+    pub gpu_count: usize,
+    /// Number of OS-discovered dedicated NPU adapters.
+    pub npu_count: usize,
+    /// Number of OS-discovered CDSP/signal processors.
+    pub dsp_count: usize,
 }
 
 impl MixerTopology {
     /// Builds the topology a budget policy allows.
     pub fn for_policy(policy: &crate::memory_budget::BudgetPolicy) -> Self {
         let limits = policy.runtime_limits();
+        let snap = host_hardware_snapshot();
         let host_cores = thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
@@ -3615,12 +4922,22 @@ impl MixerTopology {
         } else {
             limits.cpu_cores.min(host_cores).max(1)
         };
+        let gpu_count = snap.accelerators.iter().filter(|a| a.kind == "gpu").count();
+        let npu_count = snap.accelerators.iter().filter(|a| a.kind == "npu").count();
+        let dsp_count = snap.accelerators.iter().filter(|a| a.kind == "dsp").count();
+        let unified_memory = snap.unified_memory || policy.capacity.unified;
         MixerTopology {
             mode: policy.mode,
             cores,
             memory_ceiling_bytes: policy.system_ceiling(),
             software_caps_lifted: limits.software_caps_lifted,
             accelerators_uncapped: limits.accelerators_uncapped,
+            unified_memory,
+            effective_memory_bytes: snap.effective_memory_bytes.max(policy.capacity.system_total),
+            vector_width_bits: snap.isa.vector_width_bits,
+            gpu_count,
+            npu_count,
+            dsp_count,
         }
     }
 
@@ -3656,216 +4973,13 @@ impl MixerTopology {
 
 /// Active runtime-dispatched SIMD kernel backend for the current processor.
 pub fn simd_backend_name() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            return "avx2+fma";
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            return "sse2";
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            return "neon";
-        }
-    }
-    "scalar"
-}
-
-/// Scalar 25-tap dot product fallback for 4x true-peak reconstruction.
-#[inline]
-fn dot25_scalar(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
-    let mut sum = 0.0;
-    for i in 0..TRUE_PEAK_TAPS {
-        sum += samples[i] * kernel[i];
-    }
-    sum
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot25_avx2_fma(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
-    use std::arch::x86_64::*;
-    let mut acc = _mm256_setzero_pd();
-    let mut i = 0usize;
-    while i < 24 {
-        let s = _mm256_loadu_pd(samples.as_ptr().add(i));
-        let k = _mm256_loadu_pd(kernel.as_ptr().add(i));
-        acc = _mm256_fmadd_pd(s, k, acc);
-        i += 4;
-    }
-    let mut lanes = [0.0f64; 4];
-    _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
-    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + samples[24] * kernel[24]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn dot25_sse2(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
-    use std::arch::x86_64::*;
-    let mut acc = _mm_setzero_pd();
-    let mut i = 0usize;
-    while i < 24 {
-        let s = _mm_loadu_pd(samples.as_ptr().add(i));
-        let k = _mm_loadu_pd(kernel.as_ptr().add(i));
-        acc = _mm_add_pd(acc, _mm_mul_pd(s, k));
-        i += 2;
-    }
-    let mut lanes = [0.0f64; 2];
-    _mm_storeu_pd(lanes.as_mut_ptr(), acc);
-    lanes[0] + lanes[1] + samples[24] * kernel[24]
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn dot25_neon(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
-    use std::arch::aarch64::*;
-    let mut acc = vdupq_n_f64(0.0);
-    let mut i = 0usize;
-    while i < 24 {
-        let s = vld1q_f64(samples.as_ptr().add(i));
-        let k = vld1q_f64(kernel.as_ptr().add(i));
-        acc = vfmaq_f64(acc, s, k);
-        i += 2;
-    }
-    vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1) + samples[24] * kernel[24]
+    disc_os_ffi::audio_simd::simd_backend_name()
 }
 
 /// Runtime-dispatched 25-tap SIMD dot product for 4x polyphase true-peak reconstruction.
 #[inline]
 fn dot25(samples: &[f64; TRUE_PEAK_TAPS], kernel: &[f64; TRUE_PEAK_TAPS]) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: AVX2 + FMA runtime feature check succeeded; arrays have exact length 25.
-            return unsafe { dot25_avx2_fma(samples, kernel) };
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: SSE2 runtime feature check succeeded; arrays have exact length 25.
-            return unsafe { dot25_sse2(samples, kernel) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON runtime feature check succeeded; arrays have exact length 25.
-            return unsafe { dot25_neon(samples, kernel) };
-        }
-    }
-    dot25_scalar(samples, kernel)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn biquad_process_stereo_avx2_fma(
-    c: BiquadCoefficients,
-    z1: &mut [f64; 2],
-    z2: &mut [f64; 2],
-    left: &mut [f64],
-    right: &mut [f64],
-) {
-    use std::arch::x86_64::*;
-    let n = left.len().min(right.len());
-    let b0 = _mm_set1_pd(c.b0);
-    let b1 = _mm_set1_pd(c.b1);
-    let b2 = _mm_set1_pd(c.b2);
-    let na1 = _mm_set1_pd(-c.a1);
-    let na2 = _mm_set1_pd(-c.a2);
-    let mut s1 = _mm_loadu_pd(z1.as_ptr());
-    let mut s2 = _mm_loadu_pd(z2.as_ptr());
-    let lp = left.as_mut_ptr();
-    let rp = right.as_mut_ptr();
-    for i in 0..n {
-        let inp = _mm_set_pd(*rp.add(i), *lp.add(i));
-        let out = _mm_fmadd_pd(b0, inp, s1);
-        s1 = _mm_fmadd_pd(b1, inp, _mm_fmadd_pd(na1, out, s2));
-        s2 = _mm_fmadd_pd(b2, inp, _mm_mul_pd(na2, out));
-        let mut tmp = [0.0f64; 2];
-        _mm_storeu_pd(tmp.as_mut_ptr(), out);
-        *lp.add(i) = tmp[0];
-        *rp.add(i) = tmp[1];
-    }
-    _mm_storeu_pd(z1.as_mut_ptr(), s1);
-    _mm_storeu_pd(z2.as_mut_ptr(), s2);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn biquad_process_quad_avx2_fma(
-    c: BiquadCoefficients,
-    z1: &mut [f64; 4],
-    z2: &mut [f64; 4],
-    ch0: &mut [f64],
-    ch1: &mut [f64],
-    ch2: &mut [f64],
-    ch3: &mut [f64],
-) {
-    use std::arch::x86_64::*;
-    let n = ch0.len().min(ch1.len()).min(ch2.len()).min(ch3.len());
-    let b0 = _mm256_set1_pd(c.b0);
-    let b1 = _mm256_set1_pd(c.b1);
-    let b2 = _mm256_set1_pd(c.b2);
-    let na1 = _mm256_set1_pd(-c.a1);
-    let na2 = _mm256_set1_pd(-c.a2);
-    let mut s1 = _mm256_loadu_pd(z1.as_ptr());
-    let mut s2 = _mm256_loadu_pd(z2.as_ptr());
-    let p0 = ch0.as_mut_ptr();
-    let p1 = ch1.as_mut_ptr();
-    let p2 = ch2.as_mut_ptr();
-    let p3 = ch3.as_mut_ptr();
-    for i in 0..n {
-        let inp = _mm256_set_pd(*p3.add(i), *p2.add(i), *p1.add(i), *p0.add(i));
-        let out = _mm256_fmadd_pd(b0, inp, s1);
-        s1 = _mm256_fmadd_pd(b1, inp, _mm256_fmadd_pd(na1, out, s2));
-        s2 = _mm256_fmadd_pd(b2, inp, _mm256_mul_pd(na2, out));
-        let mut tmp = [0.0f64; 4];
-        _mm256_storeu_pd(tmp.as_mut_ptr(), out);
-        *p0.add(i) = tmp[0];
-        *p1.add(i) = tmp[1];
-        *p2.add(i) = tmp[2];
-        *p3.add(i) = tmp[3];
-    }
-    _mm256_storeu_pd(z1.as_mut_ptr(), s1);
-    _mm256_storeu_pd(z2.as_mut_ptr(), s2);
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn biquad_process_stereo_neon(
-    c: BiquadCoefficients,
-    z1: &mut [f64; 2],
-    z2: &mut [f64; 2],
-    left: &mut [f64],
-    right: &mut [f64],
-) {
-    use std::arch::aarch64::*;
-    let n = left.len().min(right.len());
-    let b0 = vdupq_n_f64(c.b0);
-    let b1 = vdupq_n_f64(c.b1);
-    let b2 = vdupq_n_f64(c.b2);
-    let na1 = vdupq_n_f64(-c.a1);
-    let na2 = vdupq_n_f64(-c.a2);
-    let mut s1 = vld1q_f64(z1.as_ptr());
-    let mut s2 = vld1q_f64(z2.as_ptr());
-    let lp = left.as_mut_ptr();
-    let rp = right.as_mut_ptr();
-    for i in 0..n {
-        let pair = [*lp.add(i), *rp.add(i)];
-        let inp = vld1q_f64(pair.as_ptr());
-        let out = vfmaq_f64(s1, b0, inp);
-        s1 = vfmaq_f64(vfmaq_f64(s2, na1, out), b1, inp);
-        s2 = vfmaq_f64(vmulq_f64(na2, out), b2, inp);
-        *lp.add(i) = vgetq_lane_f64(out, 0);
-        *rp.add(i) = vgetq_lane_f64(out, 1);
-    }
-    vst1q_f64(z1.as_mut_ptr(), s1);
-    vst1q_f64(z2.as_mut_ptr(), s2);
+    disc_os_ffi::audio_simd::dot25(samples, kernel)
 }
 
 /// The coefficients of one biquad.
@@ -3956,8 +5070,7 @@ impl Biquad {
     }
 
     /// Filters every channel of the signal in place using runtime-dispatched
-    /// multi-channel SIMD kernels (AVX2+FMA 4-lane/2-lane, NEON 2-lane) with
-    /// deterministic scalar fallback.
+    /// multi-channel SIMD kernels via `disc_os_ffi::audio_simd`.
     fn process(&mut self, signal: &mut [Vec<f64>]) {
         if self.z1.len() < signal.len() {
             self.z1.resize(signal.len(), 0.0);
@@ -3966,102 +5079,17 @@ impl Biquad {
         if self.is_unity_bypass() {
             return;
         }
-        let coefficients = self.coefficients;
-        let channels = signal.len();
-        let mut ch = 0usize;
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                while ch + 4 <= channels {
-                    let mut z1_q = [
-                        self.z1[ch],
-                        self.z1[ch + 1],
-                        self.z1[ch + 2],
-                        self.z1[ch + 3],
-                    ];
-                    let mut z2_q = [
-                        self.z2[ch],
-                        self.z2[ch + 1],
-                        self.z2[ch + 2],
-                        self.z2[ch + 3],
-                    ];
-                    let (s0, rest) = signal[ch..ch + 4].split_at_mut(1);
-                    let (s1, rest) = rest.split_at_mut(1);
-                    let (s2, s3) = rest.split_at_mut(1);
-                    // SAFETY: AVX2+FMA runtime feature check passed; 4 distinct channel slices.
-                    unsafe {
-                        biquad_process_quad_avx2_fma(
-                            coefficients,
-                            &mut z1_q,
-                            &mut z2_q,
-                            &mut s0[0],
-                            &mut s1[0],
-                            &mut s2[0],
-                            &mut s3[0],
-                        );
-                    }
-                    self.z1[ch..ch + 4].copy_from_slice(&z1_q);
-                    self.z2[ch..ch + 4].copy_from_slice(&z2_q);
-                    ch += 4;
-                }
-                while ch + 2 <= channels {
-                    let mut z1_p = [self.z1[ch], self.z1[ch + 1]];
-                    let mut z2_p = [self.z2[ch], self.z2[ch + 1]];
-                    let (s0, s1) = signal[ch..ch + 2].split_at_mut(1);
-                    // SAFETY: AVX2+FMA runtime feature check passed; 2 distinct channel slices.
-                    unsafe {
-                        biquad_process_stereo_avx2_fma(
-                            coefficients,
-                            &mut z1_p,
-                            &mut z2_p,
-                            &mut s0[0],
-                            &mut s1[0],
-                        );
-                    }
-                    self.z1[ch..ch + 2].copy_from_slice(&z1_p);
-                    self.z2[ch..ch + 2].copy_from_slice(&z2_p);
-                    ch += 2;
-                }
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("neon") {
-                while ch + 2 <= channels {
-                    let mut z1_p = [self.z1[ch], self.z1[ch + 1]];
-                    let mut z2_p = [self.z2[ch], self.z2[ch + 1]];
-                    let (s0, s1) = signal[ch..ch + 2].split_at_mut(1);
-                    // SAFETY: NEON runtime feature check passed; 2 distinct channel slices.
-                    unsafe {
-                        biquad_process_stereo_neon(
-                            coefficients,
-                            &mut z1_p,
-                            &mut z2_p,
-                            &mut s0[0],
-                            &mut s1[0],
-                        );
-                    }
-                    self.z1[ch..ch + 2].copy_from_slice(&z1_p);
-                    self.z2[ch..ch + 2].copy_from_slice(&z2_p);
-                    ch += 2;
-                }
-            }
-        }
-        for channel in ch..channels {
-            let mut s1 = self.z1[channel];
-            let mut s2 = self.z2[channel];
-            for sample in signal[channel].iter_mut() {
-                let input = *sample;
-                let output = coefficients.b0 * input + s1;
-                s1 = coefficients.b1 * input - coefficients.a1 * output + s2;
-                s2 = coefficients.b2 * input - coefficients.a2 * output;
-                *sample = output;
-            }
-            self.z1[channel] = s1;
-            self.z2[channel] = s2;
-        }
+        let c = self.coefficients;
+        disc_os_ffi::audio_simd::biquad_process_channels(
+            c.b0,
+            c.b1,
+            c.b2,
+            c.a1,
+            c.a2,
+            &mut self.z1,
+            &mut self.z2,
+            signal,
+        );
     }
 }
 
@@ -4983,15 +6011,30 @@ impl DynamicEqBandState {
         }
         let slope = 1.0 - 1.0 / self.ratio;
         let scale = std::f64::consts::FRAC_1_SQRT_2;
-        let targeted_stereo = channels == 2 && self.channel_target != EqChannelTarget::Stereo;
+        let targeted_stereo = channels == 2
+            && matches!(
+                self.channel_target,
+                EqChannelTarget::Left
+                    | EqChannelTarget::Right
+                    | EqChannelTarget::Mid
+                    | EqChannelTarget::Side
+            );
         let target_ch = match self.channel_target {
             EqChannelTarget::Left | EqChannelTarget::Mid => 0,
             EqChannelTarget::Right | EqChannelTarget::Side => 1,
-            EqChannelTarget::Stereo => 0,
+            _ => 0,
         };
         let needs_transform = targeted_stereo
             && (matches!(self.channel_target, EqChannelTarget::Mid | EqChannelTarget::Side)
                 ^ already_ms);
+        let target_channels: Vec<usize> = if self.channel_target == EqChannelTarget::Stereo {
+            (0..channels).collect()
+        } else {
+            self.channel_target.matching_channels(channels)
+        };
+        if !targeted_stereo && target_channels.is_empty() {
+            return;
+        }
 
         for index in 0..frames {
             let level = if needs_transform {
@@ -5009,10 +6052,10 @@ impl DynamicEqBandState {
                 self.scratch_det[0] = self.detector.process_sample(target_ch, signal[target_ch][index]);
                 self.envelope.follow(&self.scratch_det[..1])
             } else {
-                for ch in 0..channels {
-                    self.scratch_det[ch] = self.detector.process_sample(ch, signal[ch][index]);
+                for (slot, &ch) in target_channels.iter().enumerate() {
+                    self.scratch_det[slot] = self.detector.process_sample(ch, signal[ch][index]);
                 }
-                self.envelope.follow(&self.scratch_det[..channels])
+                self.envelope.follow(&self.scratch_det[..target_channels.len()])
             };
 
             let level_db = 20.0 * level.max(1e-9).log10();
@@ -5053,7 +6096,7 @@ impl DynamicEqBandState {
                 signal[target_ch][index] =
                     self.svf_bell_sample(target_ch, signal[target_ch][index], a1, a2, a3, m1);
             } else {
-                for ch in 0..channels {
+                for &ch in &target_channels {
                     signal[ch][index] = self.svf_bell_sample(ch, signal[ch][index], a1, a2, a3, m1);
                 }
             }
@@ -6206,4 +7249,1730 @@ fn loudness_channel_weight(channels: usize, channel: usize) -> f64 {
 /// The loudness of an energy, in loudness units.
 fn energy_to_loudness(energy: f64) -> f64 {
     LOUDNESS_OFFSET + 10.0 * energy.max(1e-30).log10()
+}
+
+// ============================================================================
+// Extended EQ Slopes, Natural Phase 2x Oversampling, Linear Phase FIR
+// ============================================================================
+
+/// First-order (6 dB/oct) bilinear high-pass encoded as a biquad section.
+fn first_order_high_pass_coefficients(frequency_hz: f64, sample_rate: f64) -> BiquadCoefficients {
+    let freq = safe_frequency_hz(frequency_hz, sample_rate);
+    let k = (std::f64::consts::PI * freq / sample_rate).tan();
+    let norm = 1.0 / (1.0 + k);
+    BiquadCoefficients {
+        b0: norm,
+        b1: -norm,
+        b2: 0.0,
+        a1: (k - 1.0) * norm,
+        a2: 0.0,
+    }
+}
+
+/// First-order (6 dB/oct) bilinear low-pass encoded as a biquad section.
+fn first_order_low_pass_coefficients(frequency_hz: f64, sample_rate: f64) -> BiquadCoefficients {
+    let freq = safe_frequency_hz(frequency_hz, sample_rate);
+    let k = (std::f64::consts::PI * freq / sample_rate).tan();
+    let norm = 1.0 / (1.0 + k);
+    BiquadCoefficients {
+        b0: k * norm,
+        b1: k * norm,
+        b2: 0.0,
+        a1: (k - 1.0) * norm,
+        a2: 0.0,
+    }
+}
+
+/// Cascaded biquad stages for any `EqSlope` high-pass filter.
+fn slope_high_pass_biquads(
+    frequency_hz: f64,
+    slope: EqSlope,
+    sample_rate: f64,
+) -> Vec<BiquadCoefficients> {
+    let mut out = Vec::new();
+    if slope.has_first_order_stage() {
+        out.push(first_order_high_pass_coefficients(frequency_hz, sample_rate));
+    }
+    for q in slope.butterworth_qs() {
+        out.push(biquad_high_pass_q_coefficients(frequency_hz, q, sample_rate));
+    }
+    out
+}
+
+/// Cascaded biquad stages for any `EqSlope` low-pass filter.
+fn slope_low_pass_biquads(
+    frequency_hz: f64,
+    slope: EqSlope,
+    sample_rate: f64,
+) -> Vec<BiquadCoefficients> {
+    let mut out = Vec::new();
+    if slope.has_first_order_stage() {
+        out.push(first_order_low_pass_coefficients(frequency_hz, sample_rate));
+    }
+    for q in slope.butterworth_qs() {
+        out.push(biquad_low_pass_q_coefficients(frequency_hz, q, sample_rate));
+    }
+    out
+}
+
+/// Exact squared magnitude `|H(f)|^2` for high-pass slopes including fractional
+/// and Brickwall curves.
+fn slope_high_pass_mag_sq(
+    cutoff_hz: f64,
+    slope: EqSlope,
+    freq_hz: f64,
+    omega: f64,
+    sample_rate: f64,
+) -> f64 {
+    match slope {
+        EqSlope::Fractional(_) => {
+            if freq_hz <= 0.0 {
+                return 0.0;
+            }
+            let order = (slope.db_per_octave_f64() / 6.0).clamp(0.5, 24.0);
+            let ratio = cutoff_hz.max(1.0) / freq_hz.max(1e-6);
+            1.0 / (1.0 + ratio.powf(2.0 * order))
+        }
+        EqSlope::Brickwall => {
+            let ratio = cutoff_hz.max(1.0) / freq_hz.max(1e-6);
+            1.0 / (1.0 + ratio.powf(48.0))
+        }
+        _ => {
+            let mut m = 1.0;
+            for c in slope_high_pass_biquads(cutoff_hz, slope, sample_rate) {
+                m *= c.magnitude_squared(omega);
+            }
+            m
+        }
+    }
+}
+
+/// Exact squared magnitude `|H(f)|^2` for low-pass slopes including fractional
+/// and Brickwall curves.
+fn slope_low_pass_mag_sq(
+    cutoff_hz: f64,
+    slope: EqSlope,
+    freq_hz: f64,
+    omega: f64,
+    sample_rate: f64,
+) -> f64 {
+    match slope {
+        EqSlope::Fractional(_) => {
+            let order = (slope.db_per_octave_f64() / 6.0).clamp(0.5, 24.0);
+            let ratio = freq_hz.max(0.0) / cutoff_hz.max(1.0);
+            1.0 / (1.0 + ratio.powf(2.0 * order))
+        }
+        EqSlope::Brickwall => {
+            let ratio = freq_hz.max(0.0) / cutoff_hz.max(1.0);
+            1.0 / (1.0 + ratio.powf(48.0))
+        }
+        _ => {
+            let mut m = 1.0;
+            for c in slope_low_pass_biquads(cutoff_hz, slope, sample_rate) {
+                m *= c.magnitude_squared(omega);
+            }
+            m
+        }
+    }
+}
+
+/// Modified Bessel function of the first kind I_0(x) for Kaiser windowing.
+fn bessel_i0(x: f64) -> f64 {
+    let ax = x.abs();
+    let half = ax * 0.5;
+    let half_sq = half * half;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..=32 {
+        let kf = k as f64;
+        term *= half_sq / (kf * kf);
+        sum += term;
+        if term < sum * 1.0e-15 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Ensure Linear Phase FIR tap count is odd and safely bounded.
+fn sanitize_linear_taps(taps: usize) -> usize {
+    let clamped = taps.clamp(65, 2049);
+    if clamped % 2 == 0 {
+        clamped + 1
+    } else {
+        clamped
+    }
+}
+
+/// Synthesize a zero-phase-distortion symmetric FIR kernel matching the exact
+/// combined magnitude response of `settings` for a specific `target`.
+fn design_linear_phase_fir(
+    settings: &EqSettings,
+    target: EqChannelTarget,
+    sample_rate: u32,
+    taps: usize,
+) -> Vec<f64> {
+    let rate = sample_rate.max(1) as f64;
+    let half = taps / 2;
+    let grid = (taps * 2).next_power_of_two().max(1024);
+    let bins = grid / 2 + 1;
+    let mut mag = vec![1.0f64; bins];
+    for (k, slot) in mag.iter_mut().enumerate() {
+        let freq_hz = (k as f64 / grid as f64) * rate;
+        let omega = 2.0 * std::f64::consts::PI * k as f64 / grid as f64;
+        let mut mag_sq = 1.0f64;
+        if target == EqChannelTarget::Stereo {
+            if let Some(hp) = settings.high_pass_hz.filter(|f| f.is_finite() && *f > 0.0) {
+                mag_sq *= slope_high_pass_mag_sq(hp, settings.high_pass_slope, freq_hz, omega, rate);
+            }
+            if let Some(lp) = settings.low_pass_hz.filter(|f| f.is_finite() && *f > 0.0) {
+                mag_sq *= slope_low_pass_mag_sq(lp, settings.low_pass_slope, freq_hz, omega, rate);
+            }
+        }
+        for band in &settings.bands {
+            if band.channel == target {
+                let omega_2x = omega * 0.5;
+                mag_sq *= band_coefficients(*band, rate * 2.0).magnitude_squared(omega_2x);
+            }
+        }
+        *slot = mag_sq.max(0.0).sqrt();
+    }
+
+    let mut kernel = vec![0.0f64; taps];
+    let inv_grid = 1.0 / grid as f64;
+    let beta = 7.5;
+    let i0_beta = bessel_i0(beta);
+    for m in 0..=half {
+        let mut acc = mag[0] + if m % 2 == 0 { mag[bins - 1] } else { -mag[bins - 1] };
+        let step = 2.0 * std::f64::consts::PI * m as f64 * inv_grid;
+        for k in 1..(bins - 1) {
+            acc += 2.0 * mag[k] * (step * k as f64).cos();
+        }
+        let h_m = acc * inv_grid;
+        let u = m as f64 / half.max(1) as f64;
+        let w = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
+        let val = h_m * w;
+        kernel[half + m] = val;
+        kernel[half - m] = val;
+    }
+    kernel
+}
+
+/// Apply a causal symmetric FIR kernel with persistent overlap history onto the
+/// selected channel target.
+fn apply_fir_with_target(
+    signal: &mut [Vec<f64>],
+    target: EqChannelTarget,
+    kernel: &[f64],
+    history: &mut Vec<Vec<f64>>,
+    already_ms: bool,
+) {
+    let channels = signal.len();
+    let frames = signal.first().map(Vec::len).unwrap_or(0);
+    let taps = kernel.len();
+    if channels == 0 || frames == 0 || taps == 0 {
+        return;
+    }
+    let hist_len = taps.saturating_sub(1);
+    if history.len() != channels || history.first().map(Vec::len).unwrap_or(0) != hist_len {
+        *history = vec![vec![0.0; hist_len]; channels];
+    }
+    let rev_kernel: Vec<f64> = kernel.iter().rev().copied().collect();
+
+    let convolve_slice = |data: &mut [f64], hist: &mut [f64]| {
+        let mut ext = Vec::with_capacity(hist.len() + data.len());
+        ext.extend_from_slice(hist);
+        ext.extend_from_slice(data);
+        for i in 0..data.len() {
+            data[i] = disc_os_ffi::audio_simd::dot_f64(&ext[i..i + taps], &rev_kernel);
+        }
+        let ext_len = ext.len();
+        hist.copy_from_slice(&ext[ext_len - hist.len()..]);
+    };
+
+    if target == EqChannelTarget::Stereo {
+        for ch in 0..channels {
+            convolve_slice(&mut signal[ch], &mut history[ch]);
+        }
+        return;
+    }
+
+    if channels == 2
+        && matches!(
+            target,
+            EqChannelTarget::Left
+                | EqChannelTarget::Right
+                | EqChannelTarget::Mid
+                | EqChannelTarget::Side
+        )
+    {
+        let target_ch = match target {
+            EqChannelTarget::Left | EqChannelTarget::Mid => 0,
+            EqChannelTarget::Right | EqChannelTarget::Side => 1,
+            _ => unreachable!(),
+        };
+        let needs_transform =
+            matches!(target, EqChannelTarget::Mid | EqChannelTarget::Side) ^ already_ms;
+        if needs_transform {
+            encode_mid_side(signal);
+            convolve_slice(&mut signal[target_ch], &mut history[target_ch]);
+            let other = 1 - target_ch;
+            let delay = taps / 2;
+            if delay > 0 {
+                let mut ext = Vec::with_capacity(hist_len + frames);
+                ext.extend_from_slice(&history[other]);
+                ext.extend_from_slice(&signal[other]);
+                let start = hist_len - delay;
+                signal[other].copy_from_slice(&ext[start..start + frames]);
+                history[other].copy_from_slice(&ext[ext.len() - hist_len..]);
+            }
+            decode_mid_side(signal);
+        } else {
+            convolve_slice(&mut signal[target_ch], &mut history[target_ch]);
+        }
+        return;
+    }
+
+    for ch in target.matching_channels(channels) {
+        convolve_slice(&mut signal[ch], &mut history[ch]);
+    }
+}
+
+/// 31-tap Kaiser-windowed half-band FIR kernel for 2x oversampled Natural Phase EQ.
+fn halfband_31_kernel() -> &'static [f64; 31] {
+    static KERNEL: OnceLock<[f64; 31]> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let mut h = [0.0f64; 31];
+        let half = 15isize;
+        let beta = 7.0;
+        let i0_b = bessel_i0(beta);
+        let mut sum = 0.0;
+        for i in 0..31usize {
+            let n = i as isize - half;
+            let sinc = if n == 0 {
+                0.5
+            } else if n % 2 == 0 {
+                0.0
+            } else {
+                let x = std::f64::consts::PI * n as f64 * 0.5;
+                x.sin() / (std::f64::consts::PI * n as f64)
+            };
+            let u = n as f64 / half as f64;
+            let w = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_b;
+            h[i] = sinc * w;
+            sum += h[i];
+        }
+        for v in &mut h {
+            *v /= sum;
+        }
+        h
+    })
+}
+
+/// 2x half-band zero-stuffed upsampler with gain compensation (`2.0x`).
+fn upsample_2x_halfband(src: &[f64], hist: &mut Vec<f64>, kernel: &[f64; 31], dst: &mut [f64]) {
+    let taps = 31usize;
+    let hlen = taps - 1;
+    if hist.len() != hlen {
+        *hist = vec![0.0; hlen];
+    }
+    let mut stuffed = Vec::with_capacity(hlen + src.len() * 2);
+    stuffed.extend_from_slice(hist);
+    for &s in src {
+        stuffed.push(s * 2.0);
+        stuffed.push(0.0);
+    }
+    for i in 0..dst.len() {
+        dst[i] = disc_os_ffi::audio_simd::dot_f64(&stuffed[i..i + taps], kernel);
+    }
+    let len = stuffed.len();
+    hist.copy_from_slice(&stuffed[len - hlen..]);
+}
+
+/// 2x half-band anti-aliasing decimator.
+fn downsample_2x_halfband(src: &[f64], hist: &mut Vec<f64>, kernel: &[f64; 31], dst: &mut [f64]) {
+    let taps = 31usize;
+    let hlen = taps - 1;
+    if hist.len() != hlen {
+        *hist = vec![0.0; hlen];
+    }
+    let mut ext = Vec::with_capacity(hlen + src.len());
+    ext.extend_from_slice(hist);
+    ext.extend_from_slice(src);
+    for i in 0..dst.len() {
+        let pos = i * 2;
+        dst[i] = disc_os_ffi::audio_simd::dot_f64(&ext[pos..pos + taps], kernel);
+    }
+    let len = ext.len();
+    hist.copy_from_slice(&ext[len - hlen..]);
+}
+
+// ============================================================================
+// Pure-Rust Radix-2 Cooley-Tukey FFT & STFT Spectral Dynamic EQ
+// ============================================================================
+
+/// In-place radix-2 Cooley-Tukey FFT (`inverse == false`) or IFFT (`inverse == true`).
+fn fft_radix2_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * 2.0 * std::f64::consts::PI / len as f64;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let half = len >> 1;
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0;
+            let mut w_im = 0.0;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f64;
+        for i in 0..n {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+/// Per-bin STFT spectral dynamic EQ processor (512-point Hann window, 75% overlap).
+struct SpectralDynamicEqState {
+    bands: Vec<SpectralDynamicEqBand>,
+    sample_rate: u32,
+    fft_size: usize,
+    hop: usize,
+    window: Vec<f64>,
+    bin_env_db: Vec<Vec<f64>>,
+}
+
+impl SpectralDynamicEqState {
+    fn new(bands: &[SpectralDynamicEqBand], channels: usize, sample_rate: u32) -> Self {
+        let fft_size = 512usize;
+        let hop = 128usize;
+        let window: Vec<f64> = (0..fft_size)
+            .map(|i| {
+                0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / fft_size as f64).cos())
+            })
+            .collect();
+        let bins = fft_size / 2 + 1;
+        SpectralDynamicEqState {
+            bands: bands.to_vec(),
+            sample_rate: sample_rate.max(1),
+            fft_size,
+            hop,
+            window,
+            bin_env_db: vec![vec![-120.0; bins]; channels.max(1)],
+        }
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
+        let channels = signal.len();
+        let frames = signal.first().map(Vec::len).unwrap_or(0);
+        if channels == 0 || frames == 0 || self.bands.is_empty() {
+            return;
+        }
+        let bins = self.fft_size / 2 + 1;
+        if self.bin_env_db.len() < channels {
+            self.bin_env_db.resize(channels, vec![-120.0; bins]);
+        }
+
+        let has_ms_band = channels == 2
+            && self
+                .bands
+                .iter()
+                .any(|b| matches!(b.channel, EqChannelTarget::Mid | EqChannelTarget::Side));
+        let has_lr_band = self
+            .bands
+            .iter()
+            .any(|b| !matches!(b.channel, EqChannelTarget::Mid | EqChannelTarget::Side));
+
+        if has_lr_band {
+            let lr_bands: Vec<SpectralDynamicEqBand> = self
+                .bands
+                .iter()
+                .copied()
+                .filter(|b| !matches!(b.channel, EqChannelTarget::Mid | EqChannelTarget::Side))
+                .collect();
+            self.process_band_group(signal, &lr_bands);
+        }
+        if has_ms_band {
+            let ms_bands: Vec<SpectralDynamicEqBand> = self
+                .bands
+                .iter()
+                .copied()
+                .filter(|b| matches!(b.channel, EqChannelTarget::Mid | EqChannelTarget::Side))
+                .collect();
+            if !already_ms {
+                encode_mid_side(signal);
+            }
+            let mapped: Vec<SpectralDynamicEqBand> = ms_bands
+                .into_iter()
+                .map(|mut b| {
+                    b.channel = if b.channel == EqChannelTarget::Mid {
+                        EqChannelTarget::Left
+                    } else {
+                        EqChannelTarget::Right
+                    };
+                    b
+                })
+                .collect();
+            self.process_band_group(signal, &mapped);
+            if !already_ms {
+                decode_mid_side(signal);
+            }
+        }
+    }
+
+    fn process_band_group(&mut self, signal: &mut [Vec<f64>], bands: &[SpectralDynamicEqBand]) {
+        let channels = signal.len();
+        let frames = signal[0].len();
+        let n = self.fft_size;
+        let hop = self.hop;
+        let bins = n / 2 + 1;
+        let rate = self.sample_rate as f64;
+        let hop_ms = hop as f64 * 1000.0 / rate;
+        let pad = n / 2;
+
+        let mut weights: Vec<Vec<f64>> = Vec::with_capacity(bands.len());
+        for b in bands {
+            let fc = b.frequency_hz.clamp(20.0, rate * 0.49);
+            let q = b.q.max(0.2);
+            let sigma_oct = (0.5 / q).max(0.05);
+            let mut w_row = vec![0.0; bins];
+            for (k, slot) in w_row.iter_mut().enumerate() {
+                let fk = k as f64 * rate / n as f64;
+                if fk <= 0.0 {
+                    continue;
+                }
+                let oct = (fk / fc).log2();
+                let g = (-0.5 * (oct / sigma_oct).powi(2)).exp();
+                *slot = if g > 1e-4 { g } else { 0.0 };
+            }
+            weights.push(w_row);
+        }
+
+        let mut re = vec![0.0; n];
+        let mut im = vec![0.0; n];
+
+        for ch in 0..channels {
+            let active_for_ch: Vec<usize> = bands
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.channel == EqChannelTarget::Stereo
+                        || b.channel.matching_channels(channels).contains(&ch)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if active_for_ch.is_empty() {
+                continue;
+            }
+            let total_len = frames + n;
+            let mut padded = vec![0.0; total_len];
+            padded[pad..pad + frames].copy_from_slice(&signal[ch]);
+            let mut accum = vec![0.0; total_len];
+            let mut norm = vec![0.0; total_len];
+            let mut pos = 0usize;
+            while pos + n <= total_len {
+                for i in 0..n {
+                    re[i] = padded[pos + i] * self.window[i];
+                    im[i] = 0.0;
+                }
+                fft_radix2_in_place(&mut re, &mut im, false);
+                let env_row = &mut self.bin_env_db[ch];
+                for k in 0..bins {
+                    let fk = (k as f64 * rate / n as f64).max(20.0);
+                    let bin_mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * (4.0 / n as f64);
+                    let raw_db = 20.0 * bin_mag.max(1e-9).log10();
+                    let mut total_gain_db = 0.0;
+                    for &b_idx in &active_for_ch {
+                        let w = weights[b_idx][k];
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let band = &bands[b_idx];
+                        let tilt = band.tilt_db_per_oct * (fk / 1000.0).log2();
+                        let det_db = raw_db + tilt;
+                        let coeff = if det_db > env_row[k] {
+                            1.0 - (-hop_ms / band.attack_ms.max(0.5)).exp()
+                        } else {
+                            1.0 - (-hop_ms / band.release_ms.max(1.0)).exp()
+                        };
+                        env_row[k] += (det_db - env_row[k]) * coeff;
+                        let over = env_row[k] - band.threshold_db;
+                        if over > 0.0 && band.ratio > 1.0 {
+                            let slope = 1.0 - 1.0 / band.ratio;
+                            let mag_db = (over * slope * w).min(band.range_db.abs());
+                            total_gain_db += if band.range_db < 0.0 { -mag_db } else { mag_db };
+                        }
+                    }
+                    if total_gain_db.abs() > 1e-6 {
+                        let gain = db_to_gain(total_gain_db);
+                        re[k] *= gain;
+                        im[k] *= gain;
+                        if k > 0 && k < n / 2 {
+                            let mirror = n - k;
+                            re[mirror] *= gain;
+                            im[mirror] *= gain;
+                        }
+                    }
+                }
+                fft_radix2_in_place(&mut re, &mut im, true);
+                for i in 0..n {
+                    let w = self.window[i];
+                    accum[pos + i] += re[i] * w;
+                    norm[pos + i] += w * w;
+                }
+                pos += hop;
+            }
+            for i in 0..frames {
+                let d = norm[pad + i];
+                if d > 1e-9 {
+                    signal[ch][i] = accum[pad + i] / d;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Immersive Spatial Engine: 3D Objects, VBAP, Ambisonics FOA/HOA3, Binaural HRTF,
+// and ITU-R BS.775 / BS.2051 Layout-Aware Downmix
+// ============================================================================
+
+fn spherical_to_unit_vec(azimuth_deg: f64, elevation_deg: f64) -> [f64; 3] {
+    let az = azimuth_deg.to_radians();
+    let el = elevation_deg.clamp(-90.0, 90.0).to_radians();
+    let cos_el = el.cos();
+    [cos_el * az.sin(), cos_el * az.cos(), el.sin()]
+}
+
+fn ambisonics_sn3d_weights(azimuth_deg: f64, elevation_deg: f64, order: usize) -> Vec<f64> {
+    let count = (order + 1) * (order + 1);
+    let mut y = vec![0.0; count];
+    let phi = (-azimuth_deg).to_radians();
+    let el = elevation_deg.clamp(-90.0, 90.0).to_radians();
+    let sin_el = el.sin();
+    let cos_el = el.cos();
+    let sin_p = phi.sin();
+    let cos_p = phi.cos();
+    let sin_2p = (2.0 * phi).sin();
+    let cos_2p = (2.0 * phi).cos();
+    let sin_3p = (3.0 * phi).sin();
+    let cos_3p = (3.0 * phi).cos();
+
+    y[0] = 1.0;
+    if order >= 1 {
+        y[1] = cos_el * sin_p;
+        y[2] = sin_el;
+        y[3] = cos_el * cos_p;
+    }
+    if order >= 2 {
+        let s3_2 = (3.0f64).sqrt() * 0.5;
+        let s3 = (3.0f64).sqrt();
+        y[4] = s3_2 * cos_el * cos_el * sin_2p;
+        y[5] = s3 * sin_el * cos_el * sin_p;
+        y[6] = 0.5 * (3.0 * sin_el * sin_el - 1.0);
+        y[7] = s3 * sin_el * cos_el * cos_p;
+        y[8] = s3_2 * cos_el * cos_el * cos_2p;
+    }
+    if order >= 3 {
+        let c33 = (5.0 / 8.0f64).sqrt();
+        let c32 = (15.0f64).sqrt() * 0.5;
+        let c31 = (3.0 / 8.0f64).sqrt();
+        let cos2 = cos_el * cos_el;
+        let cos3 = cos2 * cos_el;
+        let sin2 = sin_el * sin_el;
+        let sin3 = sin2 * sin_el;
+        y[9] = c33 * cos3 * sin_3p;
+        y[10] = c32 * sin_el * cos2 * sin_2p;
+        y[11] = c31 * cos_el * (5.0 * sin2 - 1.0) * sin_p;
+        y[12] = 0.5 * (5.0 * sin3 - 3.0 * sin_el);
+        y[13] = c31 * cos_el * (5.0 * sin2 - 1.0) * cos_p;
+        y[14] = c32 * sin_el * cos2 * cos_2p;
+        y[15] = c33 * cos3 * cos_3p;
+    }
+    y
+}
+
+fn rotate_ambisonics(signal: &mut [Vec<f64>], yaw_deg: f64, pitch_deg: f64, roll_deg: f64) {
+    let ch = signal.len();
+    let order = match ch {
+        4 => 1,
+        16 => 3,
+        _ => return,
+    };
+    let frames = signal.first().map(Vec::len).unwrap_or(0);
+    if frames == 0 || (yaw_deg.abs() < 1e-6 && pitch_deg.abs() < 1e-6 && roll_deg.abs() < 1e-6) {
+        return;
+    }
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let (sr, cr) = roll_deg.to_radians().sin_cos();
+
+    let mut dirs = Vec::with_capacity(32);
+    let golden = std::f64::consts::PI * (3.0 - (5.0f64).sqrt());
+    let n_pts = 32usize;
+    for i in 0..n_pts {
+        let z = 1.0 - 2.0 * (i as f64 + 0.5) / n_pts as f64;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let theta = golden * i as f64;
+        dirs.push([r * theta.sin(), r * theta.cos(), z]);
+    }
+    let mut mat = vec![vec![0.0; ch]; ch];
+    for p in &dirs {
+        let az = p[0].atan2(p[1]).to_degrees();
+        let el = p[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let y_in = ambisonics_sn3d_weights(az, el, order);
+        let x1 = p[0] * cr + p[2] * sr;
+        let y1 = p[1];
+        let z1 = -p[0] * sr + p[2] * cr;
+        let x2 = x1;
+        let y2 = y1 * cp - z1 * sp;
+        let z2 = y1 * sp + z1 * cp;
+        let x3 = x2 * cy + y2 * sy;
+        let y3 = -x2 * sy + y2 * cy;
+        let z3 = z2;
+        let az_r = x3.atan2(y3).to_degrees();
+        let el_r = z3.clamp(-1.0, 1.0).asin().to_degrees();
+        let y_out = ambisonics_sn3d_weights(az_r, el_r, order);
+        for row in 0..ch {
+            let l_in = (row as f64).sqrt().floor() as usize;
+            let norm = (2 * l_in + 1) as f64 / n_pts as f64;
+            for col in 0..ch {
+                let l_col = (col as f64).sqrt().floor() as usize;
+                if l_in == l_col {
+                    mat[row][col] += y_out[row] * y_in[col] * norm;
+                }
+            }
+        }
+    }
+    let mut tmp = vec![0.0; ch];
+    for f in 0..frames {
+        for r in 0..ch {
+            let mut sum = 0.0;
+            for c in 0..ch {
+                sum += mat[r][c] * signal[c][f];
+            }
+            tmp[r] = sum;
+        }
+        for r in 0..ch {
+            signal[r][f] = tmp[r];
+        }
+    }
+}
+
+fn object_bed_gains(
+    layout: SpeakerLayout,
+    azimuth_deg: f64,
+    elevation_deg: f64,
+    spread: f64,
+) -> Vec<f64> {
+    let positions = layout.speaker_positions();
+    let mut gains = vec![0.0; positions.len()];
+    if positions.is_empty() {
+        return gains;
+    }
+    let src = spherical_to_unit_vec(azimuth_deg, elevation_deg);
+    let spread = spread.clamp(0.0, 1.0);
+    let sharpness = 4.0 * (1.0 - spread * 0.85) + 0.5;
+    let mut energy = 0.0;
+    let mut active_count = 0usize;
+    for (i, &(s_az, s_el, is_lfe)) in positions.iter().enumerate() {
+        if is_lfe {
+            continue;
+        }
+        active_count += 1;
+        let spk = spherical_to_unit_vec(s_az, s_el);
+        let dot = (src[0] * spk[0] + src[1] * spk[1] + src[2] * spk[2]).clamp(-1.0, 1.0);
+        let w = (0.5 * (dot + 1.0)).powf(sharpness);
+        gains[i] = w;
+        energy += w * w;
+    }
+    let inv_norm = if energy > 1e-12 {
+        1.0 / energy.sqrt()
+    } else if active_count > 0 {
+        1.0 / (active_count as f64).sqrt()
+    } else {
+        0.0
+    };
+    let diffuse_gain = if active_count > 0 {
+        1.0 / (active_count as f64).sqrt()
+    } else {
+        0.0
+    };
+    let mut final_energy = 0.0;
+    for (i, &(_, _, is_lfe)) in positions.iter().enumerate() {
+        if is_lfe {
+            gains[i] = 0.0;
+            continue;
+        }
+        let g = gains[i] * inv_norm * (1.0 - spread) + diffuse_gain * spread;
+        gains[i] = g;
+        final_energy += g * g;
+    }
+    if final_energy > 1e-12 {
+        let s = 1.0 / final_energy.sqrt();
+        for g in &mut gains {
+            *g *= s;
+        }
+    }
+    gains
+}
+
+fn accumulate_binaural_source(
+    left_dst: &mut [f64],
+    right_dst: &mut [f64],
+    mono: &[f64],
+    azimuth_deg: f64,
+    elevation_deg: f64,
+    gain: f64,
+    sample_rate: u32,
+) {
+    let frames = mono.len().min(left_dst.len()).min(right_dst.len());
+    if frames == 0 || gain.abs() <= 1e-12 {
+        return;
+    }
+    let az = azimuth_deg.clamp(-180.0, 180.0).to_radians();
+    let el = elevation_deg.clamp(-90.0, 90.0).to_radians();
+    let lateral = (az.sin() * el.cos()).clamp(-1.0, 1.0).asin();
+    let itd_sec = (0.0875 / 343.0) * (lateral.abs() + lateral.abs().sin());
+    let itd_samples = itd_sec * sample_rate.max(1) as f64;
+    let (l_delay, r_delay) = if lateral >= 0.0 {
+        (itd_samples, 0.0)
+    } else {
+        (0.0, itd_samples)
+    };
+    let shadow_db = -7.5 * lateral.abs() / (std::f64::consts::FRAC_PI_2);
+    let (l_ild, r_ild) = if lateral >= 0.0 {
+        (db_to_gain(shadow_db), 1.0)
+    } else {
+        (1.0, db_to_gain(shadow_db))
+    };
+    let front_back = az.cos();
+    let elev_bright = 1.0 + 0.14 * el.sin() + 0.08 * front_back;
+    let l_hf_alpha = (0.18 + 0.35 * if lateral > 0.0 { lateral.abs() / std::f64::consts::FRAC_PI_2 } else { 0.0 }).clamp(0.05, 0.7);
+    let r_hf_alpha = (0.18 + 0.35 * if lateral < 0.0 { lateral.abs() / std::f64::consts::FRAC_PI_2 } else { 0.0 }).clamp(0.05, 0.7);
+
+    let mut l_lp = 0.0;
+    let mut r_lp = 0.0;
+    for i in 0..frames {
+        let l_raw = interpolate(mono, i as f64 - l_delay);
+        let r_raw = interpolate(mono, i as f64 - r_delay);
+        l_lp += (l_raw - l_lp) * (1.0 - l_hf_alpha);
+        r_lp += (r_raw - r_lp) * (1.0 - r_hf_alpha);
+        let l_out = (l_raw * (1.0 - l_hf_alpha * 0.5) + l_lp * (l_hf_alpha * 0.5)) * l_ild * elev_bright;
+        let r_out = (r_raw * (1.0 - r_hf_alpha * 0.5) + r_lp * (r_hf_alpha * 0.5)) * r_ild * elev_bright;
+        left_dst[i] += l_out * gain;
+        right_dst[i] += r_out * gain;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_spatial_object_into_bus(
+    bus: &mut [Vec<f64>],
+    signal: &[Vec<f64>],
+    obj: SpatialObjectSettings,
+    target_layout: SpeakerLayout,
+    tap: Tap,
+    route_level_db: f64,
+    track_gain_db: f64,
+    vca_gain_db: f64,
+    vca_muted: bool,
+    gain_auto: Option<&AutomationLane>,
+    send_auto: Option<&AutomationLane>,
+    az_auto: Option<&AutomationLane>,
+    el_auto: Option<&AutomationLane>,
+    dist_auto: Option<&AutomationLane>,
+    frames: usize,
+    sample_rate: u32,
+) {
+    if signal.is_empty() || bus.is_empty() || frames == 0 {
+        return;
+    }
+    let inv_rate = 1.0 / sample_rate.max(1) as f64;
+    let src_ch = signal.len();
+    let inv_ch = 1.0 / src_ch as f64;
+    let mut mono = vec![0.0; frames];
+    for f in 0..frames {
+        let mut s = 0.0;
+        for c in 0..src_ch {
+            s += signal[c][f];
+        }
+        mono[f] = s * inv_ch;
+    }
+
+    let base_fader = if vca_muted {
+        0.0
+    } else {
+        db_to_gain(track_gain_db + vca_gain_db)
+    };
+    let has_pos_auto = az_auto.is_some() || el_auto.is_some() || dist_auto.is_some();
+
+    if target_layout == SpeakerLayout::Binaural && bus.len() >= 2 && !has_pos_auto {
+        let dist_gain = 1.0 / (1.0 + 0.35 * (obj.distance.clamp(0.1, 10.0) - 1.0).max(0.0));
+        let mut scaled = vec![0.0; frames];
+        for f in 0..frames {
+            let t = f as f64 * inv_rate;
+            let send = db_to_gain(send_auto.and_then(|l| l.evaluate(t)).unwrap_or(route_level_db));
+            let fader = if vca_muted {
+                0.0
+            } else if let Some(lane) = gain_auto {
+                db_to_gain(lane.evaluate(t).unwrap_or(track_gain_db) + vca_gain_db)
+            } else {
+                base_fader
+            };
+            let g = match tap {
+                Tap::PreFader => send,
+                Tap::PostFader => send * fader,
+            };
+            scaled[f] = mono[f] * g * dist_gain;
+        }
+        let (left_slice, rest) = bus.split_at_mut(1);
+        accumulate_binaural_source(
+            &mut left_slice[0],
+            &mut rest[0],
+            &scaled,
+            obj.azimuth_deg,
+            obj.elevation_deg,
+            1.0,
+            sample_rate,
+        );
+        return;
+    }
+
+    let lfe_send_gain = if obj.lfe_send_db.is_finite() {
+        db_to_gain(obj.lfe_send_db)
+    } else {
+        0.0
+    };
+    let lfe_index = target_layout.speaker_positions().iter().position(|p| p.2);
+
+    let static_gains = if !has_pos_auto {
+        if target_layout.is_ambisonics() {
+            Some(ambisonics_sn3d_weights(
+                obj.azimuth_deg,
+                obj.elevation_deg,
+                target_layout.ambisonics_order(),
+            ))
+        } else {
+            Some(object_bed_gains(
+                target_layout,
+                obj.azimuth_deg,
+                obj.elevation_deg,
+                obj.spread,
+            ))
+        }
+    } else {
+        None
+    };
+
+    for f in 0..frames {
+        let t = f as f64 * inv_rate;
+        let send = db_to_gain(send_auto.and_then(|l| l.evaluate(t)).unwrap_or(route_level_db));
+        let fader = if vca_muted {
+            0.0
+        } else if let Some(lane) = gain_auto {
+            db_to_gain(lane.evaluate(t).unwrap_or(track_gain_db) + vca_gain_db)
+        } else {
+            base_fader
+        };
+        let g = match tap {
+            Tap::PreFader => send,
+            Tap::PostFader => send * fader,
+        };
+        if g == 0.0 {
+            continue;
+        }
+        let dist = dist_auto
+            .and_then(|l| l.evaluate(t))
+            .unwrap_or(obj.distance)
+            .clamp(0.1, 10.0);
+        let dist_gain = 1.0 / (1.0 + 0.35 * (dist - 1.0).max(0.0));
+        let sample = mono[f] * g * dist_gain;
+
+        if let Some(ref weights) = static_gains {
+            for (c, &w) in weights.iter().enumerate().take(bus.len()) {
+                bus[c][f] += sample * w;
+            }
+        } else {
+            let az = az_auto
+                .and_then(|l| l.evaluate(t))
+                .unwrap_or(obj.azimuth_deg);
+            let el = el_auto
+                .and_then(|l| l.evaluate(t))
+                .unwrap_or(obj.elevation_deg);
+            let weights = if target_layout.is_ambisonics() {
+                ambisonics_sn3d_weights(az, el, target_layout.ambisonics_order())
+            } else if target_layout == SpeakerLayout::Binaural {
+                let lat = (az.to_radians().sin() * el.to_radians().cos()).clamp(-1.0, 1.0);
+                let angle = (lat + 1.0) * 0.25 * std::f64::consts::PI;
+                vec![angle.cos(), angle.sin()]
+            } else {
+                object_bed_gains(target_layout, az, el, obj.spread)
+            };
+            for (c, &w) in weights.iter().enumerate().take(bus.len()) {
+                bus[c][f] += sample * w;
+            }
+        }
+        if lfe_send_gain > 0.0 {
+            if let Some(lfe_ch) = lfe_index {
+                if lfe_ch < bus.len() {
+                    bus[lfe_ch][f] += sample * lfe_send_gain;
+                }
+            }
+        }
+    }
+}
+
+/// Convert any speaker bed, Ambisonics FOA/HOA3 soundfield, or Binaural signal
+/// into any target [`SpeakerLayout`] using ITU-R BS.775 / BS.2051 matrices,
+/// max-rE Ambisonics decoding, or Woodworth/ILD/Pinna Binaural HRTF rendering.
+pub fn convert_layout(
+    src: &[Vec<f64>],
+    src_layout: SpeakerLayout,
+    dst_layout: SpeakerLayout,
+    downmix: DownmixSettings,
+    sample_rate: u32,
+) -> Vec<Vec<f64>> {
+    let frames = src.first().map(Vec::len).unwrap_or(0);
+    let dst_ch = dst_layout.channels();
+    if frames == 0 || dst_ch == 0 {
+        return vec![vec![0.0; frames]; dst_ch];
+    }
+    if src_layout == dst_layout && src.len() == dst_ch && downmix.mode != DownmixMode::Binaural {
+        return src.to_vec();
+    }
+
+    let mut out = vec![vec![0.0; frames]; dst_ch];
+
+    if src_layout.is_ambisonics() {
+        let order = src_layout.ambisonics_order();
+        let decode_layout = if dst_layout == SpeakerLayout::Binaural {
+            SpeakerLayout::Immersive714
+        } else if dst_layout.is_ambisonics() {
+            for c in 0..dst_ch.min(src.len()) {
+                out[c].copy_from_slice(&src[c]);
+            }
+            return out;
+        } else {
+            dst_layout
+        };
+        let positions = decode_layout.speaker_positions();
+        let mut bed = vec![vec![0.0; frames]; positions.len()];
+        let non_lfe = positions.iter().filter(|p| !p.2).count().max(1) as f64;
+        let max_re: &[f64] = match order {
+            1 => &[1.0, 0.577_350_269],
+            _ => &[1.0, 0.861_136_312, 0.612_372_436, 0.304_841_832],
+        };
+        for (spk_idx, &(az, el, is_lfe)) in positions.iter().enumerate() {
+            if is_lfe {
+                continue;
+            }
+            let y = ambisonics_sn3d_weights(az, el, order);
+            for (acn, &weight) in y.iter().enumerate().take(src.len()) {
+                let deg = (acn as f64).sqrt().floor() as usize;
+                let re_w = max_re.get(deg).copied().unwrap_or(1.0);
+                let g = weight * re_w * ((2 * deg + 1) as f64 / non_lfe).sqrt();
+                disc_os_ffi::audio_simd::scale_accumulate(&mut bed[spk_idx], &src[acn], g);
+            }
+        }
+        if dst_layout == SpeakerLayout::Binaural {
+            return convert_layout(&bed, decode_layout, SpeakerLayout::Binaural, downmix, sample_rate);
+        }
+        return bed;
+    }
+
+    if dst_layout.is_ambisonics() {
+        let order = dst_layout.ambisonics_order();
+        let positions = src_layout.speaker_positions();
+        for (spk_idx, &(az, el, is_lfe)) in positions.iter().enumerate().take(src.len()) {
+            if is_lfe {
+                continue;
+            }
+            let y = ambisonics_sn3d_weights(az, el, order);
+            for (acn, &w) in y.iter().enumerate().take(dst_ch) {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[acn], &src[spk_idx], w);
+            }
+        }
+        return out;
+    }
+
+    if dst_layout == SpeakerLayout::Binaural
+        || (dst_layout == SpeakerLayout::Stereo && downmix.mode == DownmixMode::Binaural)
+    {
+        let positions = src_layout.speaker_positions();
+        let (left_slice, rest) = out.split_at_mut(1);
+        let norm =
+            (1.0 / (positions.iter().filter(|p| !p.2).count().max(1) as f64).sqrt()).max(0.35);
+        for (spk_idx, &(az, el, is_lfe)) in positions.iter().enumerate().take(src.len()) {
+            if is_lfe {
+                let lfe_g = match downmix.lfe_policy {
+                    LfeDownmixPolicy::Drop => 0.0,
+                    LfeDownmixPolicy::FoldMinus10Db => db_to_gain(-10.0),
+                    LfeDownmixPolicy::FoldMinus3Db => db_to_gain(-3.0),
+                };
+                if lfe_g > 0.0 {
+                    disc_os_ffi::audio_simd::scale_accumulate(
+                        &mut left_slice[0],
+                        &src[spk_idx],
+                        lfe_g,
+                    );
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut rest[0], &src[spk_idx], lfe_g);
+                }
+                continue;
+            }
+            accumulate_binaural_source(
+                &mut left_slice[0],
+                &mut rest[0],
+                &src[spk_idx],
+                az,
+                el,
+                norm,
+                sample_rate,
+            );
+        }
+        return out;
+    }
+
+    if dst_layout == SpeakerLayout::Mono {
+        let positions = src_layout.speaker_positions();
+        let mut active = 0usize;
+        for (i, &(_, _, is_lfe)) in positions.iter().enumerate().take(src.len()) {
+            if !is_lfe {
+                active += 1;
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], 1.0);
+            }
+        }
+        if active > 1 {
+            let inv = 1.0 / active as f64;
+            for s in &mut out[0] {
+                *s *= inv;
+            }
+        }
+        return out;
+    }
+
+    if dst_layout == SpeakerLayout::Stereo {
+        let c_gain = db_to_gain(downmix.center_mix_db);
+        let s_gain = db_to_gain(downmix.surround_mix_db);
+        let h_gain = db_to_gain(downmix.height_mix_db);
+        let lfe_gain = match downmix.lfe_policy {
+            LfeDownmixPolicy::Drop => 0.0,
+            LfeDownmixPolicy::FoldMinus10Db => db_to_gain(-10.0),
+            LfeDownmixPolicy::FoldMinus3Db => db_to_gain(-3.0),
+        };
+        let positions = src_layout.speaker_positions();
+        for (i, &(az, el, is_lfe)) in positions.iter().enumerate().take(src.len()) {
+            if is_lfe {
+                if lfe_gain > 0.0 {
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], lfe_gain);
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], lfe_gain);
+                }
+                continue;
+            }
+            let is_height = el.abs() > 15.0;
+            let is_surround = !is_height && az.abs() >= 75.0;
+            let is_center = !is_height && az.abs() < 5.0;
+            if is_center {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], c_gain);
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], c_gain);
+            } else if is_height {
+                if az < 0.0 {
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], h_gain);
+                } else {
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], h_gain);
+                }
+            } else if is_surround {
+                if downmix.mode == DownmixMode::LtRt {
+                    let sign = if az < 0.0 { 1.0 } else { -1.0 };
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], s_gain * sign);
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], -s_gain * sign);
+                } else if az < 0.0 {
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], s_gain);
+                } else {
+                    disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], s_gain);
+                }
+            } else if az < 0.0 {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[0], &src[i], 1.0);
+            } else {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[1], &src[i], 1.0);
+            }
+        }
+        return out;
+    }
+
+    let src_positions = src_layout.speaker_positions();
+    let dst_lfe = dst_layout.speaker_positions().iter().position(|p| p.2);
+    for (i, &(az, el, is_lfe)) in src_positions.iter().enumerate().take(src.len()) {
+        if is_lfe {
+            if let Some(d_lfe) = dst_lfe {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[d_lfe], &src[i], 1.0);
+            }
+            continue;
+        }
+        let weights = object_bed_gains(dst_layout, az, el, 0.0);
+        for (d_idx, &w) in weights.iter().enumerate().take(dst_ch) {
+            if w > 1e-6 {
+                disc_os_ffi::audio_simd::scale_accumulate(&mut out[d_idx], &src[i], w);
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Modular Insert Plugin Host (Built-in Rust DSP Modules + Optional CLAP/C-ABI)
+// ============================================================================
+
+enum PluginBackend {
+    TapeSaturator {
+        drive: f64,
+        bias: f64,
+        tone: Biquad,
+    },
+    StereoImager {
+        width: f64,
+        low_lp_l: Biquad,
+        low_lp_r: Biquad,
+    },
+    ChorusEnsemble {
+        rate_hz: f64,
+        depth_ms: f64,
+        phase: f64,
+        delay_bufs: Vec<Vec<f64>>,
+        write_idx: usize,
+    },
+    HarmonicExciter {
+        drive: f64,
+        harmonics: f64,
+        hp: Biquad,
+    },
+    ConvolutionReverb {
+        aux: AuxFxState,
+    },
+    DcBlocker {
+        hp: Biquad,
+    },
+    External(disc_os_ffi::plugin_host::LoadedAudioPlugin),
+}
+
+struct PluginSlotState {
+    settings: PluginSlotSettings,
+    display_name: String,
+    abi_name: String,
+    latency: usize,
+    backend: PluginBackend,
+}
+
+impl PluginSlotState {
+    fn new(
+        settings: &PluginSlotSettings,
+        channels: usize,
+        sample_rate: u32,
+    ) -> Result<Self, MixerError> {
+        let ch = channels.max(1);
+        let rate = sample_rate.max(1) as f64;
+        if let Some(ref ext_path) = settings.path {
+            let loaded = disc_os_ffi::plugin_host::LoadedAudioPlugin::load(Path::new(ext_path))
+                .map_err(|_| MixerError::InvalidSetting {
+                    field: "plugin.path",
+                    reason: "external audio plugin library could not be validated or loaded",
+                })?;
+            let info = loaded.info().clone();
+            return Ok(Self {
+                settings: settings.clone(),
+                display_name: info.name,
+                abi_name: info.abi.key().to_owned(),
+                latency: info.latency_frames,
+                backend: PluginBackend::External(loaded),
+            });
+        }
+        let id = settings.id.trim().to_ascii_lowercase();
+        let param = |k: &str, def: f64| -> f64 {
+            settings
+                .params
+                .get(k)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(def)
+        };
+        let (display_name, backend) = match id.as_str() {
+            "builtin:tape_saturator" | "tape_saturator" => {
+                let drive = param("drive", 2.5).clamp(0.5, 20.0);
+                let bias = param("bias", 0.08).clamp(-0.5, 0.5);
+                let tone_hz = param("tone_hz", 12_000.0).clamp(1_000.0, rate * 0.45);
+                let mut tone = Biquad::new(ch);
+                tone.set(low_pass_coefficients(tone_hz, rate));
+                (
+                    "Tape Saturator".to_owned(),
+                    PluginBackend::TapeSaturator { drive, bias, tone },
+                )
+            }
+            "builtin:stereo_imager" | "stereo_imager" => {
+                let width = param("width", 1.35).clamp(0.0, 2.5);
+                let mono_below = param("mono_below_hz", 140.0).clamp(20.0, 1000.0);
+                let mut low_lp_l = Biquad::new(1);
+                let mut low_lp_r = Biquad::new(1);
+                let c = low_pass_coefficients(mono_below, rate);
+                low_lp_l.set(c);
+                low_lp_r.set(c);
+                (
+                    "Multiband Stereo Imager".to_owned(),
+                    PluginBackend::StereoImager {
+                        width,
+                        low_lp_l,
+                        low_lp_r,
+                    },
+                )
+            }
+            "builtin:chorus_ensemble" | "chorus_ensemble" => {
+                let rate_hz = param("rate_hz", 0.75).clamp(0.05, 8.0);
+                let depth_ms = param("depth_ms", 6.0).clamp(0.5, 25.0);
+                let max_delay = ((0.05 * rate).ceil() as usize).max(64);
+                (
+                    "Chorus Ensemble".to_owned(),
+                    PluginBackend::ChorusEnsemble {
+                        rate_hz,
+                        depth_ms,
+                        phase: 0.0,
+                        delay_bufs: vec![vec![0.0; max_delay]; ch],
+                        write_idx: 0,
+                    },
+                )
+            }
+            "builtin:harmonic_exciter" | "harmonic_exciter" => {
+                let cutoff_hz = param("cutoff_hz", 3_500.0).clamp(500.0, rate * 0.45);
+                let drive = param("drive", 3.0).clamp(0.5, 16.0);
+                let harmonics = param("harmonics", 0.35).clamp(0.0, 1.0);
+                let mut hp = Biquad::new(ch);
+                hp.set(high_pass_butterworth_coefficients(cutoff_hz, rate));
+                (
+                    "Harmonic Exciter".to_owned(),
+                    PluginBackend::HarmonicExciter {
+                        drive,
+                        harmonics,
+                        hp,
+                    },
+                )
+            }
+            "builtin:convolution_reverb" | "convolution_reverb" => {
+                let fx = AuxFxSettings {
+                    kind: AuxFxKind::Reverb,
+                    decay_seconds: param("decay_seconds", 1.6).clamp(0.1, 10.0),
+                    damping: param("damping", 0.35).clamp(0.0, 0.95),
+                    pre_delay_ms: param("pre_delay_ms", 12.0).clamp(0.0, 200.0),
+                    wet: 1.0,
+                    ..AuxFxSettings::default()
+                };
+                (
+                    "Convolution Room Reverb".to_owned(),
+                    PluginBackend::ConvolutionReverb {
+                        aux: AuxFxState::new(&fx, ch, sample_rate),
+                    },
+                )
+            }
+            "builtin:dc_blocker" | "dc_blocker" => {
+                let cutoff_hz = param("cutoff_hz", 18.0).clamp(5.0, 80.0);
+                let mut hp = Biquad::new(ch);
+                hp.set(first_order_high_pass_coefficients(cutoff_hz, rate));
+                ("DC Blocker".to_owned(), PluginBackend::DcBlocker { hp })
+            }
+            _ => {
+                return Err(MixerError::InvalidSetting {
+                    field: "plugin.id",
+                    reason: "unknown built-in audio plugin identifier",
+                });
+            }
+        };
+        Ok(Self {
+            settings: settings.clone(),
+            display_name,
+            abi_name: "builtin".to_owned(),
+            latency: 0,
+            backend,
+        })
+    }
+
+    fn latency_frames(&self) -> usize {
+        self.latency
+    }
+
+    fn report(&self, owner: &str) -> PluginExecutionReport {
+        PluginExecutionReport {
+            owner: owner.to_owned(),
+            id: self.settings.id.clone(),
+            name: self.display_name.clone(),
+            abi: self.abi_name.clone(),
+            bypassed: self.settings.bypass,
+            latency_frames: if self.settings.bypass { 0 } else { self.latency },
+        }
+    }
+
+    fn process(&mut self, signal: &mut [Vec<f64>], sample_rate: u32) {
+        if self.settings.bypass || signal.is_empty() || signal[0].is_empty() {
+            return;
+        }
+        let mix = self.settings.mix.clamp(0.0, 1.0);
+        if mix <= 0.0 {
+            return;
+        }
+        let dry = if mix < 1.0 {
+            Some(signal.to_vec())
+        } else {
+            None
+        };
+        match &mut self.backend {
+            PluginBackend::TapeSaturator { drive, bias, tone } => {
+                let norm = 1.0 / (drive.tanh().max(1e-6));
+                let bias_dc = (*bias * *drive).tanh() * norm;
+                for ch in signal.iter_mut() {
+                    for s in ch.iter_mut() {
+                        *s = ((*s + *bias) * *drive).tanh() * norm - bias_dc;
+                    }
+                }
+                tone.process(signal);
+            }
+            PluginBackend::StereoImager {
+                width,
+                low_lp_l,
+                low_lp_r,
+            } => {
+                if signal.len() >= 2 {
+                    let frames = signal[0].len();
+                    for i in 0..frames {
+                        let l = signal[0][i];
+                        let r = signal[1][i];
+                        let low_l = low_lp_l.process_sample(0, l);
+                        let low_r = low_lp_r.process_sample(0, r);
+                        let low_mono = 0.5 * (low_l + low_r);
+                        let hi_l = l - low_l;
+                        let hi_r = r - low_r;
+                        let hi_m = 0.5 * (hi_l + hi_r);
+                        let hi_s = 0.5 * (hi_l - hi_r) * *width;
+                        signal[0][i] = low_mono + hi_m + hi_s;
+                        signal[1][i] = low_mono + hi_m - hi_s;
+                    }
+                }
+            }
+            PluginBackend::ChorusEnsemble {
+                rate_hz,
+                depth_ms,
+                phase,
+                delay_bufs,
+                write_idx,
+            } => {
+                let channels = signal.len();
+                let frames = signal[0].len();
+                let rate = sample_rate.max(1) as f64;
+                if delay_bufs.len() < channels {
+                    let cap = delay_bufs.first().map(Vec::len).unwrap_or(2400);
+                    delay_bufs.resize(channels, vec![0.0; cap]);
+                }
+                let buf_len = delay_bufs[0].len();
+                let base_delay = (0.012 * rate).min((buf_len / 3) as f64);
+                let depth_samp = (*depth_ms * 0.001 * rate).min((buf_len / 4) as f64);
+                let phase_inc = 2.0 * std::f64::consts::PI * *rate_hz / rate;
+                for f in 0..frames {
+                    for ch in 0..channels {
+                        let x = signal[ch][f];
+                        delay_bufs[ch][*write_idx] = x;
+                        let lfo = (*phase + ch as f64 * std::f64::consts::FRAC_PI_2).sin();
+                        let d = (base_delay + depth_samp * lfo).clamp(1.0, (buf_len - 2) as f64);
+                        let read_pos = (*write_idx as f64 + buf_len as f64 - d) % buf_len as f64;
+                        let i0 = read_pos.floor() as usize % buf_len;
+                        let i1 = (i0 + 1) % buf_len;
+                        let frac = read_pos - read_pos.floor();
+                        let delayed = delay_bufs[ch][i0] * (1.0 - frac) + delay_bufs[ch][i1] * frac;
+                        signal[ch][f] = 0.65 * x + 0.35 * delayed;
+                    }
+                    *write_idx = (*write_idx + 1) % buf_len;
+                    *phase = (*phase + phase_inc) % (2.0 * std::f64::consts::PI);
+                }
+            }
+            PluginBackend::HarmonicExciter {
+                drive,
+                harmonics,
+                hp,
+            } => {
+                let mut high = signal.to_vec();
+                hp.process(&mut high);
+                for (ch_dst, ch_hi) in signal.iter_mut().zip(high.iter()) {
+                    for (dst, &h) in ch_dst.iter_mut().zip(ch_hi.iter()) {
+                        let sat = (h * *drive).tanh() / drive.tanh().max(1e-6);
+                        let even = h * h.abs() * 0.5;
+                        *dst += ((sat - h) + even) * *harmonics;
+                    }
+                }
+            }
+            PluginBackend::ConvolutionReverb { aux } => {
+                aux.process(signal);
+            }
+            PluginBackend::DcBlocker { hp } => {
+                hp.process(signal);
+            }
+            PluginBackend::External(loaded) => {
+                let channels = signal.len();
+                let frames = signal[0].len();
+                let mut interleaved = vec![0.0f64; channels * frames];
+                for f in 0..frames {
+                    for c in 0..channels {
+                        interleaved[f * channels + c] = signal[c][f];
+                    }
+                }
+                let param_vals: Vec<f64> = self.settings.params.values().copied().collect();
+                if loaded
+                    .process_interleaved_f64(channels, sample_rate, &mut interleaved, &param_vals)
+                    .is_ok()
+                {
+                    for f in 0..frames {
+                        for c in 0..channels {
+                            signal[c][f] = interleaved[f * channels + c];
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dry_sig) = dry {
+            let dry_mix = 1.0 - mix;
+            for (ch_wet, ch_dry) in signal.iter_mut().zip(dry_sig.iter()) {
+                for (w, &d) in ch_wet.iter_mut().zip(ch_dry.iter()) {
+                    *w = *w * mix + d * dry_mix;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Heterogeneous Compute & Coherent/Unified Memory Topology Discovery (R20)
+// ============================================================================
+
+struct HostHardwareSnapshot {
+    isa: disc_os_ffi::audio_simd::CpuVectorIsaReport,
+    system_memory_bytes: u64,
+    accelerators: Vec<DiscoveredAccelerator>,
+    unified_memory: bool,
+    accelerator_dedicated_bytes: u64,
+    accelerator_shared_bytes: u64,
+    effective_memory_bytes: u64,
+}
+
+fn host_hardware_snapshot() -> &'static HostHardwareSnapshot {
+    static SNAPSHOT: OnceLock<HostHardwareSnapshot> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| {
+        let isa = disc_os_ffi::audio_simd::detect_cpu_isa();
+        let mem = crate::memory_budget::measure();
+        let mut accelerators = Vec::new();
+        let mut any_unified = mem.unified;
+        let mut dedicated_total = 0u64;
+        let mut shared_max = 0u64;
+
+        for os_acc in disc_os_ffi::accel::accelerators() {
+            let kind = match os_acc.device.kind {
+                disc_os_ffi::accel::Kind::Gpu => "gpu",
+                disc_os_ffi::accel::Kind::Npu => "npu",
+            };
+            if os_acc.unified {
+                any_unified = true;
+            } else {
+                dedicated_total = dedicated_total.saturating_add(os_acc.device_bytes);
+            }
+            shared_max = shared_max.max(os_acc.shared_bytes);
+            accelerators.push(DiscoveredAccelerator {
+                kind: kind.to_owned(),
+                name: os_acc.device.name,
+                path: os_acc.device.path,
+                vendor_id: os_acc.vendor_id,
+                device_id: os_acc.device_id,
+                dedicated_bytes: os_acc.device_bytes,
+                shared_bytes: os_acc.shared_bytes,
+                unified_memory: os_acc.unified,
+                compute_capable: os_acc.compute,
+                ml_engine_count: os_acc.ml.as_ref().map(|m| m.engines.len()).unwrap_or(0),
+                enabled: true,
+            });
+        }
+
+        let sig = disc_os_ffi::signal::probe();
+        if sig.unsigned.is_ok() {
+            accelerators.push(DiscoveredAccelerator {
+                kind: "dsp".to_owned(),
+                name: "Signal Processor".to_owned(),
+                path: "cdsp".to_owned(),
+                vendor_id: 0,
+                device_id: 0,
+                dedicated_bytes: 0,
+                shared_bytes: mem.system_total,
+                unified_memory: true,
+                compute_capable: true,
+                ml_engine_count: 0,
+                enabled: true,
+            });
+            any_unified = true;
+        }
+
+        let effective_memory_bytes = if any_unified && dedicated_total == 0 {
+            mem.system_total
+        } else {
+            mem.system_total.saturating_add(dedicated_total)
+        };
+
+        HostHardwareSnapshot {
+            isa,
+            system_memory_bytes: mem.system_total,
+            accelerators,
+            unified_memory: any_unified,
+            accelerator_dedicated_bytes: dedicated_total,
+            accelerator_shared_bytes: shared_max,
+            effective_memory_bytes,
+        }
+    })
+}
+
+/// Public snapshot of discovered heterogeneous accelerators on this host.
+pub fn discovered_accelerators() -> Vec<DiscoveredAccelerator> {
+    host_hardware_snapshot().accelerators.clone()
+}
+
+/// Public snapshot of the host's CPU vector/matrix ISA capabilities.
+pub fn cpu_isa_report() -> disc_os_ffi::audio_simd::CpuVectorIsaReport {
+    host_hardware_snapshot().isa.clone()
+}
+
+/// Build a truthful, measured compute execution receipt reflecting discovered
+/// devices, single-counted coherent/unified memory, user opt-out flags, and
+/// exact deterministic fallback rationale.
+fn build_compute_receipt(
+    _topology: &MixerTopology,
+    policy: &ComputePolicy,
+    bytes_processed: u64,
+    execution_time_us: u64,
+) -> ComputeExecutionReceipt {
+    let snap = host_hardware_snapshot();
+    let disabled_lower: Vec<String> = policy
+        .disabled_accelerators
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let is_disabled = |acc: &DiscoveredAccelerator| -> bool {
+        policy.preferred_backend == ComputeBackendPreference::Cpu
+            || disabled_lower.iter().any(|d| {
+                d == "all"
+                    || d == &acc.kind
+                    || acc.name.to_ascii_lowercase().contains(d)
+                    || acc.path.to_ascii_lowercase() == *d
+            })
+    };
+
+    let accelerators: Vec<DiscoveredAccelerator> = snap
+        .accelerators
+        .iter()
+        .cloned()
+        .map(|mut a| {
+            a.enabled = !is_disabled(&a);
+            a
+        })
+        .collect();
+
+    let enabled_kinds: Vec<&str> = accelerators
+        .iter()
+        .filter(|a| a.enabled)
+        .map(|a| a.kind.as_str())
+        .collect();
+
+    let fallback_reason = match policy.preferred_backend {
+        ComputeBackendPreference::Cpu => Some("CPU SIMD baseline explicitly requested".to_owned()),
+        ComputeBackendPreference::Gpu => {
+            if enabled_kinds.contains(&"gpu") {
+                Some("Discovered GPU exposes graphics/ML kernels without f64 audio DSP operator; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            } else {
+                Some("No enabled GPU accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            }
+        }
+        ComputeBackendPreference::Npu => {
+            if enabled_kinds.contains(&"npu") {
+                Some("Discovered NPU supports quantized FP16/INT8 neural graphs rather than IEEE f64 audio DSP; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            } else {
+                Some("No enabled NPU accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            }
+        }
+        ComputeBackendPreference::Dsp => {
+            if enabled_kinds.contains(&"dsp") {
+                Some("CDSP transport does not expose f64 stereo/immersive audio mixer graph; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            } else {
+                Some("No enabled CDSP accelerator available; executed on deterministic multicore CPU SIMD baseline".to_owned())
+            }
+        }
+        ComputeBackendPreference::Auto => {
+            if enabled_kinds.is_empty() {
+                if accelerators.is_empty() {
+                    None
+                } else {
+                    Some("All discovered accelerators disabled by user policy; executed on deterministic multicore CPU SIMD baseline".to_owned())
+                }
+            } else {
+                Some("IEEE f64 precision audio DSP scheduled on deterministic multicore CPU SIMD baseline; discovered GPU/NPU/DSP hardware inventoried without false dispatch claims".to_owned())
+            }
+        }
+    };
+
+    let residency = if snap.unified_memory {
+        "coherent_unified_zero_copy"
+    } else {
+        "host_ram"
+    };
+
+    ComputeExecutionReceipt {
+        executed_device: "cpu_simd".to_owned(),
+        executed_engine: format!("multicore_cpu_{}", snap.isa.active_backend),
+        requested_backend: policy.preferred_backend.key().to_owned(),
+        memory_residency: residency.to_owned(),
+        unified_memory: snap.unified_memory,
+        system_memory_bytes: snap.system_memory_bytes,
+        accelerator_dedicated_bytes: snap.accelerator_dedicated_bytes,
+        accelerator_shared_bytes: snap.accelerator_shared_bytes,
+        effective_memory_bytes: snap.effective_memory_bytes,
+        bytes_processed,
+        transfer_bytes: 0,
+        execution_time_us,
+        precision: "f64",
+        cpu_arch: snap.isa.arch,
+        simd_backend: snap.isa.active_backend,
+        vector_width_bits: snap.isa.vector_width_bits,
+        vector_extensions: snap.isa.vector_extensions.clone(),
+        matrix_extensions: snap.isa.matrix_extensions.clone(),
+        discovered_accelerators: accelerators,
+        fallback_reason,
+    }
 }

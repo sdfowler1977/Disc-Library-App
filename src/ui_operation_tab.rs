@@ -3945,6 +3945,65 @@ fn format_mixer_presets_lines(response: &OperationValue) -> Vec<String> {
 
 fn format_studio_audio_mixer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(action) = response["action"].as_str().filter(|s| !s.is_empty()) {
+        let mut head = vec![format!("Action: {action}")];
+        if let Some(state) = response["state"].as_str() {
+            head.push(format!("State: {state}"));
+        }
+        if let Some(mode) = response["mode"].as_str() {
+            head.push(format!("Mode: {mode}"));
+        }
+        if let Some(mon) = response["monitoring"].as_bool() {
+            head.push(format!("Monitoring: {}", if mon { "active" } else { "off" }));
+        }
+        if let Some(tc) = response["track_count"].as_u64() {
+            head.push(format!("Tracks: {tc}"));
+        }
+        push_wrapped(&mut lines, head.join("  ·  "));
+        if let Some(dev) = response["monitor_device"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Monitor device: {dev}"));
+        }
+        if let Some(pb) = response.get("monitor_playback").filter(|v| v.is_object()) {
+            let backend = pb["backend"].as_str().unwrap_or("os");
+            let dev_name = pb["device_name"].as_str().unwrap_or("Default");
+            let written = pb["frames_written"].as_u64().unwrap_or(0);
+            let sr = pb["sample_rate"].as_u64().unwrap_or(0);
+            let ch = pb["channels"].as_u64().unwrap_or(0);
+            let delivered = pb["delivered_to_hardware"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Hardware playback: {} via {backend} -> {dev_name} ({written} frames, {ch} ch, {sr} Hz)",
+                    if delivered { "delivered" } else { "unverified" }
+                ),
+            );
+        }
+        if let Some(lufs) = response["loudness_lufs"].as_f64() {
+            push_wrapped(&mut lines, format!("Measured loudness: {lufs:.2} LUFS"));
+        }
+        if let Some(devs) = response["devices"].as_array() {
+            for dev in devs {
+                let name = dev["name"].as_str().unwrap_or("Device");
+                let backend = dev["backend"].as_str().unwrap_or("os");
+                let sr = dev["sample_rate"].as_u64().unwrap_or(0);
+                let ch = dev["channels"].as_u64().unwrap_or(0);
+                let def = if dev["default"].as_bool().unwrap_or(false) {
+                    " [default]"
+                } else {
+                    ""
+                };
+                push_wrapped(&mut lines, format!("Device: {name}{def} ({backend}, {ch} ch, {sr} Hz)"));
+            }
+        }
+        if let Some(plugins) = response["plugins"].as_array() {
+            for p in plugins {
+                let id = p["id"].as_str().unwrap_or("plugin");
+                let name = p["name"].as_str().unwrap_or(id);
+                let abi = p["abi"].as_str().unwrap_or("builtin");
+                push_wrapped(&mut lines, format!("Plugin: {name} ({id}, {abi})"));
+            }
+        }
+    }
     if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Output: {out}"));
     }
@@ -3964,8 +4023,15 @@ fn format_studio_audio_mixer_lines(response: &OperationValue) -> Vec<String> {
         format_parts.push(format!("{sr} Hz"));
     }
     let detail = &response["detail"];
+    if let Some(layout) = detail["spatial_output_layout"].as_str().filter(|s| !s.is_empty()) {
+        format_parts.push(format!("Layout: {layout}"));
+    }
     if let Some(mode) = detail.pointer("/policy/resource_mode").and_then(OperationValue::as_str) {
         let cores = detail.pointer("/policy/cores").and_then(OperationValue::as_u64).unwrap_or(1);
+        let active_workers = detail["active_workers"]
+            .as_u64()
+            .or_else(|| detail["workers"].as_u64())
+            .unwrap_or(cores);
         let uncapped = detail
             .pointer("/policy/software_caps_lifted")
             .and_then(OperationValue::as_bool)
@@ -3977,13 +4043,34 @@ fn format_studio_audio_mixer_lines(response: &OperationValue) -> Vec<String> {
         } else {
             "bounded".to_owned()
         };
-        format_parts.push(format!("Policy: {mode} ({cores} workers, {budget_tag})"));
+        format_parts.push(format!(
+            "Policy: {mode} ({active_workers}/{cores} workers, {budget_tag})"
+        ));
     }
     if !format_parts.is_empty() {
         push_wrapped(&mut lines, format_parts.join("  ·  "));
     }
     if let Some(mon_out) = detail["monitor_output"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Monitor output: {mon_out}"));
+    }
+    if let Some(pb) = detail.get("monitor_playback").filter(|v| v.is_object()) {
+        let backend = pb["backend"].as_str().unwrap_or("os");
+        let dev_name = pb["device_name"].as_str().unwrap_or("Default");
+        let written = pb["frames_written"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Monitor hardware: {dev_name} ({backend}, {written} frames)"),
+        );
+    }
+    if let Some(cr) = detail.get("compute_receipt").filter(|v| v.is_object()) {
+        let dev = cr["executed_device"].as_str().unwrap_or("cpu");
+        let simd = cr["simd_backend"].as_str().unwrap_or("scalar");
+        let res = cr["memory_residency"].as_str().unwrap_or("host_ram");
+        let us = cr["execution_time_us"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Compute: {dev} ({simd}, {res}, {us} us)"),
+        );
     }
     // Program/Master metering summary
     let mut master_parts = Vec::new();

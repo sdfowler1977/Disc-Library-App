@@ -2,6 +2,8 @@
 //! are isolated in this crate with explicit SAFETY invariants.
 
 pub mod accel;
+pub mod audio_output;
+pub mod audio_simd;
 pub mod capture_devices;
 pub mod compute;
 pub mod drives;
@@ -9,6 +11,7 @@ pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod optical_burn;
+pub mod plugin_host;
 pub mod signal;
 pub mod tls_http;
 pub mod tray_win;

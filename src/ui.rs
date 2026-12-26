@@ -73,6 +73,8 @@ struct App {
     prev_error: String,
     /// Levels of the audio decoded for the current preview.
     preview_audio: std::sync::Arc<media::PreviewAudio>,
+    /// Optional active live OS audio monitoring output stream from the Pro Audio Mixer dock.
+    pro_monitor_stream: Option<disc_os_ffi::audio_output::MonitorOutputStream>,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -292,6 +294,7 @@ impl App {
             ms: 0,
             prev_error: String::new(),
             preview_audio: Default::default(),
+            pro_monitor_stream: None,
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp,

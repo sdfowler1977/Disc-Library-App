@@ -868,6 +868,25 @@ fn run(
         backend.push_str("; ");
         backend.push_str(&note);
     }
+    let widget_monitoring = std::fs::read_to_string(
+        crate::queue::home().join("mixer_widget_state.json"),
+    )
+    .ok()
+    .and_then(|txt| disc_library::studio_mixer_widgets::StudioAudioMixer::from_state_json(&txt).ok())
+    .is_some_and(|m| m.is_monitoring());
+    let mut live_monitor_out = if !disc_os_ffi::audio_output::is_disabled_device_name(
+        &audio_dsp.monitoring_device,
+    ) && (widget_monitoring
+        || (audio_dsp.monitoring_explicit
+            && !disc_os_ffi::audio_output::is_default_device_name(
+                &audio_dsp.monitoring_device,
+            )))
+    {
+        disc_os_ffi::audio_output::MonitorOutputStream::open(Some(&audio_dsp.monitoring_device))
+            .ok()
+    } else {
+        None
+    };
     let mut prev_canvas: Option<Frame> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
@@ -938,6 +957,9 @@ fn run(
             &mut audio_dsp_state,
         )?;
         let chunk = mixed.program;
+        if let (Some(ref mon_stream), Some(ref pcm)) = (&mut live_monitor_out, &chunk) {
+            mon_stream.push_i16(pcm.sample_rate, pcm.channels as u16, &pcm.samples);
+        }
         let vod_replay_bytes = mixed.stream_override.as_ref().map(|c| {
             let mut bytes = Vec::with_capacity(c.samples.len() * 2);
             for &s in &c.samples {
@@ -1351,6 +1373,8 @@ struct AudioMixDspConfig {
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+    monitoring_device: String,
+    monitoring_explicit: bool,
 }
 
 impl AudioMixDspConfig {
@@ -1391,6 +1415,8 @@ impl AudioMixDspConfig {
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
+                monitoring_device: "Default".into(),
+                monitoring_explicit: false,
             };
         };
         use disc_library::settings_registry::Origin;
@@ -1478,6 +1504,10 @@ impl AudioMixDspConfig {
                 .unwrap_or_else(|_| "off".into()),
             meter_type: r.get_text("audio.meter_type").unwrap_or_else(|_| "true_peak".into()),
             meter_decay_factor: decay_factor,
+            monitoring_device: r
+                .get_text("audio.monitoring_device")
+                .unwrap_or_else(|_| "Default".into()),
+            monitoring_explicit: is_explicit("audio.monitoring_device"),
         }
     }
 

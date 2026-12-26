@@ -798,6 +798,12 @@ fn the_topology_admits_workers_under_cores_and_memory_ceiling() {
         memory_ceiling_bytes: 4096,
         software_caps_lifted: false,
         accelerators_uncapped: false,
+        unified_memory: false,
+        effective_memory_bytes: 4096,
+        vector_width_bits: 128,
+        gpu_count: 0,
+        npu_count: 0,
+        dsp_count: 0,
     };
     assert_eq!(topology.workers(0, 1024), 0);
     assert_eq!(topology.workers(10, 1024), 4);
@@ -813,6 +819,12 @@ fn the_topology_admits_workers_under_cores_and_memory_ceiling() {
         memory_ceiling_bytes: memory_budget::UNBOUNDED_CEILING,
         software_caps_lifted: true,
         accelerators_uncapped: true,
+        unified_memory: true,
+        effective_memory_bytes: 32 * 1024 * 1024 * 1024,
+        vector_width_bits: 128,
+        gpu_count: 1,
+        npu_count: 1,
+        dsp_count: 0,
     };
     assert_eq!(yolo_topology.workers(16, 1_000_000_000), 8);
 
@@ -838,6 +850,7 @@ fn multi_slope_eq_notch_bandpass_tilt_and_response_curve() {
         high_pass_slope: EqSlope::Db12,
         low_pass_hz: None,
         low_pass_slope: EqSlope::Db12,
+        ..EqSettings::default()
     };
     let eq48 = EqSettings {
         high_pass_slope: EqSlope::Db48,
@@ -862,6 +875,7 @@ fn multi_slope_eq_notch_bandpass_tilt_and_response_curve() {
         high_pass_slope: EqSlope::Db12,
         low_pass_hz: None,
         low_pass_slope: EqSlope::Db12,
+        ..EqSettings::default()
     };
     assert!((tilt.magnitude_db(80.0, RATE) - (-3.0)).abs() < 0.3);
     assert!(tilt.magnitude_db(1000.0, RATE).abs() < 0.3);
@@ -874,6 +888,7 @@ fn multi_slope_eq_notch_bandpass_tilt_and_response_curve() {
         high_pass_slope: EqSlope::Db12,
         low_pass_hz: None,
         low_pass_slope: EqSlope::Db12,
+        ..EqSettings::default()
     };
     assert!(bp.magnitude_db(2000.0, RATE).abs() < 0.1);
     assert!(bp.magnitude_db(200.0, RATE) < -18.0);
@@ -885,9 +900,12 @@ fn multi_slope_eq_notch_bandpass_tilt_and_response_curve() {
         high_pass_slope: EqSlope::from_db_per_octave(24).expect("24 dB/oct"),
         low_pass_hz: None,
         low_pass_slope: EqSlope::from_db_per_octave(48).expect("48 dB/oct"),
+        ..EqSettings::default()
     };
     assert_eq!(EqSlope::from_db_per_octave(12), Some(EqSlope::Db12));
-    assert_eq!(EqSlope::from_db_per_octave(36), None);
+    assert_eq!(EqSlope::from_db_per_octave(36), Some(EqSlope::Db36));
+    assert_eq!(EqSlope::from_db_per_octave(96), Some(EqSlope::Db96));
+    assert_eq!(EqSlope::from_db_per_octave(0), None);
     assert!(hp_lp.magnitude_db(1000.0, RATE).abs() < 0.5);
     assert!(hp_lp.magnitude_db(50.0, RATE) < -24.0);
     assert!(hp_lp.magnitude_db(12000.0, RATE) < -16.0);
@@ -1667,8 +1685,13 @@ fn workstation_submix_aux_vca_ms_dyneq_multiband_transient_automation_and_simd()
         EqChannelTarget::Side,
         EqChannelTarget::Left,
         EqChannelTarget::Right,
+        EqChannelTarget::Center,
+        EqChannelTarget::Lfe,
+        EqChannelTarget::Surround,
+        EqChannelTarget::Height,
+        EqChannelTarget::Channel(5),
     ] {
-        assert_eq!(EqChannelTarget::parse(target.key()), Some(target));
+        assert_eq!(EqChannelTarget::parse(&target.key()), Some(target));
     }
     assert_eq!(AuxFxKind::parse("reverb"), Some(AuxFxKind::Reverb));
     assert_eq!(AuxFxKind::parse("delay"), Some(AuxFxKind::Delay));
@@ -2068,5 +2091,511 @@ fn mid_side_strip_with_per_band_channel_targets_preserves_stereo_symmetry_and_ma
     assert!(
         (rt_l - rt_r).abs() < 1e-4 && (rt_l - in_l) < -8.0,
         "RealTimeStrip mid_side=true + DynamicEq(Mid) must preserve L/R symmetry: L={rt_l:.3}, R={rt_r:.3}"
+    );
+}
+
+fn sine_block(freq_hz: f64, amplitude: f64, frames: usize, channels: usize) -> Block {
+    let mut out = Vec::with_capacity(frames * channels);
+    for n in 0..frames {
+        let s = (amplitude
+            * (2.0 * std::f64::consts::PI * freq_hz * n as f64 / RATE as f64).sin())
+            as f32;
+        for _ in 0..channels {
+            out.push(s);
+        }
+    }
+    Block::new(channels, out).expect("sine block")
+}
+
+#[test]
+fn active_workers_reports_actual_admitted_workers_not_core_capacity() {
+    let tone = sine_block(440.0, 0.25, 4800, 2);
+    let mut single = Mixer::new(RATE);
+    let bus = single.add_bus(BusSettings::default()).unwrap();
+    single
+        .add_track(TrackSettings {
+            name: "SoloTrack".into(),
+            routes: vec![Route::post_fader(bus, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let rep1 = single.mix(&[tone.clone()]).unwrap();
+    assert_eq!(
+        rep1.active_workers, 1,
+        "single-track, single-bus mix must admit exactly 1 active worker, not host core count ({})",
+        rep1.worker_capacity
+    );
+    assert_eq!(rep1.track_workers_admitted, 1);
+    assert_eq!(rep1.bus_workers_admitted, 1);
+    assert!(rep1.worker_capacity >= 1);
+
+    // Multi-track mix scales admitted workers up to min(tracks, policy cores).
+    let mut multi = Mixer::new(RATE);
+    let mbus = multi.add_bus(BusSettings::default()).unwrap();
+    let track_count = 6usize;
+    for i in 0..track_count {
+        multi
+            .add_track(TrackSettings {
+                name: format!("Track-{i}"),
+                routes: vec![Route::post_fader(mbus, -6.0)],
+                ..TrackSettings::default()
+            })
+            .unwrap();
+    }
+    let blocks = vec![tone; track_count];
+    let rep_multi = multi.mix(&blocks).unwrap();
+    let expected_tracks = multi.topology().cores.min(track_count).max(1);
+    assert_eq!(rep_multi.track_workers_admitted, expected_tracks);
+    assert_eq!(rep_multi.active_workers, expected_tracks);
+    assert!(rep_multi.active_workers <= rep_multi.worker_capacity);
+}
+
+#[test]
+fn heterogeneous_compute_and_unified_memory_topology_receipt() {
+    let tone = sine_block(1000.0, 0.2, 2400, 2);
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).unwrap();
+    mixer
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(bus, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    mixer.set_compute_policy(ComputePolicy {
+        preferred_backend: ComputeBackendPreference::Auto,
+        disabled_accelerators: Vec::new(),
+    });
+    let rep = mixer.mix(&[tone.clone()]).unwrap();
+    let receipt = &rep.compute_receipt;
+    assert_eq!(receipt.requested_backend, "auto");
+    assert!(receipt.executed_device.starts_with("cpu"));
+    assert!(!receipt.cpu_arch.is_empty());
+    assert!(receipt.vector_width_bits >= 64);
+    assert!(receipt.effective_memory_bytes > 0);
+    assert!(receipt.execution_time_us < 10_000_000);
+    if receipt.unified_memory {
+        assert!(
+            receipt.effective_memory_bytes <= receipt.system_memory_bytes.max(1),
+            "unified memory must be single-counted (never double-counted as host + VRAM)"
+        );
+    }
+
+    // Explicitly disabling accelerators yields truthful fallback reason.
+    mixer.set_compute_policy(ComputePolicy {
+        preferred_backend: ComputeBackendPreference::Gpu,
+        disabled_accelerators: vec!["all".into()],
+    });
+    let rep_disabled = mixer.mix(&[tone]).unwrap();
+    assert!(
+        rep_disabled
+            .compute_receipt
+            .discovered_accelerators
+            .iter()
+            .all(|a| !a.enabled),
+        "all accelerators should report enabled=false when disabled"
+    );
+    assert!(
+        rep_disabled.compute_receipt.fallback_reason.is_some(),
+        "expected truthful fallback reason when requesting disabled GPU"
+    );
+}
+
+#[test]
+fn pro_eq_phase_modes_spectral_dynamic_slopes_and_multichannel_targets() {
+    // 1. Extended slopes: 6, 18, 30, 36, 72, 96, brickwall, fractional 15.5 dB/oct.
+    let s6 = EqSlope::parse_str("6").unwrap();
+    let s18 = EqSlope::parse_str("18db").unwrap();
+    let s36 = EqSlope::parse_str("36").unwrap();
+    let s72 = EqSlope::parse_str("72").unwrap();
+    let s96 = EqSlope::parse_str("96").unwrap();
+    let sbw = EqSlope::parse_str("brickwall").unwrap();
+    let sfrac = EqSlope::parse_str("15.5").unwrap();
+    assert_eq!(s6, EqSlope::Db6);
+    assert_eq!(s18, EqSlope::Db18);
+    assert_eq!(s36, EqSlope::Db36);
+    assert_eq!(s72, EqSlope::Db72);
+    assert_eq!(s96, EqSlope::Db96);
+    assert_eq!(sbw, EqSlope::Brickwall);
+    assert_eq!(sfrac, EqSlope::Fractional(155));
+
+    let make_hpf = |slope| EqSettings {
+        high_pass_hz: Some(250.0),
+        high_pass_slope: slope,
+        ..EqSettings::default()
+    };
+    let m6 = make_hpf(s6).magnitude_db(60.0, RATE);
+    let m155 = make_hpf(sfrac).magnitude_db(60.0, RATE);
+    let m36 = make_hpf(s36).magnitude_db(60.0, RATE);
+    let m96 = make_hpf(s96).magnitude_db(60.0, RATE);
+    let mbw = make_hpf(sbw).magnitude_db(60.0, RATE);
+    assert!(m6 > m155 && m155 > m36 && m36 > m96, "slopes must steepen monotonically: {m6}, {m155}, {m36}, {m96}");
+    assert!(mbw < -60.0, "brickwall HPF must attenuate far below cutoff: {mbw}");
+
+    // 2. Natural Phase (2x oversampled) reduces high-frequency Nyquist cramping compared to Zero Latency.
+    let bell_16k = EqBand::peaking(16_000.0, 6.0, 2.0);
+    let zl = EqSettings {
+        phase_mode: EqPhaseMode::ZeroLatency,
+        bands: vec![bell_16k],
+        ..EqSettings::default()
+    };
+    let np = EqSettings {
+        phase_mode: EqPhaseMode::NaturalPhase,
+        bands: vec![bell_16k],
+        ..EqSettings::default()
+    };
+    let high_tone = sine_block(18_500.0, 0.25, 4800, 2);
+    let run_eq = |eq: EqSettings, blk: &Block| {
+        let mut m = Mixer::new(RATE);
+        let b = m.add_bus(BusSettings::default()).unwrap();
+        m.add_track(TrackSettings {
+            routes: vec![Route::post_fader(b, 0.0)],
+            eq,
+            ..TrackSettings::default()
+        })
+        .unwrap();
+        m.mix(&[blk.clone()]).unwrap()
+    };
+    let rep_zl = run_eq(zl, &high_tone);
+    let rep_np = run_eq(np, &high_tone);
+    assert!(rep_np.pdc_latency_frames > 0, "Natural Phase reports half-band oversampling PDC latency");
+    assert!(
+        (rep_np.output_rms_db - rep_zl.output_rms_db).abs() > 0.1,
+        "Natural Phase 2x oversampling must produce distinct uncramped high-frequency response"
+    );
+
+    // 3. Linear Phase symmetric FIR produces linear-phase symmetric impulse response and PDC compensation.
+    let mut impulse = vec![0.0f32; 4096 * 2];
+    impulse[512 * 2] = 0.8;
+    impulse[512 * 2 + 1] = 0.8;
+    let imp_block = Block::new(2, impulse).unwrap();
+    let lp = EqSettings {
+        phase_mode: EqPhaseMode::LinearPhase,
+        linear_phase_taps: 129,
+        bands: vec![EqBand::peaking(2000.0, -6.0, 1.5)],
+        ..EqSettings::default()
+    };
+    let rep_lp = run_eq(lp, &imp_block);
+    assert_eq!(rep_lp.pdc_latency_frames, 64, "129-tap linear-phase FIR has 64-frame PDC latency");
+    // Locate peak sample in left channel and verify symmetry around peak.
+    let left: Vec<f32> = rep_lp.output.samples().iter().step_by(2).copied().collect();
+    let (peak_idx, _) = left
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap();
+    assert!(peak_idx >= 512 + 60 && peak_idx <= 512 + 68, "peak delayed by FIR half-length: {peak_idx}");
+    for offset in 1..=20 {
+        let before = left[peak_idx - offset];
+        let after = left[peak_idx + offset];
+        assert!(
+            (before - after).abs() < 1e-4,
+            "Linear Phase impulse must be symmetric at offset {offset}: before={before}, after={after}"
+        );
+    }
+
+    // 4. Spectral Dynamic EQ: attenuates a loud resonant frequency bin while preserving a quiet neighboring bin.
+    let frames = 16_384usize;
+    let mut two_tones = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / RATE as f64;
+        // Loud 1500 Hz resonance (-6 dBFS) + quiet 4500 Hz harmonic (-24 dBFS).
+        let s = (0.5 * (2.0 * std::f64::consts::PI * 1500.0 * t).sin()
+            + 0.06 * (2.0 * std::f64::consts::PI * 4500.0 * t).sin()) as f32;
+        two_tones.push(s);
+        two_tones.push(s);
+    }
+    let spec_blk = Block::new(2, two_tones).unwrap();
+    let mut sm = Mixer::new(RATE);
+    let sb = sm.add_bus(BusSettings::default()).unwrap();
+    sm.add_track(TrackSettings {
+        routes: vec![Route::post_fader(sb, 0.0)],
+        spectral_dynamic_eq: vec![SpectralDynamicEqBand {
+            frequency_hz: 1500.0,
+            q: 1.5,
+            threshold_db: -26.0,
+            ratio: 6.0,
+            range_db: -18.0,
+            attack_ms: 5.0,
+            release_ms: 40.0,
+            tilt_db_per_oct: 0.0,
+            channel: EqChannelTarget::Stereo,
+        }],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let spec_rep = sm.mix(&[spec_blk.clone()]).unwrap();
+    // Measure Goertzel bin energy at 1500 Hz vs 4500 Hz in second half of signal.
+    let goertzel = |samples: &[f32], freq: f64| -> f64 {
+        let start = frames / 2;
+        let len = frames - start;
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for i in 0..len {
+            let v = f64::from(samples[(start + i) * 2]);
+            let ph = 2.0 * std::f64::consts::PI * freq * (start + i) as f64 / RATE as f64;
+            re += v * ph.cos();
+            im -= v * ph.sin();
+        }
+        (re * re + im * im).sqrt() / len as f64
+    };
+    let in_1500 = goertzel(spec_blk.samples(), 1500.0);
+    let out_1500 = goertzel(spec_rep.output.samples(), 1500.0);
+    let in_4500 = goertzel(spec_blk.samples(), 4500.0);
+    let out_4500 = goertzel(spec_rep.output.samples(), 4500.0);
+    let cut_1500_db = 20.0 * (out_1500 / in_1500.max(1e-12)).log10();
+    let cut_4500_db = 20.0 * (out_4500 / in_4500.max(1e-12)).log10();
+    assert!(
+        cut_1500_db < -6.0 && cut_4500_db > -2.5,
+        "Spectral Dynamic EQ must surgically cut loud 1500 Hz ({cut_1500_db:.2} dB) without crushing quiet 4500 Hz ({cut_4500_db:.2} dB)"
+    );
+
+    // 5. Multichannel per-band EQ targeting (Center channel only in 5.1 bed).
+    let mut bed51 = vec![0.0f32; 4800 * 6];
+    for f in 0..4800 {
+        let s = (0.3 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / RATE as f64).sin()) as f32;
+        for c in 0..6 {
+            bed51[f * 6 + c] = s;
+        }
+    }
+    let blk51 = Block::new(6, bed51).unwrap();
+    let mut m51 = Mixer::new(RATE);
+    let b51 = m51
+        .add_bus(BusSettings {
+            channels: 6,
+            layout: Some(SpeakerLayout::Surround51),
+            ..BusSettings::default()
+        })
+        .unwrap();
+    m51.add_track(TrackSettings {
+        channels: 6,
+        source_layout: Some(SpeakerLayout::Surround51),
+        routes: vec![Route::post_fader(b51, 0.0)],
+        eq: EqSettings {
+            bands: vec![EqBand::peaking(1000.0, -12.0, 2.0).with_channel(EqChannelTarget::Center)],
+            ..EqSettings::default()
+        },
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let rep51 = m51.mix(&[blk51]).unwrap();
+    let ch_rms = |ch: usize| -> f64 {
+        let mut sum = 0.0;
+        for f in 1200..4800 {
+            let v = f64::from(rep51.output.samples()[f * 6 + ch]);
+            sum += v * v;
+        }
+        20.0 * (sum / 3600.0).sqrt().max(1e-12).log10()
+    };
+    let l_db = ch_rms(0);
+    let c_db = ch_rms(2);
+    assert!(
+        (c_db - l_db) < -10.0,
+        "Center-targeted EQ band must cut only Center (ch 2={c_db:.2} dB) vs Left (ch 0={l_db:.2} dB)"
+    );
+}
+
+#[test]
+fn immersive_spatial_beds_3d_objects_ambisonics_binaural_and_downmix() {
+    let mono_tone = sine_block(600.0, 0.4, 4800, 1);
+
+    let to_planar = |blk: &Block| -> Vec<Vec<f64>> {
+        let chs = blk.channels();
+        let frames = blk.frames();
+        let mut out = vec![vec![0.0f64; frames]; chs];
+        for f in 0..frames {
+            for c in 0..chs {
+                out[c][f] = f64::from(blk.samples()[f * chs + c]);
+            }
+        }
+        out
+    };
+    let planar_energy = |ch: &[f64]| -> f64 {
+        let s: f64 = ch.iter().map(|v| v * v).sum();
+        (s / ch.len().max(1) as f64).sqrt()
+    };
+    let ch_energy = |blk: &Block, ch: usize| -> f64 {
+        let chs = blk.channels();
+        let mut s = 0.0;
+        for f in 0..blk.frames() {
+            let v = f64::from(blk.samples()[f * chs + ch]);
+            s += v * v;
+        }
+        (s / blk.frames().max(1) as f64).sqrt()
+    };
+
+    // 1. 7.1.4 Immersive Bed with an elevated front-right 3D audio object.
+    let mut m714 = Mixer::new(RATE);
+    let b714 = m714
+        .add_bus(BusSettings {
+            name: "ImmersiveMaster".into(),
+            channels: 12,
+            layout: Some(SpeakerLayout::Immersive714),
+            ..BusSettings::default()
+        })
+        .unwrap();
+    m714.add_track(TrackSettings {
+        name: "HeightObject".into(),
+        channels: 1,
+        source_layout: Some(SpeakerLayout::Mono),
+        spatial_object: Some(SpatialObjectSettings {
+            azimuth_deg: 35.0,
+            elevation_deg: 45.0,
+            distance: 1.0,
+            spread: 0.0,
+            lfe_send_db: f64::NEG_INFINITY,
+            binaural: false,
+        }),
+        routes: vec![Route::post_fader(b714, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let rep714 = m714.mix(&[mono_tone.clone()]).unwrap();
+    assert_eq!(rep714.output.channels(), 12);
+    assert_eq!(rep714.spatial_output_layout, Some(SpeakerLayout::Immersive714));
+    // Channel 9 in 7.1.4 is Top Front Right (Rtf); Channel 8 is Top Front Left (Ltf).
+    let tfr = ch_energy(&rep714.output, 9);
+    let tfl = ch_energy(&rep714.output, 8);
+    assert!(
+        tfr > tfl * 2.5 && tfr > 0.05,
+        "elevated right object must route strongly to Rtf ({tfr:.4}) vs Ltf ({tfl:.4})"
+    );
+
+    // 2. Layout-aware ITU-R BS.775 Lo/Ro downmix from 7.1.4 to Stereo.
+    let planar714 = to_planar(&rep714.output);
+    let stereo_dm = convert_layout(
+        &planar714,
+        SpeakerLayout::Immersive714,
+        SpeakerLayout::Stereo,
+        DownmixSettings::default(),
+        RATE,
+    );
+    assert_eq!(stereo_dm.len(), 2);
+    assert!(
+        planar_energy(&stereo_dm[1]) > planar_energy(&stereo_dm[0]) * 1.8,
+        "Lo/Ro downmix must preserve right-side localization"
+    );
+
+    // 3. Ambisonics FOA encode -> yaw rotation (+90 deg) -> Binaural HRTF decode.
+    let mut m_ambi = Mixer::new(RATE);
+    let b_foa = m_ambi
+        .add_bus(BusSettings {
+            name: "FoaBus".into(),
+            channels: 4,
+            layout: Some(SpeakerLayout::AmbisonicsFoa),
+            ambisonics_rotation_deg: Some([90.0, 0.0, 0.0]),
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let b_bin = m_ambi
+        .add_bus(BusSettings {
+            name: "BinauralMonitor".into(),
+            destination: Destination::Monitor,
+            channels: 2,
+            layout: Some(SpeakerLayout::Binaural),
+            downmix: Some(DownmixSettings {
+                mode: DownmixMode::Binaural,
+                ..DownmixSettings::default()
+            }),
+            ..BusSettings::default()
+        })
+        .unwrap();
+    m_ambi
+        .add_track(TrackSettings {
+            name: "FrontObject".into(),
+            channels: 1,
+            spatial_object: Some(SpatialObjectSettings {
+                azimuth_deg: 90.0,
+                elevation_deg: 0.0,
+                distance: 1.0,
+                spread: 0.0,
+                lfe_send_db: f64::NEG_INFINITY,
+                binaural: true,
+            }),
+            routes: vec![Route::post_fader(b_foa, 0.0), Route::post_fader(b_bin, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let rep_ambi = m_ambi.mix(&[mono_tone.clone()]).unwrap();
+    assert_eq!(rep_ambi.output.channels(), 4);
+    assert_eq!(rep_ambi.spatial_output_layout, Some(SpeakerLayout::AmbisonicsFoa));
+    assert_eq!(rep_ambi.monitor.channels(), 2);
+    assert_eq!(rep_ambi.spatial_monitor_layout, Some(SpeakerLayout::Binaural));
+    let bin_l = ch_energy(&rep_ambi.monitor, 0);
+    let bin_r = ch_energy(&rep_ambi.monitor, 1);
+    assert!(
+        bin_r > bin_l * 1.15,
+        "right-side Binaural HRTF object must produce right-ear ILD cue (L={bin_l:.4}, R={bin_r:.4})"
+    );
+
+    // 4. 9.1.6 and Ambisonics HOA3 channel counts + layout conversion.
+    assert_eq!(SpeakerLayout::Immersive916.channels(), 16);
+    assert_eq!(SpeakerLayout::AmbisonicsHoa3.channels(), 16);
+    let planar_mono = to_planar(&mono_tone);
+    let hoa3 = convert_layout(
+        &planar_mono,
+        SpeakerLayout::Mono,
+        SpeakerLayout::AmbisonicsHoa3,
+        DownmixSettings::default(),
+        RATE,
+    );
+    assert_eq!(hoa3.len(), 16);
+    assert!(planar_energy(&hoa3[0]) > 0.1);
+}
+
+#[test]
+fn plugin_rack_builtin_dsp_and_strict_external_path_validation() {
+    let tone = sine_block(500.0, 0.35, 4800, 2);
+    let plugins_meta = builtin_plugins_json();
+    assert!(plugins_meta.len() >= 6);
+
+    // Built-in tape saturator adds odd harmonics (total energy changes cleanly & stays bounded).
+    let mut m = Mixer::new(RATE);
+    let b = m.add_bus(BusSettings::default()).unwrap();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("drive".into(), 3.0);
+    m.add_track(TrackSettings {
+        routes: vec![Route::post_fader(b, 0.0)],
+        plugins: vec![PluginSlotSettings {
+            id: "builtin:tape_saturator".into(),
+            path: None,
+            bypass: false,
+            mix: 1.0,
+            params,
+        }],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let rep = m.mix(&[tone.clone()]).unwrap();
+    assert_eq!(rep.plugin_reports.len(), 1);
+    assert_eq!(rep.plugin_reports[0].abi, "builtin");
+    assert!(!rep.plugin_reports[0].bypassed);
+    let max_diff = rep
+        .output
+        .samples()
+        .iter()
+        .zip(tone.samples().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff > 0.05, "tape saturator must measurably shape signal: {max_diff}");
+
+    // Strict fail-fast refusal of parent-traversal external plugin library paths.
+    let mut m_bad = Mixer::new(RATE);
+    let b_bad = m_bad.add_bus(BusSettings::default()).unwrap();
+    let err = m_bad
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(b_bad, 0.0)],
+            plugins: vec![PluginSlotSettings {
+                id: "external:evil".into(),
+                path: Some("../evil.dll".into()),
+                bypass: false,
+                mix: 1.0,
+                params: std::collections::BTreeMap::new(),
+            }],
+            ..TrackSettings::default()
+        })
+        .expect_err("parent-dir traversal plugin path must be refused");
+    assert!(
+        err.to_string().contains("plugin.path"),
+        "expected plugin.path refusal, got {err}"
     );
 }

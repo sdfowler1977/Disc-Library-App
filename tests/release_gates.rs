@@ -321,7 +321,7 @@ fn product_sources() -> Vec<PathBuf> {
 /// hold `unsafe` (crates/disc-os-ffi).
 fn all_code_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_rs(&root(), &mut out, &["bloat", "target", "disc-os-ffi"]);
+    collect_rs(&root(), &mut out, &["bloat", "target", "disc-os-ffi", "vendor"]);
     out.sort();
     out
 }
@@ -884,6 +884,11 @@ const VERSION_ALLOWLIST: &[&str] = &[
     // so that it can prove the rule finds one. The versions are never drawn.
     "1.0.0",
     "engine 1.0.0",
+    // ITU-R BS.2051 immersive speaker layout identifiers (bed.lfe.height channel counts,
+    // never software version numbers).
+    "7.1.2",
+    "7.1.4",
+    "9.1.6",
 ];
 
 /// Gate 5: no version number shown in UI.

@@ -1235,3 +1235,282 @@ fn mixer_remediation_regressions_sidechain_false_atomic_monitor_mixed_channels_a
         ms_dyneq["detail"]["rms_db"]
     );
 }
+
+#[test]
+fn studio_audio_mixer_widget_actions_hardware_monitoring_workers_spatial_and_compute_e2e() {
+    let work = Work::new();
+    let tone_a = work.file("tone-a.wav");
+    let tone_b = work.file("tone-b.wav");
+    let tone_c = work.file("tone-c.wav");
+    let tone_d = work.file("tone-d.wav");
+    wave_symmetric_sine(&tone_a, 440.0);
+    wave_symmetric_sine(&tone_b, 880.0);
+    wave_symmetric_sine(&tone_c, 1320.0);
+    wave_symmetric_sine(&tone_d, 1760.0);
+
+    // 1. Discover real OS audio monitoring endpoints and built-in DSP plugins via CLI.
+    let dev_list = work.cli("mixer_widgets", json!({"action": "list_monitor_devices"}));
+    assert_eq!(dev_list["action"], "list_monitor_devices");
+    assert!(dev_list["devices"].is_array());
+    let has_os_audio = dev_list["device_count"].as_u64().unwrap_or(0) > 0;
+
+    let plugin_list = work.cli("mixer_widgets", json!({"action": "list_plugins"}));
+    assert_eq!(plugin_list["action"], "list_plugins");
+    assert!(plugin_list["plugin_count"].as_u64().unwrap_or(0) >= 6);
+
+    // 2. Configure persisted mixer widget state, verify Basic vs Professional gating,
+    //    and confirm persistence across separate CLI processes.
+    let init_state = work.cli("mixer_widgets", json!({"action": "state"}));
+    assert_eq!(init_state["state"], "idle");
+    assert_eq!(init_state["mode"], "basic");
+    assert_eq!(init_state["track_count"], 0);
+    assert!(init_state["loudness_lufs"].is_null());
+
+    let added = work.cli(
+        "mixer_widgets",
+        json!({"action": "configure", "add_track": true, "fader_db": -3.5, "solo": true}),
+    );
+    assert_eq!(added["state"], "mixing");
+    assert_eq!(added["track_count"], 1);
+    assert_eq!(added["tracks"][0]["fader_db"], -3.5);
+    assert_eq!(added["tracks"][0]["solo"], true);
+
+    // Professional control in basic mode MUST be refused and must NOT mutate persisted state.
+    let pro_refused = work
+        .command()
+        .args([
+            "--mixer-widgets",
+            &json!({"action": "configure", "compressor": true}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!pro_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&pro_refused.stderr).contains("professional"),
+        "expected professional-mode refusal: {}",
+        String::from_utf8_lossy(&pro_refused.stderr)
+    );
+
+    // Switch to professional mode and configure dynamics; verify persistence on fresh CLI read.
+    let pro_cfg = work.cli(
+        "mixer_widgets",
+        json!({
+            "action": "configure",
+            "mode": "professional",
+            "equalizer": true,
+            "compressor": true,
+            "sync_offset_ms": 12.5
+        }),
+    );
+    assert_eq!(pro_cfg["mode"], "professional");
+    assert_eq!(pro_cfg["tracks"][0]["equalizer"], true);
+    assert_eq!(pro_cfg["tracks"][0]["compressor"], true);
+    assert_eq!(pro_cfg["tracks"][0]["sync_offset_ms"], 12.5);
+
+    // 3. Execute declared `monitor_mix` and `reset_mixer_controls` actions end-to-end!
+    if has_os_audio {
+        let mon_res = work.cli(
+            "mixer_widgets",
+            json!({
+                "action": "monitor_mix",
+                "source": tone_a,
+                "monitor_duration_ms": 40
+            }),
+        );
+        assert_eq!(mon_res["action"], "monitor_mix");
+        assert_eq!(mon_res["state"], "monitored");
+        assert_eq!(mon_res["monitoring"], true);
+        assert!(mon_res["loudness_lufs"].as_f64().is_some());
+        assert_eq!(mon_res["monitor_playback"]["delivered_to_hardware"], true);
+        assert!(
+            mon_res["monitor_playback"]["frames_written"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+            "expected hardware frames written: {mon_res}"
+        );
+
+        let stopped = work.cli("mixer_widgets", json!({"action": "stop_monitor"}));
+        assert_eq!(stopped["monitoring"], false);
+        assert_eq!(stopped["state"], "mixing");
+    }
+
+    // Scoped failure isolation: unknown or disabled monitoring device MUST fail cleanly.
+    for bad_dev in ["Disabled", "Nonexistent Monitor Device 9999"] {
+        let bad_mon = work
+            .command()
+            .args([
+                "--mixer-widgets",
+                &json!({"action": "monitor_mix", "monitor_device": bad_dev}).to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!bad_mon.status.success(), "expected refusal for monitor_device={bad_dev}");
+    }
+
+    // Reset mixer controls restores idle/basic/0 tracks/null loudness.
+    let reset = work.cli("mixer_widgets", json!({"action": "reset_mixer_controls"}));
+    assert_eq!(reset["action"], "reset_mixer_controls");
+    assert_eq!(reset["reset_controls"], true);
+    assert_eq!(reset["state"], "idle");
+    assert_eq!(reset["mode"], "basic");
+    assert_eq!(reset["monitoring"], false);
+    assert_eq!(reset["track_count"], 0);
+    assert!(reset["loudness_lufs"].is_null());
+
+    // Confirm reset persisted cleanly on a fresh process.
+    let after_reset = work.cli("mixer_widgets", json!({"action": "state"}));
+    assert_eq!(after_reset["state"], "idle");
+    assert_eq!(after_reset["track_count"], 0);
+
+    // 4. F-004 regression: `workers` reports actual admitted workers (1 for 1-track/1-bus mix),
+    //    NOT host CPU core capacity; scales truthfully on multi-track mixes.
+    let single_out = work.file("workers-single.wav");
+    let single = work.cli(
+        "studio_audio_mixer",
+        json!({"source": tone_a, "output": single_out}),
+    );
+    assert_eq!(
+        single["detail"]["workers"].as_u64(),
+        Some(1),
+        "1-track/1-bus mix must report workers=1, not core capacity: {}",
+        single["detail"]
+    );
+    assert_eq!(single["detail"]["active_workers"].as_u64(), Some(1));
+    assert_eq!(single["detail"]["track_workers_admitted"].as_u64(), Some(1));
+    let cap = single["detail"]["worker_capacity"].as_u64().unwrap();
+    assert!(cap >= 1);
+
+    let multi_out = work.file("workers-multi.wav");
+    let multi = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "tracks": [
+                {"source": tone_a, "name": "T1", "gain_db": -12.0},
+                {"source": tone_b, "name": "T2", "gain_db": -12.0},
+                {"source": tone_c, "name": "T3", "gain_db": -12.0},
+                {"source": tone_d, "name": "T4", "gain_db": -12.0}
+            ],
+            "output": multi_out
+        }),
+    );
+    let expected_multi = cap.min(4).max(1);
+    assert_eq!(multi["detail"]["workers"].as_u64(), Some(expected_multi));
+    assert_eq!(
+        multi["detail"]["track_workers_admitted"].as_u64(),
+        Some(expected_multi)
+    );
+
+    // 5. F-002 + F-005 E2E: Linear Phase EQ + Brickwall HPF + Spectral Dynamic EQ +
+    //    Built-in Tape Saturator plugin + 7.1.4 Immersive Bed + Binaural HRTF Monitor +
+    //    Heterogeneous Compute & Single-Counted Unified Memory Receipt + Hardware Monitor Delivery.
+    let spatial_out = work.file("immersive-714.wav");
+    let mut spatial_req = json!({
+        "buses": [
+            {
+                "name": "BinauralCue",
+                "destination": "monitor",
+                "layout": "binaural",
+                "downmix": {"mode": "binaural"}
+            },
+            {
+                "name": "Immersive714",
+                "destination": "output",
+                "layout": "7.1.4"
+            }
+        ],
+        "tracks": [
+            {
+                "source": tone_a,
+                "name": "SkyLead",
+                "eq": {
+                    "phase_mode": "linear_phase",
+                    "linear_phase_taps": 129,
+                    "high_pass_hz": 120.0,
+                    "high_pass_slope": "brickwall",
+                    "bands": [{"kind": "peaking", "frequency_hz": 2500.0, "gain_db": 2.0, "q": 1.2}]
+                },
+                "spectral_dynamic_eq": [{
+                    "frequency_hz": 1500.0,
+                    "q": 1.5,
+                    "threshold_db": -24.0,
+                    "ratio": 4.0,
+                    "range_db": -8.0,
+                    "tilt_db_per_oct": 0.0
+                }],
+                "plugins": [{
+                    "id": "builtin:tape_saturator",
+                    "bypass": false,
+                    "mix": 0.8,
+                    "params": {"drive": 2.5}
+                }],
+                "spatial_object": {
+                    "azimuth_deg": 40.0,
+                    "elevation_deg": 45.0,
+                    "distance": 1.0,
+                    "spread": 0.0
+                },
+                "routes": [
+                    {"bus": 0, "level_db": 0.0},
+                    {"bus": 1, "level_db": 0.0}
+                ]
+            }
+        ],
+        "compute_backend": "auto",
+        "output": spatial_out
+    });
+    if has_os_audio {
+        spatial_req["monitor_to_device"] = json!(true);
+        spatial_req["monitor_duration_ms"] = json!(40);
+    }
+    let spatial = work.cli("studio_audio_mixer", spatial_req);
+    let spatial_wav_bytes = fs::read(&spatial_out).expect("7.1.4 output wav exists");
+    assert_eq!(&spatial_wav_bytes[..4], b"RIFF");
+    let wav_channels = u16::from_le_bytes([spatial_wav_bytes[22], spatial_wav_bytes[23]]);
+    assert_eq!(wav_channels, 12, "written 7.1.4 WAV file must carry 12 channels");
+    assert_eq!(spatial["detail"]["spatial_output_layout"], "7.1.4");
+    assert_eq!(spatial["detail"]["spatial_monitor_layout"], "binaural");
+    assert!(spatial["detail"]["pdc_latency_frames"].as_u64().unwrap_or(0) >= 64);
+    assert_eq!(spatial["detail"]["plugin_reports"][0]["id"], "builtin:tape_saturator");
+    assert_eq!(spatial["detail"]["plugin_reports"][0]["abi"], "builtin");
+    let cr = &spatial["detail"]["compute_receipt"];
+    assert!(cr["executed_device"].as_str().unwrap_or("").starts_with("cpu"));
+    assert!(cr["vector_width_bits"].as_u64().unwrap_or(0) >= 64);
+    assert!(cr["effective_memory_bytes"].as_u64().unwrap_or(0) > 0);
+    if cr["unified_memory"].as_bool() == Some(true) {
+        assert!(
+            cr["effective_memory_bytes"].as_u64().unwrap()
+                <= cr["system_memory_bytes"].as_u64().unwrap().max(1),
+            "unified memory must be single-counted in compute receipt: {cr}"
+        );
+    }
+    if has_os_audio {
+        assert_eq!(
+            spatial["detail"]["monitor_playback"]["delivered_to_hardware"],
+            true
+        );
+    }
+
+    // 6. Verify MCP JSON-RPC parity for widget actions (`configure`, `monitor_mix`, `reset_mixer_controls`).
+    let server = Server::start(&work);
+    let mcp_cfg = server.tool(
+        "mixer_widgets",
+        json!({"action": "configure", "mode": "professional", "add_track": true, "fader_db": -2.0, "limiter": true}),
+    );
+    assert_eq!(mcp_cfg["mode"], "professional");
+    assert_eq!(mcp_cfg["track_count"], 1);
+    assert_eq!(mcp_cfg["tracks"][0]["limiter"], true);
+    if has_os_audio {
+        let mcp_mon = server.tool(
+            "mixer_widgets",
+            json!({"action": "monitor_mix", "monitor_duration_ms": 30}),
+        );
+        assert_eq!(mcp_mon["monitoring"], true);
+        assert_eq!(mcp_mon["state"], "monitored");
+        assert_eq!(mcp_mon["monitor_playback"]["delivered_to_hardware"], true);
+    }
+    let mcp_reset = server.tool("mixer_widgets", json!({"action": "reset_mixer_controls"}));
+    assert_eq!(mcp_reset["reset_controls"], true);
+    assert_eq!(mcp_reset["state"], "idle");
+    assert_eq!(mcp_reset["track_count"], 0);
+}

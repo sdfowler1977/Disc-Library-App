@@ -5461,10 +5461,15 @@ impl Desktop {
                 let boolean = json!({"type": "boolean"});
                 let text = json!({"type": "string"});
                 let hz = json!({"type": ["number", "boolean", "null"]});
-                let slope = json!({"type": ["integer", "string", "null"], "enum": [12, 24, 48, "12", "24", "48", null]});
-                let band_channel = json!({
-                    "type": "string",
-                    "enum": ["stereo", "linked", "all", "mid", "m", "side", "s", "left", "l", "right", "r"]
+                let slope = json!({"type": ["number", "integer", "string", "null"]});
+                let band_channel = json!({"type": "string"});
+                let layout = json!({
+                    "type": ["string", "null"],
+                    "enum": ["mono", "stereo", "lcr", "quad", "5.1", "7.1", "7.1.2", "7.1.4", "9.1.6", "foa", "hoa3", "binaural", null]
+                });
+                let phase_mode = json!({
+                    "type": ["string", "null"],
+                    "enum": ["zero_latency", "natural_phase", "linear_phase", null]
                 });
                 let band = json!({
                     "type": "object",
@@ -5506,6 +5511,64 @@ impl Desktop {
                 let dynamic_eq = json!({
                     "type": ["array", "null"],
                     "items": dynamic_eq_band
+                });
+                let spectral_dynamic_eq_band = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "frequency_hz": number,
+                        "q": number,
+                        "threshold_db": number,
+                        "ratio": number,
+                        "range_db": number,
+                        "attack_ms": number,
+                        "release_ms": number,
+                        "tilt_db_per_oct": number,
+                        "channel": band_channel
+                    }
+                });
+                let spectral_dynamic_eq = json!({
+                    "type": ["array", "null"],
+                    "items": spectral_dynamic_eq_band
+                });
+                let spatial_object = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": boolean,
+                        "azimuth_deg": number,
+                        "elevation_deg": number,
+                        "distance": number,
+                        "spread": number,
+                        "lfe_send_db": {"type": ["number", "null"]},
+                        "binaural": boolean
+                    }
+                });
+                let downmix = json!({
+                    "type": ["object", "boolean", "null"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["lo_ro", "lt_rt", "binaural"]},
+                        "center_mix_db": number,
+                        "surround_mix_db": number,
+                        "height_mix_db": number,
+                        "lfe_policy": {"type": "string", "enum": ["drop", "fold_minus_10db", "fold_minus_3db"]}
+                    }
+                });
+                let plugin_slot = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": text,
+                        "path": {"type": ["string", "null"]},
+                        "bypass": boolean,
+                        "mix": number,
+                        "params": {"type": ["object", "null"], "additionalProperties": {"type": "number"}}
+                    }
+                });
+                let plugins = json!({
+                    "type": ["array", "null"],
+                    "items": plugin_slot
                 });
                 let transient_shaper = json!({
                     "type": ["object", "boolean", "null"],
@@ -5554,7 +5617,7 @@ impl Desktop {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "target": {"type": "string", "enum": ["gain_db", "gain", "pan", "stereo_width", "width", "send_level_db", "send"]},
+                        "target": {"type": "string", "enum": ["gain_db", "gain", "pan", "stereo_width", "width", "send_level_db", "send", "spatial_azimuth_deg", "azimuth_deg", "spatial_elevation_deg", "elevation_deg", "spatial_distance", "distance"]},
                         "bus": {"type": "integer"},
                         "curve": {"type": "string", "enum": ["linear", "hold", "step", "smooth", "smooth_step", "smoothstep", "ease"]},
                         "points": {"type": "array", "items": automation_point}
@@ -5573,7 +5636,9 @@ impl Desktop {
                         "high_pass_hz": hz,
                         "high_pass_slope": slope,
                         "low_pass_hz": hz,
-                        "low_pass_slope": slope
+                        "low_pass_slope": slope,
+                        "phase_mode": phase_mode,
+                        "linear_phase_taps": {"type": ["integer", "null"]}
                     }
                 });
                 let gate = json!({
@@ -5677,47 +5742,55 @@ impl Desktop {
                         "high": compressor
                     }
                 });
+                let mut track_props_map = serde_json::Map::new();
+                track_props_map.insert("source".into(), text.clone());
+                track_props_map.insert("name".into(), text.clone());
+                track_props_map.insert("source_layout".into(), layout.clone());
+                track_props_map.insert("spatial_object".into(), spatial_object.clone());
+                track_props_map.insert("input_trim_db".into(), number.clone());
+                track_props_map.insert("polarity_invert".into(), boolean.clone());
+                track_props_map.insert("stereo_width".into(), number.clone());
+                track_props_map.insert("mid_side".into(), boolean.clone());
+                track_props_map.insert("vca_group".into(), json!({"type": ["integer", "null"]}));
+                track_props_map.insert("gain_db".into(), number.clone());
+                track_props_map.insert("pan".into(), number.clone());
+                track_props_map.insert("mute".into(), boolean.clone());
+                track_props_map.insert("solo".into(), boolean.clone());
+                track_props_map.insert("offset_seconds".into(), number.clone());
+                track_props_map.insert("offset_ms".into(), number.clone());
+                track_props_map.insert("sync_offset_ms".into(), number.clone());
+                track_props_map.insert("preset".into(), json!({"type": "string", "enum": preset_names}));
+                track_props_map.insert("eq".into(), eq.clone());
+                track_props_map.insert("eq_bands".into(), json!({"type": "array", "items": band}));
+                track_props_map.insert("dynamic_eq".into(), dynamic_eq.clone());
+                track_props_map.insert("spectral_dynamic_eq".into(), spectral_dynamic_eq.clone());
+                track_props_map.insert("phase_mode".into(), phase_mode.clone());
+                track_props_map.insert("eq_phase_mode".into(), phase_mode.clone());
+                track_props_map.insert("linear_phase_taps".into(), json!({"type": ["integer", "null"]}));
+                track_props_map.insert("eq_linear_phase_taps".into(), json!({"type": ["integer", "null"]}));
+                track_props_map.insert("eq_high_pass_hz".into(), hz.clone());
+                track_props_map.insert("eq_high_pass_slope".into(), slope.clone());
+                track_props_map.insert("eq_low_pass_hz".into(), hz.clone());
+                track_props_map.insert("eq_low_pass_slope".into(), slope.clone());
+                track_props_map.insert("high_pass_hz".into(), hz.clone());
+                track_props_map.insert("high_pass_slope".into(), slope.clone());
+                track_props_map.insert("low_pass_hz".into(), hz.clone());
+                track_props_map.insert("low_pass_slope".into(), slope.clone());
+                track_props_map.insert("gate".into(), gate.clone());
+                track_props_map.insert("transient_shaper".into(), transient_shaper.clone());
+                track_props_map.insert("multiband".into(), multiband.clone());
+                track_props_map.insert("compressor".into(), compressor.clone());
+                track_props_map.insert("sidechain".into(), sidechain.clone());
+                track_props_map.insert("de_esser".into(), de_esser.clone());
+                track_props_map.insert("plugins".into(), plugins.clone());
+                track_props_map.insert("routes".into(), routes_field.clone());
+                track_props_map.insert("bus".into(), json!({"type": "integer"}));
+                track_props_map.insert("bus_level_db".into(), number.clone());
+                track_props_map.insert("automation".into(), automation.clone());
                 let track = json!({
                     "type": "object",
                     "additionalProperties": false,
-                    "properties": {
-                        "source": text,
-                        "name": text,
-                        "input_trim_db": number,
-                        "polarity_invert": boolean,
-                        "stereo_width": number,
-                        "mid_side": boolean,
-                        "vca_group": {"type": ["integer", "null"]},
-                        "gain_db": number,
-                        "pan": number,
-                        "mute": boolean,
-                        "solo": boolean,
-                        "offset_seconds": number,
-                        "offset_ms": number,
-                        "sync_offset_ms": number,
-                        "preset": {"type": "string", "enum": preset_names},
-                        "eq": eq,
-                        "eq_bands": {"type": "array", "items": band},
-                        "dynamic_eq": dynamic_eq,
-                        "eq_high_pass_hz": hz,
-                        "eq_high_pass_slope": slope,
-                        "eq_low_pass_hz": hz,
-                        "eq_low_pass_slope": slope,
-                        "high_pass_hz": hz,
-                        "high_pass_slope": slope,
-                        "low_pass_hz": hz,
-                        "low_pass_slope": slope,
-                        "gate": gate,
-                        "transient_shaper": transient_shaper,
-                        "multiband": multiband,
-                        "compressor": compressor,
-                        "sidechain": sidechain,
-                        "de_esser": de_esser,
-                        "routes": routes_field,
-                        "bus": {"type": "integer"},
-                        "bus_level_db": number,
-                        "automation": automation
-                    }
+                    "properties": V::Object(track_props_map)
                 });
                 let bus = json!({
                     "type": "object",
@@ -5726,6 +5799,7 @@ impl Desktop {
                         "name": text,
                         "destination": {"type": "string", "enum": ["output", "program", "main", "master", "monitor", "cue", "submix", "group", "aux", "fx", "return"]},
                         "channels": {"type": "integer"},
+                        "layout": layout,
                         "input_trim_db": number,
                         "polarity_invert": boolean,
                         "stereo_width": number,
@@ -5734,11 +5808,15 @@ impl Desktop {
                         "mute": boolean,
                         "eq": eq,
                         "dynamic_eq": dynamic_eq,
+                        "spectral_dynamic_eq": spectral_dynamic_eq,
                         "transient_shaper": transient_shaper,
                         "multiband": multiband,
                         "compressor": compressor,
                         "limiter": limiter,
                         "aux_fx": aux_fx,
+                        "plugins": plugins,
+                        "downmix": downmix,
+                        "ambisonics_rotation_deg": {"type": ["array", "null"], "items": number, "minItems": 3, "maxItems": 3},
                         "routes": routes_field,
                         "automation": automation
                     }
@@ -5746,6 +5824,18 @@ impl Desktop {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("action".into(), json!({"type": "string", "enum": ["mix", "monitor_mix", "stop_monitor", "reset_mixer_controls", "configure", "state", "status", "list_monitor_devices", "list_plugins"]}));
+                props.insert("mode".into(), json!({"type": "string", "enum": ["basic", "professional"]}));
+                props.insert("add_track".into(), boolean.clone());
+                props.insert("add_tracks".into(), json!({"type": "integer"}));
+                props.insert("track_index".into(), json!({"type": "integer"}));
+                props.insert("fader_db".into(), number.clone());
+                props.insert("muted".into(), boolean.clone());
+                props.insert("equalizer".into(), boolean.clone());
+                props.insert("noise_gate".into(), boolean.clone());
+                props.insert("monitor_device".into(), text.clone());
+                props.insert("monitor_to_device".into(), boolean.clone());
+                props.insert("monitor_duration_ms".into(), json!({"type": "integer"}));
                 props.insert("source".into(), text.clone());
                 props.insert("tracks".into(), json!({"type": "array", "items": track}));
                 props.insert("output".into(), text.clone());
@@ -5753,6 +5843,8 @@ impl Desktop {
                 props.insert("media".into(), boolean.clone());
                 props.insert("bitrate_kbps".into(), json!({"type": "integer"}));
                 props.insert("name".into(), text.clone());
+                props.insert("source_layout".into(), layout);
+                props.insert("spatial_object".into(), spatial_object);
                 props.insert("input_trim_db".into(), number.clone());
                 props.insert("polarity_invert".into(), boolean.clone());
                 props.insert("stereo_width".into(), number.clone());
@@ -5770,6 +5862,11 @@ impl Desktop {
                 props.insert("eq".into(), eq.clone());
                 props.insert("eq_bands".into(), json!({"type": "array", "items": band}));
                 props.insert("dynamic_eq".into(), dynamic_eq);
+                props.insert("spectral_dynamic_eq".into(), spectral_dynamic_eq);
+                props.insert("phase_mode".into(), phase_mode.clone());
+                props.insert("eq_phase_mode".into(), phase_mode);
+                props.insert("linear_phase_taps".into(), json!({"type": ["integer", "null"]}));
+                props.insert("eq_linear_phase_taps".into(), json!({"type": ["integer", "null"]}));
                 props.insert("eq_high_pass_hz".into(), hz.clone());
                 props.insert("eq_high_pass_slope".into(), slope.clone());
                 props.insert("eq_low_pass_hz".into(), hz.clone());
@@ -5784,6 +5881,7 @@ impl Desktop {
                 props.insert("compressor".into(), compressor);
                 props.insert("sidechain".into(), sidechain);
                 props.insert("de_esser".into(), de_esser);
+                props.insert("plugins".into(), plugins);
                 props.insert("limiter".into(), limiter.clone());
                 props.insert("monitor_limiter".into(), limiter.clone());
                 props.insert("output_limiter".into(), limiter);
@@ -5792,6 +5890,9 @@ impl Desktop {
                 props.insert("bus".into(), json!({"type": "integer"}));
                 props.insert("bus_level_db".into(), number.clone());
                 props.insert("automation".into(), automation);
+                props.insert("compute_backend".into(), json!({"type": "string", "enum": ["auto", "cpu", "gpu", "npu", "dsp"]}));
+                props.insert("disable_accelerators".into(), boolean.clone());
+                props.insert("disabled_accelerators".into(), json!({"type": ["array", "null"], "items": {"type": "string"}}));
                 props.insert("resource_mode".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
                 props.insert("resource_policy".into(), json!({"type": "string", "enum": ["standard", "performance", "yolo"]}));
                 props.insert("yolo".into(), boolean);

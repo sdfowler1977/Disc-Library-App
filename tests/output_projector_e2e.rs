@@ -1247,48 +1247,76 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
-    assert_eq!(
-        fs::read(&link_target).expect("the target reads"),
-        b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&link_target, &link_path);
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file(&link_target, &link_path);
+    if let Err(err) = link_created {
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(1314) {
+            eprintln!("skipping symlink refusal check on unprivileged Windows host: {err}");
+        } else {
+            panic!("the link creates: {err}");
+        }
+        #[cfg(not(windows))]
+        panic!("the link creates: {err}");
+    } else {
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": link_path.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+        assert_eq!(
+            fs::read(&link_target).expect("the target reads"),
+            b"the bytes that must survive",
+            "the refused write reached through the link"
+        );
+    }
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+    #[cfg(unix)]
+    let dangling_created = std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling);
+    #[cfg(windows)]
+    let dangling_created = std::os::windows::fs::symlink_file(data.join("nowhere.bmp"), &dangling);
+    if let Err(err) = dangling_created {
+        #[cfg(windows)]
+        if err.raw_os_error() == Some(1314) {
+            eprintln!("skipping dangling symlink refusal check on unprivileged Windows host: {err}");
+        } else {
+            panic!("the link creates: {err}");
+        }
+        #[cfg(not(windows))]
+        panic!("the link creates: {err}");
+    } else {
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": dangling.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+    }
 
     // A path that walks out of its folder is refused.
     let outside = data.join("..").join("outside.bmp");
@@ -1395,6 +1423,7 @@ fn the_server_owns_a_native_projector_window() {
 
     // The frame the projector draws is on the screen (capture the projector window directly).
     let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let frame_path = data.join("frame.bmp");
     let drawn = tool_call(
         port,
         &key,
@@ -1403,21 +1432,33 @@ fn the_server_owns_a_native_projector_window() {
             "action": "render_frame",
             "projector": "projector-0",
             "source_path": source.to_string_lossy(),
-            "output": data.join("frame.bmp").to_string_lossy(),
+            "output": frame_path.to_string_lossy(),
             "badge": ""
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let bmp = Bmp::parse(&fs::read(&frame_path).expect("rendered BMP reads"));
+        let center = bmp.pixel(bmp.width / 2, bmp.height / 2);
+        assert!(
+            center[0] > 230 && center[1] > 230 && center[2] > 230,
+            "the rendered projector frame center is not white: {center:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
