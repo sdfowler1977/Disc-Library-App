@@ -884,6 +884,17 @@ impl ProductDestinationSink {
         let target_height = target.effective_height();
         let fps = fps.max(1);
         let safe_bitrate = bitrate_kbps.max(1);
+        let stream_audio_kbps = crate::engine_cli::runtime_settings()
+            .ok()
+            .and_then(|reg| {
+                let use_rec = reg.get_bool("stream.use_recording_encoder").unwrap_or(false);
+                if use_rec {
+                    reg.get_int("output.audio_bitrate_kbps").ok()
+                } else {
+                    reg.get_int("stream.audio_bitrate_kbps").ok()
+                }
+            })
+            .map_or(128u32, |v| v.clamp(32, 512) as u32);
         let gop = fps.saturating_mul(target.keyframe_interval_seconds.max(1));
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
@@ -918,7 +929,7 @@ impl ProductDestinationSink {
                     height: target_height,
                     fps,
                     video_bitrate_kbps: safe_bitrate,
-                    audio_bitrate_kbps: 128,
+                    audio_bitrate_kbps: stream_audio_kbps,
                     video_codec: RtmpVideoCodec::from_live_codec(active_codec),
                 };
                 let sink = RtmpStreamSink::connect_with_metadata_and_audio_tracks(
@@ -940,7 +951,7 @@ impl ProductDestinationSink {
                 )?;
                 let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
                 for _ in 0..target.audio_tracks {
-                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(48_000, 2, 128)));
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(48_000, 2, stream_audio_kbps)));
                 }
                 ProductTransport::Srt { sink, aac_tracks }
             }

@@ -11,8 +11,8 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    type Handle = isize;
-    const INVALID_HANDLE_VALUE: Handle = -1;
+    type Handle = *mut std::ffi::c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as *mut std::ffi::c_void;
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
@@ -102,7 +102,7 @@ mod imp {
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
                 0,
-                0,
+                std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
@@ -181,7 +181,7 @@ mod imp {
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
                 0,
-                0,
+                std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
@@ -246,7 +246,7 @@ mod imp {
                     std::ptr::null_mut(),
                     OPEN_EXISTING,
                     0,
-                    0,
+                    std::ptr::null_mut(),
                 )
             };
             if handle == INVALID_HANDLE_VALUE {
@@ -269,7 +269,7 @@ mod imp {
                     std::ptr::null_mut(),
                     OPEN_EXISTING,
                     0,
-                    0,
+                    std::ptr::null_mut(),
                 )
             };
             if handle == INVALID_HANDLE_VALUE {

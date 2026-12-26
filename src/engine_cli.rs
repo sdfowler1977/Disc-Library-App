@@ -1640,6 +1640,26 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
         }
+        "broadcast_capture" => {
+            if let Some(action) = fields.get("action") {
+                let text = action
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The broadcast_capture action must be non-empty text")?;
+                if !disc_library::broadcast_capture::ACTIONS.contains(&text) {
+                    return Err(format!(
+                        "Unsupported broadcast_capture action {text:?} (expected one of: {})",
+                        disc_library::broadcast_capture::ACTIONS.join(", ")
+                    ));
+                }
+            }
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "broadcast_capture",
+                disc_library::broadcast_capture::ALLOWED_FIELDS,
+            )?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -4955,6 +4975,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "broadcast_capture"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5670,6 +5691,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -5837,6 +5859,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "broadcast_capture" => Some("broadcast."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -6320,6 +6343,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "broadcast_capture" => disc_library::broadcast_capture::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

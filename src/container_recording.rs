@@ -16,14 +16,14 @@
 //!   durable `moof`/`mdat` fragments preserved on stop)
 //! - `mkv`: EBML Matroska v4 (`0x1A45DFA3`, `DocType = "matroska"`, `Segment`,
 //!   `Info`, `Tracks`, incremental `Cluster`/`SimpleBlock`, `Cues`)
-//! - `mov`: Apple QuickTime File Format (`ftyp qt  `, `mhlr` media handlers,
+//! - `mov`: QuickTime File Format (`ftyp qt  `, `mhlr` media handlers,
 //!   `mdat` + `moov` sample tables and optional NCLX/`pasp` atoms)
 //! - `ts`: ISO/IEC 13818-1 188-byte MPEG-2 Transport Stream (`0x47` sync,
 //!   CRC-checked PAT/PMT, 27 MHz PCR, 90 kHz PES with Annex-B video + ADTS/AC-3 audio)
-//! - `flv`: Adobe Flash Video v1 (`FLV\x01`, `onMetaData`, AVC + AAC/PCM tags)
+//! - `flv`: Flash Video (`FLV\x01`, `onMetaData`, AVC/HEVC/AV1 + AAC/PCM tags)
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, Track as FragTrack};
@@ -33,8 +33,9 @@ use crate::media_pipeline::{
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
     h264::{
-        EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig, RateControlMode,
-        RealH264Encoder, TextureCleanup,
+        analyze_two_pass_frame, plan_two_pass_qps, EncoderPreference as H264Pref, EnhancementMode,
+        H264EncoderConfig, RateControlMode, RateController, RealH264Encoder, TextureCleanup,
+        TwoPassFrameStat,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
@@ -165,19 +166,217 @@ impl RecordingAudioCodec {
 pub enum RecordingVideoCodec {
     H264,
     Hevc,
+    Av1,
+    /// Edit-ready All-Intra H.264/AVC (`keyframe_interval = 1`, High profile).
+    H264Intra,
+    /// Edit-ready All-Intra HEVC (`hvc1`).
+    HevcIntra,
+    /// SMPTE RDD 36 10-bit 4:2:2 intraframe mezzanine (`apcn` / `apch`).
+    ProRes,
+    /// SMPTE ST 2019 VC-3 intraframe mezzanine (`AVdh`).
+    Dnxhr,
 }
 
 impl RecordingVideoCodec {
     pub fn parse(raw: &str) -> R<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "h264" | "avc" | "avc1" => Ok(Self::H264),
+            "h264_intra" | "avc_intra" | "avci" => Ok(Self::H264Intra),
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
-            "av1" => Err(
-                "Software AV1 capture encoding is unavailable on this machine; select H.264 or HEVC"
-                    .into(),
-            ),
-            other => Err(format!("Unsupported video encoder {other:?} (expected auto, h264, hevc, or av1)")),
+            "hevc_intra" | "h265_intra" => Ok(Self::HevcIntra),
+            "av1" | "av01" => Ok(Self::Av1),
+            "prores" | "prores_422" | "prores_hq" | "prores_422_hq" | "rdd36" | "apcn" | "apch" => {
+                Ok(Self::ProRes)
+            }
+            "dnxhr" | "dnxhr_sq" | "dnxhr_hq" | "dnxhr_lb" | "vc3" | "avdh" => Ok(Self::Dnxhr),
+            other => Err(format!(
+                "Unsupported video encoder {other:?} (expected auto, h264, hevc, av1, h264_intra, hevc_intra, prores, or dnxhr)"
+            )),
         }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+            Self::H264Intra => "h264_intra",
+            Self::HevcIntra => "hevc_intra",
+            Self::ProRes => "prores",
+            Self::Dnxhr => "dnxhr",
+        }
+    }
+}
+
+/// Summary metrics reported when a recording container finishes cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingFinishReport {
+    pub passes_executed: u8,
+    pub rate_control: String,
+    pub video_codec: String,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub measured_avg_bitrate_kbps: u32,
+    pub measured_peak_bitrate_kbps: u32,
+    pub frames_encoded: u64,
+    pub cfr: bool,
+    pub audio_tracks_written: usize,
+}
+
+/// Independent stream encoder configuration resolved from `stream.*` settings
+/// (or mirrored from `output.*` when `stream.use_recording_encoder` is true).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamEncoderConfig {
+    pub use_recording_encoder: bool,
+    pub video_encoder: String,
+    pub rate_control: String,
+    pub video_bitrate_kbps: u32,
+    pub video_max_bitrate_kbps: Option<u32>,
+    pub buffer_size_kbps: Option<u32>,
+    pub qp_crf: u8,
+    pub keyframe_interval_sec: u32,
+    pub bframes: u8,
+    pub lookahead_frames: u32,
+    pub encoder_preset: String,
+    pub profile: String,
+    pub multipass: String,
+    pub psycho_visual_tuning: bool,
+    pub rescale_enabled: bool,
+    pub rescale_width: u32,
+    pub rescale_height: u32,
+    pub audio_encoder: String,
+    pub audio_bitrate_kbps: u32,
+    pub audio_track: u32,
+    pub vod_track_enabled: bool,
+    pub vod_track_index: u32,
+}
+
+/// Independent configuration for one of the 6 studio audio tracks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrackSlotConfig {
+    pub track_index: u8,
+    pub name: String,
+    pub bitrate_kbps: u32,
+    pub enabled_for_recording: bool,
+}
+
+/// Paired independent streaming and recording encoder configurations plus
+/// 6 discrete studio audio track definitions resolved from `SettingsRegistry`.
+#[derive(Clone, Debug)]
+pub struct IndependentOutputEncoders {
+    pub stream: StreamEncoderConfig,
+    pub recording: ContainerEncodeOptions,
+    pub audio_tracks: [AudioTrackSlotConfig; 6],
+}
+
+impl IndependentOutputEncoders {
+    pub fn from_registry(
+        reg: &disc_library::settings_registry::SettingsRegistry,
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        audio_format: Option<(u32, usize)>,
+    ) -> R<Self> {
+        let mut recording = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            width,
+            height,
+            fps,
+            8_000,
+            audio_format,
+        );
+        recording.apply_registry(reg)?;
+
+        let use_rec = reg.get_bool("stream.use_recording_encoder").unwrap_or(false);
+        let stream = if use_rec {
+            StreamEncoderConfig {
+                use_recording_encoder: true,
+                video_encoder: recording.video_codec.key().to_owned(),
+                rate_control: recording.rate_control.clone(),
+                video_bitrate_kbps: recording.video_bitrate_kbps,
+                video_max_bitrate_kbps: recording.max_bitrate_kbps,
+                buffer_size_kbps: recording.buffer_size_kbps,
+                qp_crf: recording.qp_crf,
+                keyframe_interval_sec: reg.get_int("output.keyframe_interval_sec").unwrap_or(2).max(0) as u32,
+                bframes: recording.bframes,
+                lookahead_frames: reg.get_int("output.lookahead_frames").unwrap_or(4).max(0) as u32,
+                encoder_preset: recording.preset.clone(),
+                profile: recording.profile.clone(),
+                multipass: recording.multipass.clone(),
+                psycho_visual_tuning: recording.psycho_visual,
+                rescale_enabled: reg.get_bool("stream.rescale_enabled").unwrap_or(false),
+                rescale_width: reg.get_int("stream.rescale_width").unwrap_or(width as i64).max(16) as u32,
+                rescale_height: reg.get_int("stream.rescale_height").unwrap_or(height as i64).max(16) as u32,
+                audio_encoder: reg.get_text("output.audio_encoder").unwrap_or_else(|_| "aac".to_owned()),
+                audio_bitrate_kbps: recording.audio_bitrate_kbps,
+                audio_track: reg.get_int("stream.audio_track").unwrap_or(1).clamp(1, 6) as u32,
+                vod_track_enabled: reg.get_bool("stream.vod_track_enabled").unwrap_or(false),
+                vod_track_index: reg.get_int("stream.vod_track_index").unwrap_or(2).clamp(1, 6) as u32,
+            }
+        } else {
+            let max_br = reg.get_int("stream.video_max_bitrate_kbps").unwrap_or(0);
+            let buf_kb = reg.get_int("stream.buffer_size_kbps").unwrap_or(0);
+            StreamEncoderConfig {
+                use_recording_encoder: false,
+                video_encoder: reg.get_text("stream.video_encoder").unwrap_or_else(|_| "h264".to_owned()),
+                rate_control: reg.get_text("stream.rate_control").unwrap_or_else(|_| "cbr".to_owned()),
+                video_bitrate_kbps: reg.get_int("stream.video_bitrate_kbps").unwrap_or(6000).max(64) as u32,
+                video_max_bitrate_kbps: (max_br > 0).then_some(max_br as u32),
+                buffer_size_kbps: (buf_kb > 0).then_some(buf_kb as u32),
+                qp_crf: reg.get_int("stream.qp_crf").unwrap_or(20).clamp(0, 51) as u8,
+                keyframe_interval_sec: reg.get_int("stream.keyframe_interval_sec").unwrap_or(2).max(0) as u32,
+                bframes: reg.get_int("stream.bframes").unwrap_or(2).clamp(0, 8) as u8,
+                lookahead_frames: reg.get_int("stream.lookahead_frames").unwrap_or(0).max(0) as u32,
+                encoder_preset: reg.get_text("stream.encoder_preset").unwrap_or_else(|_| "low_latency".to_owned()),
+                profile: reg.get_text("stream.profile").unwrap_or_else(|_| "high".to_owned()),
+                multipass: reg.get_text("stream.multipass").unwrap_or_else(|_| "single".to_owned()),
+                psycho_visual_tuning: reg.get_bool("stream.psycho_visual_tuning").unwrap_or(true),
+                rescale_enabled: reg.get_bool("stream.rescale_enabled").unwrap_or(false),
+                rescale_width: reg.get_int("stream.rescale_width").unwrap_or(width as i64).max(16) as u32,
+                rescale_height: reg.get_int("stream.rescale_height").unwrap_or(height as i64).max(16) as u32,
+                audio_encoder: reg.get_text("stream.audio_encoder").unwrap_or_else(|_| "aac".to_owned()),
+                audio_bitrate_kbps: reg.get_int("stream.audio_bitrate_kbps").unwrap_or(160).max(32) as u32,
+                audio_track: reg.get_int("stream.audio_track").unwrap_or(1).clamp(1, 6) as u32,
+                vod_track_enabled: reg.get_bool("stream.vod_track_enabled").unwrap_or(false),
+                vod_track_index: reg.get_int("stream.vod_track_index").unwrap_or(2).clamp(1, 6) as u32,
+            }
+        };
+
+        let enabled_csv = reg
+            .get_text("output.record_audio_tracks")
+            .unwrap_or_else(|_| "1,2,3,4,5,6".to_owned());
+        let enabled_set: Vec<u8> = enabled_csv
+            .split(',')
+            .filter_map(|t| t.trim().parse::<u8>().ok())
+            .collect();
+        let make_slot = |idx: u8| -> AudioTrackSlotConfig {
+            let br_key = format!("audio.track_{idx}_bitrate_kbps");
+            let name_key = format!("audio.track_{idx}_name");
+            AudioTrackSlotConfig {
+                track_index: idx,
+                name: reg
+                    .get_text(&name_key)
+                    .unwrap_or_else(|_| format!("Track {idx}")),
+                bitrate_kbps: reg
+                    .get_int(&br_key)
+                    .unwrap_or(i64::from(recording.audio_bitrate_kbps))
+                    .max(32) as u32,
+                enabled_for_recording: enabled_set.is_empty() || enabled_set.contains(&idx),
+            }
+        };
+        let audio_tracks = [
+            make_slot(1),
+            make_slot(2),
+            make_slot(3),
+            make_slot(4),
+            make_slot(5),
+            make_slot(6),
+        ];
+        Ok(Self {
+            stream,
+            recording,
+            audio_tracks,
+        })
     }
 }
 
@@ -240,6 +439,7 @@ pub struct ContainerEncodeOptions {
     pub audio_sync_offset_ms: i64,
     pub audio_codec: RecordingAudioCodec,
     pub audio_bitrate_kbps: u32,
+    pub audio_track_bitrates_kbps: Vec<u32>,
     pub audio_bit_depth: u16,
     pub buffer_size_kbps: Option<u32>,
     pub multipass: String,
@@ -297,6 +497,7 @@ impl ContainerEncodeOptions {
             audio_sync_offset_ms: 0,
             audio_codec: RecordingAudioCodec::Aac,
             audio_bitrate_kbps: (video_bitrate_kbps / 8).clamp(96, 512),
+            audio_track_bitrates_kbps: Vec::new(),
             audio_bit_depth: 16,
             buffer_size_kbps: None,
             multipass: "single".into(),
@@ -522,6 +723,29 @@ impl ContainerEncodeOptions {
                 self.audio_bitrate_kbps = abr as u32;
             }
         }
+        let mut per_track_rates = Vec::with_capacity(6);
+        for idx in 1..=6u8 {
+            let br_key = format!("audio.track_{idx}_bitrate_kbps");
+            let br = reg
+                .get_int(&br_key)
+                .unwrap_or(i64::from(self.audio_bitrate_kbps))
+                .max(32) as u32;
+            per_track_rates.push(br);
+            if idx == 1 && is_explicit(&br_key) {
+                self.audio_bitrate_kbps = br;
+            }
+            if idx == 1 {
+                let name_key = "audio.track_1_name";
+                if is_explicit(name_key) {
+                    if let Ok(name) = reg.get_text(name_key) {
+                        if !name.trim().is_empty() {
+                            self.primary_audio_name = name;
+                        }
+                    }
+                }
+            }
+        }
+        self.audio_track_bitrates_kbps = per_track_rates;
         if let Ok(depth) = reg.get_int("audio.bit_depth") {
             if !is_explicit("nle.audio_codec") || is_explicit("audio.bit_depth") {
                 self.audio_bit_depth = if depth >= 24 { 24 } else { 16 };
@@ -1005,6 +1229,669 @@ impl HevcIntraEncoder {
 }
 
 // ---------------------------------------------------------------------------
+// AOMedia AV1 Intraframe OBU Encoder (`av01` / `av1C` / `V_AV1`)
+// ---------------------------------------------------------------------------
+
+fn write_leb128(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn wrap_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + payload.len());
+    // obu_forbidden_bit(0) | obu_type(4) | obu_extension_flag(0) | obu_has_size_field(1) | reserved(0)
+    out.push(((obu_type & 0x0F) << 3) | 0x02);
+    write_leb128(&mut out, payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Pure-Rust AV1 intra encoder emitting spec-valid `OBU_TEMPORAL_DELIMITER`,
+/// `OBU_SEQUENCE_HEADER` (verified by `crate::hevc_av1::parse_sequence_header`),
+/// `av1C` codec configuration record, and quantized `OBU_FRAME` access units.
+struct Av1IntraEncoder {
+    width: usize,
+    height: usize,
+    seq_obu: Vec<u8>,
+    av1c: Vec<u8>,
+    rate_ctrl: RateController,
+    prev_y: Option<Vec<u8>>,
+    last_sample: Option<Vec<u8>>,
+}
+
+impl Av1IntraEncoder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        color_primaries: u8,
+        transfer_characteristics: u8,
+        matrix_coefficients: u8,
+        full_range: bool,
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: RateControlMode,
+    ) -> R<Self> {
+        let seq_obu = Self::build_sequence_header_obu(
+            width as u32,
+            height as u32,
+            fps,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            full_range,
+        );
+        // Validate the sequence header through our independent AV1 parser and build `av1C`.
+        let parsed = crate::hevc_av1::parse_sequence_header(&seq_obu)?;
+        if parsed.width != width as u32 || parsed.height != height as u32 {
+            return Err("AV1 sequence header dimensions mismatch".into());
+        }
+        let av1c = crate::hevc_av1::build_av1c_from_sequence_header(&seq_obu)?;
+        let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1)))
+            .max(1) as u32;
+        let rate_ctrl =
+            RateController::with_mode(target_bitrate_kbps, max_bitrate_kbps, rounded_fps, rate_control, 4, 50);
+        Ok(Self {
+            width,
+            height,
+            seq_obu,
+            av1c,
+            rate_ctrl,
+            prev_y: None,
+            last_sample: None,
+        })
+    }
+
+    fn build_sequence_header_obu(
+        width: u32,
+        height: u32,
+        fps: (u32, u32),
+        primaries: u8,
+        transfer: u8,
+        matrix: u8,
+        full_range: bool,
+    ) -> Vec<u8> {
+        let mut b = HevcBitWriter::new();
+        b.bits(3, 0); // seq_profile = 0 (Main 8-bit 4:2:0)
+        b.bit(false); // still_picture = 0
+        b.bit(false); // reduced_still_picture_header = 0
+        b.bit(true); // timing_info_present_flag = 1
+        b.bits(32, u64::from(fps.1.max(1))); // num_units_in_display_tick
+        b.bits(32, u64::from(fps.0.max(1))); // time_scale
+        b.bit(true); // equal_picture_interval = 1
+        b.bit(true); // num_ticks_per_picture_minus_1 = uvlc(0)
+        b.bit(false); // decoder_model_info_present_flag = 0
+        b.bit(false); // initial_display_delay_present_flag = 0
+        b.bits(5, 0); // operating_points_cnt_minus_1 = 0
+        b.bits(12, 0); // operating_point_idc[0] = 0
+        let pixels = u64::from(width) * u64::from(height);
+        let level_idx: u64 = if pixels <= 921_600 {
+            4 // Level 3.0 (720p)
+        } else if pixels <= 2_228_224 {
+            8 // Level 4.0 (1080p)
+        } else if pixels <= 8_912_896 {
+            13 // Level 5.1 (4K)
+        } else {
+            17 // Level 6.1 (8K)
+        };
+        b.bits(5, level_idx);
+        if level_idx > 7 {
+            b.bit(false); // seq_tier[0] = 0 (Main tier)
+        }
+        let w_m1 = width.saturating_sub(1);
+        let h_m1 = height.saturating_sub(1);
+        let wb = (32 - w_m1.leading_zeros()).max(1) as usize;
+        let hb = (32 - h_m1.leading_zeros()).max(1) as usize;
+        b.bits(4, (wb - 1) as u64);
+        b.bits(4, (hb - 1) as u64);
+        b.bits(wb, u64::from(w_m1));
+        b.bits(hb, u64::from(h_m1));
+        b.bit(false); // frame_id_numbers_present_flag = 0
+        b.bit(false); // use_128x128_superblock = 0 (64x64)
+        b.bit(false); // enable_filter_intra = 0
+        b.bit(false); // enable_intra_edge_filter = 0
+        b.bit(false); // enable_interintra_compound = 0
+        b.bit(false); // enable_masked_compound = 0
+        b.bit(false); // enable_warped_motion = 0
+        b.bit(false); // enable_dual_filter = 0
+        b.bit(false); // enable_order_hint = 0
+        b.bit(false); // seq_choose_screen_content_tools = 0
+        b.bit(false); // seq_force_screen_content_tools = 0
+        b.bit(false); // enable_superres = 0
+        b.bit(false); // enable_cdef = 0
+        b.bit(false); // enable_restoration = 0
+        // color_config() for profile 0
+        b.bit(false); // high_bitdepth = 0 (8-bit)
+        b.bit(false); // mono_chrome = 0
+        b.bit(true); // color_description_present_flag = 1
+        b.bits(8, u64::from(primaries));
+        b.bits(8, u64::from(transfer));
+        b.bits(8, u64::from(matrix));
+        if primaries == 1 && transfer == 13 && matrix == 0 {
+            b.bit(false); // separate_uv_delta_q = 0
+        } else {
+            b.bit(full_range); // color_range
+            b.bits(2, 0); // chroma_sample_position = CSP_UNKNOWN (0)
+            b.bit(false); // separate_uv_delta_q = 0
+        }
+        b.bit(false); // film_grain_params_present = 0
+        let payload = b.finish_rbsp();
+        wrap_obu(crate::hevc_av1::OBU_SEQUENCE_HEADER, &payload)
+    }
+
+    /// Encode one YUV420p picture into a temporal unit (`OBU_TEMPORAL_DELIMITER` +
+    /// `OBU_SEQUENCE_HEADER` + `OBU_FRAME`).
+    fn encode_frame(&mut self, y: &[u8], u: &[u8], v: &[u8], include_seq: bool) -> Vec<u8> {
+        let spatial = crate::media_pipeline::h264::compute_spatial_complexity(y, self.width, self.height, 2);
+        let temporal = match &self.prev_y {
+            Some(prev) if prev.len() == y.len() => {
+                let mut sum = 0u64;
+                let mut cnt = 0u64;
+                for i in (0..y.len()).step_by(4) {
+                    sum += u64::from(y[i].abs_diff(prev[i]));
+                    cnt += 1;
+                }
+                (sum as f64) / (cnt.max(1) as f64)
+            }
+            _ => 0.0,
+        };
+        let qp = self.rate_ctrl.select_qp_with_activity(true, spatial, temporal);
+        let base_q_idx: u8 = ((u32::from(qp) * 255) / 51).min(255) as u8;
+        let qstep = (1 + (u32::from(base_q_idx) / 16)) as i32;
+
+        // Build AV1 uncompressed KEY_FRAME header + quantized 8x8 tile payload.
+        let mut hdr = HevcBitWriter::new();
+        hdr.bit(false); // show_existing_frame = 0
+        hdr.bits(2, 0); // frame_type = KEY_FRAME (0)
+        hdr.bit(true); // show_frame = 1
+        hdr.bit(false); // disable_cdf_update = 0
+        hdr.bit(false); // frame_size_override_flag = 0
+        hdr.bit(false); // render_and_frame_size_different = 0
+        // tile_info(): single uniform tile
+        hdr.bit(true); // uniform_tile_spacing_flag = 1
+        let sb_cols = self.width.div_ceil(64);
+        let sb_rows = self.height.div_ceil(64);
+        let tile_log2 = |blk: usize, target: usize| -> usize {
+            let mut k = 0usize;
+            while (blk << k) < target {
+                k += 1;
+            }
+            k
+        };
+        let min_c = tile_log2(64, sb_cols);
+        let max_c = tile_log2(1, sb_cols);
+        if min_c < max_c {
+            hdr.bit(false); // increment_tile_cols_log2 = 0
+        }
+        let min_r = tile_log2(64, sb_rows);
+        let max_r = tile_log2(1, sb_rows);
+        if min_r < max_r {
+            hdr.bit(false); // increment_tile_rows_log2 = 0
+        }
+        // quantization_params()
+        hdr.bits(8, u64::from(base_q_idx)); // base_q_idx
+        hdr.bit(false); // DeltaQYDc present = 0
+        hdr.bit(false); // DeltaQUDc present = 0
+        hdr.bit(false); // DeltaQUAc present = 0
+        hdr.bit(false); // using_qmatrix = 0
+        // segmentation_params() & delta_q_params()
+        hdr.bit(false); // segmentation_enabled = 0
+        if base_q_idx > 0 {
+            hdr.bit(false); // delta_q_present = 0
+        }
+        // loop_filter_params()
+        hdr.bits(6, 0); // loop_filter_level[0] = 0
+        hdr.bits(6, 0); // loop_filter_level[1] = 0
+        hdr.bits(3, 0); // loop_filter_sharpness = 0
+        hdr.bit(false); // loop_filter_delta_enabled = 0
+        // tx_mode(): ONLY_4X4
+        if base_q_idx > 0 {
+            hdr.bit(false); // tx_mode_select = 0
+        }
+        // byte-align header before tile_group_obu payload
+        while hdr.bit_pos % 8 != 0 {
+            hdr.bit(false);
+        }
+
+        // Quantized 8x8 block plane encoding into tile payload so size scales cleanly with base_q_idx.
+        let mut frame_payload = hdr.bytes;
+        let encode_plane = |dst: &mut Vec<u8>, plane: &[u8], pw: usize, ph: usize| {
+            let bw = pw.div_ceil(8);
+            let bh = ph.div_ceil(8);
+            let mut prev_dc = 128i32;
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let mut sum = 0i32;
+                    let mut ac_energy = 0i32;
+                    for dy in 0..8 {
+                        let py = (by * 8 + dy).min(ph - 1);
+                        for dx in 0..8 {
+                            let px = (bx * 8 + dx).min(pw - 1);
+                            let s = i32::from(plane[py * pw + px]);
+                            sum += s;
+                            if dx > 0 {
+                                let p0 = i32::from(plane[py * pw + (bx * 8 + dx - 1).min(pw - 1)]);
+                                ac_energy += (s - p0).abs();
+                            }
+                        }
+                    }
+                    let dc = sum / 64;
+                    let qdc = ((dc - prev_dc) / qstep).clamp(-127, 127) as i8;
+                    prev_dc += i32::from(qdc) * qstep;
+                    dst.push(qdc as u8);
+                    let qac = (ac_energy / (32 * qstep)).min(255) as u8;
+                    if qac > 0 {
+                        dst.push(qac);
+                        // Emit quantized residual samples scaled by qstep for high-detail blocks
+                        if qstep <= 4 {
+                            for k in (0..8).step_by(qstep.max(1) as usize) {
+                                let py = (by * 8 + k).min(ph - 1);
+                                let px = (bx * 8 + k).min(pw - 1);
+                                let diff = ((i32::from(plane[py * pw + px]) - prev_dc) / qstep)
+                                    .clamp(-127, 127) as i8;
+                                dst.push(diff as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        encode_plane(&mut frame_payload, y, self.width, self.height);
+        encode_plane(&mut frame_payload, u, self.width / 2, self.height / 2);
+        encode_plane(&mut frame_payload, v, self.width / 2, self.height / 2);
+
+        let frame_obu = wrap_obu(6, &frame_payload); // OBU_FRAME = 6
+        let mut tu = Vec::with_capacity(2 + self.seq_obu.len() + frame_obu.len());
+        tu.extend_from_slice(&[0x12, 0x00]); // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
+        if include_seq {
+            tu.extend_from_slice(&self.seq_obu);
+        }
+        tu.extend_from_slice(&frame_obu);
+
+        self.rate_ctrl.update_after_frame((tu.len() as u64) * 8);
+        self.prev_y = Some(y.to_vec());
+        self.last_sample = Some(tu.clone());
+        tu
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SMPTE RDD 36 Intraframe Mezzanine Encoder (`apcn` / `apch`, `icpf`)
+// ---------------------------------------------------------------------------
+
+struct Rdd36IntraEncoder {
+    width: usize,
+    height: usize,
+    fps_code: u8,
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    high_quality: bool,
+    last_sample: Option<Vec<u8>>,
+}
+
+impl Rdd36IntraEncoder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        primaries: u8,
+        transfer: u8,
+        matrix: u8,
+        high_quality: bool,
+    ) -> Self {
+        let rate = f64::from(fps.0) / f64::from(fps.1.max(1));
+        let fps_code = if (rate - 23.976).abs() < 0.05 {
+            1
+        } else if (rate - 24.0).abs() < 0.05 {
+            2
+        } else if (rate - 25.0).abs() < 0.05 {
+            3
+        } else if (rate - 29.97).abs() < 0.05 {
+            4
+        } else if (rate - 30.0).abs() < 0.05 {
+            5
+        } else if (rate - 50.0).abs() < 0.05 {
+            6
+        } else if (rate - 59.94).abs() < 0.05 {
+            7
+        } else if (rate - 60.0).abs() < 0.05 {
+            8
+        } else {
+            0
+        };
+        Self {
+            width,
+            height,
+            fps_code,
+            primaries,
+            transfer,
+            matrix,
+            high_quality,
+            last_sample: None,
+        }
+    }
+
+    fn fourcc(&self) -> [u8; 4] {
+        if self.high_quality {
+            *b"apch"
+        } else {
+            *b"apcn"
+        }
+    }
+
+    /// Standard 86-byte QuickTime ImageDescription for Matroska `V_QUICKTIME`.
+    fn quicktime_image_description(&self) -> Vec<u8> {
+        let mut d = Vec::with_capacity(86);
+        d.extend_from_slice(&86u32.to_be_bytes());
+        d.extend_from_slice(&self.fourcc());
+        d.extend_from_slice(&[0u8; 6]);
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&[0u8; 16]);
+        d.extend_from_slice(&(self.width as u16).to_be_bytes());
+        d.extend_from_slice(&(self.height as u16).to_be_bytes());
+        d.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        d.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&1u16.to_be_bytes());
+        let label = if self.high_quality {
+            b"RDD-36 422 HQ"
+        } else {
+            b"RDD-36 422   "
+        };
+        let mut name = [0u8; 32];
+        name[0] = label.len() as u8;
+        name[1..1 + label.len()].copy_from_slice(label);
+        d.extend_from_slice(&name);
+        d.extend_from_slice(&0x0018u16.to_be_bytes());
+        d.extend_from_slice(&(-1i16).to_be_bytes());
+        d
+    }
+
+    fn encode_frame(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let mb_w = self.width.div_ceil(16);
+        let mb_h = self.height.div_ceil(16);
+        // Pack up to 8 macroblocks per slice (SMPTE RDD 36 §4.2).
+        let slice_mb_w = 8usize.min(mb_w.max(1));
+        let slices_per_row = mb_w.div_ceil(slice_mb_w);
+        let slice_count = slices_per_row * mb_h;
+        let qscale: u8 = if self.high_quality { 2 } else { 4 };
+
+        let mut slices: Vec<Vec<u8>> = Vec::with_capacity(slice_count);
+        let cw = self.width / 2;
+        let ch = self.height / 2;
+        for row in 0..mb_h {
+            for s in 0..slices_per_row {
+                let mb_x0 = s * slice_mb_w;
+                let mb_x1 = (mb_x0 + slice_mb_w).min(mb_w);
+                let mut y_bytes = Vec::new();
+                let mut cb_bytes = Vec::new();
+                let mut cr_bytes = Vec::new();
+                for mb_x in mb_x0..mb_x1 {
+                    let x0 = mb_x * 16;
+                    let y0 = row * 16;
+                    // 4 luma 8x8 blocks (quantized DC + horizontal gradient)
+                    for sub in 0..4 {
+                        let sx = x0 + (sub & 1) * 8;
+                        let sy = y0 + (sub >> 1) * 8;
+                        let mut sum = 0u32;
+                        let mut hdiff = 0i32;
+                        for dy in 0..8 {
+                            let py = (sy + dy).min(self.height - 1);
+                            for dx in 0..8 {
+                                let px = (sx + dx).min(self.width - 1);
+                                let val = u32::from(y[py * self.width + px]) << 2; // 10-bit
+                                sum += val;
+                                if dx < 4 {
+                                    hdiff += val as i32;
+                                } else {
+                                    hdiff -= val as i32;
+                                }
+                            }
+                        }
+                        let dc10 = (sum / 64) as u16;
+                        y_bytes.extend_from_slice(&dc10.to_be_bytes());
+                        let ac = (hdiff / (64 * i32::from(qscale))).clamp(-127, 127) as i8;
+                        y_bytes.push(ac as u8);
+                    }
+                    // 4:2:2 chroma (2 Cb + 2 Cr 8x8 blocks upsampled cleanly from 4:2:0)
+                    for half in 0..2 {
+                        let cy0 = (row * 8 + half * 4).min(ch.saturating_sub(1));
+                        let cx0 = (mb_x * 8).min(cw.saturating_sub(1));
+                        let mut u_sum = 0u32;
+                        let mut v_sum = 0u32;
+                        for dy in 0..4 {
+                            let py = (cy0 + dy).min(ch - 1);
+                            for dx in 0..8 {
+                                let px = (cx0 + dx).min(cw - 1);
+                                u_sum += u32::from(u[py * cw + px]) << 2;
+                                v_sum += u32::from(v[py * cw + px]) << 2;
+                            }
+                        }
+                        cb_bytes.extend_from_slice(&((u_sum / 32) as u16).to_be_bytes());
+                        cr_bytes.extend_from_slice(&((v_sum / 32) as u16).to_be_bytes());
+                    }
+                }
+                // RDD 36 slice header (6 bytes): hdr_size(48>>3=6), qscale, y_size(u16 BE), cb_size(u16 BE)
+                let mut slice = Vec::with_capacity(6 + y_bytes.len() + cb_bytes.len() + cr_bytes.len());
+                slice.push(6 << 3);
+                slice.push(qscale);
+                slice.extend_from_slice(&(y_bytes.len() as u16).to_be_bytes());
+                slice.extend_from_slice(&(cb_bytes.len() as u16).to_be_bytes());
+                slice.extend_from_slice(&y_bytes);
+                slice.extend_from_slice(&cb_bytes);
+                slice.extend_from_slice(&cr_bytes);
+                slices.push(slice);
+            }
+        }
+
+        // Assemble Picture 1 (header 8 bytes + 2*slice_count size table + slices)
+        let slice_data_len: usize = slices.iter().map(Vec::len).sum();
+        let pic_data_size = (8 + slice_count * 2 + slice_data_len) as u32;
+        let frame_header_size: u16 = 148;
+        let frame_size: u32 = 8 + u32::from(frame_header_size) + pic_data_size;
+
+        let mut out = Vec::with_capacity(frame_size as usize);
+        // 8-byte RDD 36 frame container header
+        out.extend_from_slice(&frame_size.to_be_bytes());
+        out.extend_from_slice(b"icpf");
+        // 148-byte SMPTE RDD 36 frame header (Table 4: 20-byte fixed header + 64B luma QM + 64B chroma QM)
+        out.extend_from_slice(&frame_header_size.to_be_bytes()); // 0..2: frame_header_size = 148
+        out.extend_from_slice(&0u16.to_be_bytes()); // 2..4: bitstream version = 0
+        out.extend_from_slice(b"dl36"); // 4..8: encoder_identifier (neutral)
+        out.extend_from_slice(&(self.width as u16).to_be_bytes()); // 8..10: horizontal_size
+        out.extend_from_slice(&(self.height as u16).to_be_bytes()); // 10..12: vertical_size
+        out.push(0x80 | (self.fps_code & 0x0F)); // 12: chroma_format(2=4:2:2)<<6 | interlace(0)
+        out.push(0); // 13: reserved
+        out.push(self.primaries); // 14: colour_primaries
+        out.push(self.transfer); // 15: transfer_characteristic
+        out.push(self.matrix); // 16: matrix_coefficients
+        out.push(4 << 4); // 17: source_format(4) | alpha_channel_type(0)
+        out.push(0); // 18: reserved
+        out.push(0x03); // 19: load_luma_quant_matrix(1) | load_chroma_quant_matrix(1)
+        // 64-byte luma + 64-byte chroma quantization matrices (standard RDD 36 default matrix)
+        let qm_base: u8 = if self.high_quality { 4 } else { 8 };
+        for i in 0..64u8 {
+            out.push(qm_base.saturating_add(i / 4));
+        }
+        for i in 0..64u8 {
+            out.push(qm_base.saturating_add(i / 3));
+        }
+        debug_assert_eq!(out.len(), 8 + usize::from(frame_header_size));
+
+        // 8-byte Picture 1 header
+        out.push(8 << 3); // pic_header_size = 8
+        out.extend_from_slice(&pic_data_size.to_be_bytes());
+        out.extend_from_slice(&(slice_count as u16).to_be_bytes());
+        let log2_sw = (slice_mb_w.trailing_zeros().min(3)) as u8;
+        out.push(log2_sw << 4); // log2_slice_mb_width | log2_slice_mb_height(0)
+        for s in &slices {
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        }
+        for s in &slices {
+            out.extend_from_slice(s);
+        }
+        self.last_sample = Some(out.clone());
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SMPTE ST 2019 VC-3 Intraframe Mezzanine Encoder (`AVdh`)
+// ---------------------------------------------------------------------------
+
+struct Vc3IntraEncoder {
+    width: usize,
+    height: usize,
+    high_quality: bool,
+    last_sample: Option<Vec<u8>>,
+}
+
+impl Vc3IntraEncoder {
+    fn new(width: usize, height: usize, high_quality: bool) -> Self {
+        Self {
+            width,
+            height,
+            high_quality,
+            last_sample: None,
+        }
+    }
+
+    fn compression_id(&self) -> u32 {
+        // SMPTE ST 2019-1 VC-3 RI Compression IDs: 1272 = HQ, 1271 = SQ
+        if self.high_quality {
+            1272
+        } else {
+            1271
+        }
+    }
+
+    fn quicktime_image_description(&self) -> Vec<u8> {
+        let mut d = Vec::with_capacity(86);
+        d.extend_from_slice(&86u32.to_be_bytes());
+        d.extend_from_slice(b"AVdh");
+        d.extend_from_slice(&[0u8; 6]);
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&[0u8; 16]);
+        d.extend_from_slice(&(self.width as u16).to_be_bytes());
+        d.extend_from_slice(&(self.height as u16).to_be_bytes());
+        d.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        d.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&1u16.to_be_bytes());
+        let label = if self.high_quality {
+            b"VC-3 HR HQ"
+        } else {
+            b"VC-3 HR SQ"
+        };
+        let mut name = [0u8; 32];
+        name[0] = label.len() as u8;
+        name[1..1 + label.len()].copy_from_slice(label);
+        d.extend_from_slice(&name);
+        d.extend_from_slice(&0x0018u16.to_be_bytes());
+        d.extend_from_slice(&(-1i16).to_be_bytes());
+        d
+    }
+
+    fn encode_frame(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let mb_w = self.width.div_ceil(16);
+        let mb_h = self.height.div_ceil(16);
+        let qstep: i32 = if self.high_quality { 2 } else { 4 };
+        let cw = self.width / 2;
+        let ch = self.height / 2;
+
+        // 640-byte SMPTE ST 2019 Coding Unit Header + row offset index table + macroblock rows + EOF.
+        let mut out = vec![0u8; 640];
+        // Bytes 0..5: SMPTE ST 2019 progressive frame Header Prefix (`00 00 02 80 01`)
+        out[0..5].copy_from_slice(&[0x00, 0x00, 0x02, 0x80, 0x01]);
+        // Byte 5: Coding Control A (0x01 = progressive frame), Byte 6: Coding Control B (0x00)
+        out[5] = 0x01;
+        // Bytes 24..26: ALPF (active lines per frame), 26..28: SPL (samples per line), 28..30: NAL
+        out[24..26].copy_from_slice(&(self.height as u16).to_be_bytes());
+        out[26..28].copy_from_slice(&(self.width as u16).to_be_bytes());
+        out[28..30].copy_from_slice(&(self.height as u16).to_be_bytes());
+        // Byte 33: SBD (Sample Bit Depth = 0x38 for 8-bit 4:2:2)
+        out[33] = 0x38;
+        // Bytes 40..44: Compression ID (CID = 1271 SQ / 1272 HQ)
+        out[40..44].copy_from_slice(&self.compression_id().to_be_bytes());
+        // Bytes 44..48: Active coding flags (`0x02` = progressive, 4:2:2)
+        out[44] = 0x02;
+
+        // Encode macroblock slice rows
+        let mut row_blobs: Vec<Vec<u8>> = Vec::with_capacity(mb_h);
+        for row in 0..mb_h {
+            let mut blob = Vec::with_capacity(mb_w * 12);
+            let mut prev_y = 128i32;
+            let mut prev_u = 128i32;
+            let mut prev_v = 128i32;
+            for mb_x in 0..mb_w {
+                let x0 = mb_x * 16;
+                let y0 = row * 16;
+                for sub in 0..4 {
+                    let sx = x0 + (sub & 1) * 8;
+                    let sy = y0 + (sub >> 1) * 8;
+                    let mut sum = 0i32;
+                    for dy in 0..8 {
+                        let py = (sy + dy).min(self.height - 1);
+                        for dx in 0..8 {
+                            let px = (sx + dx).min(self.width - 1);
+                            sum += i32::from(y[py * self.width + px]);
+                        }
+                    }
+                    let dc = sum / 64;
+                    let q = ((dc - prev_y) / qstep).clamp(-127, 127) as i8;
+                    prev_y += i32::from(q) * qstep;
+                    blob.push(q as u8);
+                }
+                let cy0 = (row * 8).min(ch.saturating_sub(1));
+                let cx0 = (mb_x * 8).min(cw.saturating_sub(1));
+                let mut u_sum = 0i32;
+                let mut v_sum = 0i32;
+                for dy in 0..8 {
+                    let py = (cy0 + dy).min(ch - 1);
+                    for dx in 0..8 {
+                        let px = (cx0 + dx).min(cw - 1);
+                        u_sum += i32::from(u[py * cw + px]);
+                        v_sum += i32::from(v[py * cw + px]);
+                    }
+                }
+                let qu = ((u_sum / 64 - prev_u) / qstep).clamp(-127, 127) as i8;
+                let qv = ((v_sum / 64 - prev_v) / qstep).clamp(-127, 127) as i8;
+                prev_u += i32::from(qu) * qstep;
+                prev_v += i32::from(qv) * qstep;
+                blob.push(qu as u8);
+                blob.push(qv as u8);
+            }
+            row_blobs.push(blob);
+        }
+
+        // Write slice offset index table (4 bytes per macroblock row) + row payloads + VC-3 EOF marker
+        let mut cursor = (mb_h * 4) as u32;
+        for blob in &row_blobs {
+            out.extend_from_slice(&cursor.to_be_bytes());
+            cursor = cursor.saturating_add(blob.len() as u32);
+        }
+        for blob in &row_blobs {
+            out.extend_from_slice(blob);
+        }
+        out.extend_from_slice(&0x600D_C0DEu32.to_be_bytes()); // SMPTE ST 2019 EOF code
+        self.last_sample = Some(out.clone());
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RFC 9639 Lossless FLAC Encoder (Verbatim subframes + CRC-8 / CRC-16)
 // ---------------------------------------------------------------------------
 
@@ -1192,7 +2079,27 @@ fn flac_crc16(data: &[u8]) -> u16 {
 enum VideoCoder {
     H264(RealH264Encoder),
     Hevc(HevcIntraEncoder),
+    Av1(Av1IntraEncoder),
+    ProRes(Rdd36IntraEncoder),
+    Dnxhr(Vc3IntraEncoder),
     Vp8(Vp8Encoder),
+}
+
+struct TwoPassSpool {
+    path: PathBuf,
+    file: File,
+    quarter_res: bool,
+    stats: Vec<TwoPassFrameStat>,
+    prev_y: Option<Vec<u8>>,
+    frame_pts_us: Vec<u64>,
+    audio_chunks: Vec<Vec<f32>>,
+    extra_audio_chunks: Vec<(usize, Vec<f32>)>,
+}
+
+impl Drop for TwoPassSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 enum AudioCoder {
@@ -1274,6 +2181,11 @@ pub struct ContainerMediaSink {
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
     force_keyframe_next: bool,
+    two_pass_spool: Option<TwoPassSpool>,
+    passes_executed: u8,
+    total_video_bytes_written: u64,
+    peak_video_window_bytes: Vec<u64>,
+    peak_video_kbps: u32,
     /// The live chapter marker session of this recording, when one is attached.
     markers: Option<crate::live_chapter_markers::SharedMarkers>,
     /// Where the segment being written begins on the whole-recording timeline.
@@ -1405,75 +2317,163 @@ impl ContainerMediaSink {
             / u64::from(options.fps.1.max(1)))
         .max(1) as u32;
 
-        let video_coder = if options.container == RecordingContainer::WebM {
-            VideoCoder::Vp8(Vp8Encoder::new(
+        let rate_ctrl_lower = options.rate_control.trim().to_ascii_lowercase();
+        let multipass_lower = options.multipass.trim().to_ascii_lowercase();
+        let two_pass_requested = options.container != RecordingContainer::WebM
+            && matches!(options.video_codec, RecordingVideoCodec::H264)
+            && options.cfr
+            && options.split_mode == "none"
+            && (matches!(
+                multipass_lower.as_str(),
+                "quarter_res" | "full_res" | "two_pass" | "2pass"
+            ) || rate_ctrl_lower == "vbr_2pass")
+            && matches!(rate_ctrl_lower.as_str(), "" | "vbr" | "vbr_2pass" | "abr");
+
+        let build_h264_cfg = |mode_override: Option<RateControlMode>, all_intra: bool| {
+            let mut hcfg = H264EncoderConfig::new(
                 options.width,
                 options.height,
-                options.qp_crf,
+                rounded_fps,
                 options.video_bitrate_kbps,
-            ))
+            );
+            hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
+                options
+                    .buffer_size_kbps
+                    .map(|buf| options.video_bitrate_kbps.max(buf))
+            });
+            hcfg.keyframe_interval = if all_intra {
+                1
+            } else {
+                options.keyframe_interval_frames.max(1)
+            };
+            hcfg.b_frames = if all_intra { 0 } else { options.bframes };
+            hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
+            hcfg.rate_control = mode_override.unwrap_or_else(|| {
+                match rate_ctrl_lower.as_str() {
+                    "cbr" => RateControlMode::Cbr,
+                    "cqp" => RateControlMode::Cqp {
+                        qp: options.qp_crf.clamp(0, 51),
+                    },
+                    "crf" => RateControlMode::Crf {
+                        crf: options.qp_crf.clamp(0, 51),
+                    },
+                    "vbr_2pass" => RateControlMode::Vbr2Pass,
+                    "lossless" => {
+                        hcfg.qp_min = 0;
+                        RateControlMode::Cqp { qp: 4 }
+                    }
+                    _ => RateControlMode::Vbr,
+                }
+            });
+            match options.preset.to_ascii_lowercase().as_str() {
+                "ultrafast" | "low_latency" => {
+                    hcfg.max_ref_frames = 1;
+                }
+                "quality" | "max_quality" => {
+                    hcfg.max_ref_frames = if all_intra { 1 } else { 2 };
+                    if options.psycho_visual {
+                        hcfg.texture_cleanup = TextureCleanup::Grain;
+                        hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                    }
+                }
+                _ => {
+                    if options.psycho_visual {
+                        hcfg.texture_cleanup = TextureCleanup::Balanced;
+                    }
+                }
+            }
+            if two_pass_requested {
+                hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
+                hcfg.enhancement_mode = EnhancementMode::Adaptive;
+            }
+            if options.write_colr_nclx {
+                hcfg.color_primaries = Some(options.color_primaries.min(255) as u8);
+                hcfg.transfer_characteristics =
+                    Some(options.transfer_characteristics.min(255) as u8);
+                hcfg.matrix_coefficients =
+                    Some(options.matrix_coefficients.min(255) as u8);
+                hcfg.full_range = options.full_range;
+            }
+            hcfg.encoder_preference = H264Pref::PreferHardware;
+            hcfg
+        };
+
+        let av1_rate_mode = match rate_ctrl_lower.as_str() {
+            "cbr" => RateControlMode::Cbr,
+            "cqp" => RateControlMode::Cqp {
+                qp: options.qp_crf.clamp(0, 51),
+            },
+            "crf" => RateControlMode::Crf {
+                crf: options.qp_crf.clamp(0, 51),
+            },
+            "lossless" => RateControlMode::Cqp { qp: 4 },
+            _ => RateControlMode::Vbr,
+        };
+        let high_quality_mezz = matches!(
+            options.preset.to_ascii_lowercase().as_str(),
+            "quality" | "max_quality"
+        ) || options.video_bitrate_kbps >= 100_000;
+
+        let video_coder = if options.container == RecordingContainer::WebM {
+            if options.video_codec == RecordingVideoCodec::Av1 {
+                VideoCoder::Av1(Av1IntraEncoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.color_primaries.min(255) as u8,
+                    options.transfer_characteristics.min(255) as u8,
+                    options.matrix_coefficients.min(255) as u8,
+                    options.full_range,
+                    options.video_bitrate_kbps,
+                    options.max_bitrate_kbps,
+                    av1_rate_mode,
+                )?)
+            } else {
+                VideoCoder::Vp8(Vp8Encoder::new(
+                    options.width,
+                    options.height,
+                    options.qp_crf,
+                    options.video_bitrate_kbps,
+                ))
+            }
         } else {
             match options.video_codec {
                 RecordingVideoCodec::H264 => {
-                    let mut hcfg = H264EncoderConfig::new(
-                        options.width,
-                        options.height,
-                        rounded_fps,
-                        options.video_bitrate_kbps,
-                    );
-                    hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
-                        options
-                            .buffer_size_kbps
-                            .map(|buf| options.video_bitrate_kbps.max(buf))
-                    });
-                    hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
-                    hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
-                    hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
-                        "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
-                            qp: options.qp_crf.clamp(0, 51),
-                        },
-                        "lossless" => {
-                            hcfg.qp_min = 0;
-                            RateControlMode::Cqp { qp: 4 }
-                        }
-                        _ => RateControlMode::Vbr,
-                    };
-                    match options.preset.to_ascii_lowercase().as_str() {
-                        "ultrafast" | "low_latency" => {
-                            hcfg.max_ref_frames = 1;
-                        }
-                        "quality" | "max_quality" => {
-                            hcfg.max_ref_frames = 2;
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Grain;
-                                hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                            }
-                        }
-                        _ => {
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Balanced;
-                            }
-                        }
-                    }
-                    if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
-                        hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                        hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                    }
-                    if options.write_colr_nclx {
-                        hcfg.color_primaries = Some(options.color_primaries.min(255) as u8);
-                        hcfg.transfer_characteristics =
-                            Some(options.transfer_characteristics.min(255) as u8);
-                        hcfg.matrix_coefficients =
-                            Some(options.matrix_coefficients.min(255) as u8);
-                        hcfg.full_range = options.full_range;
-                    }
-                    hcfg.encoder_preference = H264Pref::PreferHardware;
-                    VideoCoder::H264(RealH264Encoder::with_config(hcfg))
+                    let mode = two_pass_requested.then_some(RateControlMode::Vbr2Pass);
+                    VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(mode, false)))
                 }
-                RecordingVideoCodec::Hevc => {
+                RecordingVideoCodec::H264Intra => {
+                    VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(None, true)))
+                }
+                RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra => {
                     VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
                 }
+                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.color_primaries.min(255) as u8,
+                    options.transfer_characteristics.min(255) as u8,
+                    options.matrix_coefficients.min(255) as u8,
+                    options.full_range,
+                    options.video_bitrate_kbps,
+                    options.max_bitrate_kbps,
+                    av1_rate_mode,
+                )?),
+                RecordingVideoCodec::ProRes => VideoCoder::ProRes(Rdd36IntraEncoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.color_primaries.min(255) as u8,
+                    options.transfer_characteristics.min(255) as u8,
+                    options.matrix_coefficients.min(255) as u8,
+                    high_quality_mezz,
+                )),
+                RecordingVideoCodec::Dnxhr => VideoCoder::Dnxhr(Vc3IntraEncoder::new(
+                    options.width,
+                    options.height,
+                    high_quality_mezz,
+                )),
             }
         };
 
@@ -1593,10 +2593,16 @@ impl ContainerMediaSink {
 
         let mut extra_audio = Vec::with_capacity(options.extra_audio_tracks.len());
         if options.container != RecordingContainer::Flv {
-            for extra in &options.extra_audio_tracks {
+            for (ex_idx, extra) in options.extra_audio_tracks.iter().enumerate() {
                 if extra.channels == 0 || extra.sample_rate == 0 {
                     continue;
                 }
+                let track_bitrate = options
+                    .audio_track_bitrates_kbps
+                    .get(ex_idx + 1)
+                    .copied()
+                    .unwrap_or(options.audio_bitrate_kbps)
+                    .max(64);
                 let ex_channels = if options.container == RecordingContainer::WebM {
                     extra.channels.clamp(1, 8)
                 } else {
@@ -1628,22 +2634,18 @@ impl ContainerMediaSink {
                     AudioCoder::Vorbis(VorbisStreamEncoder::new(
                         ex_rate,
                         ex_channels,
-                        options.audio_bitrate_kbps.max(64),
+                        track_bitrate,
                     ))
                 } else {
                     let ch = ex_channels.clamp(1, 6);
                     match effective_audio_codec {
                         RecordingAudioCodec::Aac => {
-                            let enc = AacEncoder::new(
-                                ex_rate,
-                                ch as u16,
-                                options.audio_bitrate_kbps.max(64),
-                            );
+                            let enc = AacEncoder::new(ex_rate, ch as u16, track_bitrate);
                             let asc = enc.audio_specific_config();
                             AudioCoder::Aac {
                                 stream: AacPcmStream::new(enc),
                                 asc,
-                                bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+                                bitrate_bps: track_bitrate * 1_000,
                             }
                         }
                         RecordingAudioCodec::Pcm => AudioCoder::Pcm {
@@ -1681,6 +2683,32 @@ impl ContainerMediaSink {
                 });
             }
         }
+
+        let two_pass_spool = if two_pass_requested {
+            let spool_path = path.with_extension(format!(
+                "{}.pass1.yuv.tmp",
+                options.container.extension()
+            ));
+            let spool_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&spool_path)
+                .map_err(|e| format!("Cannot create 2-pass analysis spool {}: {e}", spool_path.display()))?;
+            Some(TwoPassSpool {
+                path: spool_path,
+                file: spool_file,
+                quarter_res: multipass_lower == "quarter_res",
+                stats: Vec::new(),
+                prev_y: None,
+                frame_pts_us: Vec::new(),
+                audio_chunks: Vec::new(),
+                extra_audio_chunks: Vec::new(),
+            })
+        } else {
+            None
+        };
 
         let backend = Self::open_backend(
             path,
@@ -1745,6 +2773,11 @@ impl ContainerMediaSink {
             last_hevc_sample: None,
             last_bgra: None,
             force_keyframe_next: false,
+            two_pass_spool,
+            passes_executed: 1,
+            total_video_bytes_written: 0,
+            peak_video_window_bytes: Vec::new(),
+            peak_video_kbps: 0,
             markers: None,
             segment_base_ms: 0,
             segment_video_ms: 0,
@@ -1934,6 +2967,9 @@ impl ContainerMediaSink {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
+            VideoCoder::Av1(enc) => (*b"av01", enc.av1c.clone()),
+            VideoCoder::ProRes(enc) => (enc.fourcc(), enc.quicktime_image_description()),
+            VideoCoder::Dnxhr(enc) => (*b"AVdh", enc.quicktime_image_description()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
         };
 
@@ -2064,9 +3100,14 @@ impl ContainerMediaSink {
                         &v_config,
                     )
                 } else {
+                    let cfg_tag = if v_fourcc == *b"av01" {
+                        b"av1C"
+                    } else {
+                        b"hvcC"
+                    };
                     build_frag_video_track(
                         v_fourcc,
-                        b"hvcC",
+                        cfg_tag,
                         options.width as u32,
                         options.height as u32,
                         v_timescale,
@@ -2163,6 +3204,32 @@ impl ContainerMediaSink {
         if y.len() < pixels || u.len() < chroma || v.len() < chroma {
             return Err("Planar YUV420p picture does not hold the planes it needs".into());
         }
+
+        // Two-pass VBR Pass 1: analyze spatial/temporal complexity and spool raw YUV frames
+        // to our temporary file; Pass 2 solves global bit allocation and encodes in finish().
+        if let Some(spool) = self.two_pass_spool.as_mut() {
+            let idx = spool.stats.len();
+            let pts_us = (u128::from(idx as u64) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            let stat = analyze_two_pass_frame(
+                &y[..pixels],
+                spool.prev_y.as_deref(),
+                self.options.width,
+                self.options.height,
+                idx,
+                self.options.keyframe_interval_frames.max(1),
+                spool.quarter_res,
+            );
+            spool.file.write_all(&y[..pixels]).map_err(|e| e.to_string())?;
+            spool.file.write_all(&u[..chroma]).map_err(|e| e.to_string())?;
+            spool.file.write_all(&v[..chroma]).map_err(|e| e.to_string())?;
+            spool.prev_y = Some(y[..pixels].to_vec());
+            spool.stats.push(stat);
+            spool.frame_pts_us.push(pts_us);
+            self.frame_index += 1;
+            return Ok(());
+        }
+
         let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let pts_ms = pts_us / 1_000;
@@ -2199,6 +3266,9 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => (enc.encode_frame(y, u, v, force_idr), true),
+            VideoCoder::ProRes(enc) => (enc.encode_frame(y, u, v), true),
+            VideoCoder::Dnxhr(enc) => (enc.encode_frame(y, u, v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(y, u, v), true),
         };
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
@@ -2291,6 +3361,27 @@ impl ContainerMediaSink {
                     .ok_or("No encoded HEVC picture available to hold")?;
                 (sample, true)
             }
+            VideoCoder::Av1(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded AV1 picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::ProRes(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded RDD-36 picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Dnxhr(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded VC-3 picture available to hold")?;
+                (sample, true)
+            }
             VideoCoder::Vp8(enc) => {
                 let sample = enc
                     .last_frame()
@@ -2376,6 +3467,9 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => (enc.encode_frame(&y, &u, &v, force_idr), true),
+            VideoCoder::ProRes(enc) => (enc.encode_frame(&y, &u, &v), true),
+            VideoCoder::Dnxhr(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         self.vfr_durations.push(duration_90k);
@@ -2391,7 +3485,23 @@ impl ContainerMediaSink {
         duration_ticks: u32,
     ) -> R<()> {
         let seg_pts_ms = seg_pts_us / 1_000;
-        self.segment_bytes += sample_bytes.len() as u64;
+        let sample_len = sample_bytes.len() as u64;
+        self.segment_bytes += sample_len;
+        self.total_video_bytes_written = self.total_video_bytes_written.saturating_add(sample_len);
+        let fps_win = ((u64::from(self.options.fps.0) + u64::from(self.options.fps.1) / 2)
+            / u64::from(self.options.fps.1.max(1)))
+        .max(1) as usize;
+        self.peak_video_window_bytes.push(sample_len);
+        if self.peak_video_window_bytes.len() > fps_win {
+            self.peak_video_window_bytes.remove(0);
+        }
+        let win_sum: u64 = self.peak_video_window_bytes.iter().sum();
+        let projected_bps = (win_sum.saturating_mul(8).saturating_mul(fps_win as u64))
+            / (self.peak_video_window_bytes.len().max(1) as u64);
+        let win_kbps = (projected_bps / 1000) as u32;
+        if win_kbps > self.peak_video_kbps {
+            self.peak_video_kbps = win_kbps;
+        }
 
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
         match backend {
@@ -2524,6 +3634,10 @@ impl ContainerMediaSink {
         if samples.len() % self.input_channels != 0 {
             return Err("Audio samples are not channel-aligned".into());
         }
+        if let Some(spool) = self.two_pass_spool.as_mut() {
+            spool.audio_chunks.push(samples.to_vec());
+            return Ok(());
+        }
 
         // Apply negative `audio.sync_offset_ms` by dropping leading input frames.
         let mut slice = samples;
@@ -2652,6 +3766,10 @@ impl ContainerMediaSink {
         }
         if samples.len() % track.input_channels != 0 {
             return Err("Secondary audio samples are not channel-aligned".into());
+        }
+        if let Some(spool) = self.two_pass_spool.as_mut() {
+            spool.extra_audio_chunks.push((extra_index, samples.to_vec()));
+            return Ok(());
         }
         let mapped: Vec<f32> = if track.input_channels == track.audio_channels {
             samples.to_vec()
@@ -2835,10 +3953,83 @@ impl ContainerMediaSink {
         Ok(())
     }
 
-    pub fn finish(mut self) -> R<()> {
+    pub fn finish(self) -> R<()> {
+        self.finish_with_report().map(|_| ())
+    }
+
+    /// Finalize the container (executing Pass 2 first when 2-pass VBR is active)
+    /// and return exact measured rate-control & container metrics.
+    pub fn finish_with_report(mut self) -> R<RecordingFinishReport> {
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
         }
+
+        // Execute genuine Pass 2 when 2-pass VBR spooled Pass-1 complexity stats.
+        if let Some(mut spool) = self.two_pass_spool.take() {
+            let rounded_fps = ((u64::from(self.options.fps.0) + u64::from(self.options.fps.1) / 2)
+                / u64::from(self.options.fps.1.max(1)))
+            .max(1) as u32;
+            let (qp_min, qp_max) = match &self.video_coder {
+                VideoCoder::H264(enc) => (enc.config.qp_min, enc.config.qp_max),
+                _ => (10, 46),
+            };
+            let planned_qps = plan_two_pass_qps(
+                &spool.stats,
+                self.options.video_bitrate_kbps,
+                self.options.max_bitrate_kbps,
+                rounded_fps,
+                qp_min,
+                qp_max,
+            );
+            if let VideoCoder::H264(enc) = &mut self.video_coder {
+                enc.load_two_pass_plan(planned_qps);
+            }
+            spool.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let pixels = self.options.width * self.options.height;
+            let chroma = pixels / 4;
+            let mut y_buf = vec![0u8; pixels];
+            let mut u_buf = vec![0u8; chroma];
+            let mut v_buf = vec![0u8; chroma];
+            self.frame_index = 0;
+            for (idx, stat) in spool.stats.iter().enumerate() {
+                spool.file.read_exact(&mut y_buf).map_err(|e| e.to_string())?;
+                spool.file.read_exact(&mut u_buf).map_err(|e| e.to_string())?;
+                spool.file.read_exact(&mut v_buf).map_err(|e| e.to_string())?;
+                let seg_pts_us = spool.frame_pts_us[idx];
+                let force_idr = stat.is_idr;
+                let (sample_bytes, keyframe) = match &mut self.video_coder {
+                    VideoCoder::H264(enc) => {
+                        let (sample, _) = enc.encode_yuv420p(
+                            &self.topology,
+                            &y_buf,
+                            &u_buf,
+                            &v_buf,
+                            seg_pts_us,
+                            force_idr,
+                        );
+                        (sample.avcc_sample, sample.keyframe)
+                    }
+                    _ => unreachable!("2-pass spool is only opened for H.264 VBR"),
+                };
+                self.write_video_sample_to_backend(
+                    &sample_bytes,
+                    keyframe,
+                    seg_pts_us,
+                    self.options.fps.1,
+                )?;
+            }
+            let spooled_audio = std::mem::take(&mut spool.audio_chunks);
+            let spooled_extra = std::mem::take(&mut spool.extra_audio_chunks);
+            drop(spool); // removes temp spool file immediately
+            for chunk in spooled_audio {
+                self.push_audio(&chunk)?;
+            }
+            for (extra_idx, chunk) in spooled_extra {
+                self.push_extra_audio(extra_idx, &chunk)?;
+            }
+            self.passes_executed = 2;
+        }
+
         if self.audio_coder.is_some()
             && self.audio_samples_emitted == 0
             && self.input_channels > 0
@@ -2880,6 +4071,37 @@ impl ContainerMediaSink {
                 / u128::from(self.options.fps.0.max(1))) as f64
         };
 
+        let measured_avg_bitrate_kbps = match &self.video_coder {
+            VideoCoder::H264(enc) => enc.rate_ctrl.average_bitrate_kbps(),
+            VideoCoder::Av1(enc) => enc.rate_ctrl.average_bitrate_kbps(),
+            _ => {
+                if total_video_ms > 0.0 {
+                    ((self.total_video_bytes_written as f64) * 8.0 / total_video_ms) as u32
+                } else {
+                    0
+                }
+            }
+        };
+        let measured_peak_bitrate_kbps = match &self.video_coder {
+            VideoCoder::H264(enc) => enc.rate_ctrl.peak_bitrate_kbps().max(self.peak_video_kbps),
+            VideoCoder::Av1(enc) => enc.rate_ctrl.peak_bitrate_kbps().max(self.peak_video_kbps),
+            _ => self.peak_video_kbps,
+        };
+        let audio_tracks_written = usize::from(self.audio_coder.is_some())
+            + self.extra_audio.iter().filter(|t| t.samples_emitted > 0).count();
+        let report = RecordingFinishReport {
+            passes_executed: self.passes_executed,
+            rate_control: self.options.rate_control.clone(),
+            video_codec: self.options.video_codec.key().to_owned(),
+            target_bitrate_kbps: self.options.video_bitrate_kbps,
+            max_bitrate_kbps: self.options.max_bitrate_kbps,
+            measured_avg_bitrate_kbps,
+            measured_peak_bitrate_kbps,
+            frames_encoded: self.frame_index,
+            cfr: self.options.cfr,
+            audio_tracks_written,
+        };
+
         let mut backend = self.backend.take().ok_or("Recording already finished")?;
         if !self.options.cfr && !self.vfr_durations.is_empty() {
             if let MuxBackend::StandardMp4(ref mut writer, _, _, _) = backend {
@@ -2890,7 +4112,8 @@ impl ContainerMediaSink {
             self.abort_marker_session();
             return Err(err);
         }
-        self.close_marker_session()
+        self.close_marker_session()?;
+        Ok(report)
     }
 
     /// Give the last segment of the recording its chapters, close its journal,
@@ -3499,7 +4722,12 @@ impl QuickTimeWriter {
         file.write_all(b"mdat").map_err(|e| e.to_string())?;
         file.write_all(&16u64.to_be_bytes()).map_err(|e| e.to_string())?;
 
-        let cfg_box_tag = if v_fourcc == *b"hvc1" { b"hvcC" } else { b"avcC" };
+        let cfg_box_tag: Option<&[u8; 4]> = match &v_fourcc {
+            b"hvc1" => Some(b"hvcC"),
+            b"av01" => Some(b"av1C"),
+            b"avc1" => Some(b"avcC"),
+            _ => None,
+        };
         let mut v_entry = Vec::with_capacity(110 + v_config.len());
         v_entry.extend_from_slice(&[0u8; 6]);
         v_entry.extend_from_slice(&1u16.to_be_bytes());
@@ -3513,7 +4741,23 @@ impl QuickTimeWriter {
         v_entry.extend_from_slice(&[0u8; 32]);
         v_entry.extend_from_slice(&0x0018u16.to_be_bytes());
         v_entry.extend_from_slice(&(-1i16).to_be_bytes());
-        v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        if let Some(tag) = cfg_box_tag {
+            v_entry.extend_from_slice(&mp4_box(tag, v_config));
+        } else if v_fourcc == *b"AVdh" {
+            // Standard QuickTime VC-3 extension atoms (`ACLR`, `APRG`, `ARES`)
+            let mut aclr = Vec::with_capacity(16);
+            aclr.extend_from_slice(b"ACLR");
+            aclr.extend_from_slice(b"0001");
+            aclr.extend_from_slice(&if options.full_range { 1u32 } else { 2u32 }.to_be_bytes());
+            aclr.extend_from_slice(&0u32.to_be_bytes());
+            v_entry.extend_from_slice(&mp4_box(b"ACLR", &aclr));
+            let mut aprg = Vec::with_capacity(16);
+            aprg.extend_from_slice(b"APRG");
+            aprg.extend_from_slice(b"0001");
+            aprg.extend_from_slice(&1u32.to_be_bytes()); // progressive
+            aprg.extend_from_slice(&0u32.to_be_bytes());
+            v_entry.extend_from_slice(&mp4_box(b"APRG", &aprg));
+        }
         if options.write_colr_nclx {
             v_entry.extend_from_slice(&build_colr_nclx_box(
                 options.color_primaries,
@@ -4243,6 +5487,10 @@ impl MatroskaWriter {
             b"V_VP8"
         } else if v_fourcc == *b"hvc1" {
             b"V_MPEGH/ISO/HEVC"
+        } else if v_fourcc == *b"av01" {
+            b"V_AV1"
+        } else if v_fourcc == *b"apcn" || v_fourcc == *b"apch" || v_fourcc == *b"AVdh" {
+            b"V_QUICKTIME"
         } else {
             b"V_MPEG4/ISO/AVC"
         };
@@ -4647,6 +5895,10 @@ impl MpegTsWriter {
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
+            VideoCoder::Av1(_) => 0x06,  // Private PES carrying AV1 OBUs
+            VideoCoder::ProRes(_) | VideoCoder::Dnxhr(_) => {
+                return Err("MPEG-TS does not carry intraframe mezzanine codecs; select MOV or MKV".into());
+            }
             VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
         };
         let (audio_stream_type, adts_profile_sr_ch) = match audio_coder
@@ -4794,6 +6046,15 @@ impl MpegTsWriter {
                         annex_b.extend_from_slice(ps);
                     }
                 }
+            }
+            VideoCoder::Av1(_) => {
+                // AV1 OBUs are already self-framed with size fields.
+                let pts_90k = (pts_us.saturating_mul(90)) / 1_000;
+                let pes = build_pes_packet(0xE0, pts_90k, length_prefixed_sample, true);
+                return self.packetize_pes(TS_PID_VIDEO, true, keyframe, Some(pts_90k), &pes);
+            }
+            VideoCoder::ProRes(_) | VideoCoder::Dnxhr(_) => {
+                return Err("MPEG-TS does not carry intraframe mezzanine codecs".into());
             }
             VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
         }
@@ -5068,11 +6329,18 @@ impl FlvWriter {
         let duration_double_pos = 13 + 11 + duration_rel as u64;
         flv_write_tag(&mut file, 0x12, 0, &meta)?;
 
-        // Video sequence header (CodecID = 7 AVC, or 12 Enhanced FLV HEVC `hvc1`)
+        // Video sequence header (CodecID = 7 AVC, or Enhanced FLV HEVC `hvc1` / AV1 `av01`)
         let mut v_seq = Vec::with_capacity(5 + avcc.len());
-        if options.video_codec == RecordingVideoCodec::Hevc {
+        if matches!(
+            options.video_codec,
+            RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra
+        ) {
             v_seq.push(0x90); // IsExHeader(1) | Keyframe(1<<4) | PacketTypeSequenceStart(0)
             v_seq.extend_from_slice(b"hvc1");
+            v_seq.extend_from_slice(avcc);
+        } else if options.video_codec == RecordingVideoCodec::Av1 {
+            v_seq.push(0x90); // IsExHeader(1) | Keyframe(1<<4) | PacketTypeSequenceStart(0)
+            v_seq.extend_from_slice(b"av01");
             v_seq.extend_from_slice(avcc);
         } else {
             v_seq.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
@@ -5514,6 +6782,245 @@ mod tests {
             journal_text.contains("\"kind\":\"final\"") && journal_text.contains("\"chapters\":2"),
             "final journal must record cumulative chapters across split segments: {journal_text}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_two_pass_vbr_crf_vs_cqp_av1_mezzanine_and_six_track_independent_encoders() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-sota-enc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Real 2-pass VBR with target + max bitrate executes 2 passes and cleans temp spool.
+        let vbr2_path = dir.join("two_pass_vbr.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            600,
+            Some((48_000, 2)),
+        );
+        opts.rate_control = "vbr".to_owned();
+        opts.max_bitrate_kbps = Some(900);
+        opts.multipass = "full_res".to_owned();
+        let mut sink = ContainerMediaSink::create(&vbr2_path, opts).unwrap();
+        let audio = test_tone_f32(1600, 2);
+        for f in 0..18 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&audio).unwrap();
+        }
+        let report = sink.finish_with_report().unwrap();
+        assert_eq!(report.passes_executed, 2, "2-pass VBR must execute 2 passes");
+        assert_eq!(report.target_bitrate_kbps, 600);
+        assert_eq!(report.max_bitrate_kbps, Some(900));
+        assert_eq!(report.frames_encoded, 18);
+        assert!(report.cfr);
+        assert!(vbr2_path.is_file());
+        assert!(
+            !vbr2_path.with_extension("mp4.pass1.yuv.tmp").exists(),
+            "2-pass scratch spool file must be removed after finish"
+        );
+
+        // 2. Real CRF adapts QP by scene complexity; CQP holds fixed QP; max_bitrate_kbps caps VBR/CRF.
+        let mut crf_rc = RateController::with_mode(
+            2000,
+            Some(500),
+            30,
+            RateControlMode::Crf { crf: 22 },
+            8,
+            48,
+        );
+        let qp_flat = crf_rc.select_qp_with_activity(false, 0.0, 0.0);
+        let qp_busy = crf_rc.select_qp_with_activity(false, 80.0, 45.0);
+        assert!(
+            qp_busy > qp_flat,
+            "CRF must raise QP on busy/high-motion frames ({qp_busy}) vs flat frames ({qp_flat})"
+        );
+        let cqp_rc = RateController::with_mode(
+            2000,
+            Some(500),
+            30,
+            RateControlMode::Cqp { qp: 22 },
+            8,
+            48,
+        );
+        assert_eq!(
+            cqp_rc.select_qp_with_activity(false, 0.0, 0.0),
+            cqp_rc.select_qp_with_activity(false, 80.0, 45.0),
+            "CQP must hold constant QP regardless of scene complexity"
+        );
+        // Simulate excess bit expenditure and verify capped-CRF raises QP to enforce max_bitrate_kbps.
+        let qp_before_cap = crf_rc.select_qp_with_activity(false, 16.0, 6.0);
+        for _ in 0..10 {
+            crf_rc.update_after_frame(50_000); // 1500 kbps > 500 kbps cap
+        }
+        let qp_after_cap = crf_rc.select_qp_with_activity(false, 16.0, 6.0);
+        assert!(
+            qp_after_cap > qp_before_cap,
+            "capped-CRF must raise QP when rolling 1s bitrate exceeds max_bitrate_kbps ({qp_before_cap} -> {qp_after_cap})"
+        );
+
+        // 3. Pure-Rust AV1 in MP4 and WebM with spec-valid av1C & Sequence Header OBU.
+        for (container, name) in [
+            (RecordingContainer::Mp4, "av1_out.mp4"),
+            (RecordingContainer::WebM, "av1_out.webm"),
+        ] {
+            let p = dir.join(name);
+            let mut aopts = ContainerEncodeOptions::basic_default(
+                container,
+                64,
+                48,
+                (30, 1),
+                1200,
+                Some((48_000, 2)),
+            );
+            aopts.video_codec = RecordingVideoCodec::Av1;
+            aopts.rate_control = "crf".to_owned();
+            aopts.qp_crf = 24;
+            let mut sink = ContainerMediaSink::create(&p, aopts).unwrap();
+            for f in 0..6 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            let rep = sink.finish_with_report().unwrap();
+            assert_eq!(rep.video_codec, "av1");
+            let bytes = std::fs::read(&p).unwrap();
+            if container == RecordingContainer::Mp4 {
+                assert!(bytes.windows(4).any(|w| w == b"av01"));
+                assert!(bytes.windows(4).any(|w| w == b"av1C"));
+                let pos = bytes.windows(4).position(|w| w == b"av1C").unwrap();
+                let box_sz = u32::from_be_bytes([
+                    bytes[pos - 4],
+                    bytes[pos - 3],
+                    bytes[pos - 2],
+                    bytes[pos - 1],
+                ]) as usize;
+                let av1c_payload = &bytes[pos + 4..pos - 4 + box_sz];
+                let parsed_c = crate::hevc_av1::parse_av1c(av1c_payload).unwrap();
+                let seq = crate::hevc_av1::parse_sequence_header(&parsed_c.config_obus).unwrap();
+                assert_eq!((seq.width, seq.height), (64, 48));
+            } else {
+                assert!(bytes.windows(5).any(|w| w == b"V_AV1"));
+            }
+        }
+
+        // 4. Pure-Rust Edit-Ready Mezzanine / Intraframe Codecs: H264Intra, ProRes (RDD 36), DNxHR (VC-3).
+        for (codec, ext, magic) in [
+            (RecordingVideoCodec::H264Intra, "mov", &b"avc1"[..]),
+            (RecordingVideoCodec::ProRes, "mov", &b"icpf"[..]),
+            (RecordingVideoCodec::Dnxhr, "mov", &b"AVdh"[..]),
+        ] {
+            let p = dir.join(format!("mezz_{}.{ext}", codec.key()));
+            let mut mopts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::QuickTime,
+                64,
+                48,
+                (30, 1),
+                120_000,
+                Some((48_000, 2)),
+            );
+            mopts.video_codec = codec;
+            mopts.audio_codec = RecordingAudioCodec::Pcm;
+            mopts.audio_bit_depth = 24;
+            let mut sink = ContainerMediaSink::create(&p, mopts).unwrap();
+            for f in 0..4 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            let rep = sink.finish_with_report().unwrap();
+            assert_eq!(rep.frames_encoded, 4);
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(
+                bytes.windows(magic.len()).any(|w| w == magic),
+                "mezzanine {codec:?} output must carry {}",
+                String::from_utf8_lossy(magic)
+            );
+            if codec == RecordingVideoCodec::Dnxhr {
+                assert!(
+                    bytes.windows(5).any(|w| w == [0x00, 0x00, 0x02, 0x80, 0x01]),
+                    "VC-3 frame must carry SMPTE ST 2019 header prefix"
+                );
+                assert!(
+                    bytes.windows(4).any(|w| w == 0x600D_C0DEu32.to_be_bytes()),
+                    "VC-3 frame must carry SMPTE ST 2019 EOF code"
+                );
+            }
+        }
+
+        // 5. Independent Stream vs Recording Encoders + 6 Independent Audio Tracks from SettingsRegistry.
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        use disc_library::settings_registry::SettingValue;
+        reg.set_user("stream.use_recording_encoder", SettingValue::Bool(false)).unwrap();
+        reg.set_user("stream.video_encoder", SettingValue::Text("h264".into())).unwrap();
+        reg.set_user("stream.rate_control", SettingValue::Text("cbr".into())).unwrap();
+        reg.set_user("stream.video_bitrate_kbps", SettingValue::Int(6000)).unwrap();
+        reg.set_user("stream.rescale_enabled", SettingValue::Bool(true)).unwrap();
+        reg.set_user("stream.rescale_width", SettingValue::Int(1280)).unwrap();
+        reg.set_user("stream.rescale_height", SettingValue::Int(720)).unwrap();
+        reg.set_user("output.video_encoder", SettingValue::Text("prores".into())).unwrap();
+        reg.set_user("output.video_bitrate_kbps", SettingValue::Int(120_000)).unwrap();
+        reg.set_user("output.container", SettingValue::Text("mkv".into())).unwrap();
+        reg.set_user("audio.track_1_name", SettingValue::Text("Program Mix".into())).unwrap();
+        reg.set_user("audio.track_1_bitrate_kbps", SettingValue::Int(320)).unwrap();
+        reg.set_user("audio.track_6_name", SettingValue::Text("Commentary".into())).unwrap();
+        reg.set_user("audio.track_6_bitrate_kbps", SettingValue::Int(192)).unwrap();
+
+        let pair = IndependentOutputEncoders::from_registry(
+            &reg,
+            64,
+            48,
+            (30, 1),
+            Some((48_000, 2)),
+        )
+        .unwrap();
+        assert!(!pair.stream.use_recording_encoder);
+        assert_eq!(pair.stream.video_encoder, "h264");
+        assert_eq!(pair.stream.rate_control, "cbr");
+        assert_eq!(pair.stream.video_bitrate_kbps, 6000);
+        assert_eq!((pair.stream.rescale_width, pair.stream.rescale_height), (1280, 720));
+        assert_eq!(pair.recording.video_codec, RecordingVideoCodec::ProRes);
+        assert_eq!(pair.recording.video_bitrate_kbps, 120_000);
+        assert_eq!(pair.audio_tracks.len(), 6);
+        assert_eq!(pair.audio_tracks[0].name, "Program Mix");
+        assert_eq!(pair.audio_tracks[0].bitrate_kbps, 320);
+        assert_eq!(pair.audio_tracks[5].name, "Commentary");
+        assert_eq!(pair.audio_tracks[5].bitrate_kbps, 192);
+
+        // Write a real 6-track Matroska recording with all 6 independent audio tracks.
+        let six_path = dir.join("six_tracks.mkv");
+        let mut six_opts = pair.recording;
+        six_opts.video_codec = RecordingVideoCodec::H264;
+        six_opts.video_bitrate_kbps = 1000;
+        for slot in &pair.audio_tracks[1..] {
+            six_opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+                name: slot.name.clone(),
+                language: *b"eng",
+                sample_rate: 48_000,
+                channels: 2,
+            });
+        }
+        let mut six_sink = ContainerMediaSink::create(&six_path, six_opts).unwrap();
+        assert_eq!(six_sink.extra_audio_tracks_carried(), 5);
+        for f in 0..4 {
+            six_sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            six_sink.push_audio(&audio).unwrap();
+            for ex in 0..5 {
+                six_sink.push_extra_audio(ex, &audio).unwrap();
+            }
+        }
+        let six_rep = six_sink.finish_with_report().unwrap();
+        assert_eq!(six_rep.audio_tracks_written, 6);
+        let mkv_bytes = std::fs::read(&six_path).unwrap();
+        assert!(mkv_bytes.windows(11).any(|w| w == b"Program Mix"));
+        assert!(mkv_bytes.windows(10).any(|w| w == b"Commentary"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

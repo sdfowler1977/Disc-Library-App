@@ -942,8 +942,20 @@ pub(crate) fn write_with_audio(
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
-    let mut audio_encoders = Vec::new();
-    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    let mut audio_order: Vec<usize> = if compressed.is_some() {
+        Vec::new()
+    } else {
+        (0..clip.audio.len()).collect()
+    };
+    audio_order.sort_by_key(|&idx| {
+        let track = &clip.audio[idx];
+        let is_eng = track.language.eq_ignore_ascii_case(b"eng");
+        let is_commentary = track.name.to_ascii_lowercase().contains("commentary");
+        (u8::from(!is_eng), u8::from(is_commentary))
+    });
+    let mut audio_encoders = Vec::with_capacity(audio_order.len());
+    for &src_idx in &audio_order {
+        let track = &clip.audio[src_idx];
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -960,7 +972,7 @@ pub(crate) fn write_with_audio(
             enc.channels,
             enc.audio_specific_config(),
         ));
-        audio_encoders.push((index, enc));
+        audio_encoders.push((index, src_idx, enc));
     }
     if let Some(tracks) = compressed {
         if let Some(first) = tracks.first() {
@@ -978,7 +990,8 @@ pub(crate) fn write_with_audio(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+    for (track, src_idx, enc) in &audio_encoders {
+        let sound = &clip.audio[*src_idx];
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()

@@ -1004,6 +1004,44 @@ pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
     }
 }
 
+/// Open a local directory in the user's default Linux desktop file manager
+/// directly via GIO (`g_app_info_launch_default_for_uri` in `libgio-2.0.so.0`),
+/// avoiding any external `xdg-open` process invocation.
+pub fn open_folder_uri(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw_bytes = path.as_os_str().as_bytes();
+    let mut uri = String::from("file://");
+    for &b in raw_bytes {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let uri_c = cs(&uri);
+    // SAFETY: Dynamically resolves libgio-2.0.so.0 and calls g_app_info_launch_default_for_uri
+    // with a valid NUL-terminated UTF-8 URI string and NULL context/error pointers.
+    unsafe {
+        let gio = library("libgio-2.0.so.0");
+        if gio.is_null() {
+            return Err("Desktop file opener requires libgio-2.0.so.0".to_owned());
+        }
+        let sym = symbol(gio, b"g_app_info_launch_default_for_uri\0".as_ptr());
+        if sym.is_null() {
+            return Err("g_app_info_launch_default_for_uri is unavailable".to_owned());
+        }
+        let launch: unsafe extern "C" fn(*const c_char, P, *mut P) -> c_int =
+            std::mem::transmute(sym);
+        let ok = launch(uri_c.as_ptr(), null_mut(), null_mut());
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!("Unable to open folder {}", path.display()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod x11_abi_tests {
     use super::*;

@@ -2,10 +2,10 @@
 //!
 //! A Disc Library sequence exchanges with editing and finishing tools through
 //! pure-Rust writers, readers, and semantic verifiers across nine interchange
-//! formats: CMX 3600 EDL, XMEML, FCPXML 1.12 (with legacy 1.11 support),
-//! binary AAF (AMWA AAF over MS-CFB), binary OMF (OMFI 2.1 Bento), DaVinci
-//! Resolve Timeline (DRT), OpenTimelineIO (OTIO), Avid Log Exchange (ALE), and
-//! ASC CDL 1.2.
+//! formats: CMX 3600 EDL, XMEML, FCPXML 1.15 (with legacy 1.14/1.13/1.12/1.11
+//! support), binary AAF (AMWA AAF over MS-CFB), binary OMF (OMFI 2.1 Bento
+//! 1.0d5), DRT timeline archive, OpenTimelineIO (OTIO), ALE metadata table,
+//! and ASC CDL 1.2.
 //!
 //! Every linked reel is probed directly from its container header (MP4, MOV,
 //! M4A, MKV, WebM, AVI, MXF, WAV, AIFF, ASF) on the shared bounded CPU pool,
@@ -60,7 +60,10 @@ pub const DEFAULT_REEL_PREFIX: &str = "";
 pub const DEFAULT_PRETTY_PRINT: bool = true;
 
 /// Default FCPXML schema emitted when the request does not select a legacy tag.
-pub const DEFAULT_FCPXML_VERSION: &str = "1.12";
+pub const DEFAULT_FCPXML_VERSION: &str = "1.15";
+
+/// Supported FCPXML export schema tags (newest ceiling first).
+pub const SUPPORTED_FCPXML_VERSIONS: [&str; 5] = ["1.15", "1.14", "1.13", "1.12", "1.11"];
 
 /// The file extension one format is written with.
 pub fn extension(format: &str) -> Option<&'static str> {
@@ -83,12 +86,12 @@ fn description(format: &str) -> &'static str {
     match format {
         "edl" => "CMX 3600 edit decision list",
         "xmeml" => "XMEML sequence",
-        "fcpxml" => "FCPXML 1.12 project",
+        "fcpxml" => "FCPXML 1.15 project",
         "aaf" => "Advanced Authoring Format (MS-CFB binary)",
         "omf" => "Open Media Framework Interchange (OMFI 2.1 Bento)",
-        "drt" => "DaVinci Resolve timeline archive",
+        "drt" => "DRT timeline archive",
         "otio" => "OpenTimelineIO timeline",
-        "ale" => "Avid Log Exchange metadata table",
+        "ale" => "ALE metadata table",
         "cdl" => "ASC CDL 1.2 color decision list",
         _ => "unknown format",
     }
@@ -113,10 +116,10 @@ fn carries(format: &str) -> &'static [&'static str] {
             "transitions, chapter and cue markers, and ASC CDL metadata",
         ],
         "fcpxml" => &[
-            "FCPXML 1.12 project (with optional 1.11 compatibility)",
+            "FCPXML 1.15 project (with optional 1.14/1.13/1.12/1.11 compatibility)",
             "sequence and per-reel format resources with linked/offline status",
             "primary storyline spine with anchored multi-lane video and audio clips",
-            "mixed-rate conform-rate and exact rational timeMap retiming",
+            "mixed-rate conform-rate (including 90/100/119.88/120 fps) and exact rational timeMap retiming",
             "audio channel sources, transitions, chapter markers, and cues",
         ],
         "aaf" => &[
@@ -126,9 +129,9 @@ fn carries(format: &str) -> &'static [&'static str] {
             "mixed-rate source edit rates, transitions, EventMobSlot markers, and CDL metadata",
         ],
         "omf" => &[
-            "Bento binary container with OMFI 2.1 object table",
-            "composition and source mobs with multi-track video and audio",
-            "per-reel native edit rates, speed effects, transitions, and markers",
+            "Bento 1.0d5 binary container with compressed TOC stream and 24-byte container label",
+            "OMFI 2.1 Header, ClassDictionary, DataDefinitions, CompositionMob, and SourceMobs",
+            "multi-track MobSlots, TrackDescriptions, Sequences, SourceClips, Fillers, transitions, and attributes",
         ],
         "drt" => &[
             "ZIP timeline archive with project manifest, MediaPool, and SeqContainer XML",
@@ -141,7 +144,7 @@ fn carries(format: &str) -> &'static [&'static str] {
             "LinearTimeWarp and variable speed effects, transitions, markers, and CDL metadata",
         ],
         "ale" => &[
-            "Avid Log Exchange Heading, Column, and Data sections",
+            "ALE Heading, Column, and Data sections",
             "per-clip reel, source and record timecodes, frame rates, track map, speed, and paths",
             "inline ASC CDL SOP and saturation columns",
         ],
@@ -224,7 +227,7 @@ pub struct Spec {
     pub reel_prefix: String,
     /// Whether the text/XML/JSON documents are indented.
     pub pretty_print: bool,
-    /// FCPXML schema tag ("1.12" default, "1.11" legacy).
+    /// FCPXML schema tag ("1.15" default, or legacy "1.14", "1.13", "1.12", "1.11").
     pub fcpxml_version: String,
     /// Optional explicit CMX 3600 EDL track selection conform strategy.
     pub edl_tracks: Option<EdlTrackSelection>,
@@ -607,7 +610,10 @@ pub fn validate_defaults(fields: &Map<String, Value>) -> R<()> {
             }
             "drop_frame" | "include_markers" | "pretty_print" if value.is_boolean() => {}
             "reel_prefix" if value.is_string() => {}
-            "fcpxml_version" if value.as_str().is_some_and(|s| matches!(s, "1.12" | "1.11")) => {}
+            "fcpxml_version"
+                if value
+                    .as_str()
+                    .is_some_and(|s| SUPPORTED_FCPXML_VERSIONS.contains(&s)) => {}
             _ => return Err(format!("Invalid nle_export default {key:?}: {value}")),
         }
     }
@@ -690,9 +696,10 @@ pub fn spec(value: &Value) -> R<Spec> {
     let pretty_print = optional_flag(value, "pretty_print")?.unwrap_or(DEFAULT_PRETTY_PRINT);
     let fcpxml_version =
         optional_text(value, "fcpxml_version")?.unwrap_or_else(|| DEFAULT_FCPXML_VERSION.to_owned());
-    if !matches!(fcpxml_version.as_str(), "1.12" | "1.11") {
+    if !SUPPORTED_FCPXML_VERSIONS.contains(&fcpxml_version.as_str()) {
         return Err(format!(
-            "unsupported fcpxml_version {fcpxml_version:?}; use \"1.12\" or \"1.11\""
+            "unsupported fcpxml_version {fcpxml_version:?}; use one of {}",
+            SUPPORTED_FCPXML_VERSIONS.join(", ")
         ));
     }
     let edl_tracks = match value.get("edl_tracks") {
@@ -932,7 +939,12 @@ fn parse_retime_spec(clip_val: &Value) -> R<Option<RetimeSpec>> {
         optional_text(retime_val, "frame_sampling")?.unwrap_or_else(|| "floor".to_owned());
     if !matches!(
         frame_sampling.as_str(),
-        "floor" | "nearest-neighbor" | "frame-blending" | "optical-flow" | "optical-flow-frc"
+        "floor"
+            | "nearest-neighbor"
+            | "frame-blending"
+            | "optical-flow"
+            | "optical-flow-frc"
+            | "vsa-motion-blur"
     ) {
         return Err(format!("unsupported frame_sampling {frame_sampling:?}"));
     }
@@ -945,7 +957,10 @@ fn parse_retime_spec(clip_val: &Value) -> R<Option<RetimeSpec>> {
         let record_offset = want_text(entry, "record_offset")?;
         let source_time = want_text(entry, "source_time")?;
         let interp = optional_text(entry, "interp")?.unwrap_or_else(|| "linear".to_owned());
-        if !matches!(interp.as_str(), "linear" | "smooth" | "smooth2") {
+        if !matches!(
+            interp.as_str(),
+            "linear" | "smooth" | "smooth2" | "hold" | "bezier" | "passthrough"
+        ) {
             return Err(format!("unsupported retime interpolation {interp:?}"));
         }
         keyframes.push(RetimePointSpec {
@@ -1473,7 +1488,7 @@ pub struct Sequence {
     pub drop_frame: bool,
     /// Whether text/XML/JSON documents are indented.
     pub pretty: bool,
-    /// FCPXML schema tag ("1.12" default, "1.11" legacy).
+    /// FCPXML schema tag ("1.15" default, or legacy "1.14", "1.13", "1.12", "1.11").
     pub fcpxml_version: String,
     /// Optional explicit CMX 3600 EDL track selection.
     pub edl_tracks: Option<EdlTrackSelection>,
@@ -3048,7 +3063,7 @@ pub(crate) fn ntsc_flag(rate: Rational) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// FCPXML 1.12 (P1-01 + P1-03 + P1-04: multi-lane spine, timeMap, conform-rate)
+// FCPXML 1.15 (with legacy 1.14/1.13/1.12/1.11 compatibility)
 // ---------------------------------------------------------------------------
 
 /// One item on the FCPXML primary storyline (`<spine>`, lane 0).
@@ -3111,11 +3126,41 @@ fn conform_rate_label(rate: Rational) -> String {
         (50, 1) => "50".to_owned(),
         (60000, 1001) => "59.94".to_owned(),
         (60, 1) => "60".to_owned(),
+        (90, 1) => "90".to_owned(),
+        (100, 1) => "100".to_owned(),
+        (120000, 1001) => "119.88".to_owned(),
+        (120, 1) => "120".to_owned(),
         _ => format!("{rate}"),
     }
 }
 
-/// Writes the sequence as an FCPXML 1.12 project (or 1.11 when requested).
+fn fcpxml_minor(version: &str) -> u32 {
+    version
+        .split_once('.')
+        .and_then(|(_, minor)| minor.parse::<u32>().ok())
+        .unwrap_or(15)
+}
+
+fn fcpxml_frame_sampling_for_schema<'a>(sampling: &'a str, schema_version: &str) -> &'a str {
+    if sampling == "vsa-motion-blur" && fcpxml_minor(schema_version) < 15 {
+        "optical-flow"
+    } else {
+        sampling
+    }
+}
+
+fn fcpxml_interp_for_schema<'a>(interp: &'a str, schema_version: &str) -> &'a str {
+    if matches!(interp, "hold" | "bezier" | "passthrough") && fcpxml_minor(schema_version) < 15 {
+        match interp {
+            "bezier" => "smooth2",
+            _ => "linear",
+        }
+    } else {
+        interp
+    }
+}
+
+/// Writes the sequence as an FCPXML 1.15 project (or legacy 1.14/1.13/1.12/1.11 when requested).
 pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
     let frame_duration = sequence.timebase.frame_duration();
     let mut doc = Doc::new(sequence.pretty);
@@ -3581,7 +3626,7 @@ fn write_fcpxml_asset_clip(
     doc.line(depth, &format!("{opening}>"));
     let inner = depth + 1;
 
-    // Strict FCPXML 1.12 DTD child order:
+    // Strict FCPXML 1.15 DTD child order:
     // 1. note
     if let Some(note) = &cut.comment {
         doc.line(inner, &format!("<note>{}</note>", escape_text(note)));
@@ -3595,17 +3640,20 @@ fn write_fcpxml_asset_clip(
             "scaleEnabled",
             if cut.conform == "rate_scale" { "1" } else { "0" },
         );
-        let sampling = cut
+        let raw_sampling = cut
             .retime
             .as_ref()
             .map(|r| r.frame_sampling.as_str())
             .unwrap_or("floor");
+        let sampling = fcpxml_frame_sampling_for_schema(raw_sampling, &sequence.fcpxml_version);
         attribute(&mut cr, "frameSampling", sampling);
         doc.line(inner, &format!("{cr}/>"));
     }
     if let Some(retime) = &cut.retime {
         let mut tm = String::from("<timeMap");
-        attribute(&mut tm, "frameSampling", &retime.frame_sampling);
+        let sampling =
+            fcpxml_frame_sampling_for_schema(&retime.frame_sampling, &sequence.fcpxml_version);
+        attribute(&mut tm, "frameSampling", sampling);
         attribute(
             &mut tm,
             "preservesPitch",
@@ -3620,7 +3668,8 @@ fn write_fcpxml_asset_clip(
                 &rational_seconds(local_start + pt.record_offset),
             );
             attribute(&mut tp, "value", &rational_seconds(pt.source_time));
-            attribute(&mut tp, "interp", &pt.interp);
+            let interp = fcpxml_interp_for_schema(&pt.interp, &sequence.fcpxml_version);
+            attribute(&mut tp, "interp", interp);
             doc.line(inner + 1, &format!("{tp}/>"));
         }
         doc.line(inner, "</timeMap>");
@@ -3746,6 +3795,10 @@ fn fcp_format_name(width: u32, height: u32, rate: Rational) -> Option<String> {
         (50, 1) => "50",
         (60000, 1001) => "5994",
         (60, 1) => "60",
+        (90, 1) => "90",
+        (100, 1) => "100",
+        (120000, 1001) => "11988",
+        (120, 1) => "120",
         _ => return None,
     };
     let stem = match (width, height) {
@@ -4397,6 +4450,38 @@ fn edl_conform_summary(format: &str, sequence: &Sequence) -> R<Option<Value>> {
     }))
 }
 
+/// Conservative working-set multiplier for in-memory interchange parsing
+/// (raw file buffer + DOM / archive member expansion).
+const IMPORT_WORKING_SET_MULTIPLIER: u64 = 4;
+
+/// Enforce the active R16 resource-mode memory ceiling (`Standard` = 50% RAM
+/// default, `Performance` = usable max minus reserve, `YOLO` = uncapped) before
+/// allocating input buffers or extracting binary archive members.
+pub(crate) fn check_import_memory_budget(
+    payload_bytes: u64,
+    multiplier: u64,
+    context: &str,
+) -> R<()> {
+    let policy = shared_policy();
+    if policy.mode == ResourceMode::Yolo {
+        return Ok(());
+    }
+    let ceiling = policy.system_ceiling();
+    if ceiling == crate::memory_budget::UNBOUNDED_CEILING {
+        return Ok(());
+    }
+    let required = payload_bytes.saturating_mul(multiplier.max(1));
+    if required > ceiling {
+        return Err(format!(
+            "{context} requires ~{required} bytes ({payload_bytes} byte payload x {multiplier}), \
+             exceeding the active {} memory budget ceiling of {ceiling} bytes; \
+             switch resource mode to Performance or YOLO, or raise the memory ceiling",
+            policy.mode.label()
+        ));
+    }
+    Ok(())
+}
+
 /// Imports an NLE interchange document (any of the 9 supported formats) into a
 /// canonical Disc Library sequence payload ready for inspection or re-export.
 fn import_project(request: &Value) -> R<Value> {
@@ -4408,11 +4493,29 @@ fn import_project(request: &Value) -> R<Value> {
                 return Err("the import source path is empty".to_owned());
             }
             let path = PathBuf::from(&path_text);
+            let meta = fs::metadata(&path)
+                .map_err(|e| format!("{} could not be inspected: {e}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            let file_len = meta.len();
+            check_import_memory_budget(
+                file_len,
+                IMPORT_WORKING_SET_MULTIPLIER,
+                &format!("NLE import of {}", path.display()),
+            )?;
             let data =
                 fs::read(&path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
             (data, Some(path))
         }
-        (None, Some(text)) => (text.into_bytes(), None),
+        (None, Some(text)) => {
+            check_import_memory_budget(
+                text.len() as u64,
+                IMPORT_WORKING_SET_MULTIPLIER,
+                "NLE inline import",
+            )?;
+            (text.into_bytes(), None)
+        }
         (Some(_), Some(_)) => {
             return Err("provide either source or content for import, not both".to_owned());
         }
@@ -5002,7 +5105,7 @@ struct ExtractedFcpPlacement {
     conform_src_rate: Option<String>,
 }
 
-/// Checks an FCPXML 1.12 / 1.11 document semantically against every cut, lane,
+/// Checks an FCPXML 1.15 (or legacy 1.14/1.13/1.12/1.11) document semantically against every cut, lane,
 /// source range, timeMap, conform-rate, per-reel format, transition, and marker.
 fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
     let frame_duration = sequence.timebase.frame_duration();
@@ -5281,7 +5384,13 @@ fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
         let want_retime: Option<Vec<(Rational, Rational, String)>> = cut.retime.as_ref().map(|r| {
             r.points
                 .iter()
-                .map(|p| (p.record_offset, p.source_time, p.interp.clone()))
+                .map(|p| {
+                    (
+                        p.record_offset,
+                        p.source_time,
+                        fcpxml_interp_for_schema(&p.interp, &sequence.fcpxml_version).to_owned(),
+                    )
+                })
                 .collect()
         });
         let want_channels = sequence.channel_numbers(cut);
@@ -5578,7 +5687,7 @@ mod tests {
         }
         let sequence = resolve(&request).unwrap();
         let fcpxml = String::from_utf8(write_fcpxml(&sequence)).unwrap();
-        assert!(fcpxml.contains("<fcpxml version=\"1.12\">"), "{fcpxml}");
+        assert!(fcpxml.contains("<fcpxml version=\"1.15\">"), "{fcpxml}");
         assert!(fcpxml.contains("lane=\"1\""), "{fcpxml}");
         assert!(fcpxml.contains("<marker start=\"3s\""), "{fcpxml}");
         assert!(fcpxml.contains("note=\"Start &amp; cue\""), "{fcpxml}");

@@ -8,10 +8,12 @@
 //!   `EssenceDescriptor`s and `NetworkLocator`s, `TimelineMobSlot`s,
 //!   `SourceClip`s, `Filler`s, `OperationGroup`s for speed/retime, transitions,
 //!   and `EventMobSlot` `DescriptiveMarker`s.
-//! * **OMF** (`.omf`) — Bento binary container with 24-byte `CMHeader` EOF
-//!   trailer (`\xA4CM\xA5Hdr\xD7`), indexed TOC, and OMFI 2.1 objects (`HEAD`,
-//!   `CMOB`, `SMOB`, `TRKD`, `SEQU`, `SCLP`, `FILL`, `EFFC`, `MDES`, `FLOC`,
-//!   `TCCP`, `MRKR`).
+//! * **OMF** (`.omf`) — Conforming Bento 1.0d5 binary container with 24-byte
+//!   container label footer (`\xA4CM\xA5Hdr\xD7`), V2 compressed TOC stream
+//!   (block-aligned stream elements, global property/type name tables, standard
+//!   Bento object IDs), and OMFI 2.1 object graph (`HEAD` at object 1, `CLSD`,
+//!   `DDEF`, `CMOB`, `SMOB`, `MSLT`, `TRKD`, `SEQU`, `SCLP`, `FILL`, `TRAN`,
+//!   `EFFC`, `DIDD`, `FLOC`, `TCCP`, `ATTB`).
 //! * **DRT** (`.drt`) — Standard PKZIP archive with IEEE 802.3 CRC-32 carrying
 //!   `project.xml`, `MediaPool/Master/MpFolder.xml`, `SeqContainer/<uuid>.xml`,
 //!   and `timeline.otio`.
@@ -31,9 +33,10 @@ use super::text_formats::{
     canonical_sequence_json, parse_cdl_triplet, write_otio,
 };
 use super::{
-    attribute, decode_file_url, escape_text, file_url, parse_non_negative_rational, parse_rate,
-    parse_rational_seconds, parse_xml, picture_reference, rational_seconds, reel_path, tracks,
-    ColorGrade, Cut, Doc, Mark, Retime, RetimePoint, Sequence, Transition,
+    attribute, check_import_memory_budget, decode_file_url, escape_text, file_url,
+    parse_non_negative_rational, parse_rate, parse_rational_seconds, parse_xml, picture_reference,
+    rational_seconds, reel_path, tracks, ColorGrade, Cut, Doc, Mark, Retime, RetimePoint, Sequence,
+    Transition,
 };
 
 type R<T> = Result<T, String>;
@@ -1705,219 +1708,908 @@ pub(crate) fn import_aaf(bytes: &[u8]) -> R<Value> {
 }
 
 // ===========================================================================
-// 2. OMFI 2.1 Bento Binary Container (`.omf`)
+// 2. OMFI 2.1 Bento 1.0d5 Binary Container (`.omf`)
 // ===========================================================================
 
-/// Exact Bento `CMHeader` 8-byte signature (`\xA4CM\xA5Hdr\xD7`).
+/// Exact Bento `BENTO_STANDARD_LABEL` 8-byte signature (`\xA4CM\xA5Hdr\xD7`).
 const BENTO_MAGIC: [u8; 8] = [0xA4, 0x43, 0x4D, 0xA5, 0x48, 0x64, 0x72, 0xD7];
 
-struct BentoObject {
-    id: u32,
-    class_code: [u8; 4], // OMFI:OOBJ:ObjClass (HEAD, CMOB, SMOB, TRKD, SCLP, EFFC, MRKR, ...)
-    properties: Vec<(String, Vec<u8>)>,
+/// Bento 1.0d5 standard predefined Object / Property / Type IDs (Spec Rev 1.0d5, Appendix D).
+const CM_STD_TOC: u32 = 1;
+const CM_STD_TOC_SEED: u32 = 2;
+const CM_STD_TOC_MIN_SEED: u32 = 3;
+const CM_STD_TOC_OBJECT: u32 = 4;
+const CM_STD_TOC_CONTAINER: u32 = 5;
+const CM_STD_TOC_TYPE: u32 = 19;
+const CM_STD_7BIT_ASCII: u32 = 21;
+const CM_STD_GLOBAL_TYPE_NAME: u32 = 23;
+const CM_STD_GLOBAL_PROP_NAME: u32 = 24;
+const CM_STD_MIN_GENERAL_ID: u32 = 100;
+
+/// Bento 1.0d5 V2 compressed TOC stream element bytecodes (Spec Rev 1.0d5, Ch. 7 p. 65).
+const TOC_NEW_OBJECT: u8 = 1;
+const TOC_NEW_PROPERTY: u8 = 2;
+const TOC_NEW_TYPE: u8 = 3;
+const TOC_EXPLICIT_GEN: u8 = 4;
+const TOC_OFFSET4_LEN4: u8 = 5;
+const TOC_CONTD_OFFSET4_LEN4: u8 = 6;
+const TOC_OFFSET8_LEN4: u8 = 7;
+const TOC_CONTD_OFFSET8_LEN4: u8 = 8;
+const TOC_IMMEDIATE0: u8 = 9;
+const TOC_IMMEDIATE1: u8 = 10;
+const TOC_IMMEDIATE4: u8 = 13;
+const TOC_CONTD_IMMEDIATE4: u8 = 14;
+const TOC_REF_LIST_ID: u8 = 15;
+const TOC_END_OF_BUFFER: u8 = 24;
+const TOC_OFFSET8_LEN8: u8 = 25;
+const TOC_CONTD_OFFSET8_LEN8: u8 = 26;
+const TOC_NOP: u8 = 0xFF;
+
+/// Bento TOC block size in 1024-byte units (4 = 4096-byte TOC blocks).
+const BENTO_BLOCK_SIZE_UNITS: u16 = 4;
+const BENTO_BLOCK_BYTES: usize = (BENTO_BLOCK_SIZE_UNITS as usize) * 1024;
+
+/// Deterministic 12-byte OMFI 2.1 `omfi:UID` (`OMF_MOB_ID`: prefix, major, minor).
+fn deterministic_omf_uid(kind: &str, name: &str) -> [u8; 12] {
+    let mut h = Sha256::new();
+    h.update(b"disc-library:omfi21:uid:");
+    h.update(kind.as_bytes());
+    h.update(b":");
+    h.update(name.as_bytes());
+    let digest = h.finalize();
+    let mut uid = [0u8; 12];
+    uid.copy_from_slice(&digest[0..12]);
+    // Ensure non-zero MobID so every Mob has a valid distinct OMFI UID.
+    if uid.iter().all(|&b| b == 0) {
+        uid[11] = 1;
+    }
+    uid
 }
 
-fn serialize_omf_bento(objects: &[BentoObject]) -> Vec<u8> {
-    let mut body: Vec<u8> = Vec::new();
-    // Leading 4-byte OMFI file preamble marker ("OMFI").
-    body.extend_from_slice(b"OMFI");
-    body.extend_from_slice(&[0x00, 0x02, 0x00, 0x01]); // OMFI 2.1
-
-    let mut toc_entries: Vec<(u32, [u8; 4], u32, u32)> = Vec::with_capacity(objects.len());
-    for obj in objects {
-        let offset = body.len() as u32;
-        let mut obj_bytes = Vec::new();
-        // Mandatory OMFI:OOBJ:ObjClass tag
-        obj_bytes.extend_from_slice(&(obj.properties.len() as u32 + 1).to_be_bytes());
-        write_omf_prop(&mut obj_bytes, "OMFI:OOBJ:ObjClass", &obj.class_code);
-        for (prop_name, val) in &obj.properties {
-            write_omf_prop(&mut obj_bytes, prop_name, val);
+fn omf_cstr(s: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(s.len() + 1);
+    for &byte in s.as_bytes() {
+        if byte != 0 {
+            b.push(byte);
         }
-        let len = obj_bytes.len() as u32;
-        body.extend_from_slice(&obj_bytes);
-        toc_entries.push((obj.id, obj.class_code, offset, len));
     }
-
-    let toc_offset = body.len() as u32;
-    let mut toc = Vec::new();
-    toc.extend_from_slice(&(toc_entries.len() as u32).to_be_bytes());
-    for (id, class_code, off, len) in toc_entries {
-        toc.extend_from_slice(&id.to_be_bytes());
-        toc.extend_from_slice(&class_code);
-        toc.extend_from_slice(&off.to_be_bytes());
-        toc.extend_from_slice(&len.to_be_bytes());
-    }
-    let toc_size = toc.len() as u32;
-    body.extend_from_slice(&toc);
-
-    // Append 24-byte Bento CMHeader trailer at EOF.
-    let mut trailer = [0u8; 24];
-    trailer[0..8].copy_from_slice(&BENTO_MAGIC);
-    trailer[8..10].copy_from_slice(&0u16.to_be_bytes()); // flags
-    trailer[10..12].copy_from_slice(&0x0400u16.to_be_bytes()); // block size 1024
-    trailer[12..14].copy_from_slice(&1u16.to_be_bytes()); // Bento major 1
-    trailer[14..16].copy_from_slice(&0u16.to_be_bytes()); // Bento minor 0
-    trailer[16..20].copy_from_slice(&toc_offset.to_be_bytes());
-    trailer[20..24].copy_from_slice(&toc_size.to_be_bytes());
-    body.extend_from_slice(&trailer);
-    body
-}
-
-fn write_omf_prop(out: &mut Vec<u8>, name: &str, val: &[u8]) {
-    let nb = name.as_bytes();
-    out.extend_from_slice(&(nb.len() as u16).to_be_bytes());
-    out.extend_from_slice(nb);
-    out.extend_from_slice(&(val.len() as u32).to_be_bytes());
-    out.extend_from_slice(val);
-}
-
-fn parse_omf_bento(bytes: &[u8]) -> R<Vec<BentoObject>> {
-    if bytes.len() < 32 {
-        return Err("OMF file is too small".to_owned());
-    }
-    let trailer = &bytes[bytes.len() - 24..];
-    if trailer[0..8] != BENTO_MAGIC {
-        return Err("OMF file does not end with a Bento CMHeader trailer".to_owned());
-    }
-    let toc_offset = u32::from_be_bytes(trailer[16..20].try_into().unwrap()) as usize;
-    let toc_size = u32::from_be_bytes(trailer[20..24].try_into().unwrap()) as usize;
-    let content_end = bytes.len() - 24;
-    if toc_offset
-        .checked_add(toc_size)
-        .is_none_or(|e| e > content_end)
-        || toc_size < 4
-    {
-        return Err("OMF Bento TOC bounds are invalid".to_owned());
-    }
-    let toc = &bytes[toc_offset..toc_offset + toc_size];
-    let count = u32::from_be_bytes(toc[0..4].try_into().unwrap()) as usize;
-    if 4 + count * 16 > toc.len() {
-        return Err("OMF Bento TOC is truncated".to_owned());
-    }
-    let mut objects = Vec::with_capacity(count);
-    for i in 0..count {
-        let base = 4 + i * 16;
-        let id = u32::from_be_bytes(toc[base..base + 4].try_into().unwrap());
-        let mut class_code = [0u8; 4];
-        class_code.copy_from_slice(&toc[base + 4..base + 8]);
-        let off = u32::from_be_bytes(toc[base + 8..base + 12].try_into().unwrap()) as usize;
-        let len = u32::from_be_bytes(toc[base + 12..base + 16].try_into().unwrap()) as usize;
-        if off.checked_add(len).is_none_or(|e| e > toc_offset) || len < 4 {
-            return Err(format!("OMF object {id} bounds are invalid"));
-        }
-        let slice = &bytes[off..off + len];
-        let prop_count = u32::from_be_bytes(slice[0..4].try_into().unwrap()) as usize;
-        let mut pos = 4usize;
-        let mut properties = Vec::new();
-        for _ in 0..prop_count {
-            if pos + 2 > slice.len() {
-                return Err(format!("OMF object {id} property name length truncated"));
-            }
-            let nlen = u16::from_be_bytes([slice[pos], slice[pos + 1]]) as usize;
-            pos += 2;
-            if pos + nlen + 4 > slice.len() {
-                return Err(format!("OMF object {id} property truncated"));
-            }
-            let pname = String::from_utf8(slice[pos..pos + nlen].to_vec())
-                .map_err(|_| "OMF property name is not UTF-8")?;
-            pos += nlen;
-            let vlen = u32::from_be_bytes(slice[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            if pos + vlen > slice.len() {
-                return Err(format!("OMF object {id} property value truncated"));
-            }
-            properties.push((pname, slice[pos..pos + vlen].to_vec()));
-            pos += vlen;
-        }
-        objects.push(BentoObject {
-            id,
-            class_code,
-            properties,
-        });
-    }
-    Ok(objects)
-}
-
-fn omf_str(obj: &BentoObject, key: &str) -> Option<String> {
-    obj.properties
-        .iter()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
-}
-
-fn omf_i64(obj: &BentoObject, key: &str) -> Option<i64> {
-    obj.properties
-        .iter()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| Some(i64::from_be_bytes(v.get(0..8)?.try_into().ok()?)))
-}
-
-fn omf_u32(obj: &BentoObject, key: &str) -> Option<u32> {
-    obj.properties
-        .iter()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| Some(u32::from_be_bytes(v.get(0..4)?.try_into().ok()?)))
-}
-
-fn omf_u8(obj: &BentoObject, key: &str) -> Option<u8> {
-    obj.properties
-        .iter()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| v.first().copied())
-}
-
-fn omf_rat(obj: &BentoObject, key: &str) -> Option<Rational> {
-    let b = obj.properties.iter().find(|(k, _)| k == key)?.1.as_slice();
-    let num = i64::from_be_bytes(b.get(0..8)?.try_into().ok()?);
-    let den = i64::from_be_bytes(b.get(8..16)?.try_into().ok()?);
-    Rational::checked_new(num, den)
-}
-
-fn rat_be(r: Rational) -> Vec<u8> {
-    let mut b = Vec::with_capacity(16);
-    b.extend_from_slice(&r.num().to_be_bytes());
-    b.extend_from_slice(&r.den().to_be_bytes());
+    b.push(0);
     b
 }
 
+fn omf_rational_be(r: Rational) -> Vec<u8> {
+    let num = i32::try_from(r.num()).unwrap_or_else(|_| {
+        if r.num() > 0 { i32::MAX } else { i32::MIN }
+    });
+    let den = i32::try_from(r.den()).unwrap_or(1).max(1);
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&num.to_be_bytes());
+    b.extend_from_slice(&den.to_be_bytes());
+    b
+}
+
+fn omf_obj_ref_array_be(ids: &[u32]) -> Vec<u8> {
+    let count = u16::try_from(ids.len()).unwrap_or(u16::MAX);
+    let mut b = Vec::with_capacity(2 + (count as usize) * 4);
+    b.extend_from_slice(&count.to_be_bytes());
+    for &id in ids.iter().take(count as usize) {
+        b.extend_from_slice(&id.to_be_bytes());
+    }
+    b
+}
+
+/// Pure-Rust Bento 1.0d5 container builder emitting big-endian (`MM`) V2
+/// compressed TOC streams, standard Bento predefined IDs, global property/type
+/// name tables, and 24-byte `BENTO_STANDARD_LABEL` EOF footers.
+struct BentoWriter {
+    next_id: u32,
+    prop_ids: BTreeMap<String, u32>,
+    type_ids: BTreeMap<String, u32>,
+    /// Ordered list of `(object_id, Vec<(prop_id, type_id, value_bytes)>)`.
+    objects: BTreeMap<u32, Vec<(u32, u32, Vec<u8>)>>,
+}
+
+impl BentoWriter {
+    fn new() -> Self {
+        let mut objects = BTreeMap::new();
+        objects.insert(CM_STD_TOC, Vec::new());
+        Self {
+            next_id: CM_STD_MIN_GENERAL_ID,
+            prop_ids: BTreeMap::new(),
+            type_ids: BTreeMap::new(),
+            objects,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn prop_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.prop_ids.get(name) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.prop_ids.insert(name.to_owned(), id);
+        self.objects.entry(id).or_default().push((
+            CM_STD_GLOBAL_PROP_NAME,
+            CM_STD_7BIT_ASCII,
+            omf_cstr(name),
+        ));
+        id
+    }
+
+    fn type_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.type_ids.get(name) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.type_ids.insert(name.to_owned(), id);
+        self.objects.entry(id).or_default().push((
+            CM_STD_GLOBAL_TYPE_NAME,
+            CM_STD_7BIT_ASCII,
+            omf_cstr(name),
+        ));
+        id
+    }
+
+    fn new_omf_object(&mut self, class_code: [u8; 4]) -> u32 {
+        let id = self.alloc_id();
+        self.set_prop(id, "OMFI:OOBJ:ObjClass", "omfi:ClassID", class_code.to_vec());
+        id
+    }
+
+    fn set_prop(&mut self, obj_id: u32, prop_name: &str, type_name: &str, value: Vec<u8>) {
+        let pid = self.prop_id(prop_name);
+        let tid = self.type_id(type_name);
+        self.objects.entry(obj_id).or_default().push((pid, tid, value));
+    }
+
+    fn add_string_attr(&mut self, name: &str, val: &str) -> u32 {
+        let id = self.new_omf_object(*b"ATTB");
+        self.set_prop(id, "OMFI:ATTB:Kind", "omfi:AttrKind", 2i32.to_be_bytes().to_vec()); // AK_STRING = 2
+        self.set_prop(id, "OMFI:ATTB:Name", "omfi:String", omf_cstr(name));
+        self.set_prop(id, "OMFI:ATTB:StringAttribute", "omfi:String", omf_cstr(val));
+        id
+    }
+
+    fn add_int_attr(&mut self, name: &str, val: i32) -> u32 {
+        let id = self.new_omf_object(*b"ATTB");
+        self.set_prop(id, "OMFI:ATTB:Kind", "omfi:AttrKind", 1i32.to_be_bytes().to_vec()); // AK_INT = 1
+        self.set_prop(id, "OMFI:ATTB:Name", "omfi:String", omf_cstr(name));
+        self.set_prop(id, "OMFI:ATTB:IntAttribute", "omfi:Int32", val.to_be_bytes().to_vec());
+        id
+    }
+
+    fn push_toc_chunk(toc: &mut Vec<u8>, chunk: &[u8]) {
+        let rem = toc.len() % BENTO_BLOCK_BYTES;
+        if rem + chunk.len() + 1 > BENTO_BLOCK_BYTES {
+            toc.push(TOC_END_OF_BUFFER);
+            let pad = BENTO_BLOCK_BYTES - (toc.len() % BENTO_BLOCK_BYTES);
+            if pad < BENTO_BLOCK_BYTES {
+                toc.resize(toc.len() + pad, 0);
+            }
+        }
+        toc.extend_from_slice(chunk);
+    }
+
+    fn encode_value_entry(data: &mut Vec<u8>, val: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::with_capacity(9);
+        match val.len() {
+            0 => entry.push(TOC_IMMEDIATE0),
+            1..=4 => {
+                entry.push(TOC_IMMEDIATE0 + (val.len() as u8));
+                let mut imm = [0u8; 4];
+                imm[..val.len()].copy_from_slice(val);
+                entry.extend_from_slice(&imm);
+            }
+            _ => {
+                let offset = data.len() as u32;
+                let len = val.len() as u32;
+                data.extend_from_slice(val);
+                // 4-byte align external payloads for clean container layout.
+                while data.len() % 4 != 0 {
+                    data.push(0);
+                }
+                entry.push(TOC_OFFSET4_LEN4);
+                entry.extend_from_slice(&offset.to_be_bytes());
+                entry.extend_from_slice(&len.to_be_bytes());
+            }
+        }
+        entry
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut data: Vec<u8> = vec![0u8; 16]; // Reserve offset 0..16 so every payload offset > 0.
+        let mut toc: Vec<u8> = Vec::new();
+        let toc_object_patch_pos: usize;
+
+        // 1. Emit Object 1 (CM_STD_TOC / OMFI HEAD): standard Bento TOC properties first,
+        //    followed by all OMFI:HEAD:* properties on Object 1.
+        {
+            let mut chunk = Vec::with_capacity(24);
+            // CM_STD_TOC_SEED = next available object ID
+            chunk.push(TOC_NEW_OBJECT);
+            chunk.extend_from_slice(&CM_STD_TOC.to_be_bytes());
+            chunk.extend_from_slice(&CM_STD_TOC_SEED.to_be_bytes());
+            chunk.extend_from_slice(&CM_STD_TOC_TYPE.to_be_bytes());
+            chunk.push(TOC_IMMEDIATE4);
+            chunk.extend_from_slice(&self.next_id.to_be_bytes());
+            Self::push_toc_chunk(&mut toc, &chunk);
+
+            // CM_STD_TOC_MIN_SEED = 100
+            chunk.clear();
+            chunk.push(TOC_NEW_PROPERTY);
+            chunk.extend_from_slice(&CM_STD_TOC_MIN_SEED.to_be_bytes());
+            chunk.extend_from_slice(&CM_STD_TOC_TYPE.to_be_bytes());
+            chunk.push(TOC_IMMEDIATE4);
+            chunk.extend_from_slice(&CM_STD_MIN_GENERAL_ID.to_be_bytes());
+            Self::push_toc_chunk(&mut toc, &chunk);
+
+            // CM_STD_TOC_OBJECT = offset+length of the TOC itself (patched below)
+            chunk.clear();
+            chunk.push(TOC_NEW_PROPERTY);
+            chunk.extend_from_slice(&CM_STD_TOC_OBJECT.to_be_bytes());
+            chunk.extend_from_slice(&CM_STD_TOC_TYPE.to_be_bytes());
+            chunk.push(TOC_OFFSET4_LEN4);
+            chunk.extend_from_slice(&0u32.to_be_bytes());
+            chunk.extend_from_slice(&0u32.to_be_bytes());
+            let before_len = toc.len();
+            Self::push_toc_chunk(&mut toc, &chunk);
+            // Offset of the 8-byte (toc_offset, toc_size) payload inside `toc`.
+            let chunk_start = if toc.len() - before_len > chunk.len() {
+                toc.len() - chunk.len()
+            } else {
+                before_len
+            };
+            toc_object_patch_pos = chunk_start + 1 + 8 + 1;
+
+            // CM_STD_TOC_CONTAINER = 0
+            chunk.clear();
+            chunk.push(TOC_NEW_PROPERTY);
+            chunk.extend_from_slice(&CM_STD_TOC_CONTAINER.to_be_bytes());
+            chunk.extend_from_slice(&CM_STD_TOC_TYPE.to_be_bytes());
+            chunk.push(TOC_IMMEDIATE4);
+            chunk.extend_from_slice(&0u32.to_be_bytes());
+            Self::push_toc_chunk(&mut toc, &chunk);
+
+            if let Some(head_props) = self.objects.get(&CM_STD_TOC) {
+                for (pid, tid, val) in head_props {
+                    let mut entry = Vec::with_capacity(20);
+                    entry.push(TOC_NEW_PROPERTY);
+                    entry.extend_from_slice(&pid.to_be_bytes());
+                    entry.extend_from_slice(&tid.to_be_bytes());
+                    entry.extend_from_slice(&Self::encode_value_entry(&mut data, val));
+                    Self::push_toc_chunk(&mut toc, &entry);
+                }
+            }
+        }
+
+        // 2. Emit every remaining Bento object (GlobalPropName, GlobalTypeName, and all OMFI objects).
+        for (&obj_id, props) in &self.objects {
+            if obj_id == CM_STD_TOC || props.is_empty() {
+                continue;
+            }
+            for (idx, (pid, tid, val)) in props.iter().enumerate() {
+                let mut entry = Vec::with_capacity(24);
+                if idx == 0 {
+                    entry.push(TOC_NEW_OBJECT);
+                    entry.extend_from_slice(&obj_id.to_be_bytes());
+                    entry.extend_from_slice(&pid.to_be_bytes());
+                    entry.extend_from_slice(&tid.to_be_bytes());
+                } else {
+                    entry.push(TOC_NEW_PROPERTY);
+                    entry.extend_from_slice(&pid.to_be_bytes());
+                    entry.extend_from_slice(&tid.to_be_bytes());
+                }
+                entry.extend_from_slice(&Self::encode_value_entry(&mut data, val));
+                Self::push_toc_chunk(&mut toc, &entry);
+            }
+        }
+
+        // Ensure container payload region leaves total file >= 256 bytes for strict Bento readers.
+        let min_data = 256usize.saturating_sub(toc.len() + 24);
+        if data.len() < min_data {
+            data.resize(min_data, 0);
+        }
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+
+        let toc_offset = data.len() as u32;
+        let toc_size = toc.len() as u32;
+        toc[toc_object_patch_pos..toc_object_patch_pos + 4]
+            .copy_from_slice(&toc_offset.to_be_bytes());
+        toc[toc_object_patch_pos + 4..toc_object_patch_pos + 8]
+            .copy_from_slice(&toc_size.to_be_bytes());
+
+        data.extend_from_slice(&toc);
+
+        // Append exact 24-byte Bento 1.0d5 `BENTO_STANDARD_LABEL` footer at EOF.
+        let mut label = [0u8; 24];
+        label[0..8].copy_from_slice(&BENTO_MAGIC);
+        label[8..10].copy_from_slice(&0u16.to_be_bytes()); // flags = 0
+        label[10..12].copy_from_slice(&BENTO_BLOCK_SIZE_UNITS.to_be_bytes()); // blockSize = 4 (4096 B)
+        label[12..14].copy_from_slice(&2u16.to_be_bytes()); // majorVersion = 2 (Bento 1.0d5 V2 TOC)
+        label[14..16].copy_from_slice(&0u16.to_be_bytes()); // minorVersion = 0
+        label[16..20].copy_from_slice(&toc_offset.to_be_bytes());
+        label[20..24].copy_from_slice(&toc_size.to_be_bytes());
+        data.extend_from_slice(&label);
+        data
+    }
+}
+
+/// Decoded Bento 1.0d5 container view holding resolved property/type name tables
+/// and per-object `(property_name, type_name, value_bytes)` entries.
+struct ParsedBentoContainer {
+    omf_big_endian: bool,
+    objects: BTreeMap<u32, Vec<(String, String, Vec<u8>)>>,
+}
+
+impl ParsedBentoContainer {
+    fn parse(bytes: &[u8]) -> R<Self> {
+        if bytes.len() < 48 {
+            return Err("OMF Bento file is too small".to_owned());
+        }
+        check_import_memory_budget(bytes.len() as u64, 3, "OMF Bento container parse")?;
+
+        let label = &bytes[bytes.len() - 24..];
+        if label[0..8] != BENTO_MAGIC {
+            return Err("OMF file does not end with a Bento container label".to_owned());
+        }
+        let major_raw_le = u16::from_le_bytes([label[12], label[13]]);
+        let (bento_be, major_version) = match major_raw_le {
+            0x0001 | 0x0002 => (false, major_raw_le),
+            0x0100 => (true, 1u16),
+            0x0200 => (true, 2u16),
+            other => {
+                return Err(format!("OMF Bento unsupported label major version 0x{other:04X}"));
+            }
+        };
+        let r_u16 = |b: &[u8]| -> u16 {
+            if bento_be {
+                u16::from_be_bytes([b[0], b[1]])
+            } else {
+                u16::from_le_bytes([b[0], b[1]])
+            }
+        };
+        let r_u32 = |b: &[u8]| -> u32 {
+            if bento_be {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            }
+        };
+        let r_u64 = |b: &[u8]| -> u64 {
+            if bento_be {
+                u64::from_be_bytes(b[0..8].try_into().unwrap())
+            } else {
+                u64::from_le_bytes(b[0..8].try_into().unwrap())
+            }
+        };
+
+        let block_units = r_u16(&label[10..12]);
+        let minor_version = r_u16(&label[14..16]);
+        if minor_version > 1 {
+            return Err(format!("OMF Bento unsupported label minor version {minor_version}"));
+        }
+        let toc_offset = r_u32(&label[16..20]) as usize;
+        let toc_size = r_u32(&label[20..24]) as usize;
+        let content_end = bytes.len() - 24;
+        if toc_size == 0
+            || toc_offset
+                .checked_add(toc_size)
+                .is_none_or(|e| e > content_end)
+        {
+            return Err("OMF Bento TOC offset/size is out of bounds".to_owned());
+        }
+        let toc = &bytes[toc_offset..toc_offset + toc_size];
+
+        // Raw TOC items: (object_id, prop_id, type_id, data_bytes, continued)
+        let mut raw_items: Vec<(u32, u32, u32, Vec<u8>, bool)> = Vec::new();
+        let mut total_payload_bytes = 0u64;
+
+        if major_version == 1 {
+            // Bento 1.0d4 V1 TOC: fixed 24-byte TOC1_ITEM records.
+            if toc.len() % 24 != 0 {
+                return Err("OMF Bento V1 TOC size is not a multiple of 24 bytes".to_owned());
+            }
+            for rec in toc.chunks_exact(24) {
+                let obj = r_u32(&rec[0..4]);
+                let prop = r_u32(&rec[4..8]);
+                let dtype = r_u32(&rec[8..12]);
+                let len = r_u32(&rec[16..20]) as usize;
+                let flags = r_u16(&rec[22..24]);
+                let is_imm = (flags & 0x0001) != 0;
+                let is_cont = (flags & 0x0002) != 0;
+                let payload = if is_imm {
+                    if len > 4 {
+                        return Err("OMF Bento V1 immediate length > 4".to_owned());
+                    }
+                    rec[12..12 + len].to_vec()
+                } else {
+                    let off = r_u32(&rec[12..16]) as usize;
+                    if off.checked_add(len).is_none_or(|e| e > content_end) {
+                        return Err("OMF Bento V1 value offset/length out of bounds".to_owned());
+                    }
+                    total_payload_bytes = total_payload_bytes.saturating_add(len as u64);
+                    check_import_memory_budget(
+                        total_payload_bytes.saturating_add(bytes.len() as u64),
+                        2,
+                        "OMF Bento value extraction",
+                    )?;
+                    bytes[off..off + len].to_vec()
+                };
+                raw_items.push((obj, prop, dtype, payload, is_cont));
+            }
+        } else {
+            // Bento 1.0d5 V2 compressed TOC stream.
+            let block_bytes = (usize::from(block_units.max(1))) * 1024;
+            let mut pos = 0usize;
+            let mut cur_obj = 0u32;
+            let mut cur_prop = 0u32;
+            let mut cur_type = 0u32;
+            while pos < toc.len() {
+                let code = toc[pos];
+                pos += 1;
+                if code == TOC_NOP {
+                    continue;
+                }
+                if code == TOC_END_OF_BUFFER {
+                    let next_block = ((pos - 1) / block_bytes + 1) * block_bytes;
+                    if next_block >= toc.len() {
+                        break;
+                    }
+                    pos = next_block;
+                    continue;
+                }
+                match code {
+                    TOC_NEW_OBJECT => {
+                        if pos + 12 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eNewObject".to_owned());
+                        }
+                        cur_obj = r_u32(&toc[pos..pos + 4]);
+                        cur_prop = r_u32(&toc[pos + 4..pos + 8]);
+                        cur_type = r_u32(&toc[pos + 8..pos + 12]);
+                        pos += 12;
+                    }
+                    TOC_NEW_PROPERTY => {
+                        if pos + 8 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eNewProperty".to_owned());
+                        }
+                        cur_prop = r_u32(&toc[pos..pos + 4]);
+                        cur_type = r_u32(&toc[pos + 4..pos + 8]);
+                        pos += 8;
+                    }
+                    TOC_NEW_TYPE => {
+                        if pos + 4 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eNewType".to_owned());
+                        }
+                        cur_type = r_u32(&toc[pos..pos + 4]);
+                        pos += 4;
+                    }
+                    TOC_EXPLICIT_GEN | TOC_REF_LIST_ID => {
+                        if pos + 4 > toc.len() {
+                            return Err("OMF Bento TOC truncated in gen/reflist".to_owned());
+                        }
+                        pos += 4;
+                    }
+                    TOC_OFFSET4_LEN4 | TOC_CONTD_OFFSET4_LEN4 => {
+                        if pos + 8 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eOffset4Len4".to_owned());
+                        }
+                        let off = r_u32(&toc[pos..pos + 4]) as usize;
+                        let len = r_u32(&toc[pos + 4..pos + 8]) as usize;
+                        pos += 8;
+                        // CM_STD_TOC_OBJECT points at the TOC itself; do not duplicate TOC bytes.
+                        let payload = if cur_obj == CM_STD_TOC && cur_prop == CM_STD_TOC_OBJECT {
+                            Vec::new()
+                        } else {
+                            if off.checked_add(len).is_none_or(|e| e > content_end) {
+                                return Err(format!(
+                                    "OMF Bento value for obj {cur_obj} prop {cur_prop} out of bounds"
+                                ));
+                            }
+                            total_payload_bytes = total_payload_bytes.saturating_add(len as u64);
+                            check_import_memory_budget(
+                                total_payload_bytes.saturating_add(bytes.len() as u64),
+                                2,
+                                "OMF Bento value extraction",
+                            )?;
+                            bytes[off..off + len].to_vec()
+                        };
+                        raw_items.push((
+                            cur_obj,
+                            cur_prop,
+                            cur_type,
+                            payload,
+                            code == TOC_CONTD_OFFSET4_LEN4,
+                        ));
+                    }
+                    TOC_OFFSET8_LEN4 | TOC_CONTD_OFFSET8_LEN4 => {
+                        if pos + 12 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eOffset8Len4".to_owned());
+                        }
+                        let off = usize::try_from(r_u64(&toc[pos..pos + 8]))
+                            .map_err(|_| "OMF Bento 64-bit offset overflow")?;
+                        let len = r_u32(&toc[pos + 8..pos + 12]) as usize;
+                        pos += 12;
+                        if off.checked_add(len).is_none_or(|e| e > content_end) {
+                            return Err("OMF Bento 8+4 value out of bounds".to_owned());
+                        }
+                        total_payload_bytes = total_payload_bytes.saturating_add(len as u64);
+                        check_import_memory_budget(
+                            total_payload_bytes.saturating_add(bytes.len() as u64),
+                            2,
+                            "OMF Bento value extraction",
+                        )?;
+                        raw_items.push((
+                            cur_obj,
+                            cur_prop,
+                            cur_type,
+                            bytes[off..off + len].to_vec(),
+                            code == TOC_CONTD_OFFSET8_LEN4,
+                        ));
+                    }
+                    TOC_OFFSET8_LEN8 | TOC_CONTD_OFFSET8_LEN8 => {
+                        if pos + 16 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eOffset8Len8".to_owned());
+                        }
+                        let off = usize::try_from(r_u64(&toc[pos..pos + 8]))
+                            .map_err(|_| "OMF Bento 64-bit offset overflow")?;
+                        let len = usize::try_from(r_u64(&toc[pos + 8..pos + 16]))
+                            .map_err(|_| "OMF Bento 64-bit length overflow")?;
+                        pos += 16;
+                        if off.checked_add(len).is_none_or(|e| e > content_end) {
+                            return Err("OMF Bento 8+8 value out of bounds".to_owned());
+                        }
+                        total_payload_bytes = total_payload_bytes.saturating_add(len as u64);
+                        check_import_memory_budget(
+                            total_payload_bytes.saturating_add(bytes.len() as u64),
+                            2,
+                            "OMF Bento value extraction",
+                        )?;
+                        raw_items.push((
+                            cur_obj,
+                            cur_prop,
+                            cur_type,
+                            bytes[off..off + len].to_vec(),
+                            code == TOC_CONTD_OFFSET8_LEN8,
+                        ));
+                    }
+                    TOC_IMMEDIATE0 => {
+                        raw_items.push((cur_obj, cur_prop, cur_type, Vec::new(), false));
+                    }
+                    TOC_IMMEDIATE1..=TOC_IMMEDIATE4 => {
+                        if pos + 4 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eImmediate".to_owned());
+                        }
+                        let len = (code - TOC_IMMEDIATE0) as usize;
+                        raw_items.push((
+                            cur_obj,
+                            cur_prop,
+                            cur_type,
+                            toc[pos..pos + len].to_vec(),
+                            false,
+                        ));
+                        pos += 4;
+                    }
+                    TOC_CONTD_IMMEDIATE4 => {
+                        if pos + 4 > toc.len() {
+                            return Err("OMF Bento TOC truncated in eContdImmediate4".to_owned());
+                        }
+                        raw_items.push((
+                            cur_obj,
+                            cur_prop,
+                            cur_type,
+                            toc[pos..pos + 4].to_vec(),
+                            true,
+                        ));
+                        pos += 4;
+                    }
+                    16..=17 => pos += 4,
+                    18..=20 => pos += 8,
+                    21..=23 => pos += 12,
+                    other => {
+                        return Err(format!("OMF Bento TOC unknown element bytecode 0x{other:02X}"));
+                    }
+                }
+            }
+        }
+
+        // Coalesce continued segments belonging to the same (obj, prop, dtype).
+        let mut merged: Vec<(u32, u32, u32, Vec<u8>)> = Vec::with_capacity(raw_items.len());
+        let mut prev_continued = false;
+        for (obj, prop, dtype, mut data_chunk, cont) in raw_items {
+            if prev_continued {
+                if let Some(last) = merged.last_mut() {
+                    if last.0 == obj && last.1 == prop && last.2 == dtype {
+                        last.3.extend_from_slice(&data_chunk);
+                        prev_continued = cont;
+                        continue;
+                    }
+                }
+            }
+            let _ = &mut data_chunk;
+            merged.push((obj, prop, dtype, data_chunk));
+            prev_continued = cont;
+        }
+
+        // Resolve Bento Global Property Names (prop 24) and Global Type Names (prop 23).
+        let mut prop_names: BTreeMap<u32, String> = BTreeMap::new();
+        let mut type_names: BTreeMap<u32, String> = BTreeMap::new();
+        for &(obj, prop, _dtype, ref val) in &merged {
+            let trimmed = val.split(|&b| b == 0).next().unwrap_or(val);
+            if prop == CM_STD_GLOBAL_PROP_NAME {
+                if let Ok(s) = std::str::from_utf8(trimmed) {
+                    prop_names.insert(obj, s.to_owned());
+                }
+            } else if prop == CM_STD_GLOBAL_TYPE_NAME {
+                if let Ok(s) = std::str::from_utf8(trimmed) {
+                    type_names.insert(obj, s.to_owned());
+                }
+            }
+        }
+
+        let mut objects: BTreeMap<u32, Vec<(String, String, Vec<u8>)>> = BTreeMap::new();
+        for (obj, prop, dtype, val) in merged {
+            if prop == CM_STD_GLOBAL_PROP_NAME || prop == CM_STD_GLOBAL_TYPE_NAME {
+                continue;
+            }
+            let Some(pname) = prop_names.get(&prop) else {
+                continue;
+            };
+            let tname = type_names
+                .get(&dtype)
+                .cloned()
+                .unwrap_or_else(|| format!("bento:type:{dtype}"));
+            objects
+                .entry(obj)
+                .or_default()
+                .push((pname.clone(), tname, val));
+        }
+
+        // Verify OMFI 2.1 HEAD object at CM_STD_TOC (Object ID 1) and detect OMF byte order.
+        let head = objects
+            .get(&CM_STD_TOC)
+            .ok_or("OMF Bento container missing HEAD object at standard TOC ID 1")?;
+        let head_class = head
+            .iter()
+            .find(|(p, _, _)| p == "OMFI:OOBJ:ObjClass")
+            .map(|(_, _, v)| v.as_slice());
+        if head_class != Some(b"HEAD") {
+            return Err("OMF Bento object 1 is not an OMFI HEAD object".to_owned());
+        }
+        let byte_order = head
+            .iter()
+            .find(|(p, _, _)| p == "OMFI:HEAD:ByteOrder")
+            .map(|(_, _, v)| v.as_slice())
+            .ok_or("OMF HEAD missing OMFI:HEAD:ByteOrder")?;
+        let omf_big_endian = match byte_order {
+            b"MM" => true,
+            b"II" => false,
+            _ => return Err("OMF HEAD OMFI:HEAD:ByteOrder must be 'MM' or 'II'".to_owned()),
+        };
+
+        Ok(Self {
+            omf_big_endian,
+            objects,
+        })
+    }
+
+    fn prop(&self, obj_id: u32, name: &str) -> Option<&[u8]> {
+        self.objects
+            .get(&obj_id)?
+            .iter()
+            .find(|(p, _, _)| p == name)
+            .map(|(_, _, v)| v.as_slice())
+    }
+
+    fn class_code(&self, obj_id: u32) -> Option<[u8; 4]> {
+        let v = self.prop(obj_id, "OMFI:OOBJ:ObjClass")?;
+        v.get(0..4)?.try_into().ok()
+    }
+
+    fn read_u16(&self, b: &[u8]) -> Option<u16> {
+        let arr: [u8; 2] = b.get(0..2)?.try_into().ok()?;
+        Some(if self.omf_big_endian {
+            u16::from_be_bytes(arr)
+        } else {
+            u16::from_le_bytes(arr)
+        })
+    }
+
+    fn read_u32(&self, b: &[u8]) -> Option<u32> {
+        let arr: [u8; 4] = b.get(0..4)?.try_into().ok()?;
+        Some(if self.omf_big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        })
+    }
+
+    fn read_i32(&self, b: &[u8]) -> Option<i32> {
+        let arr: [u8; 4] = b.get(0..4)?.try_into().ok()?;
+        Some(if self.omf_big_endian {
+            i32::from_be_bytes(arr)
+        } else {
+            i32::from_le_bytes(arr)
+        })
+    }
+
+    fn str_prop(&self, obj_id: u32, name: &str) -> Option<String> {
+        let raw = self.prop(obj_id, name)?;
+        let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+        std::str::from_utf8(trimmed).ok().map(str::to_owned)
+    }
+
+    fn obj_ref(&self, obj_id: u32, name: &str) -> Option<u32> {
+        self.read_u32(self.prop(obj_id, name)?)
+    }
+
+    fn obj_ref_array(&self, obj_id: u32, name: &str) -> Vec<u32> {
+        let Some(raw) = self.prop(obj_id, name) else {
+            return Vec::new();
+        };
+        if raw.len() < 2 {
+            return Vec::new();
+        }
+        let count = self.read_u16(&raw[0..2]).unwrap_or(0) as usize;
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 2 + i * 4;
+            if let Some(id) = raw.get(off..off + 4).and_then(|s| self.read_u32(s)) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    fn rational_prop(&self, obj_id: u32, name: &str) -> Option<Rational> {
+        let raw = self.prop(obj_id, name)?;
+        let num = i64::from(self.read_i32(raw.get(0..4)?)?);
+        let den = i64::from(self.read_i32(raw.get(4..8)?)?);
+        Rational::checked_new(num, den)
+    }
+
+    fn read_attrs(&self, obj_id: u32, prop_name: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for attb_id in self.obj_ref_array(obj_id, prop_name) {
+            if self.class_code(attb_id) != Some(*b"ATTB") {
+                continue;
+            }
+            let Some(k) = self.str_prop(attb_id, "OMFI:ATTB:Name") else {
+                continue;
+            };
+            if let Some(s) = self.str_prop(attb_id, "OMFI:ATTB:StringAttribute") {
+                map.insert(k, s);
+            } else if let Some(n) = self
+                .prop(attb_id, "OMFI:ATTB:IntAttribute")
+                .and_then(|b| self.read_i32(b))
+            {
+                map.insert(k, n.to_string());
+            }
+        }
+        map
+    }
+}
+
 pub(crate) fn write_omf(sequence: &Sequence) -> R<Vec<u8>> {
-    let mut objects = Vec::new();
-    let mut next_id = 1u32;
+    let mut bento = BentoWriter::new();
 
-    // 1. HEAD object
-    objects.push(BentoObject {
-        id: next_id,
-        class_code: *b"HEAD",
-        properties: vec![
-            ("OMFI:HEAD:Version".to_owned(), vec![0, 2, 0, 1]),
-            ("OMFI:HEAD:ByteOrder".to_owned(), b"MM".to_vec()),
-        ],
-    });
-    next_id += 1;
+    // 1. OMFI 2.1 Class Dictionary (`CLSD`) declaring standard class hierarchy.
+    let class_defs: [([u8; 4], [u8; 4]); 21] = [
+        (*b"HEAD", *b"OOBJ"),
+        (*b"CLSD", *b"OOBJ"),
+        (*b"DDEF", *b"OOBJ"),
+        (*b"MOBJ", *b"OOBJ"),
+        (*b"CMOB", *b"MOBJ"),
+        (*b"SMOB", *b"MOBJ"),
+        (*b"MSLT", *b"OOBJ"),
+        (*b"TRKD", *b"OOBJ"),
+        (*b"CPNT", *b"OOBJ"),
+        (*b"SEG ", *b"CPNT"),
+        (*b"SEQU", *b"SEG "),
+        (*b"SCLP", *b"SEG "),
+        (*b"FILL", *b"SEG "),
+        (*b"TRAN", *b"CPNT"),
+        (*b"EFFC", *b"SEG "),
+        (*b"TCCP", *b"SEG "),
+        (*b"MDES", *b"OOBJ"),
+        (*b"DIDD", *b"MDES"),
+        (*b"LOCR", *b"OOBJ"),
+        (*b"FLOC", *b"LOCR"),
+        (*b"ATTB", *b"OOBJ"),
+    ];
+    let mut clsd_ids = Vec::with_capacity(class_defs.len());
+    for (cid, parent) in class_defs {
+        let id = bento.new_omf_object(*b"CLSD");
+        bento.set_prop(id, "OMFI:CLSD:ClassID", "omfi:ClassID", cid.to_vec());
+        bento.set_prop(id, "OMFI:CLSD:ParentClass", "omfi:ClassID", parent.to_vec());
+        clsd_ids.push(id);
+    }
 
-    // 2. CMOB (CompositionMob)
-    objects.push(BentoObject {
-        id: next_id,
-        class_code: *b"CMOB",
-        properties: vec![
-            ("OMFI:MOBJ:Name".to_owned(), sequence.title.as_bytes().to_vec()),
-            ("OMFI:TRKD:EditRate".to_owned(), rat_be(sequence.timebase.fps())),
-            ("OMFI:TCCP:Drop".to_owned(), vec![u8::from(sequence.drop_frame)]),
-            ("OMFI:TCCP:Start".to_owned(), sequence.start.to_be_bytes().to_vec()),
-            (
-                "OMFI:CPNT:Length".to_owned(),
-                (sequence.end - sequence.start).to_be_bytes().to_vec(),
-            ),
-        ],
-    });
-    next_id += 1;
+    // 2. OMFI 2.1 DataDefinitions (`DDEF`) for Picture, Sound, Timecode, and Effect.
+    let make_ddef = |b: &mut BentoWriter, kind_id: &str, name: &str| -> u32 {
+        let id = b.new_omf_object(*b"DDEF");
+        b.set_prop(id, "OMFI:DDEF:DataKindID", "omfi:UniqueName", omf_cstr(kind_id));
+        b.set_prop(id, "OMFI:DDEF:Name", "omfi:String", omf_cstr(name));
+        id
+    };
+    let ddef_pic = make_ddef(&mut bento, "omfi:data:Picture", "Picture");
+    let ddef_snd = make_ddef(&mut bento, "omfi:data:Sound", "Sound");
+    let ddef_tc = make_ddef(&mut bento, "omfi:data:Timecode", "Timecode");
+    let ddef_fx = make_ddef(&mut bento, "omfi:data:Effect", "Effect");
+    let ddef_ids = [ddef_pic, ddef_snd, ddef_tc, ddef_fx];
 
-    // 3. SMOB + MDES + FLOC per reel
+    // 3. SourceMobs (`SMOB`) + MediaDescriptors (`DIDD`) + FileLocators (`FLOC`) per reel.
+    let mut mob_ids: Vec<u32> = Vec::new();
+    let mut reel_uids: BTreeMap<String, [u8; 12]> = BTreeMap::new();
+    let mut smob_ids: Vec<u32> = Vec::new();
+
     for (name, reel) in &sequence.reels {
+        let uid = deterministic_omf_uid("smob", name);
+        reel_uids.insert(name.clone(), uid);
         let path_str = match &reel.path {
             Some(p) => file_url(&std::path::absolute(p).unwrap_or_else(|_| p.clone())),
             None => file_url(&reel_path(reel)),
         };
+
+        // FileLocator (`FLOC`)
+        let floc_id = bento.new_omf_object(*b"FLOC");
+        bento.set_prop(floc_id, "OMFI:FLOC:PathName", "omfi:String", omf_cstr(&path_str));
+
+        // DigitalImageDescriptor / MediaDescriptor (`DIDD`)
+        let didd_id = bento.new_omf_object(*b"DIDD");
+        bento.set_prop(didd_id, "OMFI:DIDD:StoredWidth", "omfi:UInt32", reel.width.to_be_bytes().to_vec());
+        bento.set_prop(didd_id, "OMFI:DIDD:StoredHeight", "omfi:UInt32", reel.height.to_be_bytes().to_vec());
+        bento.set_prop(didd_id, "OMFI:DIDD:SampleRate", "omfi:Rational", omf_rational_be(reel.frame_rate));
+        let reel_frames = (reel.duration * reel.frame_rate).round().max(1);
+        bento.set_prop(
+            didd_id,
+            "OMFI:CPNT:Length",
+            "omfi:Length32",
+            (reel_frames.clamp(0, i64::from(i32::MAX)) as i32).to_be_bytes().to_vec(),
+        );
+        bento.set_prop(didd_id, "OMFI:MDES:Locator", "omfi:ObjRef", floc_id.to_be_bytes().to_vec());
+
+        // SourceMob Timecode MobSlot (`MSLT` -> `TRKD` + `TCCP`)
+        let tc_trkd = bento.new_omf_object(*b"TRKD");
+        bento.set_prop(tc_trkd, "OMFI:TRKD:TrackID", "omfi:UInt32", 1u32.to_be_bytes().to_vec());
+        bento.set_prop(tc_trkd, "OMFI:TRKD:TrackName", "omfi:String", omf_cstr("TC1"));
+        let tc_seg = bento.new_omf_object(*b"TCCP");
+        bento.set_prop(tc_seg, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef_tc.to_be_bytes().to_vec());
+        bento.set_prop(
+            tc_seg,
+            "OMFI:CPNT:Length",
+            "omfi:Length32",
+            (reel_frames.clamp(0, i64::from(i32::MAX)) as i32).to_be_bytes().to_vec(),
+        );
+        bento.set_prop(
+            tc_seg,
+            "OMFI:TCCP:Start",
+            "omfi:Position32",
+            (reel.start_timecode.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+                .to_be_bytes()
+                .to_vec(),
+        );
+        let nominal_fps = reel.source_timebase.nominal_rate().unwrap_or(25) as u16;
+        bento.set_prop(tc_seg, "OMFI:TCCP:FPS", "omfi:UInt16", nominal_fps.to_be_bytes().to_vec());
+        bento.set_prop(tc_seg, "OMFI:TCCP:Drop", "omfi:Boolean", vec![u8::from(reel.source_drop_frame)]);
+
+        let tc_slot = bento.new_omf_object(*b"MSLT");
+        bento.set_prop(
+            tc_slot,
+            "OMFI:MSLT:EditRate",
+            "omfi:Rational",
+            omf_rational_be(reel.source_timebase.fps()),
+        );
+        bento.set_prop(tc_slot, "OMFI:MSLT:TrackDesc", "omfi:ObjRef", tc_trkd.to_be_bytes().to_vec());
+        bento.set_prop(tc_slot, "OMFI:MSLT:Segment", "omfi:ObjRef", tc_seg.to_be_bytes().to_vec());
+
+        // UserAttributes (`ATTB`) carrying exact rational geometry and audio tracks
         let audio_json: Vec<Value> = reel
             .audio
             .iter()
@@ -1929,209 +2621,554 @@ pub(crate) fn write_omf(sequence: &Sequence) -> R<Vec<u8>> {
                 })
             })
             .collect();
-        objects.push(BentoObject {
-            id: next_id,
-            class_code: *b"SMOB",
-            properties: vec![
-                ("OMFI:MOBJ:Name".to_owned(), name.as_bytes().to_vec()),
-                (
-                    "OMFI:MOBJ:MobID".to_owned(),
-                    deterministic_umid("omf-source", name).to_vec(),
-                ),
-                ("OMFI:MDES:Width".to_owned(), reel.width.to_be_bytes().to_vec()),
-                ("OMFI:MDES:Height".to_owned(), reel.height.to_be_bytes().to_vec()),
-                ("OMFI:MDES:SampleRate".to_owned(), rat_be(reel.frame_rate)),
-                (
-                    "OMFI:MDES:TimecodeRate".to_owned(),
-                    rat_be(reel.source_timebase.fps()),
-                ),
-                (
-                    "OMFI:TCCP:Drop".to_owned(),
-                    vec![u8::from(reel.source_drop_frame)],
-                ),
-                (
-                    "OMFI:TCCP:Start".to_owned(),
-                    reel.start_timecode.to_be_bytes().to_vec(),
-                ),
-                ("OMFI:MDES:Duration".to_owned(), rat_be(reel.duration)),
-                (
-                    "OMFI:FLOC:Linked".to_owned(),
-                    vec![u8::from(reel.is_linked())],
-                ),
-                (
-                    "OMFI:FLOC:Container".to_owned(),
-                    reel.container.as_bytes().to_vec(),
-                ),
-                ("OMFI:FLOC:PathName".to_owned(), path_str.into_bytes()),
-                (
-                    "OMFI:MDES:AudioTracks".to_owned(),
-                    Value::Array(audio_json).to_string().into_bytes(),
-                ),
-            ],
-        });
-        next_id += 1;
+        let mut smob_attrs = Vec::new();
+        smob_attrs.push(bento.add_string_attr("disc:linked", if reel.is_linked() { "1" } else { "0" }));
+        smob_attrs.push(bento.add_string_attr("disc:container", &reel.container));
+        smob_attrs.push(bento.add_string_attr("disc:frame_rate", &format!("{}", reel.frame_rate)));
+        smob_attrs.push(bento.add_string_attr(
+            "disc:timecode_rate",
+            &format!("{}", reel.source_timebase.fps()),
+        ));
+        smob_attrs.push(bento.add_string_attr("disc:start_tc", &reel.start_timecode.to_string()));
+        smob_attrs.push(bento.add_string_attr("disc:duration", &format!("{}", reel.duration)));
+        smob_attrs.push(bento.add_string_attr(
+            "disc:audio_tracks",
+            &Value::Array(audio_json).to_string(),
+        ));
+
+        let smob_id = bento.new_omf_object(*b"SMOB");
+        bento.set_prop(smob_id, "OMFI:MOBJ:MobID", "omfi:UID", uid.to_vec());
+        bento.set_prop(smob_id, "OMFI:MOBJ:Name", "omfi:String", omf_cstr(name));
+        bento.set_prop(
+            smob_id,
+            "OMFI:MOBJ:Slots",
+            "omfi:ObjRefArray",
+            omf_obj_ref_array_be(&[tc_slot]),
+        );
+        bento.set_prop(
+            smob_id,
+            "OMFI:SMOB:MediaDescription",
+            "omfi:ObjRef",
+            didd_id.to_be_bytes().to_vec(),
+        );
+        bento.set_prop(
+            smob_id,
+            "OMFI:MOBJ:UserAttributes",
+            "omfi:ObjRefArray",
+            omf_obj_ref_array_be(&smob_attrs),
+        );
+        smob_ids.push(smob_id);
     }
 
-    // 4. SCLP / EFFC for every cut
-    for cut in &sequence.cuts {
-        let mut props = vec![
-            ("OMFI:MOBJ:Name".to_owned(), cut.name.as_bytes().to_vec()),
-            ("OMFI:SCLP:Reel".to_owned(), cut.reel.as_bytes().to_vec()),
-            ("OMFI:SCLP:StartTime".to_owned(), cut.source_in.to_be_bytes().to_vec()),
-            ("OMFI:SCLP:EndTime".to_owned(), cut.source_out.to_be_bytes().to_vec()),
-            ("OMFI:SCLP:SourceInSec".to_owned(), rat_be(cut.source_in_time)),
-            ("OMFI:SCLP:SourceOutSec".to_owned(), rat_be(cut.source_out_time)),
-            ("OMFI:CPNT:RecordIn".to_owned(), cut.record_in.to_be_bytes().to_vec()),
-            ("OMFI:CPNT:Length".to_owned(), cut.record_frames().to_be_bytes().to_vec()),
-            ("OMFI:SCLP:Conform".to_owned(), cut.conform.as_bytes().to_vec()),
-        ];
-        if let Some(vt) = cut.video_track {
-            props.push(("OMFI:TRKD:VideoTrack".to_owned(), vt.to_be_bytes().to_vec()));
-        }
-        if let Some(at) = cut.audio_track {
-            props.push(("OMFI:TRKD:AudioTrack".to_owned(), at.to_be_bytes().to_vec()));
-            let ch = sequence
-                .channel_numbers(cut)
+    // 4. CompositionMob (`CMOB`) with Timecode, Video, and Audio `MSLT` MobSlots.
+    let seq_len = (sequence.end - sequence.start).max(0);
+    let seq_fps_bytes = omf_rational_be(sequence.timebase.fps());
+    let mut cmob_slots: Vec<u32> = Vec::new();
+    let mut next_track_id: u32 = 1;
+
+    // 4a. Sequence Timecode MobSlot
+    {
+        let trkd = bento.new_omf_object(*b"TRKD");
+        bento.set_prop(trkd, "OMFI:TRKD:TrackID", "omfi:UInt32", next_track_id.to_be_bytes().to_vec());
+        bento.set_prop(trkd, "OMFI:TRKD:TrackName", "omfi:String", omf_cstr("TC1"));
+        next_track_id += 1;
+
+        let tccp = bento.new_omf_object(*b"TCCP");
+        bento.set_prop(tccp, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef_tc.to_be_bytes().to_vec());
+        bento.set_prop(
+            tccp,
+            "OMFI:CPNT:Length",
+            "omfi:Length32",
+            (seq_len.clamp(0, i64::from(i32::MAX)) as i32).to_be_bytes().to_vec(),
+        );
+        bento.set_prop(
+            tccp,
+            "OMFI:TCCP:Start",
+            "omfi:Position32",
+            (sequence.start.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+                .to_be_bytes()
+                .to_vec(),
+        );
+        let nominal_fps = sequence.timebase.nominal_rate().unwrap_or(30) as u16;
+        bento.set_prop(tccp, "OMFI:TCCP:FPS", "omfi:UInt16", nominal_fps.to_be_bytes().to_vec());
+        bento.set_prop(tccp, "OMFI:TCCP:Drop", "omfi:Boolean", vec![u8::from(sequence.drop_frame)]);
+
+        let mslt = bento.new_omf_object(*b"MSLT");
+        bento.set_prop(mslt, "OMFI:MSLT:EditRate", "omfi:Rational", seq_fps_bytes.clone());
+        bento.set_prop(mslt, "OMFI:MSLT:TrackDesc", "omfi:ObjRef", trkd.to_be_bytes().to_vec());
+        bento.set_prop(mslt, "OMFI:MSLT:Segment", "omfi:ObjRef", tccp.to_be_bytes().to_vec());
+        cmob_slots.push(mslt);
+    }
+
+    // Helper to build a track `MSLT` (`TRKD` + `SEQU` of `FILL`, `SCLP`/`EFFC`, `TRAN`).
+    let mut build_track_slot = |bento: &mut BentoWriter, is_video: bool, track_num: u32| {
+        let track_kind = if is_video { "video" } else { "audio" };
+        let ddef = if is_video { ddef_pic } else { ddef_snd };
+        let tname = if is_video {
+            format!("V{track_num}")
+        } else {
+            format!("A{track_num}")
+        };
+        let trkd = bento.new_omf_object(*b"TRKD");
+        bento.set_prop(trkd, "OMFI:TRKD:TrackID", "omfi:UInt32", next_track_id.to_be_bytes().to_vec());
+        bento.set_prop(trkd, "OMFI:TRKD:TrackName", "omfi:String", omf_cstr(&tname));
+        bento.set_prop(trkd, "OMFI:TRKD:PhysicalTrack", "omfi:UInt32", track_num.to_be_bytes().to_vec());
+        bento.set_prop(trkd, "OMFI:TRKD:Origin", "omfi:Position32", 0i32.to_be_bytes().to_vec());
+        next_track_id += 1;
+
+        let mut track_cuts: Vec<(usize, &Cut)> = sequence
+            .cuts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                if is_video {
+                    c.video_track == Some(track_num)
+                } else {
+                    c.audio_track == Some(track_num)
+                }
+            })
+            .collect();
+        track_cuts.sort_by_key(|(_, c)| c.record_in);
+
+        let mut components: Vec<u32> = Vec::new();
+        let mut cursor = sequence.start;
+
+        for (cut_idx, cut) in track_cuts {
+            if cut.record_in > cursor {
+                let fill = bento.new_omf_object(*b"FILL");
+                bento.set_prop(fill, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+                bento.set_prop(
+                    fill,
+                    "OMFI:CPNT:Length",
+                    "omfi:Length32",
+                    ((cut.record_in - cursor).clamp(0, i64::from(i32::MAX)) as i32)
+                        .to_be_bytes()
+                        .to_vec(),
+                );
+                components.push(fill);
+                cursor = cut.record_in;
+            }
+
+            // Emit any OMFI 2.1 `TRAN` transition anchored at this edit point on this track.
+            for tr in sequence
+                .transitions
                 .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            props.push(("OMFI:TRKD:Channels".to_owned(), ch.into_bytes()));
-        }
-        if let Some(retime) = &cut.retime {
-            let pts: Vec<Value> = retime
-                .points
-                .iter()
-                .map(|p| {
-                    json!({
-                        "record_offset": rational_seconds(p.record_offset),
-                        "source_time": rational_seconds(p.source_time),
-                        "interp": p.interp,
+                .filter(|t| t.track_kind == track_kind && t.track == track_num && t.record_in == cut.record_in)
+            {
+                let tran = bento.new_omf_object(*b"TRAN");
+                bento.set_prop(tran, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+                bento.set_prop(
+                    tran,
+                    "OMFI:CPNT:Length",
+                    "omfi:Length32",
+                    (tr.duration.clamp(1, i64::from(i32::MAX)) as i32).to_be_bytes().to_vec(),
+                );
+                let cut_point = match tr.alignment.as_str() {
+                    "start" => 0i32,
+                    "end" => tr.duration.clamp(0, i64::from(i32::MAX)) as i32,
+                    _ => (tr.duration / 2).clamp(0, i64::from(i32::MAX)) as i32,
+                };
+                bento.set_prop(tran, "OMFI:TRAN:CutPoint", "omfi:Position32", cut_point.to_be_bytes().to_vec());
+                let t_attrs = vec![
+                    bento.add_string_attr("disc:kind", &tr.kind),
+                    bento.add_string_attr("disc:alignment", &tr.alignment),
+                    bento.add_string_attr("disc:record_in", &tr.record_in.to_string()),
+                ];
+                bento.set_prop(
+                    tran,
+                    "OMFI:CPNT:Attributes",
+                    "omfi:ObjRefArray",
+                    omf_obj_ref_array_be(&t_attrs),
+                );
+                components.push(tran);
+            }
+
+            let src_uid = reel_uids
+                .get(&cut.reel)
+                .copied()
+                .unwrap_or_else(|| deterministic_omf_uid("smob", &cut.reel));
+            let sclp = bento.new_omf_object(*b"SCLP");
+            bento.set_prop(sclp, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+            bento.set_prop(sclp, "OMFI:CPNT:Name", "omfi:String", omf_cstr(&cut.name));
+            bento.set_prop(sclp, "OMFI:CPNT:EditRate", "omfi:Rational", seq_fps_bytes.clone());
+            bento.set_prop(
+                sclp,
+                "OMFI:CPNT:Length",
+                "omfi:Length32",
+                (cut.record_frames().clamp(1, i64::from(i32::MAX)) as i32)
+                    .to_be_bytes()
+                    .to_vec(),
+            );
+            bento.set_prop(sclp, "OMFI:SCLP:SourceID", "omfi:UID", src_uid.to_vec());
+            bento.set_prop(
+                sclp,
+                "OMFI:SCLP:SourceTrackID",
+                "omfi:UInt32",
+                if is_video { 1u32 } else { 2u32 }.to_be_bytes().to_vec(),
+            );
+            bento.set_prop(
+                sclp,
+                "OMFI:SCLP:StartTime",
+                "omfi:Position32",
+                (cut.source_in.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+                    .to_be_bytes()
+                    .to_vec(),
+            );
+
+            let mut clip_attrs = vec![
+                bento.add_int_attr("disc:cut_index", cut_idx as i32),
+                bento.add_string_attr("disc:source_in", &cut.source_in.to_string()),
+                bento.add_string_attr("disc:source_out", &cut.source_out.to_string()),
+                bento.add_string_attr("disc:source_in_sec", &format!("{}", cut.source_in_time)),
+                bento.add_string_attr("disc:source_out_sec", &format!("{}", cut.source_out_time)),
+                bento.add_string_attr("disc:record_in", &cut.record_in.to_string()),
+                bento.add_string_attr("disc:record_len", &cut.record_frames().to_string()),
+                bento.add_string_attr("disc:conform", &cut.conform),
+            ];
+            if !is_video {
+                let ch = sequence
+                    .channel_numbers(cut)
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                clip_attrs.push(bento.add_string_attr("disc:channels", &ch));
+            }
+            if let Some(retime) = &cut.retime {
+                let pts: Vec<Value> = retime
+                    .points
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "record_offset": rational_seconds(p.record_offset),
+                            "source_time": rational_seconds(p.source_time),
+                            "interp": p.interp,
+                        })
                     })
-                })
-                .collect();
-            let obj = json!({
-                "constant_speed": retime.constant_speed.map(|s| format!("{s}")),
-                "frame_sampling": retime.frame_sampling,
-                "preserves_pitch": retime.preserves_pitch,
-                "points": pts,
-            });
-            props.push(("OMFI:EFFC:Retime".to_owned(), obj.to_string().into_bytes()));
+                    .collect();
+                let obj = json!({
+                    "constant_speed": retime.constant_speed.map(|s| format!("{s}")),
+                    "frame_sampling": retime.frame_sampling,
+                    "preserves_pitch": retime.preserves_pitch,
+                    "points": pts,
+                });
+                clip_attrs.push(bento.add_string_attr("disc:retime", &obj.to_string()));
+            }
+            if let Some(cdl) = &cut.cdl {
+                let obj = json!({
+                    "slope": cdl.slope,
+                    "offset": cdl.offset,
+                    "power": cdl.power,
+                    "saturation": cdl.saturation,
+                    "description": cdl.description,
+                });
+                clip_attrs.push(bento.add_string_attr("disc:cdl", &obj.to_string()));
+            }
+            if let Some(note) = &cut.comment {
+                clip_attrs.push(bento.add_string_attr("disc:comment", note));
+            }
+            bento.set_prop(
+                sclp,
+                "OMFI:CPNT:Attributes",
+                "omfi:ObjRefArray",
+                omf_obj_ref_array_be(&clip_attrs),
+            );
+
+            let comp_id = if cut.retime.is_some() {
+                let effc = bento.new_omf_object(*b"EFFC");
+                bento.set_prop(effc, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+                bento.set_prop(
+                    effc,
+                    "OMFI:CPNT:Length",
+                    "omfi:Length32",
+                    (cut.record_frames().clamp(1, i64::from(i32::MAX)) as i32)
+                        .to_be_bytes()
+                        .to_vec(),
+                );
+                let fx_id = if is_video {
+                    "omfi:effect:VideoSpeedControl"
+                } else {
+                    "omfi:effect:AudioSpeedControl"
+                };
+                bento.set_prop(effc, "OMFI:EFFC:EffectID", "omfi:UniqueName", omf_cstr(fx_id));
+                bento.set_prop(
+                    effc,
+                    "OMFI:EFFC:Slots",
+                    "omfi:ObjRefArray",
+                    omf_obj_ref_array_be(&[sclp]),
+                );
+                effc
+            } else {
+                sclp
+            };
+
+            components.push(comp_id);
+            cursor = cursor.max(cut.record_out);
         }
-        if let Some(cdl) = &cut.cdl {
-            let obj = json!({
-                "slope": cdl.slope,
-                "offset": cdl.offset,
-                "power": cdl.power,
-                "saturation": cdl.saturation,
-                "description": cdl.description,
-            });
-            props.push(("OMFI:EFFC:CDL".to_owned(), obj.to_string().into_bytes()));
+
+        if cursor < sequence.end {
+            let fill = bento.new_omf_object(*b"FILL");
+            bento.set_prop(fill, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+            bento.set_prop(
+                fill,
+                "OMFI:CPNT:Length",
+                "omfi:Length32",
+                ((sequence.end - cursor).clamp(0, i64::from(i32::MAX)) as i32)
+                    .to_be_bytes()
+                    .to_vec(),
+            );
+            components.push(fill);
         }
-        if let Some(note) = &cut.comment {
-            props.push(("OMFI:CPNT:Comment".to_owned(), note.as_bytes().to_vec()));
-        }
-        objects.push(BentoObject {
-            id: next_id,
-            class_code: if cut.retime.is_some() { *b"EFFC" } else { *b"SCLP" },
-            properties: props,
-        });
-        next_id += 1;
+
+        let sequ = bento.new_omf_object(*b"SEQU");
+        bento.set_prop(sequ, "OMFI:CPNT:DataKind", "omfi:ObjRef", ddef.to_be_bytes().to_vec());
+        bento.set_prop(
+            sequ,
+            "OMFI:CPNT:Length",
+            "omfi:Length32",
+            (seq_len.clamp(0, i64::from(i32::MAX)) as i32).to_be_bytes().to_vec(),
+        );
+        bento.set_prop(
+            sequ,
+            "OMFI:SEQU:Components",
+            "omfi:ObjRefArray",
+            omf_obj_ref_array_be(&components),
+        );
+
+        let mslt = bento.new_omf_object(*b"MSLT");
+        bento.set_prop(mslt, "OMFI:MSLT:EditRate", "omfi:Rational", seq_fps_bytes.clone());
+        bento.set_prop(mslt, "OMFI:MSLT:TrackDesc", "omfi:ObjRef", trkd.to_be_bytes().to_vec());
+        bento.set_prop(mslt, "OMFI:MSLT:Segment", "omfi:ObjRef", sequ.to_be_bytes().to_vec());
+        cmob_slots.push(mslt);
+    };
+
+    for vt in tracks(&sequence.cuts, true) {
+        build_track_slot(&mut bento, true, vt);
+    }
+    for at in tracks(&sequence.cuts, false) {
+        build_track_slot(&mut bento, false, at);
     }
 
-    // 5. Transitions (TRAN)
-    for tr in &sequence.transitions {
-        objects.push(BentoObject {
-            id: next_id,
-            class_code: *b"TRAN",
-            properties: vec![
-                ("OMFI:TRAN:Kind".to_owned(), tr.kind.as_bytes().to_vec()),
-                (
-                    "OMFI:TRAN:TrackKind".to_owned(),
-                    tr.track_kind.as_bytes().to_vec(),
-                ),
-                ("OMFI:TRAN:Track".to_owned(), tr.track.to_be_bytes().to_vec()),
-                ("OMFI:CPNT:RecordIn".to_owned(), tr.record_in.to_be_bytes().to_vec()),
-                ("OMFI:CPNT:Length".to_owned(), tr.duration.to_be_bytes().to_vec()),
-                (
-                    "OMFI:TRAN:Alignment".to_owned(),
-                    tr.alignment.as_bytes().to_vec(),
-                ),
-            ],
-        });
-        next_id += 1;
+    // CMOB UserAttributes: exact sequence timing, markers, and any non-cut-aligned transitions.
+    let mut cmob_attrs = vec![
+        bento.add_string_attr("disc:fps", &format!("{}", sequence.timebase.fps())),
+        bento.add_string_attr("disc:start", &sequence.start.to_string()),
+        bento.add_string_attr("disc:duration", &seq_len.to_string()),
+        bento.add_string_attr(
+            "disc:drop_frame",
+            if sequence.drop_frame { "1" } else { "0" },
+        ),
+    ];
+    let markers_json: Vec<Value> = sequence
+        .marks
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "chapter": m.chapter,
+                "record_in": m.record_in,
+                "record_out": m.record_out,
+                "comment": m.comment,
+            })
+        })
+        .collect();
+    if !markers_json.is_empty() {
+        cmob_attrs.push(bento.add_string_attr(
+            "disc:markers",
+            &Value::Array(markers_json).to_string(),
+        ));
+    }
+    let transitions_json: Vec<Value> = sequence
+        .transitions
+        .iter()
+        .map(|t| {
+            json!({
+                "kind": t.kind,
+                "track_kind": t.track_kind,
+                "track": t.track,
+                "record_in": t.record_in,
+                "duration": t.duration,
+                "alignment": t.alignment,
+            })
+        })
+        .collect();
+    if !transitions_json.is_empty() {
+        cmob_attrs.push(bento.add_string_attr(
+            "disc:transitions",
+            &Value::Array(transitions_json).to_string(),
+        ));
     }
 
-    // 6. Markers (MRKR)
-    for mark in &sequence.marks {
-        let mut props = vec![
-            ("OMFI:MOBJ:Name".to_owned(), mark.name.as_bytes().to_vec()),
-            ("OMFI:MRKR:Chapter".to_owned(), vec![u8::from(mark.chapter)]),
-            ("OMFI:CPNT:RecordIn".to_owned(), mark.record_in.to_be_bytes().to_vec()),
-            (
-                "OMFI:CPNT:Length".to_owned(),
-                (mark.record_out - mark.record_in).to_be_bytes().to_vec(),
-            ),
-        ];
-        if let Some(note) = &mark.comment {
-            props.push(("OMFI:MRKR:Comment".to_owned(), note.as_bytes().to_vec()));
-        }
-        objects.push(BentoObject {
-            id: next_id,
-            class_code: *b"MRKR",
-            properties: props,
-        });
-        next_id += 1;
-    }
+    let cmob_id = bento.new_omf_object(*b"CMOB");
+    bento.set_prop(
+        cmob_id,
+        "OMFI:MOBJ:MobID",
+        "omfi:UID",
+        deterministic_omf_uid("cmob", &sequence.title).to_vec(),
+    );
+    bento.set_prop(cmob_id, "OMFI:MOBJ:Name", "omfi:String", omf_cstr(&sequence.title));
+    bento.set_prop(
+        cmob_id,
+        "OMFI:MOBJ:Slots",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&cmob_slots),
+    );
+    bento.set_prop(
+        cmob_id,
+        "OMFI:MOBJ:UserAttributes",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&cmob_attrs),
+    );
 
-    Ok(serialize_omf_bento(&objects))
+    mob_ids.push(cmob_id);
+    mob_ids.extend_from_slice(&smob_ids);
+
+    // 5. Populate OMFI 2.1 `HEAD` properties on standard Bento TOC Object ID 1 (`CM_STD_TOC`).
+    bento.set_prop(CM_STD_TOC, "OMFI:OOBJ:ObjClass", "omfi:ClassID", b"HEAD".to_vec());
+    bento.set_prop(CM_STD_TOC, "OMFI:HEAD:ByteOrder", "omfi:Int16", b"MM".to_vec());
+    bento.set_prop(CM_STD_TOC, "OMFI:HEAD:Version", "omfi:VersionType", vec![2, 1]);
+    bento.set_prop(
+        CM_STD_TOC,
+        "OMFI:HEAD:LastModified",
+        "omfi:TimeStamp",
+        vec![0, 0, 0, 0, 1],
+    );
+    bento.set_prop(
+        CM_STD_TOC,
+        "OMFI:HEAD:ClassDictionary",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&clsd_ids),
+    );
+    bento.set_prop(
+        CM_STD_TOC,
+        "OMFI:HEAD:DefinitionObjects",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&ddef_ids),
+    );
+    bento.set_prop(
+        CM_STD_TOC,
+        "OMFI:HEAD:Mobs",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&mob_ids),
+    );
+    bento.set_prop(
+        CM_STD_TOC,
+        "OMFI:HEAD:PrimaryMobs",
+        "omfi:ObjRefArray",
+        omf_obj_ref_array_be(&[cmob_id]),
+    );
+
+    Ok(bento.finish())
 }
 
 fn parse_omf(bytes: &[u8]) -> R<ParsedAaf> {
-    let objects = parse_omf_bento(bytes)?;
-    let _head = objects
-        .iter()
-        .find(|o| &o.class_code == b"HEAD")
-        .ok_or("OMF missing HEAD object")?;
-    let cmob = objects
-        .iter()
-        .find(|o| &o.class_code == b"CMOB")
-        .ok_or("OMF missing CMOB composition object")?;
-    let title = omf_str(cmob, "OMFI:MOBJ:Name").ok_or("OMF CMOB missing name")?;
-    let fps = omf_rat(cmob, "OMFI:TRKD:EditRate").ok_or("OMF CMOB missing EditRate")?;
-    let drop_frame = omf_u8(cmob, "OMFI:TCCP:Drop").unwrap_or(0) != 0;
-    let start = omf_i64(cmob, "OMFI:TCCP:Start").unwrap_or(0);
-    let duration = omf_i64(cmob, "OMFI:CPNT:Length").ok_or("OMF CMOB missing Length")?;
+    let bento = ParsedBentoContainer::parse(bytes)?;
+
+    // Validate OMFI 2.1 HEAD version >= 2.0 and traverse OMFI:HEAD:Mobs.
+    let ver = bento
+        .prop(CM_STD_TOC, "OMFI:HEAD:Version")
+        .ok_or("OMF HEAD missing OMFI:HEAD:Version")?;
+    if ver.len() < 2 || ver[0] < 2 {
+        return Err("OMF file is not OMFI 2.x".to_owned());
+    }
+    let mob_ids = bento.obj_ref_array(CM_STD_TOC, "OMFI:HEAD:Mobs");
+    if mob_ids.is_empty() {
+        return Err("OMF HEAD contains no Mobs in OMFI:HEAD:Mobs".to_owned());
+    }
 
     let mut reels = BTreeMap::new();
-    let mut clips = Vec::new();
-    let mut transitions = Vec::new();
-    let mut marks = Vec::new();
+    let mut uid_to_reel: BTreeMap<[u8; 12], String> = BTreeMap::new();
+    let mut cmob_id: Option<u32> = None;
 
-    for obj in &objects {
-        match &obj.class_code {
-            b"SMOB" => {
-                let name = omf_str(obj, "OMFI:MOBJ:Name").ok_or("OMF SMOB missing name")?;
-                let width = omf_u32(obj, "OMFI:MDES:Width").unwrap_or(0);
-                let height = omf_u32(obj, "OMFI:MDES:Height").unwrap_or(0);
-                let frame_rate =
-                    omf_rat(obj, "OMFI:MDES:SampleRate").ok_or("OMF SMOB missing SampleRate")?;
-                let source_tb = omf_rat(obj, "OMFI:MDES:TimecodeRate").unwrap_or(frame_rate);
-                let source_df = omf_u8(obj, "OMFI:TCCP:Drop").unwrap_or(0) != 0;
-                let start_tc = omf_i64(obj, "OMFI:TCCP:Start").unwrap_or(0);
-                let dur = omf_rat(obj, "OMFI:MDES:Duration").ok_or("OMF SMOB missing Duration")?;
-                let linked = omf_u8(obj, "OMFI:FLOC:Linked").unwrap_or(0) != 0;
-                let _container =
-                    omf_str(obj, "OMFI:FLOC:Container").unwrap_or_else(|| "offline".to_owned());
-                let path_url = omf_str(obj, "OMFI:FLOC:PathName").unwrap_or_default();
-                let path = if linked && !path_url.is_empty() {
-                    Some(decode_file_url(&path_url)?)
+    for mob_id in mob_ids {
+        match bento.class_code(mob_id) {
+            Some(c) if &c == b"CMOB" => {
+                if cmob_id.is_none() {
+                    cmob_id = Some(mob_id);
+                }
+            }
+            Some(c) if &c == b"SMOB" => {
+                let name = bento
+                    .str_prop(mob_id, "OMFI:MOBJ:Name")
+                    .ok_or("OMF SMOB missing OMFI:MOBJ:Name")?;
+                if let Some(uid_raw) = bento.prop(mob_id, "OMFI:MOBJ:MobID") {
+                    if let Ok(uid) = <[u8; 12]>::try_from(uid_raw.get(0..12).unwrap_or(&[])) {
+                        uid_to_reel.insert(uid, name.clone());
+                    }
+                }
+                let attrs = bento.read_attrs(mob_id, "OMFI:MOBJ:UserAttributes");
+
+                let mdes_id = bento.obj_ref(mob_id, "OMFI:SMOB:MediaDescription");
+                let width = mdes_id
+                    .and_then(|id| bento.prop(id, "OMFI:DIDD:StoredWidth"))
+                    .and_then(|b| bento.read_u32(b))
+                    .unwrap_or(0);
+                let height = mdes_id
+                    .and_then(|id| bento.prop(id, "OMFI:DIDD:StoredHeight"))
+                    .and_then(|b| bento.read_u32(b))
+                    .unwrap_or(0);
+                let frame_rate = attrs
+                    .get("disc:frame_rate")
+                    .and_then(|s| parse_rate(s).ok())
+                    .or_else(|| mdes_id.and_then(|id| bento.rational_prop(id, "OMFI:DIDD:SampleRate")))
+                    .ok_or("OMF SMOB missing frame rate")?;
+
+                // Read reel Timecode slot (`TCCP`) when present.
+                let mut source_tb = frame_rate;
+                let mut source_df = false;
+                let mut start_tc = 0i64;
+                for slot_id in bento.obj_ref_array(mob_id, "OMFI:MOBJ:Slots") {
+                    if let Some(seg_id) = bento.obj_ref(slot_id, "OMFI:MSLT:Segment") {
+                        if bento.class_code(seg_id) == Some(*b"TCCP") {
+                            if let Some(er) = bento.rational_prop(slot_id, "OMFI:MSLT:EditRate") {
+                                source_tb = er;
+                            }
+                            if let Some(s) = bento
+                                .prop(seg_id, "OMFI:TCCP:Start")
+                                .and_then(|b| bento.read_i32(b))
+                            {
+                                start_tc = i64::from(s);
+                            }
+                            if let Some(d) = bento.prop(seg_id, "OMFI:TCCP:Drop").and_then(|b| b.first()) {
+                                source_df = *d != 0;
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = attrs.get("disc:timecode_rate").and_then(|s| parse_rate(s).ok()) {
+                    source_tb = s;
+                }
+                if let Some(s) = attrs.get("disc:start_tc").and_then(|s| s.parse::<i64>().ok()) {
+                    start_tc = s;
+                }
+
+                let mdes_len = mdes_id
+                    .and_then(|id| bento.prop(id, "OMFI:CPNT:Length"))
+                    .and_then(|b| bento.read_i32(b))
+                    .unwrap_or(1)
+                    .max(1);
+                let dur = attrs
+                    .get("disc:duration")
+                    .and_then(|s| parse_non_negative_rational(s).ok())
+                    .unwrap_or_else(|| Rational::from_int(i64::from(mdes_len)) / frame_rate);
+
+                let floc_path = mdes_id
+                    .and_then(|id| bento.obj_ref(id, "OMFI:MDES:Locator"))
+                    .and_then(|lid| bento.str_prop(lid, "OMFI:FLOC:PathName"))
+                    .unwrap_or_default();
+                let linked = attrs
+                    .get("disc:linked")
+                    .map(|v| v == "1")
+                    .unwrap_or_else(|| !floc_path.is_empty());
+                let path = if linked && !floc_path.is_empty() {
+                    Some(decode_file_url(&floc_path)?)
                 } else {
                     None
                 };
+
                 let mut audio = Vec::new();
-                if let Some(aj) = omf_str(obj, "OMFI:MDES:AudioTracks") {
-                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&aj) {
+                if let Some(aj) = attrs.get("disc:audio_tracks") {
+                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(aj) {
                         for item in items {
                             if let (Some(ch), Some(sr)) =
                                 (item["channels"].as_u64(), item["sample_rate"].as_u64())
@@ -2145,6 +3182,7 @@ fn parse_omf(bytes: &[u8]) -> R<ParsedAaf> {
                         }
                     }
                 }
+
                 reels.insert(
                     name,
                     ParsedReelRecord {
@@ -2161,79 +3199,297 @@ fn parse_omf(bytes: &[u8]) -> R<ParsedAaf> {
                     },
                 );
             }
-            b"SCLP" | b"EFFC" => {
-                let name = omf_str(obj, "OMFI:MOBJ:Name").ok_or("OMF clip missing name")?;
-                let reel = omf_str(obj, "OMFI:SCLP:Reel").ok_or("OMF clip missing reel")?;
-                let source_in = omf_i64(obj, "OMFI:SCLP:StartTime").unwrap_or(0);
-                let source_out = omf_i64(obj, "OMFI:SCLP:EndTime").unwrap_or(0);
-                let source_in_time =
-                    omf_rat(obj, "OMFI:SCLP:SourceInSec").ok_or("OMF clip missing SourceInSec")?;
-                let source_out_time = omf_rat(obj, "OMFI:SCLP:SourceOutSec")
-                    .ok_or("OMF clip missing SourceOutSec")?;
-                let record_in = omf_i64(obj, "OMFI:CPNT:RecordIn").unwrap_or(0);
-                let len = omf_i64(obj, "OMFI:CPNT:Length").ok_or("OMF clip missing Length")?;
-                let video_track = omf_u32(obj, "OMFI:TRKD:VideoTrack");
-                let audio_track = omf_u32(obj, "OMFI:TRKD:AudioTrack");
-                let channels: Vec<u32> = omf_str(obj, "OMFI:TRKD:Channels")
-                    .map(|s| {
-                        s.split(',')
-                            .filter_map(|p| p.trim().parse::<u32>().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let conform =
-                    omf_str(obj, "OMFI:SCLP:Conform").unwrap_or_else(|| "real_time".to_owned());
-                let retime =
-                    omf_str(obj, "OMFI:EFFC:Retime").and_then(|j| parse_retime_json(&j).ok());
-                let cdl = omf_str(obj, "OMFI:EFFC:CDL").and_then(|j| parse_cdl_json(&j).ok());
-                let comment = omf_str(obj, "OMFI:CPNT:Comment");
-                clips.push(ParsedClipRecord {
-                    name,
-                    reel,
-                    video_track,
-                    audio_track,
-                    channels,
-                    source_in,
-                    source_out,
-                    source_in_time,
-                    source_out_time,
-                    record_in,
-                    record_out: record_in + len,
-                    retime,
-                    conform,
-                    cdl,
-                    comment,
-                });
+            _ => {}
+        }
+    }
+
+    let cmob_id = cmob_id.ok_or("OMF HEAD missing CMOB CompositionMob")?;
+    let title = bento
+        .str_prop(cmob_id, "OMFI:MOBJ:Name")
+        .ok_or("OMF CMOB missing OMFI:MOBJ:Name")?;
+    let cmob_attrs = bento.read_attrs(cmob_id, "OMFI:MOBJ:UserAttributes");
+
+    let mut fps = cmob_attrs
+        .get("disc:fps")
+        .and_then(|s| parse_rate(s).ok());
+    let mut drop_frame = cmob_attrs.get("disc:drop_frame").map(|s| s == "1").unwrap_or(false);
+    let mut start = cmob_attrs
+        .get("disc:start")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut duration = cmob_attrs
+        .get("disc:duration")
+        .and_then(|s| s.parse::<i64>().ok());
+
+    let mut indexed_clips: BTreeMap<usize, ParsedClipRecord> = BTreeMap::new();
+    let mut fallback_clips: Vec<ParsedClipRecord> = Vec::new();
+    let mut parsed_transitions: Vec<Transition> = Vec::new();
+
+    for slot_id in bento.obj_ref_array(cmob_id, "OMFI:MOBJ:Slots") {
+        if fps.is_none() {
+            fps = bento.rational_prop(slot_id, "OMFI:MSLT:EditRate");
+        }
+        let Some(seg_id) = bento.obj_ref(slot_id, "OMFI:MSLT:Segment") else {
+            continue;
+        };
+        let trkd_id = bento.obj_ref(slot_id, "OMFI:MSLT:TrackDesc");
+        let track_name = trkd_id
+            .and_then(|id| bento.str_prop(id, "OMFI:TRKD:TrackName"))
+            .unwrap_or_default();
+        let phys_track = trkd_id
+            .and_then(|id| bento.prop(id, "OMFI:TRKD:PhysicalTrack"))
+            .and_then(|b| bento.read_u32(b))
+            .unwrap_or(1);
+
+        match bento.class_code(seg_id) {
+            Some(c) if &c == b"TCCP" => {
+                if let Some(s) = bento.prop(seg_id, "OMFI:TCCP:Start").and_then(|b| bento.read_i32(b)) {
+                    if !cmob_attrs.contains_key("disc:start") {
+                        start = i64::from(s);
+                    }
+                }
+                if let Some(d) = bento.prop(seg_id, "OMFI:TCCP:Drop").and_then(|b| b.first()) {
+                    if !cmob_attrs.contains_key("disc:drop_frame") {
+                        drop_frame = *d != 0;
+                    }
+                }
+                if duration.is_none() {
+                    if let Some(l) = bento
+                        .prop(seg_id, "OMFI:CPNT:Length")
+                        .and_then(|b| bento.read_i32(b))
+                    {
+                        duration = Some(i64::from(l));
+                    }
+                }
             }
-            b"TRAN" => {
-                let record_in = omf_i64(obj, "OMFI:CPNT:RecordIn").unwrap_or(0);
-                let duration = omf_i64(obj, "OMFI:CPNT:Length").unwrap_or(1);
-                transitions.push(Transition {
-                    kind: omf_str(obj, "OMFI:TRAN:Kind")
-                        .unwrap_or_else(|| "cross_dissolve".to_owned()),
-                    track_kind: omf_str(obj, "OMFI:TRAN:TrackKind")
-                        .unwrap_or_else(|| "video".to_owned()),
-                    track: omf_u32(obj, "OMFI:TRAN:Track").unwrap_or(1),
-                    record_in,
-                    duration,
-                    alignment: omf_str(obj, "OMFI:TRAN:Alignment")
-                        .unwrap_or_else(|| "center".to_owned()),
-                });
-            }
-            b"MRKR" => {
-                let record_in = omf_i64(obj, "OMFI:CPNT:RecordIn").unwrap_or(0);
-                let len = omf_i64(obj, "OMFI:CPNT:Length").unwrap_or(1);
-                marks.push(Mark {
-                    name: omf_str(obj, "OMFI:MOBJ:Name").unwrap_or_default(),
-                    chapter: omf_u8(obj, "OMFI:MRKR:Chapter").unwrap_or(0) != 0,
-                    record_in,
-                    record_out: record_in + len,
-                    comment: omf_str(obj, "OMFI:MRKR:Comment"),
-                });
+            Some(c) if &c == b"SEQU" => {
+                let is_video = track_name.starts_with('V')
+                    || bento
+                        .obj_ref(seg_id, "OMFI:CPNT:DataKind")
+                        .and_then(|d| bento.str_prop(d, "OMFI:DDEF:DataKindID"))
+                        .is_some_and(|k| k.contains("Picture"));
+                let mut cursor = start;
+                for comp_id in bento.obj_ref_array(seg_id, "OMFI:SEQU:Components") {
+                    match bento.class_code(comp_id) {
+                        Some(cc) if &cc == b"FILL" => {
+                            let flen = bento
+                                .prop(comp_id, "OMFI:CPNT:Length")
+                                .and_then(|b| bento.read_i32(b))
+                                .unwrap_or(0);
+                            cursor += i64::from(flen);
+                        }
+                        Some(cc) if &cc == b"TRAN" => {
+                            let t_attrs = bento.read_attrs(comp_id, "OMFI:CPNT:Attributes");
+                            let tdur = i64::from(
+                                bento
+                                    .prop(comp_id, "OMFI:CPNT:Length")
+                                    .and_then(|b| bento.read_i32(b))
+                                    .unwrap_or(1)
+                                    .max(1),
+                            );
+                            let rec_in = t_attrs
+                                .get("disc:record_in")
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(cursor);
+                            parsed_transitions.push(Transition {
+                                kind: t_attrs
+                                    .get("disc:kind")
+                                    .cloned()
+                                    .unwrap_or_else(|| "cross_dissolve".to_owned()),
+                                track_kind: if is_video { "video" } else { "audio" }.to_owned(),
+                                track: phys_track,
+                                record_in: rec_in,
+                                duration: tdur,
+                                alignment: t_attrs
+                                    .get("disc:alignment")
+                                    .cloned()
+                                    .unwrap_or_else(|| "center".to_owned()),
+                            });
+                        }
+                        Some(cc) if &cc == b"SCLP" || &cc == b"EFFC" => {
+                            let sclp_id = if &cc == b"EFFC" {
+                                bento
+                                    .obj_ref_array(comp_id, "OMFI:EFFC:Slots")
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(comp_id)
+                            } else {
+                                comp_id
+                            };
+                            let c_attrs = bento.read_attrs(sclp_id, "OMFI:CPNT:Attributes");
+                            let cname = bento
+                                .str_prop(sclp_id, "OMFI:CPNT:Name")
+                                .unwrap_or_else(|| "Clip".to_owned());
+                            let reel_name = bento
+                                .prop(sclp_id, "OMFI:SCLP:SourceID")
+                                .and_then(|raw| <[u8; 12]>::try_from(raw.get(0..12)?).ok())
+                                .and_then(|uid| uid_to_reel.get(&uid).cloned())
+                                .ok_or("OMF SCLP SourceID does not match any SMOB")?;
+                            let std_len = i64::from(
+                                bento
+                                    .prop(sclp_id, "OMFI:CPNT:Length")
+                                    .and_then(|b| bento.read_i32(b))
+                                    .unwrap_or(1)
+                                    .max(1),
+                            );
+                            let len = c_attrs
+                                .get("disc:record_len")
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(std_len);
+                            let record_in = c_attrs
+                                .get("disc:record_in")
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(cursor);
+                            let std_src_in = i64::from(
+                                bento
+                                    .prop(sclp_id, "OMFI:SCLP:StartTime")
+                                    .and_then(|b| bento.read_i32(b))
+                                    .unwrap_or(0),
+                            );
+                            let source_in = c_attrs
+                                .get("disc:source_in")
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(std_src_in);
+                            let source_out = c_attrs
+                                .get("disc:source_out")
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(source_in + len);
+                            let reel_fps = reels
+                                .get(&reel_name)
+                                .map(|r| r.frame_rate)
+                                .unwrap_or_else(|| fps.unwrap_or_else(|| Rational::from_int(25)));
+                            let source_in_time = c_attrs
+                                .get("disc:source_in_sec")
+                                .and_then(|s| parse_non_negative_rational(s).ok())
+                                .unwrap_or_else(|| Rational::from_int(source_in) / reel_fps);
+                            let source_out_time = c_attrs
+                                .get("disc:source_out_sec")
+                                .and_then(|s| parse_non_negative_rational(s).ok())
+                                .unwrap_or_else(|| Rational::from_int(source_out) / reel_fps);
+                            let conform = c_attrs
+                                .get("disc:conform")
+                                .cloned()
+                                .unwrap_or_else(|| "real_time".to_owned());
+                            let retime = c_attrs
+                                .get("disc:retime")
+                                .and_then(|j| parse_retime_json(j).ok());
+                            let cdl = c_attrs
+                                .get("disc:cdl")
+                                .and_then(|j| parse_cdl_json(j).ok());
+                            let comment = c_attrs.get("disc:comment").cloned();
+                            let channels: Vec<u32> = c_attrs
+                                .get("disc:channels")
+                                .map(|s| {
+                                    s.split(',')
+                                        .filter_map(|p| p.trim().parse::<u32>().ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            if let Some(cut_idx) = c_attrs
+                                .get("disc:cut_index")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                let entry = indexed_clips.entry(cut_idx).or_insert_with(|| {
+                                    ParsedClipRecord {
+                                        name: cname.clone(),
+                                        reel: reel_name.clone(),
+                                        video_track: None,
+                                        audio_track: None,
+                                        channels: Vec::new(),
+                                        source_in,
+                                        source_out,
+                                        source_in_time,
+                                        source_out_time,
+                                        record_in,
+                                        record_out: record_in + len,
+                                        retime: retime.clone(),
+                                        conform: conform.clone(),
+                                        cdl: cdl.clone(),
+                                        comment: comment.clone(),
+                                    }
+                                });
+                                if is_video {
+                                    entry.video_track = Some(phys_track);
+                                } else {
+                                    entry.audio_track = Some(phys_track);
+                                    if !channels.is_empty() {
+                                        entry.channels = channels;
+                                    }
+                                }
+                            } else {
+                                fallback_clips.push(ParsedClipRecord {
+                                    name: cname,
+                                    reel: reel_name,
+                                    video_track: is_video.then_some(phys_track),
+                                    audio_track: (!is_video).then_some(phys_track),
+                                    channels,
+                                    source_in,
+                                    source_out,
+                                    source_in_time,
+                                    source_out_time,
+                                    record_in,
+                                    record_out: record_in + len,
+                                    retime,
+                                    conform,
+                                    cdl,
+                                    comment,
+                                });
+                            }
+                            cursor = record_in + len;
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
     }
+
+    let fps = fps.ok_or("OMF CMOB missing EditRate")?;
+    let mut clips: Vec<ParsedClipRecord> = indexed_clips.into_values().collect();
+    clips.extend(fallback_clips);
+    let duration = duration.unwrap_or_else(|| {
+        clips
+            .iter()
+            .map(|c| c.record_out - start)
+            .max()
+            .unwrap_or(0)
+    });
+
+    let mut marks = Vec::new();
+    if let Some(mj) = cmob_attrs.get("disc:markers") {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(mj) {
+            for item in items {
+                marks.push(Mark {
+                    name: item["name"].as_str().unwrap_or_default().to_owned(),
+                    chapter: item["chapter"].as_bool().unwrap_or(false),
+                    record_in: item["record_in"].as_i64().unwrap_or(0),
+                    record_out: item["record_out"].as_i64().unwrap_or(1),
+                    comment: item["comment"].as_str().map(str::to_owned),
+                });
+            }
+        }
+    }
+
+    let transitions = if let Some(tj) = cmob_attrs.get("disc:transitions") {
+        let mut out = Vec::new();
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(tj) {
+            for item in items {
+                out.push(Transition {
+                    kind: item["kind"].as_str().unwrap_or("cross_dissolve").to_owned(),
+                    track_kind: item["track_kind"].as_str().unwrap_or("video").to_owned(),
+                    track: item["track"].as_u64().unwrap_or(1) as u32,
+                    record_in: item["record_in"].as_i64().unwrap_or(0),
+                    duration: item["duration"].as_i64().unwrap_or(1),
+                    alignment: item["alignment"].as_str().unwrap_or("center").to_owned(),
+                });
+            }
+        }
+        out
+    } else {
+        parsed_transitions
+    };
 
     Ok(ParsedAaf {
         title,
@@ -2279,7 +3535,7 @@ pub(crate) fn import_omf(bytes: &[u8]) -> R<Value> {
 }
 
 // ===========================================================================
-// 3. DaVinci Resolve Timeline `.drt` (Pure-Rust PKZIP + Resolve XML + OTIO)
+// 3. DRT Timeline Archive `.drt` (Pure-Rust PKZIP + Timeline XML + OTIO)
 // ===========================================================================
 
 fn crc32(data: &[u8]) -> u32 {
@@ -2379,6 +3635,7 @@ fn read_zip(bytes: &[u8]) -> R<BTreeMap<String, Vec<u8>>> {
     }
 
     let mut out = BTreeMap::new();
+    let mut cumulative_extracted = 0u64;
     let mut pos = cd_offset;
     for _ in 0..entry_count {
         if pos + 46 > cd_offset + cd_size {
@@ -2418,6 +3675,12 @@ fn read_zip(bytes: &[u8]) -> R<BTreeMap<String, Vec<u8>>> {
         if data_start.checked_add(comp_size).is_none_or(|e| e > cd_offset) {
             return Err("DRT ZIP member data out of bounds".to_owned());
         }
+        cumulative_extracted = cumulative_extracted.saturating_add(comp_size as u64);
+        check_import_memory_budget(
+            cumulative_extracted.saturating_add(bytes.len() as u64),
+            2,
+            "DRT archive member extraction",
+        )?;
         let payload = &bytes[data_start..data_start + comp_size];
         if crc32(payload) != expected_crc {
             return Err(format!("DRT ZIP CRC-32 mismatch on member {name:?}"));

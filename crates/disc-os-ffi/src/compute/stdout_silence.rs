@@ -116,12 +116,12 @@ mod os {
     use std::ptr::null_mut;
     use std::sync::OnceLock;
 
-    type Handle = isize;
+    type Handle = *mut c_void;
 
     const _: () = assert!(std::mem::size_of::<*mut c_void>() == std::mem::size_of::<Handle>());
 
     const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const INVALID_HANDLE_RAW: Handle = -1;
+    const INVALID_HANDLE_RAW: isize = -1;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
@@ -183,8 +183,8 @@ mod os {
     /// Process-lifetime Win32 `NUL` handle so any DLL dynamically loaded while
     /// stdout is silenced receives a permanently valid `NUL` sink even if its
     /// runtime caches `GetStdHandle(STD_OUTPUT_HANDLE)`.
-    fn persistent_nul_handle() -> Handle {
-        static NUL_HANDLE: OnceLock<Handle> = OnceLock::new();
+    fn persistent_nul_handle() -> isize {
+        static NUL_HANDLE: OnceLock<isize> = OnceLock::new();
         *NUL_HANDLE.get_or_init(|| {
             let nul_wide: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
             // SAFETY: `nul_wide` is a NUL-terminated UTF-16 device path ("NUL"),
@@ -197,8 +197,8 @@ mod os {
                     null_mut(),
                     OPEN_EXISTING,
                     FILE_ATTRIBUTE_NORMAL,
-                    0,
-                )
+                    null_mut(),
+                ) as isize
             }
         })
     }
@@ -214,7 +214,7 @@ mod os {
         // SAFETY: `GetStdHandle` and `_get_osfhandle(1)` query the current
         // Win32 standard output handle and CRT descriptor 1 handle without
         // mutating state; UCRT initializes FD 1 even in GUI subsystem apps.
-        let orig_std_raw = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let orig_std_raw = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) as isize };
         let orig_fd1_raw = unsafe { _get_osfhandle(1) };
 
         // Save CRT FD 1 only when it currently backs a real OS handle (>= 0).

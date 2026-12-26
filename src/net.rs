@@ -245,6 +245,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -292,7 +293,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["title"] = json!({"type":"string","minLength":0});
                 props["source"] = json!({"type":"string"});
                 props["content"] = json!({"type":"string"});
-                props["fcpxml_version"] = json!({"type":"string","enum":["1.12","1.11"]});
+                props["fcpxml_version"] = json!({"type":"string","enum":["1.15","1.14","1.13","1.12","1.11"]});
                 let positive = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
                 let text = json!({"type":"string"});
                 let boolean = json!({"type":"boolean"});
@@ -314,11 +315,11 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     "additionalProperties":reel,"items":named_reel});
                 let retime = json!({"type":"object","properties":{
                     "speed":{"type":["string","number"]},
-                    "frame_sampling":{"type":"string","enum":["floor","nearest-neighbor","frame-blending","optical-flow","optical-flow-frc"]},
+                    "frame_sampling":{"type":"string","enum":["floor","nearest-neighbor","frame-blending","optical-flow","optical-flow-frc","vsa-motion-blur"]},
                     "preserves_pitch":boolean,
                     "keyframes":{"type":"array","minItems":2,"items":{
                         "type":"object","required":["record_offset","source_time"],
-                        "properties":{"record_offset":text,"source_time":text,"interp":{"type":"string","enum":["linear","smooth","smooth2"]}}
+                        "properties":{"record_offset":text,"source_time":text,"interp":{"type":"string","enum":["linear","smooth","smooth2","hold","bezier","passthrough"]}}
                     }}
                 }});
                 let triple = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});

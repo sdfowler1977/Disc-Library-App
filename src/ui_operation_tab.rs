@@ -798,6 +798,65 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Broadcast capture: {} station(s)  ·  {} timer(s)  ·  {} podcast(s)  ·  {} wish-list rule(s)",
+                    response["station_count"].as_u64().unwrap_or(0),
+                    response["timer_count"].as_u64().unwrap_or(0),
+                    response["podcast_count"].as_u64().unwrap_or(0),
+                    response["wishlist_count"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(dir) = response["output_dir"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Capture folder: {dir}"));
+            }
+        }
+        "radio_record" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recorded {} station(s)  ·  {} track(s) captured",
+                    response["parallel_stations"].as_u64().unwrap_or(0),
+                    response["total_tracks"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(hits) = response["wishlist_matches"].as_array() {
+                if !hits.is_empty() {
+                    push_wrapped(&mut lines, format!("Wish-list matches fulfilled: {}", hits.len()));
+                }
+            }
+        }
+        "podcast_sync" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Podcast sync complete  ·  {} new episode(s) downloaded",
+                    response["episodes_downloaded"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "timer_run_due" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Scheduled timers evaluated  ·  {} executed",
+                    response["executed_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        _ => {
+            push_wrapped(&mut lines, format!("Broadcast capture action '{action}' completed"));
+        }
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -4034,6 +4093,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "broadcast_capture" {
+            let lines = format_broadcast_capture_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -4732,6 +4797,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -8172,7 +8238,7 @@ mod operation_tests {
             assert!(!interchange_lines(result).is_empty());
         }
         let text = std::fs::read_to_string(&project).unwrap();
-        assert!(text.contains("<fcpxml version=\"1.12\">"), "{text}");
+        assert!(text.contains("<fcpxml version=\"1.15\">"), "{text}");
         assert!(text.contains("name=\"SourceA\"") && text.contains("value=\"Cue\""), "{text}");
         assert!(app.operation.result.contains("50 frames"));
         if let Some(path) = std::env::var_os("DISC_LIBRARY_INTERCHANGE_SNAPSHOT") {
@@ -12696,5 +12762,57 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn nle_export_and_broadcast_capture_render_at_1440p_and_4k_and_format_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ops-nle-broadcast-1440p-4k");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        // 1. Verify NLE export and Broadcast Capture panels render cleanly at 1440p and 4K (R6).
+        for (w, h) in [(2560i32, 1440i32), (3840i32, 2160i32)] {
+            for kind in ["nle_export", "broadcast_capture"] {
+                app.action(&format!("op:kind:{kind}")).unwrap();
+                let mut canvas = Canvas::new(w, h);
+                app.draw(&mut canvas);
+                assert!(
+                    !app.hits.is_empty(),
+                    "{kind} must emit interactive controls at {w}x{h}"
+                );
+                for hit in &app.hits {
+                    assert!(
+                        hit.x + hit.w <= w && hit.y + hit.h <= h,
+                        "{kind} control {:?} clips outside {w}x{h}: {:?}",
+                        hit.action,
+                        (hit.x, hit.y, hit.w, hit.h)
+                    );
+                }
+            }
+        }
+
+        // 2. Verify broadcast_capture executes through the Operations panel and formats cleanly.
+        app.action("op:kind:broadcast_capture").unwrap();
+        app.action("op:action:status").unwrap();
+        let mut canvas = Canvas::new(2560, 1440);
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "broadcast_capture status failed: {}",
+            app.operation.result
+        );
+        let (lines, heading) = operation_result_lines(
+            "broadcast_capture",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("broadcast_capture formats human-readable lines");
+        assert_eq!(heading, "Details");
+        assert!(lines[0].starts_with("Broadcast capture:"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "broadcast_capture formatter leaked raw JSON: {lines:?}"
+        );
     }
 }

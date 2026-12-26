@@ -341,17 +341,17 @@ fn every_format_writes_a_real_document() {
     assert!(xmeml.contains("<channelgroup>"), "{xmeml}");
     assert!(xmeml.contains("<name>1,2</name>"), "{xmeml}");
 
-    // The project document is FCPXML 1.12 with a resource per reel and one
+    // The project document is FCPXML 1.15 with a resource per reel and one
     // story element per cut.
     let mut request = sequence(clip.clone());
     request["format"] = json!("fcpxml");
     request["output"] = json!(work.join("demo.fcpxml").display().to_string());
     let receipt = export(&data, &request);
     assert_eq!(receipt["format"], "fcpxml");
-    assert_eq!(receipt["fcpxml_version"], "1.12");
+    assert_eq!(receipt["fcpxml_version"], "1.15");
     assert_eq!(receipt["validation"], "passed");
     let fcpxml = xml_text(&work.join("demo.fcpxml"));
-    assert!(fcpxml.contains("<fcpxml version=\"1.12\">"), "{fcpxml}");
+    assert!(fcpxml.contains("<fcpxml version=\"1.15\">"), "{fcpxml}");
     assert!(fcpxml.contains("<format id=\"r1\""), "{fcpxml}");
     assert!(fcpxml.contains("<asset id=\"a1\" name=\"A\""), "{fcpxml}");
     assert_eq!(
@@ -1161,13 +1161,13 @@ fn fcpxml_112_preserves_multi_lane_tracks_and_retime_timemap() {
 
     let receipt = export(&data, &req);
     assert_eq!(receipt["validation"], "passed");
-    assert_eq!(receipt["fcpxml_version"], "1.12");
+    assert_eq!(receipt["fcpxml_version"], "1.15");
     assert_eq!(receipt["retimed_clips"], 2);
     assert_eq!(receipt["offline_reels"], 2);
     assert_eq!(receipt["media_status"], "offline_only");
 
     let xml = xml_text(&out_path);
-    assert!(xml.contains("<fcpxml version=\"1.12\">"), "{xml}");
+    assert!(xml.contains("<fcpxml version=\"1.15\">"), "{xml}");
     assert!(xml.contains("lane=\"1\""), "V2 must map to lane 1: {xml}");
     assert!(xml.contains("lane=\"2\""), "V3 must map to lane 2: {xml}");
     assert!(xml.contains("lane=\"-2\""), "A2 must map to lane -2: {xml}");
@@ -1813,4 +1813,273 @@ fn linked_media_probing_supports_mp4_mkv_avi_mxf_and_wav_and_surfaces_offline_st
     let mut bad_wav = req.clone();
     bad_wav["clips"][4]["video_track"] = json!(2);
     assert!(refuses(&data, &bad_wav).contains("audio-only"));
+}
+
+#[test]
+fn omfi_bento_10d5_passes_independent_binary_container_validation() {
+    use std::collections::HashMap;
+
+    let work = workspace("omfi-bento-validator");
+    let data = work.join("data");
+    let out_omf = work.join("conforming.omf");
+
+    let req = json!({
+        "title": "BentoConformingEdit",
+        "format": "omf",
+        "timebase": "25",
+        "output": out_omf.display().to_string(),
+        "reels": {
+            "A001": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "20", "audio": [{"channels": 2, "sample_rate": 48000, "bit_depth": 24}]}
+        },
+        "clips": [
+            {"name": "Opening", "reel": "A001", "video_track": 1, "audio_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:04:00", "record_in": "00:00:00:00"},
+            {"name": "FollowUp", "reel": "A001", "video_track": 1, "audio_track": 1, "source_in": "00:00:05:00", "source_out": "00:00:09:00", "record_in": "00:00:04:00"}
+        ],
+        "markers": [
+            {"name": "IntroCue", "time": "00:00:01:00", "kind": "chapter", "comment": "Start"}
+        ]
+    });
+    let receipt = export(&data, &req);
+    assert_eq!(receipt["validation"], "passed");
+
+    // Independent Bento 1.0d5 / OMFI 2.1 structural parser (does NOT call nle_export).
+    let bytes = fs::read(&out_omf).expect("read exported OMF");
+    assert!(bytes.len() > 24, "OMF must exceed 24-byte Bento label");
+    let label = &bytes[bytes.len() - 24..];
+    assert_eq!(
+        &label[0..8],
+        b"\xA4CM\xA5Hdr\xD7",
+        "EOF 24-byte trailer must carry standard Bento 1.0d5 magic"
+    );
+    let flags = u16::from_be_bytes([label[8], label[9]]);
+    let block_kb = u16::from_be_bytes([label[10], label[11]]);
+    let major = u16::from_be_bytes([label[12], label[13]]);
+    let minor = u16::from_be_bytes([label[14], label[15]]);
+    let toc_offset = u32::from_be_bytes([label[16], label[17], label[18], label[19]]) as usize;
+    let toc_size = u32::from_be_bytes([label[20], label[21], label[22], label[23]]) as usize;
+    assert_eq!(flags, 0);
+    assert_eq!(block_kb, 4, "Bento block size must be 4 KiB (4 * 1024)");
+    assert_eq!((major, minor), (2, 0), "Bento TOC format must be major=2, minor=0 (V2 compressed)");
+    assert!(toc_offset + toc_size <= bytes.len() - 24);
+
+    // Independently decode Bento V2 TOC bytecodes into (obj_id, prop_id) -> (type_id, payload).
+    let block_bytes = usize::from(block_kb) * 1024;
+    let toc = &bytes[toc_offset..toc_offset + toc_size];
+    let mut pos = 0usize;
+    let mut cur_obj = 0u32;
+    let mut cur_prop = 0u32;
+    let mut cur_type = 0u32;
+    let mut props: HashMap<(u32, u32), (u32, Vec<u8>)> = HashMap::new();
+    let rd_u32 = |buf: &[u8], o: usize| u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+
+    while pos < toc.len() {
+        let code = toc[pos];
+        pos += 1;
+        match code {
+            0xFF => {}
+            24 => {
+                // eEndOfBuffer: advance to next Bento block boundary
+                let rem = pos % block_bytes;
+                if rem != 0 {
+                    pos += block_bytes - rem;
+                }
+            }
+            1 => {
+                // eNewObject
+                cur_obj = rd_u32(toc, pos);
+                cur_prop = rd_u32(toc, pos + 4);
+                cur_type = rd_u32(toc, pos + 8);
+                pos += 12;
+            }
+            2 => {
+                // eNewProperty
+                cur_prop = rd_u32(toc, pos);
+                cur_type = rd_u32(toc, pos + 4);
+                pos += 8;
+            }
+            3 => {
+                // eNewType
+                cur_type = rd_u32(toc, pos);
+                pos += 4;
+            }
+            4 => {
+                // eExplicitGen
+                pos += 4;
+            }
+            5 => {
+                // eOffset4Len4
+                let off = rd_u32(toc, pos) as usize;
+                let len = rd_u32(toc, pos + 4) as usize;
+                pos += 8;
+                props.insert((cur_obj, cur_prop), (cur_type, bytes[off..off + len].to_vec()));
+            }
+            9 => {
+                // eImmediate0
+                props.insert((cur_obj, cur_prop), (cur_type, Vec::new()));
+            }
+            10..=13 => {
+                // eImmediate1..4
+                let n = usize::from(code - 9);
+                props.insert((cur_obj, cur_prop), (cur_type, toc[pos..pos + n].to_vec()));
+                pos += 4;
+            }
+            other => panic!("unexpected Bento V2 TOC opcode {other} at offset {pos}"),
+        }
+    }
+
+    // Resolve Global Property Names (standard Bento prop 24).
+    let mut prop_id_by_name: HashMap<String, u32> = HashMap::new();
+    for (&(oid, pid), (_, data)) in &props {
+        if pid == 24 {
+            let s = String::from_utf8_lossy(data)
+                .trim_end_matches('\0')
+                .to_owned();
+            prop_id_by_name.insert(s, oid);
+        }
+    }
+    let get_prop = |oid: u32, name: &str| -> &[u8] {
+        let pid = *prop_id_by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("missing OMFI global property {name}"));
+        props
+            .get(&(oid, pid))
+            .map(|(_, d)| d.as_slice())
+            .unwrap_or_else(|| panic!("object {oid} missing property {name} (pid={pid})"))
+    };
+
+    // Object 1 MUST be OMFI HEAD with ByteOrder=MM, Version=(2,1), and Mobs ObjRefArray.
+    assert_eq!(get_prop(1, "OMFI:OOBJ:ObjClass"), b"HEAD");
+    assert_eq!(get_prop(1, "OMFI:HEAD:ByteOrder"), b"MM");
+    assert_eq!(get_prop(1, "OMFI:HEAD:Version"), &[2, 1]);
+    let mobs_raw = get_prop(1, "OMFI:HEAD:Mobs");
+    let mob_count = u16::from_be_bytes([mobs_raw[0], mobs_raw[1]]) as usize;
+    assert!(mob_count >= 2, "OMFI HEAD must reference CMOB and SMOB objects");
+    let mut classes = Vec::new();
+    for i in 0..mob_count {
+        let off = 2 + i * 4;
+        let mob_oid = rd_u32(mobs_raw, off);
+        classes.push(String::from_utf8_lossy(get_prop(mob_oid, "OMFI:OOBJ:ObjClass")).into_owned());
+    }
+    assert!(classes.contains(&"CMOB".to_owned()), "expected CMOB in HEAD:Mobs: {classes:?}");
+    assert!(classes.contains(&"SMOB".to_owned()), "expected SMOB in HEAD:Mobs: {classes:?}");
+}
+
+#[test]
+fn fcpxml_115_supports_high_frame_rate_vsa_motion_blur_and_bezier_retime_with_legacy_downgrade() {
+    let work = workspace("fcpxml-115-hfr");
+    let data = work.join("data");
+    let out_115 = work.join("edit_115.fcpxml");
+    let out_112 = work.join("edit_112.fcpxml");
+
+    let req_115 = json!({
+        "title": "HighFrameRateMaster",
+        "format": "fcpxml",
+        "fcpxml_version": "1.15",
+        "timebase": "60",
+        "output": out_115.display().to_string(),
+        "reels": {
+            "HFR": {"width": 3840, "height": 2160, "frame_rate": "120", "duration": "10"}
+        },
+        "clips": [{
+            "name": "SlowMo120",
+            "reel": "HFR",
+            "video_track": 1,
+            "source_in": "00:00:00:00",
+            "source_out": "00:00:02:00",
+            "record_in": "00:00:00:00",
+            "record_out": "00:00:04:00",
+            "retime": {
+                "frame_sampling": "vsa-motion-blur",
+                "keyframes": [
+                    {"record_offset": "0s", "source_time": "0s", "interp": "bezier"},
+                    {"record_offset": "4s", "source_time": "2s", "interp": "hold"}
+                ]
+            }
+        }]
+    });
+    let r115 = export(&data, &req_115);
+    assert_eq!(r115["fcpxml_version"], "1.15");
+    let xml115 = xml_text(&out_115);
+    assert!(xml115.contains("<fcpxml version=\"1.15\">"), "{xml115}");
+    assert!(xml115.contains("frameSampling=\"vsa-motion-blur\""), "{xml115}");
+    assert!(xml115.contains("interp=\"bezier\""), "{xml115}");
+    assert!(xml115.contains("interp=\"hold\""), "{xml115}");
+    assert!(xml115.contains("FFVideoFormatRateUHD2160p120"), "{xml115}");
+    assert!(xml115.contains("srcFrameRate=\"120\""), "{xml115}");
+
+    // Explicit legacy FCPXML 1.12 cleanly downgrades 1.15-only tokens while staying valid!
+    let mut req_112 = req_115.clone();
+    req_112["fcpxml_version"] = json!("1.12");
+    req_112["output"] = json!(out_112.display().to_string());
+    let r112 = export(&data, &req_112);
+    assert_eq!(r112["fcpxml_version"], "1.12");
+    let xml112 = xml_text(&out_112);
+    assert!(xml112.contains("<fcpxml version=\"1.12\">"), "{xml112}");
+    assert!(xml112.contains("frameSampling=\"optical-flow\""), "{xml112}");
+    assert!(xml112.contains("interp=\"smooth2\""), "{xml112}");
+}
+
+#[test]
+fn import_project_respects_r16_standard_memory_ceiling_and_yolo_uncapped() {
+    let work = workspace("import-r16-budget");
+    let data = work.join("data");
+    let out_edl = work.join("sample.edl");
+    let req = json!({
+        "title": "BudgetTest",
+        "format": "edl",
+        "timebase": "25",
+        "output": out_edl.display().to_string(),
+        "reels": {"R1": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "10"}},
+        "clips": [{
+            "name": "Shot1",
+            "reel": "R1",
+            "video_track": 1,
+            "source_in": "00:00:00:00",
+            "source_out": "00:00:02:00",
+            "record_in": "00:00:00:00"
+        }]
+    });
+    let _ = export(&data, &req);
+
+    // Import succeeds under default Standard budget.
+    let imported = export(
+        &data,
+        &json!({
+            "action": "import",
+            "source": out_edl.display().to_string()
+        }),
+    );
+    assert_eq!(imported["action"], "import");
+    assert_eq!(imported["source_format"], "edl");
+
+    // Verify in-process R16 memory-budget refusal under tight Standard ceiling vs YOLO mode!
+    let prev = disc_library::memory_budget::shared_config();
+    disc_library::memory_budget::set_shared_config(disc_library::memory_budget::BudgetConfig {
+        mode: disc_library::memory_budget::ResourceMode::Standard,
+        ceiling: disc_library::memory_budget::Ceiling::Bytes(64),
+        reserve: None,
+    });
+    let refused = disc_library::nle_export::operation(&json!({
+        "action": "import",
+        "source": out_edl.display().to_string()
+    }));
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("memory ceiling")),
+        "tight Standard budget must refuse oversized import: {refused:?}"
+    );
+
+    disc_library::memory_budget::set_shared_config(
+        disc_library::memory_budget::BudgetConfig::new(
+            disc_library::memory_budget::ResourceMode::Yolo,
+        ),
+    );
+    let yolo_ok = disc_library::nle_export::operation(&json!({
+        "action": "import",
+        "source": out_edl.display().to_string()
+    }));
+    disc_library::memory_budget::set_shared_config(prev);
+    assert!(
+        yolo_ok.is_ok(),
+        "YOLO mode must lift the import memory ceiling: {yolo_ok:?}"
+    );
 }

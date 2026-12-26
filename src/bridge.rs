@@ -6208,6 +6208,46 @@ impl Desktop {
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
+            } else if name == "broadcast_capture" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": disc_library::broadcast_capture::ACTIONS
+                    },
+                    "data_dir": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": ["source", "mp3", "aac", "flac", "wav", "ogg", "opus", "m4a"]},
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "urls": {"type": "array", "items": {"type": "string"}},
+                    "stations": {"type": "array"},
+                    "genre": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "favorite": {"type": "boolean"},
+                    "duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_bytes": {"type": "integer", "minimum": 0},
+                    "max_tracks": {"type": "integer", "minimum": 0},
+                    "split_tracks": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1},
+                    "kind": {"type": "string", "enum": ["radio", "podcast"]},
+                    "target": {"type": "string"},
+                    "schedule": {"type": "string", "enum": ["once", "daily", "weekly", "weekdays", "weekends"]},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "enabled": {"type": "boolean"},
+                    "dry_run": {"type": "boolean"},
+                    "max_episodes": {"type": "integer", "minimum": 0},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "keyword": {"type": "string"},
+                    "min_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "max_captures": {"type": "integer", "minimum": 0}
+                });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6422,6 +6462,7 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "broadcast_capture"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

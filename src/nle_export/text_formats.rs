@@ -1,5 +1,5 @@
-//! OpenTimelineIO (`.otio`), Avid Log Exchange (`.ale`), ASC CDL 1.2 (`.cdl`),
-//! and project importers for EDL, XMEML, FCPXML (1.12 and legacy 1.11/1.10),
+//! OpenTimelineIO (`.otio`), ALE metadata table (`.ale`), ASC CDL 1.2 (`.cdl`),
+//! and project importers for EDL, XMEML, FCPXML (1.15 and legacy 1.14/1.13/1.12/1.11/1.10/1.9),
 //! OTIO, ALE, and CDL.
 
 use std::collections::BTreeMap;
@@ -983,7 +983,7 @@ pub(crate) fn import_otio(bytes: &[u8]) -> R<Value> {
 }
 
 // ===========================================================================
-// 2. Avid Log Exchange (`.ale`)
+// 2. ALE Metadata Table (`.ale`)
 // ===========================================================================
 
 const ALE_COLUMNS: [&str; 19] = [
@@ -1616,7 +1616,7 @@ pub(crate) fn import_cdl(bytes: &[u8]) -> R<Value> {
 }
 
 // ===========================================================================
-// 4. Importers for EDL, XMEML, and FCPXML (1.12 + legacy 1.11 / 1.10 / 1.9)
+// 4. Importers for EDL, XMEML, and FCPXML (1.15 + legacy 1.14..1.9)
 // ===========================================================================
 
 pub(crate) fn import_edl(bytes: &[u8], fallback_tb: Option<&str>) -> R<Value> {
@@ -2174,7 +2174,7 @@ pub(crate) fn import_xmeml(bytes: &[u8]) -> R<Value> {
     )
 }
 
-/// Imports FCPXML 1.12 (as well as legacy 1.11 / 1.10 / 1.9) back into a
+/// Imports FCPXML 1.15 (as well as legacy 1.14 / 1.13 / 1.12 / 1.11 / 1.10 / 1.9) back into a
 /// canonical sequence payload.
 pub(crate) fn import_fcpxml(bytes: &[u8]) -> R<Value> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("FCPXML is not UTF-8: {e}"))?;
@@ -2182,8 +2182,11 @@ pub(crate) fn import_fcpxml(bytes: &[u8]) -> R<Value> {
     if doc.name != "fcpxml" {
         return Err(format!("root element is {:?}, not fcpxml", doc.name));
     }
-    let schema_ver = doc.attribute("version").unwrap_or("1.12").to_owned();
-    if !matches!(schema_ver.as_str(), "1.12" | "1.11" | "1.10" | "1.9") {
+    let schema_ver = doc.attribute("version").unwrap_or("1.15").to_owned();
+    if !matches!(
+        schema_ver.as_str(),
+        "1.15" | "1.14" | "1.13" | "1.12" | "1.11" | "1.10" | "1.9"
+    ) {
         return Err(format!("unsupported FCPXML schema {schema_ver:?}"));
     }
 

@@ -75,3 +75,60 @@ pub fn mci_send_string(command: &str) -> u32 {
     // SAFETY: w is a NUL-terminated UTF-16 command string and return buffer length is 0 (NULL buffer).
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
+
+/// Eject a Linux optical block device directly via kernel CD-ROM ioctls
+/// (`CDROM_LOCKDOOR` unlock + `CDROMEJECT`), with zero external process invocation.
+#[cfg(target_os = "linux")]
+pub fn eject_optical_device(dev: &std::path::Path, mount_point: Option<&std::path::Path>) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_ulong, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const O_RDONLY: c_int = 0;
+    const O_NONBLOCK: c_int = 0o4000;
+    const CDROMEJECT: c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: c_ulong = 0x5329;
+    const MNT_DETACH: c_int = 2;
+
+    extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    }
+
+    if let Some(mp) = mount_point {
+        if let Ok(mp_c) = CString::new(mp.as_os_str().as_bytes()) {
+            // Best-effort lazy unmount if the caller holds permission; ignore EPERM.
+            // SAFETY: mp_c is a valid NUL-terminated C path string.
+            let _ = unsafe { umount2(mp_c.as_ptr(), MNT_DETACH) };
+        }
+    }
+
+    let dev_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| "Optical device path contains NUL".to_owned())?;
+    // SAFETY: dev_c is a valid NUL-terminated C path string.
+    let fd = unsafe { open(dev_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
+    if fd < 0 {
+        return Err(format!(
+            "Cannot open optical device {}: {}",
+            dev.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // Unlock the tray door first (ignore failure on drives that do not support door lock).
+    // SAFETY: fd is an open optical block device descriptor; CDROM_LOCKDOOR takes an integer flag (0 = unlock).
+    let _ = unsafe { ioctl(fd, CDROM_LOCKDOOR, 0 as c_int) };
+    // SAFETY: fd is an open optical block device descriptor; CDROMEJECT takes no extra arguments.
+    let res = unsafe { ioctl(fd, CDROMEJECT, 0 as c_int) };
+    let err = if res < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: fd is owned by this function and closed once.
+    unsafe { close(fd) };
+    match err {
+        None => Ok(()),
+        Some(e) => Err(format!("Optical eject ioctl failed on {}: {e}", dev.display())),
+    }
+}

@@ -188,6 +188,8 @@ impl ProTuning {
             tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
                 "cbr" => RateControlMode::Cbr,
                 "cqp" => RateControlMode::Cqp { qp },
+                "crf" => RateControlMode::Crf { crf: qp },
+                "vbr_2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
                 _ => RateControlMode::Vbr,
             };
         }

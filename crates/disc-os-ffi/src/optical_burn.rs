@@ -1501,8 +1501,8 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    type Handle = isize;
-    const INVALID_HANDLE_VALUE: Handle = -1;
+    type Handle = *mut std::ffi::c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as *mut std::ffi::c_void;
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -1583,7 +1583,7 @@ mod platform {
                     std::ptr::null_mut(),
                     OPEN_EXISTING,
                     0,
-                    0,
+                    std::ptr::null_mut(),
                 )
             };
             if h == INVALID_HANDLE_VALUE {
@@ -1822,7 +1822,7 @@ mod platform {
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
                 0,
-                0,
+                std::ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
@@ -2617,7 +2617,7 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             file_index_low: u32,
         }
 
-        type Handle = isize;
+        type Handle = *mut std::ffi::c_void;
 
         extern "system" {
             fn CreateFileW(
@@ -2636,7 +2636,7 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         }
 
-        const INVALID_HANDLE: Handle = -1;
+        const INVALID_HANDLE: Handle = -1isize as *mut std::ffi::c_void;
         const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
         const OPEN_EXISTING: u32 = 3;
         const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -2658,7 +2658,7 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
                     std::ptr::null_mut(),
                     OPEN_EXISTING,
                     flags,
-                    0,
+                    std::ptr::null_mut(),
                 )
             };
             if h == INVALID_HANDLE {

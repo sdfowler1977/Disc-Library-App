@@ -1678,7 +1678,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
-            Rule::Choice(&["vbr", "cbr", "cqp"]),
+            Rule::Choice(&["vbr", "vbr_2pass", "cbr", "cqp", "crf"]),
             PROFESSIONAL_ONLY,
             2,
         ),
@@ -3758,6 +3758,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "broadcast_capture",
+        "Internet radio ICY recording, multi-station capture, recording timers, podcast RSS/Atom sync, and wish-list auto-capture (action, url, stations, id, name, schedule, start_epoch_secs, duration_seconds, artist, title, keyword, output_dir, output_format)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
@@ -4545,25 +4550,61 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "stream.protocol",
             "Stream transport protocol",
             "rtmps",
-            &["rtmp", "rtmps", "srt", "custom"],
+            &["rtmp", "rtmps", "srt", "whip", "custom"],
+        ),
+        (
+            "stream.video_encoder",
+            "Independent stream video encoder codec",
+            "h264",
+            &["auto", "h264", "hevc", "av1"],
+        ),
+        (
+            "stream.rate_control",
+            "Independent stream video rate control",
+            "cbr",
+            &["cbr", "vbr", "cqp", "crf", "abr"],
+        ),
+        (
+            "stream.encoder_preset",
+            "Independent stream encoder speed and quality preset",
+            "low_latency",
+            &["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"],
+        ),
+        (
+            "stream.profile",
+            "Independent stream video bitstream profile",
+            "high",
+            &["baseline", "main", "high", "main10"],
+        ),
+        (
+            "stream.multipass",
+            "Independent stream multipass encoding mode",
+            "single",
+            &["single", "quarter_res", "full_res"],
+        ),
+        (
+            "stream.audio_encoder",
+            "Independent stream audio encoder",
+            "aac",
+            &["aac", "opus", "pcm"],
         ),
         (
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
+            &["hybrid_mp4", "mp4", "mkv", "webm", "mov", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &["auto", "h264", "hevc", "av1", "h264_intra", "hevc_intra", "prores", "dnxhr"],
         ),
         (
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+            &["cbr", "vbr", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",
@@ -4581,7 +4622,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.multipass",
             "Multipass encoding mode",
             "single",
-            &["single", "quarter_res", "full_res"],
+            &["single", "quarter_res", "full_res", "two_pass"],
         ),
         (
             "output.split_mode",
@@ -4729,7 +4770,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "nle.proxy_codec",
             "Proxy media codec",
             "h264_intra",
-            &["h264_intra", "hevc_intra"],
+            &["h264_intra", "hevc_intra", "prores", "dnxhr"],
         ),
         (
             "nle.proxy_resolution",
@@ -4852,6 +4893,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "cc1",
             &["cc1", "cc2", "cc3", "cc4", "708"],
         ),
+        (
+            "broadcast.output_format",
+            "Default broadcast radio and podcast output format",
+            "source",
+            &["source", "mp3", "aac", "flac", "wav", "ogg", "opus", "m4a"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4878,6 +4925,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("stream.use_recording_encoder", "Share recording encoder for streaming instead of independent stream encoder", false),
+        ("stream.rescale_enabled", "Rescale stream video independently of recording output", false),
+        ("stream.psycho_visual_tuning", "Psychovisual stream encoder tuning", true),
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
@@ -4916,6 +4966,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("broadcast.split_tracks", "Split internet radio streams on ICY title changes", true),
+        ("broadcast.write_tags", "Embed metadata tags in captured broadcast tracks", true),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -4936,6 +4988,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("stream.video_bitrate_kbps", "Independent stream video bitrate", 6000, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.video_max_bitrate_kbps", "Independent stream peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("stream.buffer_size_kbps", "Independent stream VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("stream.qp_crf", "Independent stream constant quality QP / CRF level", 20, Unit::Level, Rule::NonNegative),
+        ("stream.keyframe_interval_sec", "Independent stream keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
+        ("stream.bframes", "Independent stream consecutive B-frames", 2, Unit::Count, Rule::NonNegative),
+        ("stream.lookahead_frames", "Independent stream encoder lookahead frames", 0, Unit::Count, Rule::NonNegative),
+        ("stream.rescale_width", "Independent stream rescale width", 1920, Unit::Pixels, Rule::PictureSize),
+        ("stream.rescale_height", "Independent stream rescale height", 1080, Unit::Pixels, Rule::PictureSize),
+        ("stream.audio_bitrate_kbps", "Independent stream audio bitrate", 160, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_1_bitrate_kbps", "Audio track 1 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_2_bitrate_kbps", "Audio track 2 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_3_bitrate_kbps", "Audio track 3 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_4_bitrate_kbps", "Audio track 4 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_5_bitrate_kbps", "Audio track 5 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.track_6_bitrate_kbps", "Audio track 6 bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -4968,6 +5036,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("broadcast.max_parallel_stations", "Maximum simultaneous internet radio stations", 4, Unit::Count, Rule::Positive),
+        ("broadcast.timeout_seconds", "Broadcast HTTP/ICY connect and read timeout", 15, Unit::Seconds, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -5009,6 +5079,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
         ("output.directory", "Recording output folder", ""),
+        ("broadcast.output_dir", "Broadcast radio, podcast, and wish-list capture folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
@@ -5017,6 +5088,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.track_1_name", "Audio track 1 label", "Track 1"),
+        ("audio.track_2_name", "Audio track 2 label", "Track 2"),
+        ("audio.track_3_name", "Audio track 3 label", "Track 3"),
+        ("audio.track_4_name", "Audio track 4 label", "Track 4"),
+        ("audio.track_5_name", "Audio track 5 label", "Track 5"),
+        ("audio.track_6_name", "Audio track 6 label", "Track 6"),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
@@ -5179,6 +5256,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
+        || key.starts_with("broadcast.")
+        || key == "broadcast_capture"
         || key.starts_with("srt.")
         || key.starts_with("captions.")
         || key.starts_with("studio.")
