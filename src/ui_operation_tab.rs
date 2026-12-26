@@ -5316,7 +5316,7 @@ impl App {
             return Ok(());
         }
         if key == "op:hdr_widget:reset" {
-            let mut controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+            let mut controls = crate::hdr_replay_widgets::ToneMapControls::new();
             controls.reset();
             let gamut = controls.gamut_mode().to_owned();
             if self.operation.kind == "hdr_tone_map" {
@@ -6146,8 +6146,8 @@ impl App {
             }
         }
         if matches!(self.operation.kind, "hdr_tone_map" | "hdr_gainmap") {
-            let decl = crate::dazzle_hdr_replay_widgets::hdr_tonemap_declaration();
-            let mut controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+            let decl = crate::hdr_replay_widgets::hdr_tonemap_declaration();
+            let mut controls = crate::hdr_replay_widgets::ToneMapControls::new();
             let default_src = if self.operation.kind == "hdr_tone_map" {
                 controls.target_peak_nits()
             } else {
@@ -6235,15 +6235,7 @@ impl App {
                 0,
             );
         }
-        let action_rows = actions.len().div_ceil(action_cols) as i32;
-        let top = if self.operation.kind == "transport_srt" {
-            316
-        } else if action_rows > 1 {
-            216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
-        } else {
-            274
-        };
-        let col = (width - 64) / 3;
+        let has_hdr_widget = matches!(self.operation.kind, "hdr_tone_map" | "hdr_gainmap");
         let mut fields = self.operation.visible_fields();
         if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
@@ -6280,6 +6272,17 @@ impl App {
                 }
             });
         }
+        let action_rows = actions.len().div_ceil(action_cols) as i32;
+        let top = if self.operation.kind == "transport_srt" {
+            316
+        } else if has_hdr_widget && fields.len() > 9 {
+            316
+        } else if action_rows > 1 {
+            216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
+        } else {
+            274
+        };
+        let col = (width - 64) / 3;
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
@@ -6427,6 +6430,17 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
+            if has_hdr_widget {
+                c.txt(
+                    x + 24,
+                    top - 34,
+                    width - 216,
+                    &format!("Fields  ·  Page {} of {}", self.operation.field_page + 1, pages),
+                    13,
+                    false,
+                    SOFT,
+                );
+            }
             let previous_fields =
                 format!("op:fields:{}", self.operation.field_page.saturating_sub(1));
             let next_fields = format!("op:fields:{}", self.operation.field_page + 1);
@@ -9168,6 +9182,127 @@ mod operation_tests {
         .expect("hdr_dynamic_meta error formats readable lines");
         assert!(dm_err_lines[0].starts_with("Error:"), "{dm_err_lines:?}");
         assert!(dm_err_lines.iter().all(|l| !l.contains("MaxCLL")), "{dm_err_lines:?}");
+    }
+
+    #[test]
+    fn hdr_tone_map_layout_has_zero_hitbox_overlaps_and_reaches_white_point_by_pointer_click() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("hdr-layout-hitboxes");
+        let assert_no_overlaps = |hits: &[Hit], context: &str| {
+            for (i, a) in hits.iter().enumerate() {
+                for b in hits.iter().skip(i + 1) {
+                    let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;
+                    let overlap_y = a.y < b.y + b.h && b.y < a.y + a.h;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "{context}: hit boxes {:?} ({},{},{}x{}) and {:?} ({},{},{}x{}) overlap",
+                        a.action,
+                        a.x,
+                        a.y,
+                        a.w,
+                        a.h,
+                        b.action,
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h
+                    );
+                }
+            }
+        };
+
+        for (w, h) in [(1200, 750), (1280, 720), (2560, 1440)] {
+            let mut app = App::new(start(true));
+            let mut canvas = Canvas::new(w, h);
+            app.action("operations_page").unwrap();
+
+            for kind in ["hdr_tone_map", "hdr_gainmap", "hdr_dynamic_meta"] {
+                app.action(&format!("op:kind:{kind}")).unwrap();
+                app.draw(&mut canvas);
+                assert_no_overlaps(&app.hits, &format!("{kind} page 0 @ {w}x{h}"));
+            }
+
+            // On hdr_tone_map page 0, verify "Reset HDR defaults" and "Fields ›"
+            // are strictly vertically separated and pointer clicks anywhere
+            // inside "Fields ›" resolve to op:fields:1 rather than resetting.
+            app.action("op:kind:hdr_tone_map").unwrap();
+            app.action("op:choice:operator:hable").unwrap();
+            app.draw(&mut canvas);
+            assert_no_overlaps(&app.hits, &format!("hdr_tone_map page 0 @ {w}x{h}"));
+
+            let find_rect = |hits: &[Hit], action: &str| -> (i32, i32, i32, i32) {
+                let hit = hits
+                    .iter()
+                    .find(|hit| hit.action == action)
+                    .unwrap_or_else(|| panic!("missing hit box {action} @ {w}x{h}"));
+                (hit.x, hit.y, hit.w, hit.h)
+            };
+            let (rx, ry, rw, rh) = find_rect(&app.hits, "op:hdr_widget:reset");
+            let (nx, ny, nw, nh) = find_rect(&app.hits, "op:fields:1");
+            assert!(
+                ry + rh < ny,
+                "Reset HDR defaults (bottom {}) must sit cleanly above Fields › (top {}) @ {w}x{h}",
+                ry + rh,
+                ny
+            );
+
+            for (px, py) in [
+                (nx + 2, ny + 2),
+                (nx + nw / 2, ny + nh / 2),
+                (nx + nw - 2, ny + nh - 2),
+            ] {
+                app.hover = (px, py);
+                let resolved = app
+                    .at()
+                    .map(|idx| app.hits[idx].action.as_str())
+                    .expect("pointer target on Fields ›");
+                assert_eq!(
+                    resolved, "op:fields:1",
+                    "clicking ({px},{py}) inside Fields › must advance fields, not hit {resolved}"
+                );
+            }
+
+            // Clicking Fields › opens page 1 with op:field:white_point reachable
+            // and leaves the user's operator choice intact (not reset).
+            let next_action = {
+                app.hover = (nx + nw / 2, ny + nh / 2);
+                app.hits[app.at().expect("Fields › target")].action.clone()
+            };
+            app.action(&next_action).unwrap();
+            assert_eq!(app.operation.field_page, 1);
+            assert_eq!(
+                app.operation.field("operator"),
+                "hable",
+                "clicking Fields › must not trigger Reset HDR defaults"
+            );
+            app.draw(&mut canvas);
+            assert_no_overlaps(&app.hits, &format!("hdr_tone_map page 1 @ {w}x{h}"));
+
+            let (wpx, wpy, wpw, wph) = find_rect(&app.hits, "op:field:white_point");
+            app.hover = (wpx + wpw / 2, wpy + wph / 2);
+            assert_eq!(
+                app.at().map(|idx| app.hits[idx].action.as_str()),
+                Some("op:field:white_point")
+            );
+            app.action("op:field:white_point").unwrap();
+            app.input("2.5");
+            assert_eq!(app.operation.field("white_point"), "2.5");
+
+            // Clicking Reset HDR defaults by pointer still resolves cleanly and resets.
+            app.hover = (rx + rw / 2, ry + rh / 2);
+            let reset_action = app.hits[app.at().expect("Reset target")].action.clone();
+            assert_eq!(reset_action, "op:hdr_widget:reset");
+            app.action(&reset_action).unwrap();
+            assert_eq!(app.operation.field("operator"), "bt2390");
+
+            // Clicking Fields ‹ returns cleanly to page 0.
+            let (px, py, pw, ph) = find_rect(&app.hits, "op:fields:0");
+            app.hover = (px + pw / 2, py + ph / 2);
+            let prev_action = app.hits[app.at().expect("Fields ‹ target")].action.clone();
+            assert_eq!(prev_action, "op:fields:0");
+            app.action(&prev_action).unwrap();
+            assert_eq!(app.operation.field_page, 0);
+        }
     }
 
     #[test]

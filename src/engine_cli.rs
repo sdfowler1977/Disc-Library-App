@@ -3949,7 +3949,7 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
 
     // Drive the product ToneMapControls binding so peaks, roll-off knee/ceiling,
     // and gamut selection follow the declared widget contract.
-    let mut widget_controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+    let mut widget_controls = crate::hdr_replay_widgets::ToneMapControls::new();
     if source_peak >= widget_controls.target_peak_nits() {
         widget_controls
             .set_target_peak(target_peak)
@@ -3975,7 +3975,6 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
     };
     let use_scene_curve = curve_choice == "scene";
     let output_gamut = widget_controls.gamut();
-    let hlg_gamma = crate::hdr_color::display_gamma(target_peak);
 
     let source = crate::hdr_media::validate_source_path(&source_raw)?;
     let output = PathBuf::from(&output_raw);
@@ -4016,19 +4015,12 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                 crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut)
             }
             crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => {
-                let tf = crate::hdr_color::TransferFunction::HybridLogarithmic;
-                let sr = tf.to_linear(pixel[0] as f64);
-                let sg = tf.to_linear(pixel[1] as f64);
-                let sb = tf.to_linear(pixel[2] as f64);
-                let y_scene = crate::hdr_gainmap::luma_of(
-                    [sr, sg, sb],
-                    crate::hdr_gainmap::Gamut::WideGamut,
-                );
-                if y_scene > 0.0 {
-                    target_peak * y_scene.powf(hlg_gamma)
-                } else {
-                    0.0
-                }
+                let colour = [
+                    crate::hdr_gainmap::hlg_to_light(pixel[0] as f64, target_peak),
+                    crate::hdr_gainmap::hlg_to_light(pixel[1] as f64, target_peak),
+                    crate::hdr_gainmap::hlg_to_light(pixel[2] as f64, target_peak),
+                ];
+                crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut)
             }
         }
     };
@@ -4058,7 +4050,6 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         let (Ok(w2s), Ok(s2w)) = (wide_to_sd, sd_to_wide) else {
             return;
         };
-        let tf_hlg = crate::hdr_color::TransferFunction::HybridLogarithmic;
         for pixel in expanded_frame.chunks_exact_mut(3) {
             let lin_wide = match gm_transfer {
                 crate::hdr_gainmap::GainMapTransfer::PerceptualQuantiser => [
@@ -4067,9 +4058,9 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                     crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
                 ],
                 crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => [
-                    tf_hlg.to_linear(pixel[0] as f64),
-                    tf_hlg.to_linear(pixel[1] as f64),
-                    tf_hlg.to_linear(pixel[2] as f64),
+                    crate::hdr_gainmap::hlg_to_light(pixel[0] as f64, target_peak),
+                    crate::hdr_gainmap::hlg_to_light(pixel[1] as f64, target_peak),
+                    crate::hdr_gainmap::hlg_to_light(pixel[2] as f64, target_peak),
                 ],
             };
             let sd = [
@@ -4096,9 +4087,9 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                     pixel[2] = crate::hdr_gainmap::light_to_pq(back_wide[2]) as f32;
                 }
                 crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => {
-                    pixel[0] = tf_hlg.from_linear(back_wide[0].clamp(0.0, 1.0)) as f32;
-                    pixel[1] = tf_hlg.from_linear(back_wide[1].clamp(0.0, 1.0)) as f32;
-                    pixel[2] = tf_hlg.from_linear(back_wide[2].clamp(0.0, 1.0)) as f32;
+                    pixel[0] = crate::hdr_gainmap::light_to_hlg(back_wide[0], target_peak) as f32;
+                    pixel[1] = crate::hdr_gainmap::light_to_hlg(back_wide[1], target_peak) as f32;
+                    pixel[2] = crate::hdr_gainmap::light_to_hlg(back_wide[2], target_peak) as f32;
                 }
             }
         }

@@ -288,7 +288,7 @@ impl McpServer {
             let _ = child.stderr.take().unwrap().read_to_string(&mut err);
             panic!("--serve failed to start on {addr}: stdout={endpoint:?} stderr={err:?}");
         }
-        let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+        let key = fs::read_to_string(dir.join("server.key")).unwrap();
         Self { child, addr, key }
     }
 
@@ -2035,6 +2035,29 @@ fn hdr_r20_default_on_accelerator_discovery_and_cpu_override() {
     assert_eq!(default_res["compute"]["accelerator_policy"], json!("auto"), "{default_res}");
     assert_eq!(default_res["compute"]["accelerators_enabled"], json!(true), "{default_res}");
     assert!(default_res["compute"]["cpu_cores"].as_u64().unwrap_or(0) >= 1, "{default_res}");
+    assert_eq!(default_res["compute"]["accelerator_probe"], json!("probed"), "{default_res}");
+    let discovered = default_res["compute"]["discovered_accelerators"]
+        .as_u64()
+        .expect("discovered_accelerators count");
+    let summary = default_res["compute"]["discovered_accelerator_summary"]
+        .as_array()
+        .expect("discovered_accelerator_summary array");
+    assert_eq!(summary.len() as u64, discovered, "{default_res}");
+    let expected_fallback = if discovered == 0 {
+        "no_gpu_npu_accelerator_detected_cpu_simd_multicore_fallback"
+    } else if summary
+        .iter()
+        .any(|s| s.as_str().is_some_and(|v| v.ends_with("(ready)")))
+    {
+        "gpu_npu_hdr_kernel_not_available_cpu_simd_multicore_fallback"
+    } else {
+        "discovered_gpu_npu_accelerator_unavailable_cpu_simd_multicore_fallback"
+    };
+    assert_eq!(
+        default_res["compute"]["fallback_reason"],
+        json!(expected_fallback),
+        "{default_res}"
+    );
 
     let cpu_res = cli(
         dir.path(),
@@ -2042,6 +2065,8 @@ fn hdr_r20_default_on_accelerator_discovery_and_cpu_override() {
     );
     assert_eq!(cpu_res["compute"]["accelerator_policy"], json!("cpu_only"), "{cpu_res}");
     assert_eq!(cpu_res["compute"]["accelerators_enabled"], json!(false), "{cpu_res}");
+    assert_eq!(cpu_res["compute"]["accelerator_probe"], json!("skipped_cpu_only"), "{cpu_res}");
+    assert_eq!(cpu_res["compute"]["discovered_accelerators"], json!(0), "{cpu_res}");
     assert_eq!(
         cpu_res["compute"]["fallback_reason"],
         json!("accelerators_disabled_by_user_policy"),
@@ -2254,4 +2279,43 @@ fn untagged_16bit_png_defaults_to_sdr_srgb_not_10000nit_pq() {
         max_cll > 15.0 && max_cll < 30.0,
         "untagged 16-bit mid-gray PNG must decode as sRGB (~21.4 nits), not PQ (~92 nits): {dm}"
     );
+}
+
+#[test]
+fn hdr_touched_contracts_use_neutral_names_digests_and_server_key() {
+    use sha2::{Digest, Sha256};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "design/widgets/widget.disc-library.operations.dzv3",
+        "design/widgets/widget.disc-library.hdr-tonemap.dzv3",
+        "design/widgets/widget.disc-library.replay-clip.dzv3",
+    ] {
+        let raw = fs::read_to_string(root.join(rel)).expect("read widget declaration");
+        assert!(
+            !raw.to_ascii_lowercase().contains("dazzle"),
+            "{rel} must not contain legacy brand tokens"
+        );
+        let doc: Value = serde_json::from_str(&raw).expect("parse widget JSON");
+        assert_eq!(
+            doc["format"],
+            json!("disc-library.widget.source"),
+            "{rel} must declare neutral widget format"
+        );
+        let declared = doc["content_digest"]
+            .as_str()
+            .expect("content_digest")
+            .to_owned();
+        let mut body = doc.clone();
+        body.as_object_mut().unwrap().remove("content_digest");
+        let canonical = serde_json::to_string(&body).unwrap();
+        let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+        assert_eq!(declared, computed, "{rel} content_digest mismatch");
+    }
+
+    // Live --serve writes neutral server.key and never creates legacy versioned key filenames.
+    let dir = ScratchDir::new("neutral-server-key");
+    let _server = McpServer::start(dir.path());
+    assert!(dir.path().join("server.key").is_file());
+    assert!(!dir.path().join("harness-v2.key").exists());
 }

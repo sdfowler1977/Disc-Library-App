@@ -11,7 +11,7 @@ pub mod settings_registry;
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
-pub mod dazzle_hdr_replay_widgets;
+pub mod hdr_replay_widgets;
 pub mod dazzle_monitor_picker;
 pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;

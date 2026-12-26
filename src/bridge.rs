@@ -4844,7 +4844,7 @@ impl State {
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         crate::dazzle_studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
+        crate::hdr_replay_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
         crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
@@ -4926,7 +4926,7 @@ impl State {
         if let Err(e) = fs::create_dir_all(home()) {
             return e.to_string();
         }
-        match net::secret(&home().join("harness-v2.key")).and_then(|key| {
+        match net::server_secret(&home()).and_then(|key| {
             self.key = key;
             net::listen(
                 self.shared.clone(),

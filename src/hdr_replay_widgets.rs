@@ -622,7 +622,10 @@ pub const WIDGET_CATALOG_NAME: &str = "slot_catalog.widget";
 pub const WIDGET_CATALOG_SCHEMA: i64 = 2;
 
 /// The source format every widget declaration carries.
-pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
+pub const SOURCE_FORMAT: &str = "disc-library.widget.source";
+
+/// Bounded legacy source format accepted only when migrating older documents.
+const LEGACY_SOURCE_FORMAT: &str = "dazzle.source.v3";
 
 // ---------------------------------------------------------------------------
 // The declaration contract
@@ -749,7 +752,10 @@ pub fn parse_json_declaration(
         &format!("{id} declares the identifier {expected_id} instead"),
     )?;
     check(
-        json_str(object, "format") == Some(SOURCE_FORMAT),
+        matches!(
+            json_str(object, "format"),
+            Some(SOURCE_FORMAT | LEGACY_SOURCE_FORMAT)
+        ),
         &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", get(object, "format")),
     )?;
     check(
@@ -2112,9 +2118,29 @@ mod tests {
     #[test]
     fn a_wrong_format_is_refused() {
         let mut document = shipped_document(HDR_TONEMAP_SOURCE);
-        set_text(&mut document, "format", "widget.source.v1");
+        set_text(&mut document, "format", "unsupported.widget.format");
         let error = parse_json_declaration(&document, HDR_TONEMAP_WIDGET_ID).unwrap_err();
         assert!(error.contains("declares format"), "{error}");
+    }
+
+    #[test]
+    fn shipped_declarations_use_neutral_format_and_bounded_legacy_format_is_accepted() {
+        let hdr_doc = shipped_document(HDR_TONEMAP_SOURCE);
+        assert_eq!(json_str(&hdr_doc, "format"), Some(SOURCE_FORMAT));
+        let replay_doc = shipped_document(REPLAY_CLIP_SOURCE);
+        assert_eq!(json_str(&replay_doc, "format"), Some(SOURCE_FORMAT));
+
+        let mut legacy = shipped_document(HDR_TONEMAP_SOURCE);
+        set_text(&mut legacy, "format", LEGACY_SOURCE_FORMAT);
+        let mut body = legacy.clone();
+        if let Json::Object(map) = &mut body {
+            map.remove("content_digest");
+        }
+        let digest = format!("sha256:{}", sha256_hex(canonical_json(&body).as_bytes()));
+        set_text(&mut legacy, "content_digest", &digest);
+        let parsed = parse_json_declaration(&legacy, HDR_TONEMAP_WIDGET_ID)
+            .expect("bounded legacy format alias must remain readable");
+        assert_eq!(parsed.id, HDR_TONEMAP_WIDGET_ID);
     }
 
     #[test]

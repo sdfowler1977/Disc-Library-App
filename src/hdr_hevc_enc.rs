@@ -719,9 +719,10 @@ impl HevcMain10Encoder {
         let coded_w = display_w.div_ceil(16) * 16;
         let coded_h = display_h.div_ceil(16) * 16;
         let slice_qp_y = DEFAULT_HDR10_QP;
-        let vps = Self::build_vps();
+        let level_idc: u8 = if coded_w * coded_h > 2_088_960 { 150 } else { 120 };
+        let vps = Self::build_vps(level_idc);
         let sps = Self::build_sps(
-            coded_w, display_w, coded_h, display_h, fps, primaries, transfer, matrix,
+            coded_w, display_w, coded_h, display_h, fps, primaries, transfer, matrix, level_idc,
         );
         let pps = Self::build_pps(slice_qp_y);
         let sei_nal = hdr_meta.itu_h265_prefix_sei_nal();
@@ -730,7 +731,7 @@ impl HevcMain10Encoder {
                 profile_idc: 2, // Main 10
                 compatibility_flags: 0x2000_0000,
                 constraint_flags: 0xB000_0000_0000,
-                level_idc: if coded_w * coded_h > 2_088_960 { 150 } else { 120 },
+                level_idc,
                 ..ProfileTierLevel::default()
             },
             min_spatial_segmentation_idc: 0,
@@ -791,7 +792,7 @@ impl HevcMain10Encoder {
         out
     }
 
-    fn build_vps() -> Vec<u8> {
+    fn build_vps(level_idc: u8) -> Vec<u8> {
         let mut b = HevcBitWriter::new();
         b.bits(4, 0);
         b.bit(true);
@@ -804,7 +805,7 @@ impl HevcMain10Encoder {
         b.bits(5, 2); // general_profile_idc = 2 (Main 10)
         b.bits(32, 0x2000_0000);
         b.bits(48, 0xB000_0000_0000);
-        b.bits(8, 120);
+        b.bits(8, u64::from(level_idc));
         b.bit(true);
         b.ue(0);
         b.ue(0);
@@ -826,6 +827,7 @@ impl HevcMain10Encoder {
         primaries: u8,
         transfer: u8,
         matrix: u8,
+        level_idc: u8,
     ) -> Vec<u8> {
         let mut b = HevcBitWriter::new();
         b.bits(4, 0);
@@ -835,7 +837,7 @@ impl HevcMain10Encoder {
         b.bits(5, 2); // Main 10
         b.bits(32, 0x2000_0000);
         b.bits(48, 0xB000_0000_0000);
-        b.bits(8, if coded_w * coded_h > 2_088_960 { 150 } else { 120 });
+        b.bits(8, u64::from(level_idc));
         b.ue(0); // sps_seq_parameter_set_id
         b.ue(1); // chroma_format_idc = 1 (4:2:0)
         b.ue(coded_w as u32);
@@ -1458,5 +1460,54 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(max_err <= 4, "cropped flat frame max error {max_err}");
+    }
+
+    #[test]
+    fn hevc_vps_sps_and_hvcc_agree_on_level_idc_for_4k_and_hd() {
+        let meta = HdrMetadata {
+            mastering: MasteringDisplay::for_space(ColourSpace::WideGamut, 1000.0, 0.005),
+            light: ContentLightLevel {
+                max_content: 1000.0,
+                max_frame_average: 400.0,
+            },
+        };
+        let strip_epb = |nal: &[u8]| -> Vec<u8> {
+            let mut rbsp = Vec::with_capacity(nal.len());
+            let mut i = 2usize;
+            while i < nal.len() {
+                if i + 2 < nal.len() && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+                    rbsp.push(0);
+                    rbsp.push(0);
+                    i += 3;
+                } else {
+                    rbsp.push(nal[i]);
+                    i += 1;
+                }
+            }
+            rbsp
+        };
+        for (w, h, expected_level) in [(1920usize, 1080usize, 120u8), (3840usize, 2160usize, 150u8)] {
+            let enc = HevcMain10Encoder::new(w, h, (24, 1), 9, 16, 9, meta);
+            let cfg = crate::hevc_av1::parse_hvcc(&enc.hvcc).expect("parse hvcc");
+            assert_eq!(cfg.profile_tier_level.level_idc, expected_level);
+            let vps_nal = cfg
+                .arrays
+                .iter()
+                .find(|a| a.unit_type == VIDEO_PARAMETER_SET)
+                .and_then(|a| a.units.first())
+                .expect("VPS NAL");
+            let vps_rbsp = strip_epb(vps_nal);
+            // In our VPS layout: 4 bytes header (32 bits) + 11 bytes profile/compat/constraint (88 bits) = byte 15 is general_level_idc.
+            assert_eq!(vps_rbsp[15], expected_level, "VPS general_level_idc mismatch for {w}x{h}");
+            let sps_nal = cfg
+                .arrays
+                .iter()
+                .find(|a| a.unit_type == SEQUENCE_PARAMETER_SET)
+                .and_then(|a| a.units.first())
+                .expect("SPS NAL");
+            let sps_rbsp = strip_epb(sps_nal);
+            // In our SPS layout: 1 byte (4+3+1 bits) + 11 bytes profile/compat/constraint = byte 12 is general_level_idc.
+            assert_eq!(sps_rbsp[12], expected_level, "SPS general_level_idc mismatch for {w}x{h}");
+        }
     }
 }

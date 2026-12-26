@@ -151,7 +151,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:2169bd96787ee69fdb77e7109076741c279a5f6ea5e501cd9bce9db825c652fd",
+  "content_digest": "sha256:540a5955ffc1460b28ff85e64668e3c10bed50df76a36a6ac49a8e52fc1a8dc0",
   "data_contracts": [
     "hdr.tonemap.peaks",
     "hdr.tonemap.gain_map",
@@ -172,11 +172,11 @@
     ],
     "validator_role": "diagnostic_only"
   },
-  "format": "dazzle.source.v3",
+  "format": "disc-library.widget.source",
   "host_contract": {
     "caller_owned": true,
-    "format": "dazzle.universal-host.v1",
-    "host_id": "host.dazzle.universal",
+    "format": "disc-library.host-contract",
+    "host_id": "host.disc-library",
     "host_version": "1.0.0",
     "slot_catalog": {
       "catalog": "slot_catalog.widget",
@@ -226,9 +226,9 @@
     "provider_world_authority": false
   },
   "migration": {
-    "migration_policy": "native_v3_preserve_stable_ids",
+    "migration_policy": "preserve_stable_ids",
     "replacement": "none",
-    "source_format": "dazzle.source.v3",
+    "source_format": "disc-library.widget.source",
     "source_schema": 3
   },
   "object_tree": {

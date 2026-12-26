@@ -39,6 +39,11 @@ pub fn random() -> String {
     getrandom::fill(&mut v).expect("OS randomness");
     v.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// Canonical neutral filename for the local server bearer secret.
+pub const SERVER_KEY_FILE: &str = "server.key";
+/// Bounded legacy migration filename read only when `server.key` does not yet exist.
+const LEGACY_SERVER_KEY_FILE: &str = "harness-v2.key";
+
 pub fn secret(p: &Path) -> R<String> {
     if !p.exists() {
         let mut o = File::options();
@@ -57,6 +62,33 @@ pub fn secret(p: &Path) -> R<String> {
         return Err("Invalid key".into());
     }
     Ok(k)
+}
+
+/// Load or create the server bearer secret in `dir`, migrating any existing
+/// legacy key file into `server.key` without regenerating or writing the
+/// legacy filename.
+pub fn server_secret(dir: &Path) -> R<String> {
+    let canonical = dir.join(SERVER_KEY_FILE);
+    if canonical.exists() {
+        return secret(&canonical);
+    }
+    let legacy = dir.join(LEGACY_SERVER_KEY_FILE);
+    if legacy.exists() {
+        let existing = secret(&legacy)?;
+        let mut o = File::options();
+        o.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        if let Ok(mut f) = o.open(&canonical) {
+            f.write_all(existing.as_bytes()).s()?;
+            f.sync_all().s()?;
+        }
+        return Ok(existing);
+    }
+    secret(&canonical)
 }
 pub fn field<'a>(a: &'a V, k: &str) -> R<&'a str> {
     a[k].as_str()
@@ -2119,5 +2151,28 @@ mod checks {
         assert_eq!(pong, json!({}));
         drop(server);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn server_secret_uses_neutral_filename_and_migrates_legacy_key() {
+        let fresh = std::env::temp_dir().join(format!("net-secret-fresh-{}", random()));
+        fs::create_dir(&fresh).unwrap();
+        let created = server_secret(&fresh).expect("create neutral server.key");
+        assert_eq!(created.len(), 64);
+        assert!(fresh.join(SERVER_KEY_FILE).is_file());
+        assert!(!fresh.join(LEGACY_SERVER_KEY_FILE).exists());
+        assert_eq!(server_secret(&fresh).unwrap(), created);
+        fs::remove_dir_all(&fresh).unwrap();
+
+        let migrated = std::env::temp_dir().join(format!("net-secret-migrate-{}", random()));
+        fs::create_dir(&migrated).unwrap();
+        let existing = random();
+        fs::write(migrated.join(LEGACY_SERVER_KEY_FILE), &existing).unwrap();
+        let loaded = server_secret(&migrated).expect("migrate legacy key");
+        assert_eq!(loaded, existing);
+        assert_eq!(
+            fs::read_to_string(migrated.join(SERVER_KEY_FILE)).unwrap(),
+            existing
+        );
+        fs::remove_dir_all(&migrated).unwrap();
     }
 }

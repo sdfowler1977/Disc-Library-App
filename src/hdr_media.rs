@@ -42,8 +42,8 @@ pub fn hdr_active_topology() -> crate::media_pipeline::compute::ComputeTopology 
 }
 
 /// Deterministic R20 compute execution receipt reporting the discovered
-/// topology, active SIMD ISA, multicore worker count, and truthful fallback
-/// status for an HDR operation.
+/// topology, live/cached accelerator inventory, active SIMD ISA, multicore
+/// worker count, and truthful fallback status for an HDR operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeExecutionReceipt {
     pub accelerator_policy: &'static str,
@@ -52,6 +52,9 @@ pub struct ComputeExecutionReceipt {
     pub simd_isa: &'static str,
     pub worker_threads: usize,
     pub cpu_cores: usize,
+    pub accelerator_probe: &'static str,
+    pub discovered_accelerators: usize,
+    pub discovered_accelerator_summary: Vec<String>,
     pub fallback_reason: Option<&'static str>,
     pub pixels_processed: usize,
 }
@@ -65,6 +68,9 @@ impl ComputeExecutionReceipt {
             "simd_isa": self.simd_isa,
             "worker_threads": self.worker_threads,
             "cpu_cores": self.cpu_cores,
+            "accelerator_probe": self.accelerator_probe,
+            "discovered_accelerators": self.discovered_accelerators,
+            "discovered_accelerator_summary": self.discovered_accelerator_summary,
             "fallback_reason": self.fallback_reason,
             "pixels_processed": self.pixels_processed,
         })
@@ -76,6 +82,23 @@ pub fn compute_execution_receipt(
     work_items: usize,
     pixels_processed: usize,
 ) -> ComputeExecutionReceipt {
+    let report = if topo.accelerators_enabled {
+        Some(
+            disc_os_ffi::compute::cached_probe()
+                .unwrap_or_else(disc_os_ffi::compute::probe),
+        )
+    } else {
+        None
+    };
+    compute_execution_receipt_for_probe(topo, work_items, pixels_processed, report.as_ref())
+}
+
+pub fn compute_execution_receipt_for_probe(
+    topo: &crate::media_pipeline::compute::ComputeTopology,
+    work_items: usize,
+    pixels_processed: usize,
+    report: Option<&disc_os_ffi::compute::Report>,
+) -> ComputeExecutionReceipt {
     let simd_isa = crate::hdr_color::active_simd_isa();
     let workers = topo.active_workers(work_items.max(1));
     let executed_backend = match (simd_isa != "scalar", workers > 1) {
@@ -84,14 +107,73 @@ pub fn compute_execution_receipt(
         (false, true) => "cpu_multicore",
         (false, false) => "cpu_scalar",
     };
-    let (accelerator_policy, fallback_reason) = if topo.accelerators_enabled {
+
+    let mut summary = Vec::new();
+    let mut ready_accelerators = 0usize;
+    let mut saw_gpu_entry = false;
+    let mut saw_npu_entry = false;
+
+    if let Some(rep) = report {
+        for dev in &rep.devices {
+            if !matches!(dev.backend.as_str(), "gpu" | "npu") {
+                continue;
+            }
+            let ready = match dev.backend.as_str() {
+                "gpu" => {
+                    saw_gpu_entry = true;
+                    rep.gpu.is_ok()
+                }
+                "npu" => {
+                    saw_npu_entry = true;
+                    rep.npu.is_ok()
+                }
+                _ => false,
+            };
+            if ready {
+                ready_accelerators += 1;
+            }
+            let status = if ready { "ready" } else { "unavailable" };
+            summary.push(format!("{}:{} ({status})", dev.backend, dev.name));
+        }
+        if !saw_gpu_entry {
+            if let Ok(name) = &rep.gpu {
+                ready_accelerators += 1;
+                summary.push(format!("gpu:{name} (ready)"));
+            }
+        }
+        if !saw_npu_entry {
+            if let Ok(name) = &rep.npu {
+                ready_accelerators += 1;
+                summary.push(format!("npu:{name} (ready)"));
+            }
+        }
+    }
+
+    let discovered_accelerators = summary.len();
+    let accelerator_probe = if topo.accelerators_enabled {
+        "probed"
+    } else {
+        "skipped_cpu_only"
+    };
+    let (accelerator_policy, fallback_reason) = if !topo.accelerators_enabled {
+        ("cpu_only", Some("accelerators_disabled_by_user_policy"))
+    } else if ready_accelerators > 0 {
         (
             "auto",
-            Some("no_compatible_gpu_npu_accelerator_detected_cpu_fallback"),
+            Some("gpu_npu_hdr_kernel_not_available_cpu_simd_multicore_fallback"),
+        )
+    } else if discovered_accelerators > 0 {
+        (
+            "auto",
+            Some("discovered_gpu_npu_accelerator_unavailable_cpu_simd_multicore_fallback"),
         )
     } else {
-        ("cpu_only", Some("accelerators_disabled_by_user_policy"))
+        (
+            "auto",
+            Some("no_gpu_npu_accelerator_detected_cpu_simd_multicore_fallback"),
+        )
     };
+
     ComputeExecutionReceipt {
         accelerator_policy,
         accelerators_enabled: topo.accelerators_enabled,
@@ -99,6 +181,9 @@ pub fn compute_execution_receipt(
         simd_isa,
         worker_threads: workers,
         cpu_cores: topo.cpu_cores,
+        accelerator_probe,
+        discovered_accelerators,
+        discovered_accelerator_summary: summary,
         fallback_reason,
         pixels_processed,
     }
@@ -4325,5 +4410,136 @@ mod tests {
         drop(a);
         assert!(b.active);
         drop(b);
+    }
+
+    #[test]
+    fn hdr_media_compute_execution_receipt_reports_discovered_accelerators_truthfully() {
+        let auto_topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            true,
+        );
+        let cpu_topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+
+        // 1. Explicitly disabled accelerators skip hardware probing.
+        let disabled = compute_execution_receipt(&cpu_topo, 8, 1024);
+        assert_eq!(disabled.accelerator_policy, "cpu_only");
+        assert!(!disabled.accelerators_enabled);
+        assert_eq!(disabled.accelerator_probe, "skipped_cpu_only");
+        assert_eq!(disabled.discovered_accelerators, 0);
+        assert!(disabled.discovered_accelerator_summary.is_empty());
+        assert_eq!(
+            disabled.fallback_reason,
+            Some("accelerators_disabled_by_user_policy")
+        );
+
+        // 2. Empty probe reports zero accelerators and honest absence fallback.
+        let empty_report = disc_os_ffi::compute::Report {
+            adapters: Vec::new(),
+            devices: Vec::new(),
+            npu: Err("no NPU detected".into()),
+            gpu: Err("no GPU detected".into()),
+            direct_ml: Err("unavailable".into()),
+        };
+        let none_detected = compute_execution_receipt_for_probe(
+            &auto_topo,
+            8,
+            2048,
+            Some(&empty_report),
+        );
+        assert_eq!(none_detected.accelerator_policy, "auto");
+        assert_eq!(none_detected.accelerator_probe, "probed");
+        assert_eq!(none_detected.discovered_accelerators, 0);
+        assert!(none_detected.discovered_accelerator_summary.is_empty());
+        assert_eq!(
+            none_detected.fallback_reason,
+            Some("no_gpu_npu_accelerator_detected_cpu_simd_multicore_fallback")
+        );
+
+        // 3. Discovered ready GPU + NPU reports inventory truthfully instead of claiming absence.
+        let present_report = disc_os_ffi::compute::Report {
+            adapters: vec![
+                "Discrete Graphics Adapter".into(),
+                "Neural Compute Engine".into(),
+            ],
+            devices: vec![
+                disc_os_ffi::compute::DeviceInfo {
+                    id: "gpu0".into(),
+                    name: "Discrete Graphics Adapter".into(),
+                    backend: "gpu".into(),
+                    dedicated_bytes: Some(24u64 << 30),
+                    shared_bytes: None,
+                },
+                disc_os_ffi::compute::DeviceInfo {
+                    id: "npu0".into(),
+                    name: "Neural Compute Engine".into(),
+                    backend: "npu".into(),
+                    dedicated_bytes: None,
+                    shared_bytes: Some(16u64 << 30),
+                },
+            ],
+            npu: Ok("Neural Compute Engine".into()),
+            gpu: Ok("Discrete Graphics Adapter".into()),
+            direct_ml: Ok("verified".into()),
+        };
+        let present = compute_execution_receipt_for_probe(
+            &auto_topo,
+            8,
+            4096,
+            Some(&present_report),
+        );
+        assert_eq!(present.discovered_accelerators, 2);
+        assert_eq!(
+            present.discovered_accelerator_summary,
+            vec![
+                "gpu:Discrete Graphics Adapter (ready)".to_owned(),
+                "npu:Neural Compute Engine (ready)".to_owned(),
+            ]
+        );
+        assert_eq!(
+            present.fallback_reason,
+            Some("gpu_npu_hdr_kernel_not_available_cpu_simd_multicore_fallback")
+        );
+        let json = present.to_json();
+        assert_eq!(json["discovered_accelerators"], serde_json::json!(2));
+        assert_eq!(json["accelerator_probe"], serde_json::json!("probed"));
+
+        // 4. Discovered but unavailable/contended accelerator reports unavailable fallback honestly.
+        let busy_report = disc_os_ffi::compute::Report {
+            adapters: vec!["Neural Compute Engine".into()],
+            devices: vec![disc_os_ffi::compute::DeviceInfo {
+                id: "npu0".into(),
+                name: "Neural Compute Engine".into(),
+                backend: "npu".into(),
+                dedicated_bytes: None,
+                shared_bytes: None,
+            }],
+            npu: Err("device busy".into()),
+            gpu: Err("no GPU detected".into()),
+            direct_ml: Err("unavailable".into()),
+        };
+        let busy = compute_execution_receipt_for_probe(
+            &auto_topo,
+            4,
+            1024,
+            Some(&busy_report),
+        );
+        assert_eq!(busy.discovered_accelerators, 1);
+        assert_eq!(
+            busy.discovered_accelerator_summary,
+            vec!["npu:Neural Compute Engine (unavailable)".to_owned()]
+        );
+        assert_eq!(
+            busy.fallback_reason,
+            Some("discovered_gpu_npu_accelerator_unavailable_cpu_simd_multicore_fallback")
+        );
+
+        // 5. Repeated live calls populate & reuse disc_os_ffi::compute::cached_probe() with deterministic identical receipts.
+        let first = compute_execution_receipt(&auto_topo, 4, 512);
+        assert!(disc_os_ffi::compute::cached_probe().is_some());
+        let second = compute_execution_receipt(&auto_topo, 4, 512);
+        assert_eq!(first, second);
     }
 }
