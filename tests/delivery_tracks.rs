@@ -9,6 +9,7 @@
 #[path = "../src/media_pipeline/mp2.rs"] mod mp2;
 #[path = "../src/media_pipeline/ac3.rs"] mod ac3;
 #[path = "../src/media_pipeline/mpeg2.rs"] mod mpeg2;
+#[path = "../src/media_pipeline/picture_clock.rs"] mod picture_clock;
 #[path = "../src/media_pipeline/legacy.rs"] mod legacy;
 #[path = "../src/media_pipeline/transport.rs"] mod transport;
 #[path = "../src/media_pipeline/source.rs"] mod source;
@@ -46,10 +47,13 @@ fn fixture(dir: &Path) -> PathBuf {
     let mut writer = Mp4Writer::create(&path, 64, 32, 25, &MediaTags::default(), &[]).unwrap();
     let mut encoder = RealH264Encoder::new(64, 32, 25, 1000);
     writer.set_video_config(encoder.avcc_record());
+    // The selected main track is declared first: the writer keeps the
+    // declared order and marks the first sound track as the default, so the
+    // fixture declares the English main track ahead of the French alternate.
     let english = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
     let french = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
-    writer.set_audio_frame_samples(french, 1536);
     writer.set_audio_frame_samples(english, 1536);
+    writer.set_audio_frame_samples(french, 1536);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let (y, u, v) = (vec![100; 64 * 32], vec![128; 32 * 16], vec![128; 32 * 16]);
     let packets = split_syncframes(&generate_ac3_stream(5, Ac3Role::Main)).frames;
@@ -58,8 +62,8 @@ fn fixture(dir: &Path) -> PathBuf {
             let (video, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, index as u64 * 40_000, index == 0);
             writer.write_video_sample(&video.avcc_sample, video.keyframe).unwrap();
         }
-        writer.write_audio_sample(french, packet).unwrap();
         writer.write_audio_sample(english, packet).unwrap();
+        writer.write_audio_sample(french, packet).unwrap();
     }
     writer.finish().unwrap();
     path
@@ -155,7 +159,7 @@ fn binary_and_served_delivery_preserve_both_tracks() {
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     assert!(line.contains("/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let served = dir.join("served.mp4");
     let input = json!({"source":source,"output":served});
     let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"video_filters","arguments":{"input":input.to_string()}}}).to_string();

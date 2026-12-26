@@ -106,7 +106,7 @@ fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = std::fs::read_to_string(data_dir.join("server.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }
@@ -971,7 +971,7 @@ fn relocated_binary_runs_without_on_disk_design_tree() {
         .read_line(&mut line)
         .unwrap();
     assert!(line.contains("/mcp"), "relocated --serve output: {line:?}");
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = std::fs::read_to_string(data_dir.join("server.key"))
         .unwrap()
         .trim()
         .to_owned();

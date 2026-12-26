@@ -110,7 +110,7 @@ fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     let mut address = String::new();
     BufReader::new(server.child.stdout.take().unwrap()).read_line(&mut address).unwrap();
     assert!(address.starts_with("http://127.0.0.1:"));
-    let key = fs::read_to_string(data.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(data.join("server.key")).unwrap();
     let subtitle = root.join("subtitle.mp4");
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
         "name":"dvd_nav","arguments":{"action":"play","source":root,"output":subtitle,"title":1,"subtitle":0}}}).to_string();

@@ -731,7 +731,7 @@ fn the_serve_rpc_lists_and_calls_the_layout_scaling_tool() {
     // The MCP switch lives on line ten of the settings file.
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").expect("settings");
     let server = Serve::start(&home);
-    let key = std::fs::read_to_string(home.join("harness-v2.key")).expect("key");
+    let key = std::fs::read_to_string(home.join("server.key")).expect("key");
 
     // The protocol opens with an initialize handshake.
     let init = Serve::call(server.address(), key.trim(), json!({
@@ -900,7 +900,7 @@ impl Serve {
         };
         // The bearer key is written into the scratch home.
         for _ in 0..300 {
-            if home.join("harness-v2.key").exists() {
+            if home.join("server.key").exists() {
                 return Ok(Serve { child, address });
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1475,7 +1475,7 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
 
     // 4. MCP tools/list exposes strict schema (additionalProperties: false, screen_width, screen_height).
     let server = Serve::start(&home);
-    let key = std::fs::read_to_string(home.join("harness-v2.key")).expect("key");
+    let key = std::fs::read_to_string(home.join("server.key")).expect("key");
     let _ = Serve::call(server.address(), key.trim(), json!({
         "jsonrpc": "2.0", "id": 0, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -1674,7 +1674,7 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     );
 
     let server = Serve::start(&home);
-    let key = std::fs::read_to_string(home.join("harness-v2.key")).expect("key");
+    let key = std::fs::read_to_string(home.join("server.key")).expect("key");
     let _ = Serve::call(server.address(), key.trim(), json!({
         "jsonrpc": "2.0", "id": 0, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},

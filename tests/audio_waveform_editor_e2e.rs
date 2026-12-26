@@ -424,6 +424,12 @@ fn analyze_measures_a_real_decoded_file() {
     assert_eq!(result["sample_rate"], RATE);
     assert_eq!(result["channels"], 1);
     assert_eq!(result["frames"], 240_000);
+    let bins = result["waveform"].as_array().unwrap();
+    assert_eq!(bins.len(), 512);
+    assert_eq!(bins[0], json!([0.0, 0.0]));
+    assert_eq!(bins.last().unwrap(), &json!([0.0, 0.0]));
+    assert!(bins[100][0].as_f64().unwrap() < -0.79);
+    assert!(bins[100][1].as_f64().unwrap() > 0.79);
     assert!((result["duration_seconds"].as_f64().unwrap() - 5.0).abs() < 1e-6);
 
     let measurement = &result["measurement"];
@@ -442,6 +448,77 @@ fn analyze_measures_a_real_decoded_file() {
     }
     let peak = measurement["sample_peak_dbfs"].as_f64().unwrap();
     assert!(peak > -2.5 && peak < -1.5, "the peak reads {peak} dB");
+}
+
+#[test]
+fn positional_action_and_mixed_case_tags_preserve_audio_without_development_files() {
+    let dir = ScratchDir::new("waveform-cli");
+    let wave = dir.join("source.wav");
+    let flac = dir.join("track.flac");
+    write_wav16(&wave, &voice_samples());
+    let request = json!({"source":wave, "output":flac, "output_format":"flac"});
+    let run = |action: &str, body: &str| {
+        process(dir.path()).current_dir(dir.path())
+            .args(["--audio-waveform", action, body]).output().unwrap()
+    };
+    for bad in [
+        r#"{"source":"a","source":"b"}"#,
+        r#"{"action":"cut","source":"a"}"#,
+        r#"{"source":"a","output":"other.wav"}"#,
+    ] {
+        let result = run("analyze", bad);
+        assert!(!result.status.success());
+        assert!(!dir.join("other.wav").exists());
+    }
+    let export = run("export", &request.to_string());
+    assert!(export.status.success(), "{}", String::from_utf8_lossy(&export.stderr));
+    let tagged = dir.join("track.FLAC");
+    let mut bytes = b"ID3\x04\0\0\0\0\0\0".to_vec();
+    bytes.extend(fs::read(&flac).unwrap());
+    fs::write(&tagged, &bytes).unwrap();
+    let analysis = run("analyze", &json!({"source":tagged}).to_string());
+    assert!(analysis.status.success(), "{}", String::from_utf8_lossy(&analysis.stderr));
+    let parsed: Value = serde_json::from_slice(&analysis.stdout).unwrap();
+    assert_eq!(parsed["frames"], 240_000);
+    assert_eq!(parsed["waveform"], operation(dir.path(), json!({"action":"analyze","source":flac}))["waveform"]);
+    // The same source must be readable by the shared media path, too.
+    let restored = dir.join("restored.wav");
+    let output = cli(dir.path(), &["--audio-restoration", &json!({
+        "source":tagged, "output":restored
+    }).to_string()]);
+    assert!(restored.is_file(), "{output}");
+}
+
+#[test]
+fn waveform_writers_publish_once_and_refuse_unsafe_requests() {
+    let dir = ScratchDir::new("publication");
+    let source = dir.join("input.wav");
+    write_wav16(&source, &voice_samples());
+    let output = dir.join("shared.wav");
+    let request = json!({"action":"export","source":source,"output":output}).to_string();
+    let mut writers: Vec<_> = (0..2).map(|_| process(dir.path())
+        .args(["--audio-waveform", &request])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()).collect();
+    let outcomes: Vec<_> = writers.iter_mut().map(|w| w.wait().unwrap().success()).collect();
+    assert_eq!(outcomes.iter().filter(|&&ok| ok).count(), 1);
+    let measured = operation(dir.path(), json!({"action":"analyze","source":output}));
+    assert_eq!(measured["frames"], 240_000);
+    assert!(!fs::read_dir(dir.path()).unwrap().flatten().any(|e| e.path().extension().is_some_and(|s| s == "part")));
+    let dest = dir.join("bad.m4a");
+    for extra in [json!({"aac_bitrate_kbps":u32::MAX}), json!({"output_folder":"out\nput"})] {
+        let mut body = json!({"action":"export","source":source,"output":dest,"output_format":"m4a"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(!cli_status(dir.path(), &["--audio-waveform", &body.to_string()]).0);
+        assert!(!dest.exists());
+    }
+    #[cfg(unix)]
+    {
+        let link = dir.join("redirect");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let body = json!({"action":"export","source":source,"output":link.join("new.wav")});
+        assert!(!cli_status(dir.path(), &["--audio-waveform", &body.to_string()]).0);
+        assert!(!dir.join("new.wav").exists());
+    }
 }
 
 #[test]
@@ -729,6 +806,32 @@ fn cut_takes_a_real_span_of_time() {
     assert_eq!(written.data.len(), 48_000 * 4);
     assert_eq!(written.data, f32_bytes(&samples[48_000..96_000]));
     verify_with_ffprobe_and_ffmpeg(&output, "wav", "pcm_f32le", RATE, 1, 0.99);
+}
+
+#[test]
+fn waveform_overrides_are_scoped_to_the_action_and_explicit_values_win() {
+    let dir = ScratchDir::new("overrides");
+    let source = dir.join("source.wav");
+    let output = dir.join("clip.wav");
+    write_wav16(&source, &voice_samples());
+    let run = |request: Value| {
+        process(dir.path())
+            .env("DISC_LIBRARY_AUDIO_WAVEFORM_RINGTONE_SECONDS", "invalid")
+            .args(["--audio-waveform", &request.to_string()])
+            .output().unwrap()
+    };
+    let query = run(json!({"action":"analyze", "source":source}));
+    assert!(query.status.success(), "{}", String::from_utf8_lossy(&query.stderr));
+    let mut request = json!({"action":"ringtone", "source":source, "output":output});
+    let rejected = run(request.clone());
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("RINGTONE_SECONDS"));
+    assert!(!output.exists());
+    request["ringtone_seconds"] = json!(1.0);
+    let accepted = run(request);
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&accepted.stdout).unwrap()["frames"], RATE);
+    assert_eq!(read_wav_out(&output).data.len(), RATE as usize * 4);
 }
 
 #[test]
@@ -1468,7 +1571,7 @@ fn the_serve_endpoint_runs_the_same_operation() {
         .read_line(&mut endpoint)
         .unwrap();
     assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let rpc = |method: &str, params: Value| {
         let body =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
@@ -1506,6 +1609,8 @@ fn the_serve_endpoint_runs_the_same_operation() {
     assert_eq!(analyzed["isError"], false);
     assert_eq!(analyzed["structuredContent"]["carrier"], "decoded");
     assert_eq!(analyzed["structuredContent"]["frames"], 240_000);
+    let direct = rpc("audio_waveform", json!({"action":"analyze","source":source_text}));
+    assert_eq!(direct, analyzed["structuredContent"]);
 
     let output = dir.join("served.wav");
     let cut = rpc(
@@ -2186,7 +2291,7 @@ fn flac_and_ogg_flac_sources_work_across_all_actions_on_cli_and_mcp() {
         .read_line(&mut ready)
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let rpc_call = |args: Value| -> Value {
         let body = json!({
             "jsonrpc": "2.0",
@@ -2319,7 +2424,7 @@ fn ringtone_out_of_range_is_refused_on_cli_and_mcp_without_writing_file() {
         .read_line(&mut ready)
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let rpc_call = |args: Value| -> Value {
         let body = json!({
             "jsonrpc": "2.0",
@@ -2591,7 +2696,7 @@ fn strict_mcp_schema_three_surface_defaults_and_null_parameter_refusals_e2e() {
         .read_line(&mut ready)
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let raw_rpc = |method: &str, params: Value| -> Value {
         let body = json!({
             "jsonrpc": "2.0",
@@ -2897,7 +3002,7 @@ fn ringtone_seconds_upper_bound_and_blank_dotted_output_folder_refused_e2e() {
         .read_line(&mut ready)
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let raw_rpc = |method: &str, params: Value| -> Value {
         let body = json!({
             "jsonrpc": "2.0",
