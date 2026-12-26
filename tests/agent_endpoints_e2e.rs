@@ -203,7 +203,8 @@ fn nle_export_is_consistent_across_relocated_endpoints_after_a_refusal() {
     let tool = listed["result"]["tools"].as_array().unwrap().iter()
         .find(|tool| tool["name"] == "nle_export").unwrap();
     let fields = &tool["inputSchema"]["properties"];
-    assert_eq!(fields["action"]["enum"], json!(["export","validate","status","formats"]));
+    assert_eq!(fields["action"]["enum"], json!(["export","validate","import","status","formats"]));
+    assert_eq!(fields["format"]["enum"], json!(["edl","xmeml","fcpxml","aaf","omf","drt","otio","ale","cdl"]));
     assert_eq!(fields["reels"]["type"], json!(["object","array"]));
     assert_eq!(fields["clips"]["items"]["properties"]["channels"]["type"], "array");
     assert!(fields.get("reel_audio").is_none());
@@ -256,6 +257,10 @@ fn nle_export_is_consistent_across_relocated_endpoints_after_a_refusal() {
     let check = mcp("nle_export", json!({"input":request.to_string()}));
     assert_eq!(check["structuredContent"]["action"], "validate", "{check}");
     assert!(!project("unused").exists());
+    let imported = mcp("nle_export", json!({"action":"import","source":project("mcp")}));
+    assert_eq!(imported["isError"], false, "{imported}");
+    assert_eq!(imported["structuredContent"]["source_format"], "fcpxml");
+    assert_eq!(imported["structuredContent"]["clip_count"], 1);
 }
 
 #[test]

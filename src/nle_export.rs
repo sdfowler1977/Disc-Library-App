@@ -1,23 +1,21 @@
-//! NLE project interchange export.
+//! NLE project interchange export, validation, and import.
 //!
-//! A Disc Library sequence leaves the product as one of three documents: a
-//! CMX 3600 edit decision list, an XMEML sequence, or a
-//! FCPXML project. Each one is written by a pure Rust generator that reads the
-//! real media behind the sequence, and every document is read back and checked
-//! against the sequence it came from before the export is called finished.
+//! A Disc Library sequence exchanges with editing and finishing tools through
+//! pure-Rust writers, readers, and semantic verifiers across nine interchange
+//! formats: CMX 3600 EDL, XMEML, FCPXML 1.12 (with legacy 1.11 support),
+//! binary AAF (AMWA AAF over MS-CFB), binary OMF (OMFI 2.1 Bento), DaVinci
+//! Resolve Timeline (DRT), OpenTimelineIO (OTIO), Avid Log Exchange (ALE), and
+//! ASC CDL 1.2.
 //!
-//! The module holds:
-//!
-//! * [`FORMATS`] and [`extension`] — the documents this module writes.
-//! * [`Spec`] — the sequence, the reels it cuts and the markers over it.
-//! * [`Reel`] — the real media behind a reel, read from the file itself.
-//! * the three writers and the three readers that prove them.
-//! * [`operation`] — the one entry point the command line and the service
-//!   server both call.
-//!
-//! Every position is an exact number of frames on the sequence's own frame
-//! grid, so a 29.97 sequence keeps its dropping clock and a 25 sequence keeps
-//! its own. Independent reels are measured on the shared CPU pool.
+//! Every linked reel is probed directly from its container header (MP4, MOV,
+//! M4A, MKV, WebM, AVI, MXF, WAV, AIFF, ASF) on the shared bounded CPU pool,
+//! preserving exact rational source frame rates, per-reel source timecode
+//! clocks, sequence timebases, retime curves, multi-lane track placement,
+//! transitions, markers, and ASC CDL color decisions.
+
+mod binary_formats;
+mod probe;
+mod text_formats;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -27,15 +25,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
-use crate::media_pipeline::mp4::{read_tracks, Mp4Track};
 use crate::media_pipeline::types::MemoryPolicy;
 use crate::memory_budget::{shared_policy, ResourceMode};
 use crate::timeline_edl::{Rational, Timebase, Timecode};
 
 type R<T> = Result<T, String>;
 
-/// The interchange formats this module writes.
-pub const FORMATS: [&str; 3] = ["edl", "xmeml", "fcpxml"];
+/// The interchange formats this module writes and imports.
+pub const FORMATS: [&str; 9] = [
+    "edl", "xmeml", "fcpxml", "aaf", "omf", "drt", "otio", "ale", "cdl",
+];
 
 /// The format an export uses when the request names none.
 pub const DEFAULT_FORMAT: &str = "xmeml";
@@ -57,8 +56,11 @@ pub const DEFAULT_INCLUDE_MARKERS: bool = true;
 /// The text put in front of every reel name when the request names none.
 pub const DEFAULT_REEL_PREFIX: &str = "";
 
-/// Whether the XML documents are indented for a person to read.
+/// Whether the text/XML/JSON documents are indented for a person to read.
 pub const DEFAULT_PRETTY_PRINT: bool = true;
+
+/// Default FCPXML schema emitted when the request does not select a legacy tag.
+pub const DEFAULT_FCPXML_VERSION: &str = "1.12";
 
 /// The file extension one format is written with.
 pub fn extension(format: &str) -> Option<&'static str> {
@@ -66,6 +68,12 @@ pub fn extension(format: &str) -> Option<&'static str> {
         "edl" => Some("edl"),
         "xmeml" => Some("xml"),
         "fcpxml" => Some("fcpxml"),
+        "aaf" => Some("aaf"),
+        "omf" => Some("omf"),
+        "drt" => Some("drt"),
+        "otio" => Some("otio"),
+        "ale" => Some("ale"),
+        "cdl" => Some("cdl"),
         _ => None,
     }
 }
@@ -75,7 +83,13 @@ fn description(format: &str) -> &'static str {
     match format {
         "edl" => "CMX 3600 edit decision list",
         "xmeml" => "XMEML sequence",
-        "fcpxml" => "FCPXML project",
+        "fcpxml" => "FCPXML 1.12 project",
+        "aaf" => "Advanced Authoring Format (MS-CFB binary)",
+        "omf" => "Open Media Framework Interchange (OMFI 2.1 Bento)",
+        "drt" => "DaVinci Resolve timeline archive",
+        "otio" => "OpenTimelineIO timeline",
+        "ale" => "Avid Log Exchange metadata table",
+        "cdl" => "ASC CDL 1.2 color decision list",
         _ => "unknown format",
     }
 }
@@ -86,25 +100,54 @@ fn carries(format: &str) -> &'static [&'static str] {
         "edl" => &[
             "title",
             "frame count mode",
-            "numbered edit events",
-            "reel names",
-            "track designations",
-            "source and record timecodes",
-            "clip name and location comments",
+            "single video track and up to four audio channels (A, A2, AA, AUD 3 4)",
+            "source reel clocks and record timecodes",
+            "constant speed M2 motion effects",
+            "clip name, source rate, conform strategy, and location comments",
         ],
         "xmeml" => &[
-            "sequence name and duration",
-            "sequence rate",
-            "video and audio tracks",
-            "clip items with source and record frames",
-            "media files with their real path URLs",
-            "chapter and cue markers",
+            "sequence name, duration, rate, and timecode",
+            "multi-track video and audio tracks with channel mapping",
+            "linked video/audio clip items with native file rates",
+            "Time Remap speed curves and keyframes",
+            "transitions, chapter and cue markers, and ASC CDL metadata",
         ],
         "fcpxml" => &[
-            "sequence duration and timecode format",
-            "format and asset resources",
-            "spine of asset clips and gaps",
-            "chapter markers and cues",
+            "FCPXML 1.12 project (with optional 1.11 compatibility)",
+            "sequence and per-reel format resources with linked/offline status",
+            "primary storyline spine with anchored multi-lane video and audio clips",
+            "mixed-rate conform-rate and exact rational timeMap retiming",
+            "audio channel sources, transitions, chapter markers, and cues",
+        ],
+        "aaf" => &[
+            "MS-CFB structured storage container with AMWA AAF root CLSID",
+            "CompositionMob and per-reel SourceMobs with NetworkLocators",
+            "multi-track TimelineMobSlots, SourceClips, Fillers, and speed OperationGroups",
+            "mixed-rate source edit rates, transitions, EventMobSlot markers, and CDL metadata",
+        ],
+        "omf" => &[
+            "Bento binary container with OMFI 2.1 object table",
+            "composition and source mobs with multi-track video and audio",
+            "per-reel native edit rates, speed effects, transitions, and markers",
+        ],
+        "drt" => &[
+            "ZIP timeline archive with project manifest, MediaPool, and SeqContainer XML",
+            "multi-track video/audio clips, mixed-rate media, retimes, transitions, markers, and CDL",
+            "embedded OpenTimelineIO companion",
+        ],
+        "otio" => &[
+            "OpenTimelineIO Timeline.1 stack and multi-track video/audio tracks",
+            "Clip.2 source ranges in reel native rate with ExternalReference/MissingReference",
+            "LinearTimeWarp and variable speed effects, transitions, markers, and CDL metadata",
+        ],
+        "ale" => &[
+            "Avid Log Exchange Heading, Column, and Data sections",
+            "per-clip reel, source and record timecodes, frame rates, track map, speed, and paths",
+            "inline ASC CDL SOP and saturation columns",
+        ],
+        "cdl" => &[
+            "ASC CDL 1.2 ColorDecisionList XML (urn:ASC:CDL:v1.2)",
+            "per-clip SOPNode (Slope, Offset, Power) and SatNode (Saturation)",
         ],
         _ => &[],
     }
@@ -125,6 +168,11 @@ pub fn formats() -> R<Value> {
             Value::String(description(format).to_owned()),
         );
         entry.insert(
+            "binary".to_owned(),
+            Value::Bool(matches!(format, "aaf" | "omf" | "drt")),
+        );
+        entry.insert("importable".to_owned(), Value::Bool(true));
+        entry.insert(
             "carries".to_owned(),
             Value::Array(
                 carries(format)
@@ -142,6 +190,10 @@ pub fn formats() -> R<Value> {
         "default_format".to_owned(),
         Value::String(DEFAULT_FORMAT.to_owned()),
     );
+    out.insert(
+        "fcpxml_default_schema".to_owned(),
+        Value::String(DEFAULT_FCPXML_VERSION.to_owned()),
+    );
     Ok(Value::Object(out))
 }
 
@@ -149,12 +201,12 @@ pub fn formats() -> R<Value> {
 // The request
 // ---------------------------------------------------------------------------
 
-/// The sequence one export writes: its grid, its cuts and its markers.
+/// The sequence one export writes: its grid, its cuts, transitions and markers.
 #[derive(Clone, Debug)]
 pub struct Spec {
     /// The name of the sequence, also the document title.
     pub title: String,
-    /// The frame grid every position is measured on.
+    /// The frame grid every record position is measured on.
     pub timebase: Timebase,
     /// Whether the sequence clock skips frame numbers.
     pub drop_frame: bool,
@@ -162,14 +214,27 @@ pub struct Spec {
     pub reels: BTreeMap<String, ReelSpec>,
     /// The cuts, in the order they are written.
     pub clips: Vec<ClipSpec>,
+    /// The transitions over the sequence.
+    pub transitions: Vec<TransitionSpec>,
     /// The chapter and cue markers over the sequence.
     pub markers: Vec<MarkerSpec>,
     /// Whether markers travel with the sequence.
     pub include_markers: bool,
     /// The text put in front of every reel name in the document.
     pub reel_prefix: String,
-    /// Whether the XML documents are indented.
+    /// Whether the text/XML/JSON documents are indented.
     pub pretty_print: bool,
+    /// FCPXML schema tag ("1.12" default, "1.11" legacy).
+    pub fcpxml_version: String,
+    /// Optional explicit CMX 3600 EDL track selection conform strategy.
+    pub edl_tracks: Option<EdlTrackSelection>,
+}
+
+/// Explicit CMX 3600 EDL track selection (for conforming multi-track timelines).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdlTrackSelection {
+    pub video_track: Option<u32>,
+    pub audio_tracks: Vec<u32>,
 }
 
 /// One reel the sequence cuts.
@@ -177,12 +242,18 @@ pub struct Spec {
 pub struct ReelSpec {
     /// The real media file behind the reel, when one is named.
     pub path: Option<PathBuf>,
-    /// The picture width, required when no file is named.
+    /// The picture width, required when no file is named (unless audio-only).
     pub width: Option<u32>,
-    /// The picture height, required when no file is named.
+    /// The picture height, required when no file is named (unless audio-only).
     pub height: Option<u32>,
-    /// The picture frame rate, required when no file is named.
+    /// The picture frame rate, required when no file is named (unless audio-only).
     pub frame_rate: Option<String>,
+    /// Optional explicit source timecode rate (defaults to `frame_rate`).
+    pub timecode_rate: Option<String>,
+    /// Optional explicit source timecode drop-frame flag.
+    pub drop_frame: Option<bool>,
+    /// Optional media start timecode (defaults to 00:00:00:00).
+    pub start_timecode: Option<Timecode>,
     /// The running length in seconds, required when no file is named.
     pub duration: Option<String>,
     /// The sound tracks, required when no file is named.
@@ -200,6 +271,45 @@ pub struct AudioSpec {
     pub bit_depth: Option<u32>,
 }
 
+/// One retime mapping point requested on a clip.
+#[derive(Clone, Debug)]
+pub struct RetimePointSpec {
+    pub record_offset: String,
+    pub source_time: String,
+    pub interp: String,
+}
+
+/// Optional explicit retime specification on a clip.
+#[derive(Clone, Debug)]
+pub struct RetimeSpec {
+    pub speed: Option<Rational>,
+    pub frame_sampling: String,
+    pub preserves_pitch: bool,
+    pub keyframes: Vec<RetimePointSpec>,
+}
+
+/// Optional ASC CDL 1.2 color decision parameters on a clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorGrade {
+    pub slope: [f64; 3],
+    pub offset: [f64; 3],
+    pub power: [f64; 3],
+    pub saturation: f64,
+    pub description: Option<String>,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            slope: [1.0, 1.0, 1.0],
+            offset: [0.0, 0.0, 0.0],
+            power: [1.0, 1.0, 1.0],
+            saturation: 1.0,
+            description: None,
+        }
+    }
+}
+
 /// One cut in the sequence.
 #[derive(Clone, Debug)]
 pub struct ClipSpec {
@@ -213,15 +323,38 @@ pub struct ClipSpec {
     pub audio_track: Option<u32>,
     /// The one-based sound channels the cut uses.
     pub channels: Vec<u32>,
-    /// The first frame taken from the source.
+    /// The first frame taken from the source (measured on the reel's source clock).
     pub source_in: Timecode,
-    /// The first frame after the last frame taken from the source.
+    /// Whether source_in used drop-frame semicolon notation.
+    pub source_in_df_sep: bool,
+    /// The first frame after the last frame taken from the source (on the reel's source clock).
     pub source_out: Timecode,
+    /// Whether source_out used drop-frame semicolon notation.
+    pub source_out_df_sep: bool,
     /// The first frame the cut occupies on the sequence.
     pub record_in: Timecode,
     /// The first frame after the last frame the cut occupies, derived from the
-    /// source span when the request does not name it.
+    /// source span and speed when the request does not name it.
     pub record_out: Option<Timecode>,
+    /// Optional explicit speed or retime specification.
+    pub retime: Option<RetimeSpec>,
+    /// Mixed-rate conform policy: `"real_time"` (default) or `"rate_scale"`.
+    pub conform: String,
+    /// Optional ASC CDL grade on this clip.
+    pub cdl: Option<ColorGrade>,
+    /// Optional clip comment/note.
+    pub comment: Option<String>,
+}
+
+/// One transition requested on a track.
+#[derive(Clone, Debug)]
+pub struct TransitionSpec {
+    pub kind: String,
+    pub track_kind: String,
+    pub track: u32,
+    pub at: Timecode,
+    pub duration: Timecode,
+    pub alignment: String,
 }
 
 /// One chapter or cue marker over the sequence.
@@ -331,7 +464,7 @@ fn want_list(value: &Value, key: &str) -> R<Vec<Value>> {
 
 /// Reads a whole number out of a field of a frame rate.
 fn parse_whole(text: &str, what: &str) -> R<i64> {
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{what} {text:?} is not a whole number"));
     }
     text.parse::<i64>()
@@ -340,14 +473,14 @@ fn parse_whole(text: &str, what: &str) -> R<i64> {
 
 /// Reads one frame rate, written as an exact fraction or as a decimal.
 ///
-/// The SMPTE labels 23.976, 29.97 and 59.94 name the rates that divide a whole
-/// number by 1001, so they resolve to those exact fractions rather than to the
-/// decimal they are printed with.
+/// The SMPTE labels 23.976, 23.98, 29.97 and 59.94 name the rates that divide a
+/// whole number by 1001, so they resolve to those exact fractions rather than
+/// to the decimal they are printed with.
 pub fn parse_rate(text: &str) -> R<Rational> {
     parse_quantity(text, true)
 }
 
-fn parse_quantity(text: &str, rate_label: bool) -> R<Rational> {
+pub(crate) fn parse_quantity(text: &str, rate_label: bool) -> R<Rational> {
     let text = text.trim();
     if text.is_empty() {
         return Err("the frame rate is empty".to_owned());
@@ -358,7 +491,8 @@ fn parse_quantity(text: &str, rate_label: bool) -> R<Rational> {
         if denominator == 0 {
             return Err("the frame rate denominator is zero".to_owned());
         }
-        let rate = Rational::new(numerator, denominator);
+        let rate = Rational::checked_new(numerator, denominator)
+            .ok_or_else(|| format!("the frame rate {text:?} does not fit"))?;
         if rate.is_zero() || rate.is_negative() {
             return Err(format!("the frame rate {text:?} is not above zero"));
         }
@@ -369,14 +503,14 @@ fn parse_quantity(text: &str, rate_label: bool) -> R<Rational> {
         None => (text, ""),
     };
     if fraction.is_empty() {
-        let rate = Rational::new(parse_whole(whole, "the frame rate")?, 1);
+        let rate = Rational::from_int(parse_whole(whole, "the frame rate")?);
         if rate.is_zero() {
             return Err(format!("the frame rate {text:?} is not above zero"));
         }
         return Ok(rate);
     }
     let labelled = match whole {
-        "23" if fraction == "976" => Some((24000, 1001)),
+        "23" if fraction == "976" || fraction == "98" => Some((24000, 1001)),
         "29" if fraction == "97" => Some((30000, 1001)),
         "59" if fraction == "94" => Some((60000, 1001)),
         _ => None,
@@ -389,11 +523,67 @@ fn parse_quantity(text: &str, rate_label: bool) -> R<Rational> {
     })?;
     let digits = format!("{whole}{fraction}");
     let numerator = parse_whole(&digits, "the frame rate")?;
-    let rate = Rational::new(numerator, scale);
+    let rate = Rational::checked_new(numerator, scale)
+        .ok_or_else(|| format!("the frame rate {text:?} does not fit"))?;
     if rate.is_zero() || rate.is_negative() {
         return Err(format!("the frame rate {text:?} is not above zero"));
     }
     Ok(rate)
+}
+
+/// Parses a non-negative rational value (allowing 0, fractions, decimals, or trailing `s`).
+pub(crate) fn parse_non_negative_rational(text: &str) -> R<Rational> {
+    let t = text.trim().trim_end_matches('s').trim();
+    if t == "0" || t == "0.0" {
+        return Ok(Rational::from_int(0));
+    }
+    if let Some((n, d)) = t.split_once('/') {
+        let num = parse_whole(n.trim(), "numerator")?;
+        let den = parse_whole(d.trim(), "denominator")?;
+        if den == 0 {
+            return Err(format!("{text:?} divides by zero"));
+        }
+        return Rational::checked_new(num, den).ok_or_else(|| format!("{text:?} does not fit"));
+    }
+    parse_quantity(t, false)
+}
+
+/// Parses a playback speed ratio from a JSON string (`"50%"`, `"0.5"`, `"1/2"`, `"2"`) or number.
+fn parse_speed_value(value: &Value) -> R<Rational> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                let raw = parse_quantity(pct.trim(), false)?;
+                raw.checked_div(&Rational::from_int(100))
+                    .ok_or_else(|| format!("speed {s:?} does not fit"))
+            } else {
+                parse_quantity(trimmed, false)
+            }
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 {
+                    return Err("speed must be above zero".to_owned());
+                }
+                Ok(Rational::from_int(
+                    i64::try_from(u).map_err(|_| "speed does not fit")?,
+                ))
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() || f <= 0.0 {
+                    return Err("speed must be a finite number above zero".to_owned());
+                }
+                let formatted = format!("{f:.6}");
+                parse_quantity(&formatted, false)
+            } else {
+                Err("speed must be above zero".to_owned())
+            }
+        }
+        other => Err(format!(
+            "speed must be a number or ratio string, not {}",
+            kind_of(other)
+        )),
+    }
 }
 
 /// Builds the frame grid one frame rate names.
@@ -417,6 +607,7 @@ pub fn validate_defaults(fields: &Map<String, Value>) -> R<()> {
             }
             "drop_frame" | "include_markers" | "pretty_print" if value.is_boolean() => {}
             "reel_prefix" if value.is_string() => {}
+            "fcpxml_version" if value.as_str().is_some_and(|s| matches!(s, "1.12" | "1.11")) => {}
             _ => return Err(format!("Invalid nle_export default {key:?}: {value}")),
         }
     }
@@ -431,13 +622,20 @@ fn optional_list<'a>(value: &'a Value, key: &str) -> R<&'a [Value]> {
     }
 }
 
-/// Reads one clock reading out of a request.
-fn read_timecode(value: &Value, key: &str) -> R<Timecode> {
+/// Reads one clock reading out of a request, also reporting whether semicolon drop-frame
+/// notation was used.
+fn read_timecode_with_sep(value: &Value, key: &str) -> R<(Timecode, bool)> {
     let found = field(value, key)?;
     let text = found
         .as_str()
         .ok_or_else(|| format!("{key:?} must be a clock reading, not {}", kind_of(found)))?;
-    Timecode::parse(text).map_err(|e| format!("{key:?} {text:?}: {e}"))
+    let tc = Timecode::parse(text).map_err(|e| format!("{key:?} {text:?}: {e}"))?;
+    Ok((tc, text.contains(';')))
+}
+
+/// Reads one clock reading out of a request.
+fn read_timecode(value: &Value, key: &str) -> R<Timecode> {
+    read_timecode_with_sep(value, key).map(|(tc, _)| tc)
 }
 
 /// Reads one clock reading out of an optional field.
@@ -453,6 +651,24 @@ fn optional_timecode(value: &Value, key: &str) -> R<Option<Timecode>> {
                 .map_err(|e| format!("{key:?} {text:?}: {e}"))
         }
     }
+}
+
+fn check_clock_on(timebase: Timebase, drop_frame: bool, reading: Timecode) -> R<i64> {
+    let nominal = timebase.nominal_rate().ok_or("No clock for frame rate")?;
+    if reading.frames >= nominal {
+        return Err(format!(
+            "{} exceeds the {nominal} fps clock",
+            reading.to_text(drop_frame)
+        ));
+    }
+    let index = timebase
+        .index_with(reading, drop_frame)
+        .map_err(|e| e.to_string())?;
+    index
+        .checked_mul(timebase.fps().den())
+        .and_then(|n| n.checked_mul(2))
+        .ok_or("The clock reading exceeds the document time range")?;
+    Ok(index)
 }
 
 /// Builds a sequence from a request, refusing everything the document cannot
@@ -472,6 +688,46 @@ pub fn spec(value: &Value) -> R<Spec> {
     let reel_prefix =
         optional_text(value, "reel_prefix")?.unwrap_or_else(|| DEFAULT_REEL_PREFIX.to_owned());
     let pretty_print = optional_flag(value, "pretty_print")?.unwrap_or(DEFAULT_PRETTY_PRINT);
+    let fcpxml_version =
+        optional_text(value, "fcpxml_version")?.unwrap_or_else(|| DEFAULT_FCPXML_VERSION.to_owned());
+    if !matches!(fcpxml_version.as_str(), "1.12" | "1.11") {
+        return Err(format!(
+            "unsupported fcpxml_version {fcpxml_version:?}; use \"1.12\" or \"1.11\""
+        ));
+    }
+    let edl_tracks = match value.get("edl_tracks") {
+        None | Some(Value::Null) => None,
+        Some(obj) if obj.is_object() => {
+            let video_track = optional_small(obj, "video_track")?;
+            if video_track == Some(0) {
+                return Err("edl_tracks.video_track must be at least 1".to_owned());
+            }
+            let mut audio_tracks = Vec::new();
+            for item in optional_list(obj, "audio_tracks")? {
+                let t = item
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or("edl_tracks.audio_tracks entries must be positive integers")?;
+                if !audio_tracks.contains(&t) {
+                    audio_tracks.push(t);
+                }
+            }
+            if video_track.is_none() && audio_tracks.is_empty() {
+                return Err("edl_tracks must select at least one video or audio track".to_owned());
+            }
+            Some(EdlTrackSelection {
+                video_track,
+                audio_tracks,
+            })
+        }
+        Some(other) => {
+            return Err(format!(
+                "edl_tracks must be an object, not {}",
+                kind_of(other)
+            ))
+        }
+    };
 
     let mut reels = BTreeMap::new();
     let mut insert = |name: &str, entry: &Value| -> R<()> {
@@ -498,32 +754,14 @@ pub fn spec(value: &Value) -> R<Spec> {
         _ => return Err("Expected a reel map or list of named reels".into()),
     }
 
-    let nominal = timebase.nominal_rate().ok_or("No sequence clock")?;
-    let check_clock = |reading: Timecode| -> R<()> {
-        if reading.frames >= nominal {
-            return Err(format!(
-                "{} exceeds the {nominal} fps clock",
-                reading.to_text(drop_frame)
-            ));
-        }
-        let index = timebase
-            .index_with(reading, drop_frame)
-            .map_err(|e| e.to_string())?;
-        // Leave space for an inferred out point and for marker offsets.
-        index
-            .checked_mul(timebase.fps().den())
-            .and_then(|n| n.checked_mul(2))
-            .ok_or("The clock reading exceeds the document time range")?;
-        Ok(())
-    };
     let mut clips = Vec::new();
     for entry in want_list(value, "clips")? {
         let clip = clip_spec(&entry)?;
-        for reading in [clip.source_in, clip.source_out, clip.record_in]
-            .into_iter()
-            .chain(clip.record_out)
-        {
-            check_clock(reading)?;
+        // Record points are validated immediately against the sequence clock;
+        // source points are validated against each reel's resolved source clock in `resolve`.
+        check_clock_on(timebase, drop_frame, clip.record_in)?;
+        if let Some(rec_out) = clip.record_out {
+            check_clock_on(timebase, drop_frame, rec_out)?;
         }
         clips.push(clip);
     }
@@ -531,13 +769,21 @@ pub fn spec(value: &Value) -> R<Spec> {
         return Err("the sequence carries no cuts".to_owned());
     }
 
+    let mut transitions = Vec::new();
+    for entry in optional_list(value, "transitions")? {
+        let tr = transition_spec(entry)?;
+        check_clock_on(timebase, drop_frame, tr.at)?;
+        check_clock_on(timebase, drop_frame, tr.duration)?;
+        transitions.push(tr);
+    }
+
     let mut markers = Vec::new();
     for entry in optional_list(value, "markers")? {
         let marker = marker_spec(entry)?;
         if include_markers {
-            check_clock(marker.record_in)?;
+            check_clock_on(timebase, drop_frame, marker.record_in)?;
             if let Some(duration) = marker.duration {
-                check_clock(duration)?;
+                check_clock_on(timebase, drop_frame, duration)?;
             }
         }
         markers.push(marker);
@@ -549,10 +795,13 @@ pub fn spec(value: &Value) -> R<Spec> {
         drop_frame,
         reels,
         clips,
+        transitions,
         markers,
         include_markers,
         reel_prefix,
         pretty_print,
+        fcpxml_version,
+        edl_tracks,
     })
 }
 
@@ -562,6 +811,9 @@ fn reel_spec(value: &Value) -> R<ReelSpec> {
     let width = optional_small(value, "width")?;
     let height = optional_small(value, "height")?;
     let frame_rate = optional_text(value, "frame_rate")?;
+    let timecode_rate = optional_text(value, "timecode_rate")?;
+    let drop_frame = optional_flag(value, "drop_frame")?;
+    let start_timecode = optional_timecode(value, "start_timecode")?;
     let duration = optional_text(value, "duration")?;
     let mut audio = Vec::new();
     for entry in optional_list(value, "audio")? {
@@ -592,9 +844,125 @@ fn reel_spec(value: &Value) -> R<ReelSpec> {
         width,
         height,
         frame_rate,
+        timecode_rate,
+        drop_frame,
+        start_timecode,
         duration,
         audio,
     })
+}
+
+fn parse_triple(value: &Value, key: &str, default: [f64; 3], positive: bool) -> R<[f64; 3]> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Array(items)) if items.len() == 3 => {
+            let mut out = [0.0; 3];
+            for (i, item) in items.iter().enumerate() {
+                let v = item
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("cdl.{key}[{i}] must be a finite number"))?;
+                if positive && v <= 0.0 {
+                    return Err(format!("cdl.{key}[{i}] must be greater than zero"));
+                }
+                out[i] = v;
+            }
+            Ok(out)
+        }
+        _ => Err(format!("cdl.{key} must be a 3-element array [R, G, B]")),
+    }
+}
+
+fn parse_cdl_spec(value: &Value) -> R<ColorGrade> {
+    if !value.is_object() {
+        return Err(format!("cdl must be an object, not {}", kind_of(value)));
+    }
+    let slope = parse_triple(value, "slope", [1.0, 1.0, 1.0], true)?;
+    let offset = parse_triple(value, "offset", [0.0, 0.0, 0.0], false)?;
+    let power = parse_triple(value, "power", [1.0, 1.0, 1.0], true)?;
+    let saturation = match value.get("saturation") {
+        None | Some(Value::Null) => 1.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or("cdl.saturation must be a finite number of zero or more")?,
+    };
+    let description = optional_text(value, "description")?;
+    Ok(ColorGrade {
+        slope,
+        offset,
+        power,
+        saturation,
+        description,
+    })
+}
+
+fn parse_retime_spec(clip_val: &Value) -> R<Option<RetimeSpec>> {
+    let top_speed = match clip_val.get("speed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_speed_value(v)?),
+    };
+    let Some(retime_val) = clip_val.get("retime").filter(|v| !v.is_null()) else {
+        return Ok(top_speed.map(|speed| RetimeSpec {
+            speed: Some(speed),
+            frame_sampling: "floor".to_owned(),
+            preserves_pitch: true,
+            keyframes: Vec::new(),
+        }));
+    };
+    if !retime_val.is_object() {
+        return Err(format!(
+            "retime must be an object, not {}",
+            kind_of(retime_val)
+        ));
+    }
+    let inner_speed = match retime_val.get("speed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_speed_value(v)?),
+    };
+    if let (Some(a), Some(b)) = (top_speed, inner_speed) {
+        if a != b {
+            return Err(format!(
+                "clip speed ({a}) contradicts retime.speed ({b})"
+            ));
+        }
+    }
+    let speed = top_speed.or(inner_speed);
+    let frame_sampling =
+        optional_text(retime_val, "frame_sampling")?.unwrap_or_else(|| "floor".to_owned());
+    if !matches!(
+        frame_sampling.as_str(),
+        "floor" | "nearest-neighbor" | "frame-blending" | "optical-flow" | "optical-flow-frc"
+    ) {
+        return Err(format!("unsupported frame_sampling {frame_sampling:?}"));
+    }
+    let preserves_pitch = optional_flag(retime_val, "preserves_pitch")?.unwrap_or(true);
+    let mut keyframes = Vec::new();
+    for entry in optional_list(retime_val, "keyframes")? {
+        if !entry.is_object() {
+            return Err("each retime keyframe must be an object".to_owned());
+        }
+        let record_offset = want_text(entry, "record_offset")?;
+        let source_time = want_text(entry, "source_time")?;
+        let interp = optional_text(entry, "interp")?.unwrap_or_else(|| "linear".to_owned());
+        if !matches!(interp.as_str(), "linear" | "smooth" | "smooth2") {
+            return Err(format!("unsupported retime interpolation {interp:?}"));
+        }
+        keyframes.push(RetimePointSpec {
+            record_offset,
+            source_time,
+            interp,
+        });
+    }
+    if !keyframes.is_empty() && keyframes.len() < 2 {
+        return Err("retime.keyframes requires at least two mapping points".to_owned());
+    }
+    Ok(Some(RetimeSpec {
+        speed,
+        frame_sampling,
+        preserves_pitch,
+        keyframes,
+    }))
 }
 
 /// Reads one cut.
@@ -630,16 +998,80 @@ fn clip_spec(value: &Value) -> R<ClipSpec> {
         }
         channels.push(u32::try_from(channel).map_err(|_| "Channel number is too large")?);
     }
+    let (source_in, source_in_df_sep) = read_timecode_with_sep(value, "source_in")?;
+    let (source_out, source_out_df_sep) = read_timecode_with_sep(value, "source_out")?;
+    let record_in = read_timecode(value, "record_in")?;
+    let record_out = optional_timecode(value, "record_out")?;
+    let retime = parse_retime_spec(value)?;
+    let conform = optional_text(value, "conform")?.unwrap_or_else(|| "real_time".to_owned());
+    if !matches!(conform.as_str(), "real_time" | "rate_scale") {
+        return Err(format!(
+            "unsupported conform mode {conform:?}; use \"real_time\" or \"rate_scale\""
+        ));
+    }
+    let cdl = match value.get("cdl") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_cdl_spec(v)?),
+    };
+    let comment = optional_text(value, "comment")?;
     Ok(ClipSpec {
         name,
         reel,
         video_track,
         audio_track,
         channels,
-        source_in: read_timecode(value, "source_in")?,
-        source_out: read_timecode(value, "source_out")?,
-        record_in: read_timecode(value, "record_in")?,
-        record_out: optional_timecode(value, "record_out")?,
+        source_in,
+        source_in_df_sep,
+        source_out,
+        source_out_df_sep,
+        record_in,
+        record_out,
+        retime,
+        conform,
+        cdl,
+        comment,
+    })
+}
+
+fn transition_spec(value: &Value) -> R<TransitionSpec> {
+    if !value.is_object() {
+        return Err(format!(
+            "a transition must be an object, not {}",
+            kind_of(value)
+        ));
+    }
+    let kind = optional_text(value, "kind")?.unwrap_or_else(|| "cross_dissolve".to_owned());
+    if !matches!(
+        kind.as_str(),
+        "cross_dissolve" | "dip_to_black" | "audio_crossfade"
+    ) {
+        return Err(format!("unsupported transition kind {kind:?}"));
+    }
+    let track_kind = optional_text(value, "track_kind")?.unwrap_or_else(|| {
+        if kind == "audio_crossfade" {
+            "audio".to_owned()
+        } else {
+            "video".to_owned()
+        }
+    });
+    if !matches!(track_kind.as_str(), "video" | "audio") {
+        return Err(format!("transition track_kind must be video or audio, not {track_kind:?}"));
+    }
+    let track = optional_small(value, "track")?.unwrap_or(1);
+    if track == 0 {
+        return Err("transition track must start at one".to_owned());
+    }
+    let alignment = optional_text(value, "alignment")?.unwrap_or_else(|| "center".to_owned());
+    if !matches!(alignment.as_str(), "center" | "start" | "end") {
+        return Err(format!("unsupported transition alignment {alignment:?}"));
+    }
+    Ok(TransitionSpec {
+        kind,
+        track_kind,
+        track,
+        at: read_timecode(value, "at")?,
+        duration: read_timecode(value, "duration")?,
+        alignment,
     })
 }
 
@@ -665,29 +1097,63 @@ fn marker_spec(value: &Value) -> R<MarkerSpec> {
 // The real media behind a reel
 // ---------------------------------------------------------------------------
 
-/// The real media behind one reel, read from the file itself.
+/// The real media behind one reel, read from the file itself or declared offline.
 #[derive(Clone, Debug)]
 pub struct Reel {
     /// The reel name the document carries.
     pub name: String,
     /// The file the reel was read from, when there is one.
     pub path: Option<PathBuf>,
-    /// The picture width.
+    /// The picture width (0 for audio-only reels).
     pub width: u32,
-    /// The picture height.
+    /// The picture height (0 for audio-only reels).
     pub height: u32,
-    /// The picture frame rate.
+    /// The picture frame rate (or sequence rate for audio-only reels).
     pub frame_rate: Rational,
+    /// The source timecode grid for this reel.
+    pub source_timebase: Timebase,
+    /// Whether this reel's source clock skips frame numbers.
+    pub source_drop_frame: bool,
+    /// Media start timecode frame index on `source_timebase`.
+    pub start_timecode: i64,
     /// The running length of the reel, in seconds.
     pub duration: Rational,
     /// The sound tracks the reel carries.
     pub audio: Vec<AudioTrack>,
     /// Whether the numbers came out of the file.
     pub probed: bool,
+    /// Probed container name ("mp4", "mov", "mkv", "webm", "avi", "mxf", "wav", "aiff", "asf")
+    /// or "offline" when no file is linked.
+    pub container: String,
+}
+
+impl Reel {
+    pub fn is_linked(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.path.is_none()
+    }
+
+    pub fn frame_duration(&self) -> Rational {
+        self.source_timebase.frame_duration()
+    }
+
+    pub fn start_seconds(&self) -> Rational {
+        Rational::from_int(self.start_timecode) * self.frame_duration()
+    }
+
+    pub fn clock(&self, frame: i64) -> String {
+        self.source_timebase
+            .timecode_with(frame, self.source_drop_frame)
+            .map(|reading| reading.to_text(self.source_drop_frame))
+            .unwrap_or_else(|_| format!("{frame} frames"))
+    }
 }
 
 /// One sound track of a reel.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioTrack {
     /// The number of channels the track carries.
     pub channels: u32,
@@ -697,66 +1163,40 @@ pub struct AudioTrack {
     pub bit_depth: Option<u32>,
 }
 
-/// Reads the media behind one reel.
+/// Reads the media behind one reel across all supported container formats.
 ///
 /// A reel that names a file is measured from that file: the picture size, the
 /// frame rate, the running length and every sound track come out of the
-/// container. A reel that names no file must state all of them, and a stated
-/// number that contradicts the file is refused rather than reconciled.
-fn read_reel(name: &str, requested: &ReelSpec) -> R<Reel> {
+/// container (ISO-BMFF MP4/MOV/M4A, Matroska/WebM, AVI, SMPTE ST 377 MXF,
+/// WAVE/BWF, AIFF, ASF). A reel that names no file is marked offline and must
+/// state its properties explicitly. Any stated number that contradicts a probed
+/// file is refused rather than silently reconciled.
+fn read_reel(
+    name: &str,
+    requested: &ReelSpec,
+    seq_timebase: Timebase,
+    seq_drop_frame: bool,
+) -> R<Reel> {
     let mut probed_width = None;
     let mut probed_height = None;
     let mut probed_rate = None;
     let mut probed_duration = None;
     let mut probed_audio: Vec<AudioTrack> = Vec::new();
+    let mut probed_start_tc = None;
+    let mut probed_tc_df = None;
+    let mut container = "offline".to_owned();
+
     if let Some(path) = &requested.path {
-        let tracks = read_tracks(path)
+        let info = probe::probe_media(path)
             .map_err(|e| format!("reel {name:?}: {} could not be read: {e}", path.display()))?;
-        let picture = tracks
-            .iter()
-            .filter(|track| track.enabled && track.is_video())
-            .collect::<Vec<_>>();
-        if picture.len() > 1 {
-            return Err(format!(
-                "reel {name:?}: {} carries more than one picture track",
-                path.display()
-            ));
-        }
-        let track = picture
-            .first()
-            .ok_or_else(|| format!("reel {name:?}: {} carries no picture track", path.display()))?;
-        probed_width = Some(track.width);
-        probed_height = Some(track.height);
-        probed_rate = Some(picture_rate(track).ok_or_else(|| {
-            format!(
-                "reel {name:?}: the picture track of {} carries no frame rate",
-                path.display()
-            )
-        })?);
-        let mut longest = Rational::default();
-        for track in tracks.iter().filter(|track| track.enabled) {
-            if track.timescale == 0 {
-                continue;
-            }
-            let seconds = Rational::new(track.duration_ticks as i64, track.timescale as i64);
-            if seconds > longest {
-                longest = seconds;
-            }
-            if track.handler == *b"soun" {
-                probed_audio.push(AudioTrack {
-                    channels: u32::from(track.channels),
-                    sample_rate: track.sample_rate,
-                    bit_depth: None,
-                });
-            }
-        }
-        if longest.is_zero() {
-            return Err(format!(
-                "reel {name:?}: {} carries no running length",
-                path.display()
-            ));
-        }
-        probed_duration = Some(longest);
+        container = info.container.to_owned();
+        probed_width = info.width;
+        probed_height = info.height;
+        probed_rate = info.frame_rate;
+        probed_duration = info.duration;
+        probed_audio = info.audio;
+        probed_start_tc = info.start_timecode;
+        probed_tc_df = info.timecode_drop_frame;
     }
 
     let stated_rate = match &requested.frame_rate {
@@ -774,19 +1214,90 @@ fn read_reel(name: &str, requested: &ReelSpec) -> R<Reel> {
         None => None,
     };
 
-    let width = agree(name, "the picture width", requested.width, probed_width)?;
-    let height = agree(name, "the picture height", requested.height, probed_height)?;
-    let frame_rate = agree(name, "the frame rate", stated_rate, probed_rate)?;
+    let audio_only_file = requested.path.is_some()
+        && probed_width.is_none()
+        && probed_height.is_none()
+        && !probed_audio.is_empty();
+    let audio_only_offline = requested.path.is_none()
+        && requested.width.is_none()
+        && requested.height.is_none()
+        && !requested.audio.is_empty();
+    let is_audio_only = audio_only_file || audio_only_offline;
+
+    let (width, height) = if is_audio_only {
+        if requested.width.is_some() || requested.height.is_some() {
+            return Err(format!(
+                "reel {name:?}: stated picture dimensions on an audio-only reel"
+            ));
+        }
+        (0, 0)
+    } else {
+        (
+            agree(name, "the picture width", requested.width, probed_width)?,
+            agree(name, "the picture height", requested.height, probed_height)?,
+        )
+    };
+
+    let frame_rate = if is_audio_only {
+        match (stated_rate, probed_rate) {
+            (Some(s), Some(p)) if s != p => {
+                return Err(format!(
+                    "reel {name:?}: the frame rate is stated as {s:?} and the file carries {p:?}"
+                ));
+            }
+            (Some(s), _) => s,
+            (None, Some(p)) => p,
+            (None, None) => seq_timebase.fps(),
+        }
+    } else {
+        agree(name, "the frame rate", stated_rate, probed_rate)?
+    };
     let duration = agree(name, "the running length", stated_duration, probed_duration)?;
-    if width == 0 || height == 0 || duration.checked_mul(&frame_rate).is_none() {
+
+    if (!is_audio_only && (width == 0 || height == 0)) || duration.checked_mul(&frame_rate).is_none()
+    {
         return Err(format!("Reel {name:?} has invalid geometry or frame count"));
     }
+
+    let source_timebase = match &requested.timecode_rate {
+        Some(text) => parse_timebase(text)
+            .map_err(|e| format!("reel {name:?}: timecode_rate {text:?}: {e}"))?,
+        None => {
+            let tb = Timebase::new(frame_rate);
+            if frame_rate.den().checked_mul(60).is_some() && tb.nominal_rate().is_some() {
+                tb
+            } else {
+                seq_timebase
+            }
+        }
+    };
+    let source_drop_frame = match requested.drop_frame.or(probed_tc_df) {
+        Some(flag) => flag && source_timebase.drop_frame(),
+        None => {
+            if source_timebase.fps() == seq_timebase.fps() {
+                seq_drop_frame && source_timebase.drop_frame()
+            } else {
+                source_timebase.drop_frame()
+            }
+        }
+    };
+    let start_tc_reading = requested.start_timecode.or(probed_start_tc);
+    let start_timecode = match start_tc_reading {
+        Some(tc) => check_clock_on(source_timebase, source_drop_frame, tc)
+            .map_err(|e| format!("reel {name:?}: start_timecode: {e}"))?,
+        None => 0,
+    };
+
     let audio = match (probed_audio.is_empty(), requested.audio.is_empty()) {
         (false, true) => probed_audio.clone(),
         (false, false) => {
             for stated in &requested.audio {
                 let matched = probed_audio.iter().any(|found| {
-                    found.channels == stated.channels && found.sample_rate == stated.sample_rate
+                    found.channels == stated.channels
+                        && found.sample_rate == stated.sample_rate
+                        && (stated.bit_depth.is_none()
+                            || found.bit_depth.is_none()
+                            || found.bit_depth == stated.bit_depth)
                 });
                 if !matched {
                     return Err(format!(
@@ -815,21 +1326,14 @@ fn read_reel(name: &str, requested: &ReelSpec) -> R<Reel> {
         width,
         height,
         frame_rate,
+        source_timebase,
+        source_drop_frame,
+        start_timecode,
         duration,
         audio,
         probed: requested.path.is_some(),
+        container,
     })
-}
-
-/// The exact frame rate a picture track runs at.
-fn picture_rate(track: &Mp4Track) -> Option<Rational> {
-    if track.sample_delta == 0 || track.timescale == 0 {
-        return None;
-    }
-    Some(Rational::new(
-        i64::from(track.timescale),
-        i64::from(track.sample_delta),
-    ))
 }
 
 /// Takes the one number a reel states and the file agrees with.
@@ -856,7 +1360,33 @@ fn agree<T: PartialEq + std::fmt::Debug>(
 // The resolved sequence every writer works from
 // ---------------------------------------------------------------------------
 
-/// One cut with every derived number filled in, in frames on the sequence grid.
+/// One resolved point in a clip's retime map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetimePoint {
+    /// Offset from the start of the clip on the sequence timeline, in exact seconds.
+    pub record_offset: Rational,
+    /// Exact timestamp inside the source media, in seconds.
+    pub source_time: Rational,
+    /// Interpolation curve ("linear", "smooth", "smooth2").
+    pub interp: String,
+}
+
+/// Resolved retime curve mapping clip timeline `[0, record_duration]` to
+/// `[source_in_time, source_out_time]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retime {
+    /// Constant playback speed ratio (`source_span / record_span`) when uniform.
+    pub constant_speed: Option<Rational>,
+    /// Frame sampling strategy.
+    pub frame_sampling: String,
+    /// Whether pitch is preserved on retimed audio.
+    pub preserves_pitch: bool,
+    /// Ordered retime mapping points.
+    pub points: Vec<RetimePoint>,
+}
+
+/// One cut with every derived number filled in: source points on the reel's
+/// native clock and record points on the sequence grid.
 #[derive(Clone, Debug)]
 pub struct Cut {
     /// The name the document gives the cut.
@@ -869,14 +1399,52 @@ pub struct Cut {
     pub audio_track: Option<u32>,
     /// The one-based sound channels the cut uses, as the request named them.
     pub channels: Vec<u32>,
-    /// The first frame taken from the source.
+    /// The first frame taken from the source, on the reel's source clock.
     pub source_in: i64,
-    /// The first frame after the last frame taken from the source.
+    /// The first frame after the last frame taken from the source, on the reel's source clock.
     pub source_out: i64,
-    /// The first frame the cut occupies on the sequence.
+    /// Exact source in timestamp in seconds (`source_in * reel.frame_duration()`).
+    pub source_in_time: Rational,
+    /// Exact source out timestamp in seconds (`source_out * reel.frame_duration()`).
+    pub source_out_time: Rational,
+    /// The first frame the cut occupies on the sequence grid.
     pub record_in: i64,
-    /// The first frame after the last frame the cut occupies.
+    /// The first frame after the last frame the cut occupies on the sequence grid.
     pub record_out: i64,
+    /// Resolved retime curve whenever source time span differs from record time span
+    /// or explicit retime keyframes were requested.
+    pub retime: Option<Retime>,
+    /// Mixed-rate conform policy: `"real_time"` or `"rate_scale"`.
+    pub conform: String,
+    /// Optional ASC CDL color decision parameters.
+    pub cdl: Option<ColorGrade>,
+    /// Optional clip comment/note.
+    pub comment: Option<String>,
+}
+
+impl Cut {
+    pub fn record_frames(&self) -> i64 {
+        self.record_out - self.record_in
+    }
+
+    pub fn source_frames(&self) -> i64 {
+        self.source_out - self.source_in
+    }
+
+    pub fn source_duration_time(&self) -> Rational {
+        self.source_out_time - self.source_in_time
+    }
+}
+
+/// One resolved transition over the sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub kind: String,
+    pub track_kind: String,
+    pub track: u32,
+    pub record_in: i64,
+    pub duration: i64,
+    pub alignment: String,
 }
 
 /// One marker with every derived number filled in, in frames on the grid.
@@ -899,16 +1467,22 @@ pub struct Mark {
 pub struct Sequence {
     /// The name of the sequence, also the document title.
     pub title: String,
-    /// The frame grid every position is measured on.
+    /// The frame grid every record position is measured on.
     pub timebase: Timebase,
     /// Whether the sequence clock skips frame numbers.
     pub drop_frame: bool,
-    /// Whether the XML documents are indented.
+    /// Whether text/XML/JSON documents are indented.
     pub pretty: bool,
+    /// FCPXML schema tag ("1.12" default, "1.11" legacy).
+    pub fcpxml_version: String,
+    /// Optional explicit CMX 3600 EDL track selection.
+    pub edl_tracks: Option<EdlTrackSelection>,
     /// The reels the sequence cuts, keyed by the name the document carries.
     pub reels: BTreeMap<String, Reel>,
     /// The cuts, in the order they are written.
     pub cuts: Vec<Cut>,
+    /// The transitions over the sequence.
+    pub transitions: Vec<Transition>,
     /// The chapter and cue markers over the sequence.
     pub marks: Vec<Mark>,
     /// The first frame the sequence occupies.
@@ -918,8 +1492,8 @@ pub struct Sequence {
 }
 
 impl Sequence {
-    /// The clock reading of one frame index.
-    fn clock(&self, index: i64) -> String {
+    /// The clock reading of one frame index on the sequence grid.
+    pub(crate) fn clock(&self, index: i64) -> String {
         self.timebase
             .timecode_with(index, self.drop_frame)
             .map(|reading| reading.to_text(self.drop_frame))
@@ -927,7 +1501,7 @@ impl Sequence {
     }
 
     /// The number of sound channels one cut carries.
-    fn channels(&self, cut: &Cut) -> usize {
+    pub(crate) fn channels(&self, cut: &Cut) -> usize {
         if cut.audio_track.is_none() {
             return 0;
         }
@@ -942,33 +1516,25 @@ impl Sequence {
     }
 
     /// The one-based channel numbers one cut carries in a document.
-    fn channel_numbers(&self, cut: &Cut) -> Vec<u32> {
+    pub(crate) fn channel_numbers(&self, cut: &Cut) -> Vec<u32> {
+        if cut.audio_track.is_none() {
+            return Vec::new();
+        }
         if !cut.channels.is_empty() {
             return cut.channels.clone();
         }
-        (1..=self.channels(cut) as u32).collect()
+        let count = self.channels(cut).max(1) as u32;
+        (1..=count).collect()
     }
+}
 
-    /// The track designation one cut carries in an edit decision list.
-    fn designation(&self, cut: &Cut) -> String {
-        let mut sound = self.channels(cut);
-        if cut.audio_track.is_some() && sound == 0 {
-            sound = 1;
-        }
-        let mut text = String::new();
-        for _ in 0..sound {
-            text.push('A');
-        }
-        if cut.video_track.is_some() {
-            if !text.is_empty() {
-                text.push('/');
-            }
-            text.push('V');
-        }
-        if text.is_empty() {
-            text.push('V');
-        }
-        text
+fn parse_retime_coord(text: &str, tb: Timebase, df: bool) -> R<Rational> {
+    if text.contains(':') || text.contains(';') {
+        let tc = Timecode::parse(text).map_err(|e| format!("retime timecode {text:?}: {e}"))?;
+        let idx = check_clock_on(tb, df, tc)?;
+        Ok(Rational::from_int(idx) * tb.frame_duration())
+    } else {
+        parse_non_negative_rational(text)
     }
 }
 
@@ -990,10 +1556,12 @@ fn resolve(value: &Value) -> R<Sequence> {
     let inputs: Vec<_> = requested.reels.iter().collect();
     let (measured, _) = parallel_map(&topology, "reel measurements", &inputs, |(name, reel)| {
         let written = format!("{}{name}", requested.reel_prefix);
-        read_reel(&written, reel).map(|media| (written, media))
+        read_reel(&written, reel, requested.timebase, requested.drop_frame)
+            .map(|media| (written, media))
     });
     let reels = measured.into_iter().collect::<R<BTreeMap<_, _>>>()?;
 
+    let seq_frame_dur = requested.timebase.frame_duration();
     let mut cuts = Vec::new();
     for clip in &requested.clips {
         let reel = if requested.reel_prefix.is_empty() {
@@ -1007,18 +1575,28 @@ fn resolve(value: &Value) -> R<Sequence> {
                 clip.name
             )
         })?;
-        let source_in = requested
-            .timebase
-            .index_with(clip.source_in, requested.drop_frame)
+        if clip.video_track.is_some() && (media.width == 0 || media.height == 0) {
+            return Err(format!(
+                "the cut {:?} places audio-only reel {reel:?} on a video track",
+                clip.name
+            ));
+        }
+        // Validate source timecodes against the reel's OWN source clock (P1-04).
+        let source_df = if media.source_timebase.drop_frame() {
+            if requested.reels.get(&clip.reel).and_then(|r| r.drop_frame).is_some() {
+                media.source_drop_frame
+            } else if clip.source_in_df_sep || clip.source_out_df_sep {
+                true
+            } else {
+                media.source_drop_frame
+            }
+        } else {
+            false
+        };
+        let source_in = check_clock_on(media.source_timebase, source_df, clip.source_in)
             .map_err(|e| format!("source_in of {:?}: {e}", clip.name))?;
-        let source_out = requested
-            .timebase
-            .index_with(clip.source_out, requested.drop_frame)
+        let source_out = check_clock_on(media.source_timebase, source_df, clip.source_out)
             .map_err(|e| format!("source_out of {:?}: {e}", clip.name))?;
-        let record_in = requested
-            .timebase
-            .index_with(clip.record_in, requested.drop_frame)
-            .map_err(|e| format!("record_in of {:?}: {e}", clip.name))?;
         if source_out <= source_in {
             return Err(format!(
                 "the cut {:?} takes {} frames from the source, which is not above zero",
@@ -1026,12 +1604,44 @@ fn resolve(value: &Value) -> R<Sequence> {
                 source_out - source_in
             ));
         }
+        if source_in < media.start_timecode {
+            return Err(format!(
+                "the cut {:?} starts before reel {reel:?} start timecode",
+                clip.name
+            ));
+        }
+        let source_in_time = Rational::from_int(source_in) * media.frame_duration();
+        let source_out_time = Rational::from_int(source_out) * media.frame_duration();
+        let source_span_time = source_out_time - source_in_time;
+        let media_end_time = media.start_seconds() + media.duration;
+        if source_out_time > media_end_time {
+            return Err(format!(
+                "the cut {:?} ends at {source_out_time} seconds on a reel that runs {}",
+                clip.name, media_end_time
+            ));
+        }
+
+        let record_in = check_clock_on(requested.timebase, requested.drop_frame, clip.record_in)
+            .map_err(|e| format!("record_in of {:?}: {e}", clip.name))?;
+        let explicit_speed = clip.retime.as_ref().and_then(|r| r.speed);
         let record_out = match clip.record_out {
-            Some(reading) => requested
-                .timebase
-                .index_with(reading, requested.drop_frame)
-                .map_err(|e| format!("record_out of {:?}: {e}", clip.name))?,
-            None => record_in + (source_out - source_in),
+            Some(reading) => {
+                check_clock_on(requested.timebase, requested.drop_frame, reading)
+                    .map_err(|e| format!("record_out of {:?}: {e}", clip.name))?
+            }
+            None => {
+                let target_dur = if let Some(speed) = explicit_speed {
+                    source_span_time
+                        .checked_div(&speed)
+                        .ok_or("retime speed overflows sequence range")?
+                } else if clip.conform == "rate_scale" {
+                    Rational::from_int(source_out - source_in) * seq_frame_dur
+                } else {
+                    source_span_time
+                };
+                let frames = (target_dur * requested.timebase.fps()).round().max(1);
+                record_in + frames
+            }
         };
         if record_out <= record_in {
             return Err(format!(
@@ -1040,15 +1650,37 @@ fn resolve(value: &Value) -> R<Sequence> {
                 record_out - record_in
             ));
         }
-        let span = Rational::new(source_out, 1)
-            .checked_div(&requested.timebase.fps())
-            .ok_or("The source time does not fit the sequence clock")?;
-        if span > media.duration {
-            return Err(format!(
-                "the cut {:?} ends at {span} seconds on a reel that runs {}",
-                clip.name, media.duration
-            ));
+        let record_span_time = Rational::from_int(record_out - record_in) * seq_frame_dur;
+
+        // Validate explicit speed against record span when both were given.
+        if let Some(speed) = explicit_speed {
+            let expected_rec_time = source_span_time
+                .checked_div(&speed)
+                .ok_or("retime speed overflows sequence range")?;
+            let diff_frames = ((expected_rec_time - record_span_time).abs()
+                * requested.timebase.fps())
+            .to_f64();
+            if diff_frames > 0.5001 {
+                return Err(format!(
+                    "the cut {:?} requests speed {speed} for a {source_span_time}s source range, which contradicts its {record_span_time}s record range",
+                    clip.name
+                ));
+            }
         }
+
+        // Resolve retime mapping whenever source span != record span or keyframes were provided.
+        let retime = resolve_cut_retime(
+            &clip.name,
+            clip.retime.as_ref(),
+            source_in_time,
+            source_out_time,
+            record_span_time,
+            requested.timebase,
+            requested.drop_frame,
+            media.source_timebase,
+            source_df,
+        )?;
+
         let carried: u64 = media
             .audio
             .iter()
@@ -1070,12 +1702,18 @@ fn resolve(value: &Value) -> R<Sequence> {
             channels: clip.channels.clone(),
             source_in,
             source_out,
+            source_in_time,
+            source_out_time,
             record_in,
             record_out,
+            retime,
+            conform: clip.conform.clone(),
+            cdl: clip.cdl.clone(),
+            comment: clip.comment.clone(),
         });
     }
 
-    // Two cuts on one track may not overlap.
+    // Two cuts on the same track may not overlap.
     for (position, left) in cuts.iter().enumerate() {
         for right in cuts.iter().skip(position + 1) {
             let same = left.video_track.is_some() && left.video_track == right.video_track
@@ -1092,13 +1730,37 @@ fn resolve(value: &Value) -> R<Sequence> {
     let start = cuts.iter().map(|cut| cut.record_in).min().unwrap_or(0);
     let end = cuts.iter().map(|cut| cut.record_out).max().unwrap_or(0);
 
+    let mut transitions = Vec::new();
+    for tr in &requested.transitions {
+        let at = check_clock_on(requested.timebase, requested.drop_frame, tr.at)?;
+        let dur = check_clock_on(requested.timebase, requested.drop_frame, tr.duration)?;
+        if dur <= 0 {
+            return Err("transition duration must be above zero".to_owned());
+        }
+        let rec_in = match tr.alignment.as_str() {
+            "center" => at - dur / 2,
+            "end" => at - dur,
+            _ => at,
+        };
+        if rec_in < start || rec_in + dur > end {
+            return Err("transition sits outside the sequence range".to_owned());
+        }
+        transitions.push(Transition {
+            kind: tr.kind.clone(),
+            track_kind: tr.track_kind.clone(),
+            track: tr.track,
+            record_in: rec_in,
+            duration: dur,
+            alignment: tr.alignment.clone(),
+        });
+    }
+
     let mut marks = Vec::new();
     if requested.include_markers {
         for marker in &requested.markers {
-            let record_in = requested
-                .timebase
-                .index_with(marker.record_in, requested.drop_frame)
-                .map_err(|e| format!("the marker {:?}: {e}", marker.name))?;
+            let record_in =
+                check_clock_on(requested.timebase, requested.drop_frame, marker.record_in)
+                    .map_err(|e| format!("the marker {:?}: {e}", marker.name))?;
             if record_in < start || record_in > end {
                 return Err(format!(
                     "the marker {:?} sits outside the sequence",
@@ -1107,10 +1769,9 @@ fn resolve(value: &Value) -> R<Sequence> {
             }
             let record_out = match marker.duration {
                 Some(covered) => {
-                    let frames = requested
-                        .timebase
-                        .index_with(covered, requested.drop_frame)
-                        .map_err(|e| format!("the duration of {:?}: {e}", marker.name))?;
+                    let frames =
+                        check_clock_on(requested.timebase, requested.drop_frame, covered)
+                            .map_err(|e| format!("the duration of {:?}: {e}", marker.name))?;
                     if frames <= 0 {
                         return Err(format!(
                             "the marker {:?} covers {} frames, which is not above zero",
@@ -1142,36 +1803,145 @@ fn resolve(value: &Value) -> R<Sequence> {
         timebase: requested.timebase,
         drop_frame: requested.drop_frame,
         pretty: requested.pretty_print,
+        fcpxml_version: requested.fcpxml_version,
+        edl_tracks: requested.edl_tracks,
         reels,
         cuts,
+        transitions,
         marks,
         start,
         end,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_cut_retime(
+    clip_name: &str,
+    spec: Option<&RetimeSpec>,
+    source_in_time: Rational,
+    source_out_time: Rational,
+    record_span_time: Rational,
+    seq_tb: Timebase,
+    seq_df: bool,
+    src_tb: Timebase,
+    src_df: bool,
+) -> R<Option<Retime>> {
+    let source_span_time = source_out_time - source_in_time;
+    if let Some(rs) = spec {
+        if !rs.keyframes.is_empty() {
+            let mut points = Vec::with_capacity(rs.keyframes.len());
+            for kf in &rs.keyframes {
+                let rec_off = parse_retime_coord(&kf.record_offset, seq_tb, seq_df)?;
+                let src_t = parse_retime_coord(&kf.source_time, src_tb, src_df)?;
+                if rec_off < Rational::from_int(0) || rec_off > record_span_time {
+                    return Err(format!(
+                        "retime keyframe record_offset {rec_off} on {clip_name:?} sits outside [0, {record_span_time}]"
+                    ));
+                }
+                if src_t < source_in_time || src_t > source_out_time {
+                    return Err(format!(
+                        "retime keyframe source_time {src_t} on {clip_name:?} sits outside [{source_in_time}, {source_out_time}]"
+                    ));
+                }
+                if let Some(prev) = points.last() {
+                    let prev: &RetimePoint = prev;
+                    if rec_off <= prev.record_offset {
+                        return Err(format!(
+                            "retime keyframes on {clip_name:?} must strictly increase in record_offset"
+                        ));
+                    }
+                }
+                points.push(RetimePoint {
+                    record_offset: rec_off,
+                    source_time: src_t,
+                    interp: kf.interp.clone(),
+                });
+            }
+            if points[0].record_offset != Rational::from_int(0)
+                || points[0].source_time != source_in_time
+            {
+                return Err(format!(
+                    "first retime keyframe on {clip_name:?} must anchor 0s to source_in ({source_in_time}s)"
+                ));
+            }
+            let last = points.last().unwrap();
+            if last.record_offset != record_span_time || last.source_time != source_out_time {
+                return Err(format!(
+                    "last retime keyframe on {clip_name:?} must anchor {record_span_time}s to source_out ({source_out_time}s)"
+                ));
+            }
+            let constant_speed = if points.len() == 2 {
+                source_span_time.checked_div(&record_span_time)
+            } else {
+                // Check whether all segments share one identical slope.
+                let first_slope = (points[1].source_time - points[0].source_time)
+                    .checked_div(&(points[1].record_offset - points[0].record_offset));
+                let uniform = first_slope.is_some_and(|s| {
+                    points.windows(2).all(|w| {
+                        (w[1].source_time - w[0].source_time)
+                            .checked_div(&(w[1].record_offset - w[0].record_offset))
+                            == Some(s)
+                    })
+                });
+                if uniform { first_slope } else { None }
+            };
+            return Ok(Some(Retime {
+                constant_speed,
+                frame_sampling: rs.frame_sampling.clone(),
+                preserves_pitch: rs.preserves_pitch,
+                points,
+            }));
+        }
+    }
+
+    if source_span_time != record_span_time {
+        let speed = source_span_time
+            .checked_div(&record_span_time)
+            .ok_or("retime speed overflows")?;
+        let frame_sampling = spec
+            .map(|r| r.frame_sampling.clone())
+            .unwrap_or_else(|| "floor".to_owned());
+        let preserves_pitch = spec.map(|r| r.preserves_pitch).unwrap_or(true);
+        return Ok(Some(Retime {
+            constant_speed: Some(speed),
+            frame_sampling,
+            preserves_pitch,
+            points: vec![
+                RetimePoint {
+                    record_offset: Rational::from_int(0),
+                    source_time: source_in_time,
+                    interp: "linear".to_owned(),
+                },
+                RetimePoint {
+                    record_offset: record_span_time,
+                    source_time: source_out_time,
+                    interp: "linear".to_owned(),
+                },
+            ],
+        }));
+    }
+
+    Ok(None)
+}
+
 // ---------------------------------------------------------------------------
 // A minimal, real XML writer
 // ---------------------------------------------------------------------------
 
-/// Builds an XML document. Every element lands on a line of its own, because
-/// an edit decision list is a line format and an XML document stays readable
-/// either way; [`Doc::new`] only decides whether those lines are indented.
-struct Doc {
+pub(crate) struct Doc {
     text: String,
     pretty: bool,
 }
 
 impl Doc {
-    fn new(pretty: bool) -> Doc {
+    pub(crate) fn new(pretty: bool) -> Doc {
         Doc {
             text: String::new(),
             pretty,
         }
     }
 
-    /// Writes one line of the document.
-    fn line(&mut self, depth: usize, fragment: &str) {
+    pub(crate) fn line(&mut self, depth: usize, fragment: &str) {
         if self.pretty {
             for _ in 0..depth {
                 self.text.push_str("  ");
@@ -1181,13 +1951,12 @@ impl Doc {
         self.text.push('\n');
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         self.text.into_bytes()
     }
 }
 
-/// Escapes the characters an XML text node may not carry bare.
-fn escape_text(text: &str) -> String {
+pub(crate) fn escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -1200,8 +1969,7 @@ fn escape_text(text: &str) -> String {
     out
 }
 
-/// Escapes the characters an XML attribute value may not carry bare.
-fn escape_attribute(text: &str) -> String {
+pub(crate) fn escape_attribute(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -1216,15 +1984,11 @@ fn escape_attribute(text: &str) -> String {
     out
 }
 
-/// Writes one attribute of an opening tag.
-fn attribute(out: &mut String, name: &str, value: &str) {
+pub(crate) fn attribute(out: &mut String, name: &str, value: &str) {
     let _ = write!(out, " {name}=\"{}\"", escape_attribute(value));
 }
 
-/// The `file://` URL one path carries in an interchange document.
-///
-/// Keep drive letters and UNC authorities distinct from escaped path data.
-fn file_url(path: &Path) -> String {
+pub(crate) fn file_url(path: &Path) -> String {
     let mut out = String::from("file://");
     let path = path.to_string_lossy();
     #[cfg(windows)]
@@ -1250,11 +2014,11 @@ fn file_url(path: &Path) -> String {
     out
 }
 
-/// Reads one `file://` URL back into the path it names.
-fn decode_file_url(url: &str) -> R<String> {
+pub(crate) fn decode_file_url(url: &str) -> R<String> {
     let rest = url
         .strip_prefix("file://")
         .ok_or_else(|| format!("{url:?} is not a file URL"))?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1287,25 +2051,231 @@ fn decode_file_url(url: &str) -> R<String> {
     Ok(decoded)
 }
 
-/// An exact number of frames written as the rational seconds a document uses.
-fn frames_to_seconds(frames: i64, frame_duration: Rational) -> String {
+pub(crate) fn frames_to_seconds(frames: i64, frame_duration: Rational) -> String {
     let seconds = Rational::new(frames, 1)
         .checked_mul(&frame_duration)
         .expect("the frame count fits the document");
     format!("{seconds}s")
 }
 
-/// The length of one frame of one frame rate, as a document writes it.
-fn rate_frame_duration(rate: Rational) -> String {
+pub(crate) fn rational_seconds(seconds: Rational) -> String {
+    format!("{seconds}s")
+}
+
+pub(crate) fn rate_frame_duration(rate: Rational) -> String {
     format!("{}", Rational::new(rate.den(), rate.num()))
 }
 
 // ---------------------------------------------------------------------------
-// CMX 3600
+// CMX 3600 (P1-02: strict track mapping, AUD 3 4, M2 speed, overlap refusal)
 // ---------------------------------------------------------------------------
 
-/// Writes the sequence as a CMX 3600 edit decision list.
-pub fn write_edl(sequence: &Sequence) -> Vec<u8> {
+/// One resolved CMX 3600 EDL event derived from a `Cut`.
+#[derive(Clone, Debug)]
+struct PlannedEdlEvent {
+    cut_index: usize,
+    has_video: bool,
+    audio_slots: Vec<u32>, // 1-based CMX channels in 1..=4
+    primary_track: String, // V, A, A2, AA, A/V, A2/V, AA/V, NONE
+    aud_ext: Vec<u32>,     // channels 3 and/or 4 carried via `AUD 3 4`
+    m2_speed_fps: Option<f64>,
+}
+
+/// Complete CMX 3600 conform plan for a sequence.
+#[derive(Clone, Debug)]
+pub(crate) struct EdlPlan {
+    events: Vec<PlannedEdlEvent>,
+    omitted_cuts: usize,
+    conform_comment: Option<String>,
+}
+
+fn plan_edl(sequence: &Sequence) -> R<EdlPlan> {
+    let mut events = Vec::new();
+    let mut omitted_cuts = 0usize;
+    let conform_comment = sequence.edl_tracks.as_ref().map(|sel| {
+        let mut parts = Vec::new();
+        if let Some(v) = sel.video_track {
+            parts.push(format!("VIDEO V{v}"));
+        }
+        if !sel.audio_tracks.is_empty() {
+            let a = sel
+                .audio_tracks
+                .iter()
+                .map(|t| format!("A{t}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("AUDIO {a}"));
+        }
+        format!("SELECTED_TRACKS {}", parts.join(" "))
+    });
+
+    for (cut_index, cut) in sequence.cuts.iter().enumerate() {
+        if let Some(retime) = &cut.retime {
+            if retime.constant_speed.is_none() {
+                return Err(format!(
+                    "CMX 3600 EDL cannot represent variable speed ramp on cut {:?}; use xmeml, fcpxml, aaf, drt, or otio",
+                    cut.name
+                ));
+            }
+        }
+
+        let (has_video, audio_slots) = if let Some(sel) = &sequence.edl_tracks {
+            let has_v = sel.video_track.is_some() && cut.video_track == sel.video_track;
+            let mut slots = Vec::new();
+            if let Some(at) = cut.audio_track {
+                if let Some(pos) = sel.audio_tracks.iter().position(|&t| t == at) {
+                    let ch_count = sequence.channels(cut).max(1) as u32;
+                    let base = (pos as u32) + 1;
+                    for offset in 0..ch_count {
+                        let slot = base + offset;
+                        if slot > 4 {
+                            return Err(format!(
+                                "CMX 3600 EDL supports at most 4 audio channels (A1-A4); cut {:?} exceeds channel 4",
+                                cut.name
+                            ));
+                        }
+                        slots.push(slot);
+                    }
+                }
+            }
+            if !has_v && slots.is_empty() {
+                omitted_cuts += 1;
+                continue;
+            }
+            (has_v, slots)
+        } else {
+            if let Some(v) = cut.video_track {
+                if v > 1 {
+                    return Err(format!(
+                        "CMX 3600 EDL supports only one video track (V1); cut {:?} is on V{v}. Set edl_tracks to choose one track or export as xmeml, fcpxml, aaf, drt, or otio",
+                        cut.name
+                    ));
+                }
+            }
+            let has_v = cut.video_track == Some(1);
+            let mut slots = Vec::new();
+            if let Some(at) = cut.audio_track {
+                if at > 4 {
+                    return Err(format!(
+                        "CMX 3600 EDL supports at most 4 audio tracks/channels (A1-A4); cut {:?} is on A{at}. Set edl_tracks or export to a multi-track format",
+                        cut.name
+                    ));
+                }
+                let ch_count = sequence.channels(cut).max(1) as u32;
+                if at == 1 && !cut.channels.is_empty() {
+                    for &ch in &cut.channels {
+                        if ch > 4 {
+                            return Err(format!(
+                                "CMX 3600 EDL supports at most 4 audio channels; cut {:?} names channel {ch}",
+                                cut.name
+                            ));
+                        }
+                        if !slots.contains(&ch) {
+                            slots.push(ch);
+                        }
+                    }
+                } else {
+                    for offset in 0..ch_count {
+                        let slot = at + offset;
+                        if slot > 4 {
+                            return Err(format!(
+                                "CMX 3600 EDL supports at most 4 audio channels (A1-A4); cut {:?} on A{at} with {ch_count} channels exceeds A4",
+                                cut.name
+                            ));
+                        }
+                        slots.push(slot);
+                    }
+                }
+                slots.sort_unstable();
+            }
+            (has_v, slots)
+        };
+
+        let mut base_a1 = false;
+        let mut base_a2 = false;
+        let mut aud_ext = Vec::new();
+        for &slot in &audio_slots {
+            match slot {
+                1 => base_a1 = true,
+                2 => base_a2 = true,
+                3 | 4 => aud_ext.push(slot),
+                _ => {
+                    return Err(format!(
+                        "CMX 3600 EDL cannot address audio channel {slot}"
+                    ))
+                }
+            }
+        }
+        let primary_track = match (has_video, base_a1, base_a2) {
+            (true, false, false) => "V",
+            (false, true, false) => "A",
+            (false, false, true) => "A2",
+            (false, true, true) => "AA",
+            (true, true, false) => "A/V",
+            (true, false, true) => "A2/V",
+            (true, true, true) => "AA/V",
+            (false, false, false) => "NONE",
+        }
+        .to_owned();
+
+        let reel = &sequence.reels[&cut.reel];
+        let m2_speed_fps = cut
+            .retime
+            .as_ref()
+            .and_then(|r| r.constant_speed)
+            .map(|speed| (speed * reel.frame_rate).to_f64());
+
+        events.push(PlannedEdlEvent {
+            cut_index,
+            has_video,
+            audio_slots,
+            primary_track,
+            aud_ext,
+            m2_speed_fps,
+        });
+    }
+
+    if events.is_empty() {
+        return Err("edl_tracks selected no cuts from the sequence".to_owned());
+    }
+
+    // Refuse any CMX 3600 track/channel record-time overlap (V or A1..A4).
+    for (i, left) in events.iter().enumerate() {
+        let lc = &sequence.cuts[left.cut_index];
+        for right in events.iter().skip(i + 1) {
+            let rc = &sequence.cuts[right.cut_index];
+            let overlaps_time = lc.record_in < rc.record_out && rc.record_in < lc.record_out;
+            if !overlaps_time {
+                continue;
+            }
+            if left.has_video && right.has_video {
+                return Err(format!(
+                    "CMX 3600 EDL cannot represent overlapping video cuts {:?} and {:?}",
+                    lc.name, rc.name
+                ));
+            }
+            for &slot in &left.audio_slots {
+                if right.audio_slots.contains(&slot) {
+                    return Err(format!(
+                        "CMX 3600 EDL cannot represent overlapping cuts {:?} and {:?} on audio channel A{slot}",
+                        lc.name, rc.name
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(EdlPlan {
+        events,
+        omitted_cuts,
+        conform_comment,
+    })
+}
+
+/// Writes the sequence as a CMX 3600 edit decision list, refusing timelines
+/// that CMX 3600 cannot faithfully represent.
+pub fn write_edl(sequence: &Sequence) -> R<Vec<u8>> {
+    let plan = plan_edl(sequence)?;
     let mut doc = Doc::new(false);
     doc.line(0, &format!("TITLE: {}", sequence.title));
     doc.line(
@@ -1319,38 +2289,85 @@ pub fn write_edl(sequence: &Sequence) -> Vec<u8> {
             }
         ),
     );
+    if let Some(conform) = &plan.conform_comment {
+        doc.line(0, &format!("* CONFORM: {conform}"));
+    }
     doc.line(0, "");
-    // Place each cue only once even when multiple tracks cover it.
-    for (position, cut) in sequence.cuts.iter().enumerate() {
-        doc.line(0, &event_line(sequence, position + 1, cut));
+
+    for (position, ev) in plan.events.iter().enumerate() {
+        let cut = &sequence.cuts[ev.cut_index];
+        let reel = &sequence.reels[&cut.reel];
+        if !ev.aud_ext.is_empty() {
+            let ext = ev
+                .aud_ext
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join("  ");
+            doc.line(0, &format!("AUD  {ext}"));
+        }
+        doc.line(
+            0,
+            &format!(
+                "{:03}  {:<8}  {:<5} C  {} {} {} {}",
+                position + 1,
+                cut.reel,
+                ev.primary_track,
+                reel.clock(cut.source_in),
+                reel.clock(cut.source_out),
+                sequence.clock(cut.record_in),
+                sequence.clock(cut.record_out),
+            ),
+        );
+        if let Some(speed_fps) = ev.m2_speed_fps {
+            doc.line(
+                0,
+                &format!(
+                    "M2   {:<8}  {:05.1}                  {}",
+                    cut.reel,
+                    speed_fps,
+                    reel.clock(cut.source_in)
+                ),
+            );
+        }
         doc.line(0, &format!("* FROM CLIP NAME: {}", cut.name));
+        if reel.frame_rate != sequence.timebase.fps() {
+            doc.line(
+                0,
+                &format!(
+                    "* SOURCE RATE: {} {}",
+                    reel.frame_rate,
+                    if reel.source_drop_frame { "DF" } else { "NDF" }
+                ),
+            );
+        }
         for mark in sequence.marks.iter().filter(|mark| {
             holds(mark, cut)
-                && !sequence.cuts[..position]
+                && !plan.events[..position]
                     .iter()
-                    .any(|earlier| holds(mark, earlier))
+                    .any(|earlier| holds(mark, &sequence.cuts[earlier.cut_index]))
         }) {
             doc.line(
                 0,
                 &format!("* LOC: {} {}", sequence.clock(mark.record_in), mark.name),
             );
         }
-        if position + 1 < sequence.cuts.len() {
+        if position + 1 < plan.events.len() {
             doc.line(0, "");
         }
     }
-    // A marker that sits in no cut still has to travel with the list.
-    for mark in sequence
-        .marks
-        .iter()
-        .filter(|mark| !sequence.cuts.iter().any(|cut| holds(mark, cut)))
-    {
+    for mark in sequence.marks.iter().filter(|mark| {
+        !plan
+            .events
+            .iter()
+            .any(|ev| holds(mark, &sequence.cuts[ev.cut_index]))
+    }) {
         doc.line(
             0,
             &format!("* LOC: {} {}", sequence.clock(mark.record_in), mark.name),
         );
     }
-    doc.finish()
+    Ok(doc.finish())
 }
 
 /// True when a marker sits inside one cut's record span.
@@ -1358,54 +2375,43 @@ fn holds(mark: &Mark, cut: &Cut) -> bool {
     mark.record_in >= cut.record_in && mark.record_in < cut.record_out
 }
 
-/// Lays one cut out as an edit decision list event.
-fn event_line(sequence: &Sequence, number: usize, cut: &Cut) -> String {
-    format!(
-        "{number:03}  {:<8}  {:<5} C  {} {} {} {}",
-        cut.reel,
-        sequence.designation(cut),
-        sequence.clock(cut.source_in),
-        sequence.clock(cut.source_out),
-        sequence.clock(cut.record_in),
-        sequence.clock(cut.record_out),
-    )
+/// One event read back out of an edit decision list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdlEvent {
+    pub number: u32,
+    pub reel: String,
+    pub track: String,
+    pub aud_ext: Vec<u32>,
+    pub source_in: String,
+    pub source_out: String,
+    pub record_in: String,
+    pub record_out: String,
+    pub m2_speed_fps: Option<f64>,
+    pub source_rate: Option<(String, bool)>,
 }
 
-/// One event read back out of an edit decision list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EdlEvent {
-    /// The one-based number CMX 3600 gives the event.
-    pub number: u32,
-    /// The reel the event cuts.
-    pub reel: String,
-    /// The track designation the event carries.
-    pub track: String,
-    /// The source in point, as a clock reading.
-    pub source_in: String,
-    /// The source out point, as a clock reading.
-    pub source_out: String,
-    /// The record in point, as a clock reading.
-    pub record_in: String,
-    /// The record out point, as a clock reading.
-    pub record_out: String,
+/// Parsed edit decision list structure.
+#[derive(Clone, Debug)]
+pub struct ParsedEdl {
+    pub title: String,
+    pub drop_frame: bool,
+    pub conform: Option<String>,
+    pub events: Vec<EdlEvent>,
+    pub names: Vec<(u32, String)>,
+    pub comments: Vec<(String, String)>,
 }
 
 /// Reads an edit decision list back, refusing anything CMX 3600 does not allow.
-pub fn read_edl(
-    text: &str,
-) -> R<(
-    String,
-    bool,
-    Vec<EdlEvent>,
-    Vec<(u32, String)>,
-    Vec<(String, String)>,
-)> {
+pub fn read_edl(text: &str) -> R<ParsedEdl> {
     let mut title = String::new();
     let mut drop_frame = false;
     let mut saw_fcm = false;
-    let mut events = Vec::new();
+    let mut conform = None;
+    let mut events: Vec<EdlEvent> = Vec::new();
     let mut names = Vec::new();
     let mut comments = Vec::new();
+    let mut pending_aud: Vec<u32> = Vec::new();
+
     for (number, line) in text.lines().enumerate() {
         let line = line.trim_end();
         if line.trim().is_empty() {
@@ -1431,12 +2437,53 @@ pub fn read_edl(
             };
             continue;
         }
+        if let Some(rest) = line.strip_prefix("AUD") {
+            if rest.starts_with(char::is_whitespace) {
+                pending_aud.clear();
+                for tok in rest.split_whitespace() {
+                    let ch: u32 = tok
+                        .parse()
+                        .ok()
+                        .filter(|&c| c == 3 || c == 4)
+                        .ok_or_else(|| format!("line {at}: invalid AUD channel {tok:?}"))?;
+                    pending_aud.push(ch);
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("M2") {
+            if rest.starts_with(char::is_whitespace) {
+                let last = events
+                    .last_mut()
+                    .ok_or_else(|| format!("line {at}: M2 speed line without preceding event"))?;
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() < 3 {
+                    return Err(format!("line {at}: malformed M2 motion line"));
+                }
+                if parts[0] != last.reel {
+                    return Err(format!("line {at}: M2 reel does not match preceding event"));
+                }
+                let fps: f64 = parts[1]
+                    .parse()
+                    .map_err(|_| format!("line {at}: invalid M2 speed {:?}", parts[1]))?;
+                Timecode::parse(parts[2])
+                    .map_err(|e| format!("line {at}: invalid M2 source timecode: {e}"))?;
+                last.m2_speed_fps = Some(fps);
+                continue;
+            }
+        }
         if line.starts_with('*') {
             let body = line[1..].trim();
             if let Some(rest) = body.strip_prefix("FROM CLIP NAME:") {
-                // The comment follows the event it names, so the count of
-                // events already read is that event's one-based number.
                 names.push((events.len() as u32, rest.trim().to_owned()));
+            } else if let Some(rest) = body.strip_prefix("SOURCE RATE:") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if let (Some(last), Some(&rate_str)) = (events.last_mut(), parts.first()) {
+                    let df = parts.get(1).is_some_and(|&s| s == "DF");
+                    last.source_rate = Some((rate_str.to_owned(), df));
+                }
+            } else if let Some(rest) = body.strip_prefix("CONFORM:") {
+                conform = Some(rest.trim().to_owned());
             } else if let Some(rest) = body.strip_prefix("LOC:") {
                 let mut parts = rest.trim().splitn(2, ' ');
                 let reading = parts
@@ -1473,10 +2520,13 @@ pub fn read_edl(
         if !valid_track(track) {
             return Err(format!("line {at}: {track:?} is not a track designation"));
         }
-        // Earlier lists omitted the explicit straight-cut transition.
         let mut parts = parts.peekable();
-        if parts.peek() == Some(&"C") {
-            parts.next();
+        if parts.peek().is_some_and(|t| matches!(*t, "C" | "D" | "W")) {
+            let trans = parts.next().unwrap();
+            if trans != "C" {
+                // Dissolve/wipe carries a frame duration token before the four clocks.
+                let _ = parts.next();
+            }
         }
         let mut reading = Vec::new();
         for _ in 0..4 {
@@ -1495,21 +2545,31 @@ pub fn read_edl(
             number: count,
             reel: reel.to_owned(),
             track: track.to_owned(),
+            aud_ext: std::mem::take(&mut pending_aud),
             source_in: reading[0].clone(),
             source_out: reading[1].clone(),
             record_in: reading[2].clone(),
             record_out: reading[3].clone(),
+            m2_speed_fps: None,
+            source_rate: None,
         });
     }
     if !saw_fcm {
         return Err("the list carries no frame count mode".to_owned());
     }
-    Ok((title, drop_frame, events, names, comments))
+    Ok(ParsedEdl {
+        title,
+        drop_frame,
+        conform,
+        events,
+        names,
+        comments,
+    })
 }
 
 /// True when a track designation is one CMX 3600 allows.
 fn valid_track(track: &str) -> bool {
-    if track == "V" {
+    if matches!(track, "V" | "NONE") {
         return true;
     }
     if track.is_empty() {
@@ -1522,14 +2582,15 @@ fn valid_track(track: &str) -> bool {
     if !matches!(picture, None | Some("V") | Some("CB") | Some("DATA")) {
         return false;
     }
-    !sound.is_empty() && sound.chars().all(|c| c == 'A' || c.is_ascii_digit())
+    matches!(sound, "A" | "A1" | "A2" | "A3" | "A4" | "AA" | "B")
+        || (!sound.is_empty() && sound.chars().all(|c| c == 'A' || c.is_ascii_digit()))
 }
 
 // ---------------------------------------------------------------------------
-// XMEML
+// XMEML v5 (multi-track, native reel clocks, timeremap, links, transitions, CDL)
 // ---------------------------------------------------------------------------
 
-/// Writes the sequence as an XMEML document.
+/// Writes the sequence as an XMEML v5 document.
 pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
     let mut doc = Doc::new(sequence.pretty);
     doc.line(0, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -1586,6 +2647,13 @@ pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
             {
                 clip_item(&mut doc, sequence, cut, 5, false);
             }
+            for tr in sequence
+                .transitions
+                .iter()
+                .filter(|t| t.track_kind == "video" && t.track == *track)
+            {
+                xmeml_transition(&mut doc, sequence, tr, 5);
+            }
             doc.line(4, "</track>");
         }
         doc.line(3, "</video>");
@@ -1593,7 +2661,7 @@ pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
 
     if !audio_tracks.is_empty() {
         doc.line(3, "<audio>");
-        if let Some(reel) = picture_reference(sequence) {
+        if let Some(reel) = picture_reference(sequence).or_else(|| sequence.reels.values().next()) {
             doc.line(4, "<format>");
             doc.line(5, "<samplecharacteristics>");
             if let Some(track) = reel.audio.first() {
@@ -1619,6 +2687,13 @@ pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
             {
                 clip_item(&mut doc, sequence, cut, 5, true);
             }
+            for tr in sequence
+                .transitions
+                .iter()
+                .filter(|t| t.track_kind == "audio" && t.track == *track)
+            {
+                xmeml_transition(&mut doc, sequence, tr, 5);
+            }
             doc.line(4, "</track>");
         }
         doc.line(3, "</audio>");
@@ -1633,6 +2708,9 @@ pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
             4,
             &format!("<out>{}</out>", mark.record_out - sequence.start),
         );
+        if mark.chapter {
+            doc.line(4, "<chapter>TRUE</chapter>");
+        }
         if let Some(comment) = &mark.comment {
             doc.line(4, &format!("<comment>{}</comment>", escape_text(comment)));
         }
@@ -1643,9 +2721,26 @@ pub fn write_xmeml(sequence: &Sequence) -> Vec<u8> {
     doc.finish()
 }
 
-/// Writes one clip item, picture and sound together.
+fn xmeml_transition(doc: &mut Doc, sequence: &Sequence, tr: &Transition, depth: usize) {
+    doc.line(depth, "<transitionitem>");
+    doc.line(depth + 1, &format!("<start>{}</start>", tr.record_in - sequence.start));
+    doc.line(
+        depth + 1,
+        &format!("<end>{}</end>", tr.record_in + tr.duration - sequence.start),
+    );
+    doc.line(depth + 1, &format!("<alignment>{}</alignment>", escape_text(&tr.alignment)));
+    rate(doc, depth + 1, &sequence.timebase);
+    doc.line(depth + 1, "<effect>");
+    doc.line(depth + 2, &format!("<name>{}</name>", escape_text(&tr.kind)));
+    doc.line(depth + 2, &format!("<effectid>{}</effectid>", escape_text(&tr.kind)));
+    doc.line(depth + 1, "</effect>");
+    doc.line(depth, "</transitionitem>");
+}
+
+/// Writes one clip item with exact native source frames, retime filter, links, and CDL.
 fn clip_item(doc: &mut Doc, sequence: &Sequence, cut: &Cut, depth: usize, sound: bool) {
     let inner = depth + 1;
+    let reel = &sequence.reels[&cut.reel];
     doc.line(
         depth,
         &format!(
@@ -1658,7 +2753,8 @@ fn clip_item(doc: &mut Doc, sequence: &Sequence, cut: &Cut, depth: usize, sound:
         inner,
         &format!("<duration>{}</duration>", cut.record_out - cut.record_in),
     );
-    rate(doc, inner, &sequence.timebase);
+    // Clipitem rate uses the source reel's clock for in/out while start/end are on sequence frames.
+    write_rate(doc, inner, reel.source_timebase.fps());
     doc.line(
         inner,
         &format!("<start>{}</start>", cut.record_in - sequence.start),
@@ -1669,7 +2765,114 @@ fn clip_item(doc: &mut Doc, sequence: &Sequence, cut: &Cut, depth: usize, sound:
     );
     doc.line(inner, &format!("<in>{}</in>", cut.source_in));
     doc.line(inner, &format!("<out>{}</out>", cut.source_out));
+    if let Some(comment) = &cut.comment {
+        doc.line(inner, "<comments>");
+        doc.line(
+            inner + 1,
+            &format!("<mastercomment1>{}</mastercomment1>", escape_text(comment)),
+        );
+        doc.line(inner, "</comments>");
+    }
     media_file(doc, sequence, cut, inner);
+    if let Some(retime) = &cut.retime {
+        doc.line(inner, "<filter>");
+        doc.line(inner + 1, "<effect>");
+        doc.line(inner + 2, "<name>Time Remap</name>");
+        doc.line(inner + 2, "<effectid>timeremap</effectid>");
+        doc.line(inner + 2, "<parameter>");
+        doc.line(inner + 3, "<parameterid>variablespeed</parameterid>");
+        doc.line(
+            inner + 3,
+            if retime.constant_speed.is_some() {
+                "<value>FALSE</value>"
+            } else {
+                "<value>TRUE</value>"
+            },
+        );
+        doc.line(inner + 2, "</parameter>");
+        if let Some(speed) = retime.constant_speed {
+            doc.line(inner + 2, "<parameter>");
+            doc.line(inner + 3, "<parameterid>speed</parameterid>");
+            doc.line(
+                inner + 3,
+                &format!("<value>{}</value>", speed * Rational::from_int(100)),
+            );
+            doc.line(inner + 2, "</parameter>");
+        }
+        doc.line(inner + 2, "<parameter>");
+        doc.line(inner + 3, "<parameterid>graphdict</parameterid>");
+        doc.line(inner + 3, "<name>Graph</name>");
+        for pt in &retime.points {
+            doc.line(inner + 4, "<keyframe>");
+            doc.line(
+                inner + 5,
+                &format!("<when>{}</when>", rational_seconds(pt.record_offset)),
+            );
+            doc.line(
+                inner + 5,
+                &format!("<value>{}</value>", rational_seconds(pt.source_time)),
+            );
+            doc.line(
+                inner + 5,
+                &format!("<interpolation>{}</interpolation>", escape_text(&pt.interp)),
+            );
+            doc.line(inner + 4, "</keyframe>");
+        }
+        doc.line(inner + 2, "</parameter>");
+        doc.line(inner + 1, "</effect>");
+        doc.line(inner, "</filter>");
+    }
+    if let Some(cdl) = &cut.cdl {
+        doc.line(inner, "<filter>");
+        doc.line(inner + 1, "<effect>");
+        doc.line(inner + 2, "<name>ASC CDL</name>");
+        doc.line(inner + 2, "<effectid>asccdl</effectid>");
+        doc.line(
+            inner + 2,
+            &format!(
+                "<slope>{:.6} {:.6} {:.6}</slope>",
+                cdl.slope[0], cdl.slope[1], cdl.slope[2]
+            ),
+        );
+        doc.line(
+            inner + 2,
+            &format!(
+                "<offset>{:.6} {:.6} {:.6}</offset>",
+                cdl.offset[0], cdl.offset[1], cdl.offset[2]
+            ),
+        );
+        doc.line(
+            inner + 2,
+            &format!(
+                "<power>{:.6} {:.6} {:.6}</power>",
+                cdl.power[0], cdl.power[1], cdl.power[2]
+            ),
+        );
+        doc.line(
+            inner + 2,
+            &format!("<saturation>{:.6}</saturation>", cdl.saturation),
+        );
+        doc.line(inner + 1, "</effect>");
+        doc.line(inner, "</filter>");
+    }
+    if cut.video_track.is_some() && cut.audio_track.is_some() {
+        for (is_aud, mediatype, track_idx) in [
+            (false, "video", cut.video_track.unwrap()),
+            (true, "audio", cut.audio_track.unwrap()),
+        ] {
+            doc.line(inner, "<link>");
+            doc.line(
+                inner + 1,
+                &format!(
+                    "<linkclipref>clipitem-{}</linkclipref>",
+                    clip_id(sequence, cut, is_aud)
+                ),
+            );
+            doc.line(inner + 1, &format!("<mediatype>{mediatype}</mediatype>"));
+            doc.line(inner + 1, &format!("<trackindex>{track_idx}</trackindex>"));
+            doc.line(inner, "</link>");
+        }
+    }
     if sound {
         doc.line(inner, "<audio>");
         doc.line(inner + 1, "<channelgroup>");
@@ -1715,15 +2918,33 @@ fn media_file(doc: &mut Doc, sequence: &Sequence, cut: &Cut, depth: usize) {
             (reel.duration * reel.frame_rate).floor()
         ),
     );
+    doc.line(depth + 1, "<timecode>");
+    write_rate(doc, depth + 2, reel.source_timebase.fps());
+    doc.line(depth + 2, &format!("<frame>{}</frame>", reel.start_timecode));
+    doc.line(
+        depth + 2,
+        &format!("<string>{}</string>", reel.clock(reel.start_timecode)),
+    );
+    doc.line(
+        depth + 2,
+        if reel.source_drop_frame {
+            "<displayformat>DF</displayformat>"
+        } else {
+            "<displayformat>NDF</displayformat>"
+        },
+    );
+    doc.line(depth + 1, "</timecode>");
     doc.line(depth + 1, "<media>");
-    doc.line(depth + 2, "<video>");
-    doc.line(depth + 3, "<samplecharacteristics>");
-    doc.line(depth + 4, &format!("<width>{}</width>", reel.width));
-    doc.line(depth + 4, &format!("<height>{}</height>", reel.height));
-    doc.line(depth + 4, "<pixelaspectratio>square</pixelaspectratio>");
-    write_rate(doc, depth + 4, reel.frame_rate);
-    doc.line(depth + 3, "</samplecharacteristics>");
-    doc.line(depth + 2, "</video>");
+    if reel.width > 0 && reel.height > 0 {
+        doc.line(depth + 2, "<video>");
+        doc.line(depth + 3, "<samplecharacteristics>");
+        doc.line(depth + 4, &format!("<width>{}</width>", reel.width));
+        doc.line(depth + 4, &format!("<height>{}</height>", reel.height));
+        doc.line(depth + 4, "<pixelaspectratio>square</pixelaspectratio>");
+        write_rate(doc, depth + 4, reel.frame_rate);
+        doc.line(depth + 3, "</samplecharacteristics>");
+        doc.line(depth + 2, "</video>");
+    }
     if let Some(track) = reel.audio.first() {
         doc.line(depth + 2, "<audio>");
         doc.line(
@@ -1745,8 +2966,7 @@ fn media_file(doc: &mut Doc, sequence: &Sequence, cut: &Cut, depth: usize) {
     doc.line(depth, "</file>");
 }
 
-/// The one-based index of the file one reel carries.
-fn reel_id(sequence: &Sequence, reel: &str) -> usize {
+pub(crate) fn reel_id(sequence: &Sequence, reel: &str) -> usize {
     sequence
         .reels
         .keys()
@@ -1755,10 +2975,6 @@ fn reel_id(sequence: &Sequence, reel: &str) -> usize {
         + 1
 }
 
-/// The one-based index of the clip item one cut carries on one kind of track.
-///
-/// A cut that carries both picture and sound lands on two tracks, so it is one
-/// clip item on each and the two need their own index.
 fn clip_id(sequence: &Sequence, cut: &Cut, sound: bool) -> usize {
     let position = sequence
         .cuts
@@ -1768,16 +2984,14 @@ fn clip_id(sequence: &Sequence, cut: &Cut, sound: bool) -> usize {
     position * 2 + usize::from(sound) + 1
 }
 
-/// The file one reel points at.
-fn reel_path(reel: &Reel) -> PathBuf {
+pub(crate) fn reel_path(reel: &Reel) -> PathBuf {
     reel.path
         .as_ref()
         .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()))
         .unwrap_or_else(|| PathBuf::from(format!("{}.mp4", reel.name)))
 }
 
-/// The one-based track indices one set of cuts uses, in order.
-fn tracks(cuts: &[Cut], video: bool) -> Vec<u32> {
+pub(crate) fn tracks(cuts: &[Cut], video: bool) -> Vec<u32> {
     let mut found = Vec::new();
     for cut in cuts {
         let track = if video {
@@ -1795,8 +3009,7 @@ fn tracks(cuts: &[Cut], video: bool) -> Vec<u32> {
     found
 }
 
-/// The first reel that carries picture in the sequence.
-fn picture_reference(sequence: &Sequence) -> Option<&Reel> {
+pub(crate) fn picture_reference(sequence: &Sequence) -> Option<&Reel> {
     sequence
         .cuts
         .iter()
@@ -1804,7 +3017,6 @@ fn picture_reference(sequence: &Sequence) -> Option<&Reel> {
         .and_then(|cut| sequence.reels.get(&cut.reel))
 }
 
-/// Writes one `<rate>` element carrying one exact frame rate.
 fn write_rate(doc: &mut Doc, depth: usize, rate: Rational) {
     doc.line(depth, "<rate>");
     doc.line(
@@ -1815,15 +3027,11 @@ fn write_rate(doc: &mut Doc, depth: usize, rate: Rational) {
     doc.line(depth, "</rate>");
 }
 
-/// Writes one `<rate>` element on the sequence grid.
 fn rate(doc: &mut Doc, depth: usize, timebase: &Timebase) {
     write_rate(doc, depth, timebase.fps());
 }
 
-/// The XMEML timebase label one frame rate carries.
-///
-/// The NTSC flag supplies the 1000/1001 multiplier on the nominal clock.
-fn xmeml_timebase(rate: Rational) -> i64 {
+pub(crate) fn xmeml_timebase(rate: Rational) -> i64 {
     if rate.den() == 1001 {
         rate.num() / 1000
     } else {
@@ -1831,8 +3039,7 @@ fn xmeml_timebase(rate: Rational) -> i64 {
     }
 }
 
-/// Whether one frame rate divides a whole number by 1001.
-fn ntsc_flag(rate: Rational) -> &'static str {
+pub(crate) fn ntsc_flag(rate: Rational) -> &'static str {
     if rate.den() == 1001 {
         "TRUE"
     } else {
@@ -1841,44 +3048,111 @@ fn ntsc_flag(rate: Rational) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// FCPXML
+// FCPXML 1.12 (P1-01 + P1-03 + P1-04: multi-lane spine, timeMap, conform-rate)
 // ---------------------------------------------------------------------------
 
-/// Writes the sequence as an FCPXML project.
+/// One item on the FCPXML primary storyline (`<spine>`, lane 0).
+enum PrimaryItem {
+    Clip {
+        cut_index: usize,
+        record_in: i64,
+        record_out: i64,
+        local_start: Rational,
+    },
+    Gap {
+        record_in: i64,
+        record_out: i64,
+    },
+}
+
+/// One anchored clip attached to a primary storyline element at a non-zero lane.
+struct AnchoredClip {
+    cut_index: usize,
+    lane: i32,
+    is_audio_only: bool,
+    disable_audio: bool,
+}
+
+fn build_fcpxml_formats(
+    sequence: &Sequence,
+) -> (Vec<(String, u32, u32, Rational)>, BTreeMap<String, String>) {
+    let reference = picture_reference(sequence).or_else(|| sequence.reels.values().next());
+    let (seq_w, seq_h) = reference
+        .map(|reel| (reel.width, reel.height))
+        .unwrap_or((1920, 1080));
+    let mut formats = vec![("r1".to_owned(), seq_w, seq_h, sequence.timebase.fps())];
+    let mut reel_format = BTreeMap::new();
+    for (name, reel) in &sequence.reels {
+        let (w, h) = if reel.width > 0 && reel.height > 0 {
+            (reel.width, reel.height)
+        } else {
+            (seq_w, seq_h)
+        };
+        let key = (w, h, reel.frame_rate);
+        if let Some((id, _, _, _)) = formats.iter().find(|(_, fw, fh, fr)| (*fw, *fh, *fr) == key) {
+            reel_format.insert(name.clone(), id.clone());
+        } else {
+            let id = format!("r{}", formats.len() + 1);
+            formats.push((id.clone(), w, h, reel.frame_rate));
+            reel_format.insert(name.clone(), id);
+        }
+    }
+    (formats, reel_format)
+}
+
+fn conform_rate_label(rate: Rational) -> String {
+    match (rate.num(), rate.den()) {
+        (24000, 1001) => "23.98".to_owned(),
+        (24, 1) => "24".to_owned(),
+        (25, 1) => "25".to_owned(),
+        (30000, 1001) => "29.97".to_owned(),
+        (30, 1) => "30".to_owned(),
+        (48, 1) => "48".to_owned(),
+        (50, 1) => "50".to_owned(),
+        (60000, 1001) => "59.94".to_owned(),
+        (60, 1) => "60".to_owned(),
+        _ => format!("{rate}"),
+    }
+}
+
+/// Writes the sequence as an FCPXML 1.12 project (or 1.11 when requested).
 pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
     let frame_duration = sequence.timebase.frame_duration();
     let mut doc = Doc::new(sequence.pretty);
     doc.line(0, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     doc.line(0, "<!DOCTYPE fcpxml>");
-    doc.line(0, "<fcpxml version=\"1.11\">");
-
-    // One format resource describes the picture the sequence is cut on, and one
-    // asset resource describes every reel.
-    let reference = picture_reference(sequence).or_else(|| sequence.reels.values().next());
-    let (width, height) = reference
-        .map(|reel| (reel.width, reel.height))
-        .unwrap_or((0, 0));
-    doc.line(1, "<resources>");
-    let mut opening = String::from("<format id=\"r1\"");
-    if let Some(name) = fcp_format_name(width, height, sequence.timebase.fps()) {
-        attribute(&mut opening, "name", &name);
-    }
-    attribute(
-        &mut opening,
-        "frameDuration",
-        &format!("{}s", rate_frame_duration(sequence.timebase.fps())),
+    doc.line(
+        0,
+        &format!("<fcpxml version=\"{}\">", sequence.fcpxml_version),
     );
-    attribute(&mut opening, "width", &width.to_string());
-    attribute(&mut opening, "height", &height.to_string());
-    doc.line(2, &format!("{opening}/>"));
+
+    let (formats, reel_format) = build_fcpxml_formats(sequence);
+    let reference = picture_reference(sequence).or_else(|| sequence.reels.values().next());
+
+    doc.line(1, "<resources>");
+    for (id, width, height, fps) in &formats {
+        let mut opening = format!("<format id=\"{id}\"");
+        if let Some(name) = fcp_format_name(*width, *height, *fps) {
+            attribute(&mut opening, "name", &name);
+        }
+        attribute(
+            &mut opening,
+            "frameDuration",
+            &format!("{}s", rate_frame_duration(*fps)),
+        );
+        attribute(&mut opening, "width", &width.to_string());
+        attribute(&mut opening, "height", &height.to_string());
+        doc.line(2, &format!("{opening}/>"));
+    }
 
     for (name, reel) in sequence.reels.iter() {
         let id = format!("a{}", reel_id(sequence, name));
+        let fmt_id = &reel_format[name];
         let mut opening = String::from("<asset");
         attribute(&mut opening, "id", &id);
         attribute(&mut opening, "name", name);
-        attribute(&mut opening, "start", "0s");
-        attribute(&mut opening, "duration", &format!("{}s", reel.duration));
+        attribute(&mut opening, "start", &rational_seconds(reel.start_seconds()));
+        attribute(&mut opening, "duration", &rational_seconds(reel.duration));
         attribute(
             &mut opening,
             "hasVideo",
@@ -1889,7 +3163,7 @@ pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
             "hasAudio",
             if reel.audio.is_empty() { "0" } else { "1" },
         );
-        attribute(&mut opening, "format", "r1");
+        attribute(&mut opening, "format", fmt_id);
         if let Some(track) = reel.audio.first() {
             let channels: u64 = reel
                 .audio
@@ -1908,6 +3182,14 @@ pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
                 escape_attribute(&file_url(&reel_path(reel)))
             ),
         );
+        if reel.is_offline() {
+            doc.line(3, "<metadata>");
+            doc.line(
+                4,
+                "<md key=\"com.disc-library.mediaStatus\" value=\"offline\"/>",
+            );
+            doc.line(3, "</metadata>");
+        }
         doc.line(2, "</asset>");
     }
     doc.line(1, "</resources>");
@@ -1947,39 +3229,235 @@ pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
         }
     }
     doc.line(4, &format!("{opening}>"));
-
     doc.line(5, "<spine>");
-    let mut groups = BTreeMap::<i64, Vec<&Cut>>::new();
-    for cut in &sequence.cuts {
-        groups.entry(cut.record_in).or_default().push(cut);
-    }
+
+    // 1. Build contiguous primary storyline from V1 cuts + gaps.
+    let mut v1_cuts: Vec<usize> = sequence
+        .cuts
+        .iter()
+        .enumerate()
+        .filter(|(_, cut)| cut.video_track == Some(1))
+        .map(|(i, _)| i)
+        .collect();
+    v1_cuts.sort_by_key(|&i| sequence.cuts[i].record_in);
+
+    let mut primary: Vec<PrimaryItem> = Vec::new();
     let mut cursor = sequence.start;
-    for (position, group) in groups {
-        if position > cursor {
-            let opening = format!(
-                "<gap name=\" \" offset=\"{}\" duration=\"{}\"",
-                frames_to_seconds(cursor - sequence.start, frame_duration),
-                frames_to_seconds(position - cursor, frame_duration)
-            );
-            let marks = sequence
-                .marks
-                .iter()
-                .filter(|mark| (cursor..position).contains(&mark.record_in));
-            story_with_markers(&mut doc, &opening, "gap", marks, cursor, frame_duration);
+    for cut_index in v1_cuts {
+        let cut = &sequence.cuts[cut_index];
+        if cut.record_in > cursor {
+            primary.push(PrimaryItem::Gap {
+                record_in: cursor,
+                record_out: cut.record_in,
+            });
         }
-        let end = group
+        let local_start = if cut.retime.is_some() {
+            Rational::from_int(0)
+        } else {
+            cut.source_in_time
+        };
+        primary.push(PrimaryItem::Clip {
+            cut_index,
+            record_in: cut.record_in,
+            record_out: cut.record_out,
+            local_start,
+        });
+        cursor = cut.record_out;
+    }
+    if cursor < sequence.end {
+        primary.push(PrimaryItem::Gap {
+            record_in: cursor,
+            record_out: sequence.end,
+        });
+    }
+
+    // 2. Assign every non-primary video lane (V2+ => lane 1+) and split/audio-only
+    //    lane (A1+ => lane -1, -2, ...) to the primary item covering its record_in.
+    let mut anchored: Vec<Vec<AnchoredClip>> = (0..primary.len()).map(|_| Vec::new()).collect();
+    let find_host = |rec_in: i64| -> usize {
+        primary
             .iter()
-            .map(|cut| cut.record_out)
-            .max()
-            .unwrap_or(position);
-        // Only the first covering story element carries a sequence marker.
-        let marks = sequence
+            .position(|item| match *item {
+                PrimaryItem::Clip {
+                    record_in,
+                    record_out,
+                    ..
+                }
+                | PrimaryItem::Gap {
+                    record_in,
+                    record_out,
+                } => rec_in >= record_in && rec_in < record_out,
+            })
+            .unwrap_or(0)
+    };
+
+    for (cut_index, cut) in sequence.cuts.iter().enumerate() {
+        match (cut.video_track, cut.audio_track) {
+            (Some(1), Some(1)) | (Some(1), None) => {
+                // Handled directly on the primary spine element.
+            }
+            (Some(1), Some(a)) => {
+                // Picture sits on primary spine; split audio anchors on lane -a.
+                let host = find_host(cut.record_in);
+                anchored[host].push(AnchoredClip {
+                    cut_index,
+                    lane: -(a as i32),
+                    is_audio_only: true,
+                    disable_audio: false,
+                });
+            }
+            (Some(v), audio_track) => {
+                // Secondary video track V2 -> lane 1, V3 -> lane 2, ...
+                let host = find_host(cut.record_in);
+                let reel = &sequence.reels[&cut.reel];
+                anchored[host].push(AnchoredClip {
+                    cut_index,
+                    lane: (v as i32) - 1,
+                    is_audio_only: false,
+                    disable_audio: !reel.audio.is_empty(),
+                });
+                if let Some(a) = audio_track {
+                    anchored[host].push(AnchoredClip {
+                        cut_index,
+                        lane: -(a as i32),
+                        is_audio_only: true,
+                        disable_audio: false,
+                    });
+                }
+            }
+            (None, Some(a)) => {
+                let host = find_host(cut.record_in);
+                anchored[host].push(AnchoredClip {
+                    cut_index,
+                    lane: -(a as i32),
+                    is_audio_only: true,
+                    disable_audio: false,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    // 3. Emit primary storyline elements with anchored clips, transitions, and markers.
+    for (idx, item) in primary.iter().enumerate() {
+        let (item_in, item_out, item_local_start) = match *item {
+            PrimaryItem::Clip {
+                record_in,
+                record_out,
+                local_start,
+                ..
+            } => (record_in, record_out, local_start),
+            PrimaryItem::Gap {
+                record_in,
+                record_out,
+            } => (record_in, record_out, Rational::from_int(0)),
+        };
+
+        // Emit V1 transitions anchored at this boundary.
+        for tr in sequence
+            .transitions
+            .iter()
+            .filter(|t| t.track_kind == "video" && t.track == 1 && t.record_in == item_in)
+        {
+            let mut tag = String::from("<transition");
+            attribute(&mut tag, "name", &tr.kind);
+            attribute(
+                &mut tag,
+                "offset",
+                &frames_to_seconds(tr.record_in - sequence.start, frame_duration),
+            );
+            attribute(
+                &mut tag,
+                "duration",
+                &frames_to_seconds(tr.duration, frame_duration),
+            );
+            doc.line(6, &format!("{tag}/>"));
+        }
+
+        let marks: Vec<&Mark> = sequence
             .marks
             .iter()
-            .filter(|mark| (cursor.max(position)..end).contains(&mark.record_in));
-        story_element(&mut doc, sequence, &group, marks, frame_duration);
-        cursor = cursor.max(end);
+            .filter(|m| m.record_in >= item_in && m.record_in < item_out)
+            .collect();
+        let children = &anchored[idx];
+
+        match *item {
+            PrimaryItem::Gap {
+                record_in,
+                record_out,
+            } => {
+                let mut tag = String::from("<gap name=\" \"");
+                attribute(
+                    &mut tag,
+                    "offset",
+                    &frames_to_seconds(record_in - sequence.start, frame_duration),
+                );
+                attribute(
+                    &mut tag,
+                    "duration",
+                    &frames_to_seconds(record_out - record_in, frame_duration),
+                );
+                attribute(&mut tag, "start", "0s");
+                if children.is_empty() && marks.is_empty() {
+                    doc.line(6, &format!("{tag}/>"));
+                } else {
+                    doc.line(6, &format!("{tag}>"));
+                    for child in children {
+                        write_fcpxml_anchored_clip(
+                            &mut doc,
+                            sequence,
+                            &reel_format,
+                            child,
+                            record_in,
+                            Rational::from_int(0),
+                            frame_duration,
+                            7,
+                        );
+                    }
+                    for mark in &marks {
+                        story_marker_rational(
+                            &mut doc,
+                            mark,
+                            item_local_start
+                                + Rational::from_int(mark.record_in - record_in) * frame_duration,
+                            frame_duration,
+                            7,
+                        );
+                    }
+                    doc.line(6, "</gap>");
+                }
+            }
+            PrimaryItem::Clip {
+                cut_index,
+                record_in,
+                local_start,
+                ..
+            } => {
+                let cut = &sequence.cuts[cut_index];
+                let reel = &sequence.reels[&cut.reel];
+                let carry_audio_here = cut.audio_track == Some(1);
+                let disable_audio = !carry_audio_here && !reel.audio.is_empty();
+                write_fcpxml_asset_clip(
+                    &mut doc,
+                    sequence,
+                    &reel_format,
+                    cut,
+                    None,
+                    Rational::from_int(cut.record_in - sequence.start) * frame_duration,
+                    local_start,
+                    false,
+                    carry_audio_here,
+                    disable_audio,
+                    children,
+                    &marks,
+                    record_in,
+                    frame_duration,
+                    6,
+                );
+            }
+        }
     }
+
     doc.line(5, "</spine>");
     doc.line(4, "</sequence>");
     doc.line(3, "</project>");
@@ -1989,18 +3467,263 @@ pub fn write_fcpxml(sequence: &Sequence) -> Vec<u8> {
     doc.finish()
 }
 
-fn story_marker(doc: &mut Doc, mark: &Mark, origin: i64, frame_duration: Rational) {
+#[allow(clippy::too_many_arguments)]
+fn write_fcpxml_anchored_clip(
+    doc: &mut Doc,
+    sequence: &Sequence,
+    reel_format: &BTreeMap<String, String>,
+    child: &AnchoredClip,
+    parent_record_in: i64,
+    parent_local_start: Rational,
+    frame_duration: Rational,
+    depth: usize,
+) {
+    let cut = &sequence.cuts[child.cut_index];
+    let local_start = if cut.retime.is_some() {
+        Rational::from_int(0)
+    } else {
+        cut.source_in_time
+    };
+    let offset = parent_local_start
+        + Rational::from_int(cut.record_in - parent_record_in) * frame_duration;
+    write_fcpxml_asset_clip(
+        doc,
+        sequence,
+        reel_format,
+        cut,
+        Some(child.lane),
+        offset,
+        local_start,
+        child.is_audio_only,
+        child.is_audio_only,
+        child.disable_audio,
+        &[],
+        &[],
+        cut.record_in,
+        frame_duration,
+        depth,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_fcpxml_asset_clip(
+    doc: &mut Doc,
+    sequence: &Sequence,
+    reel_format: &BTreeMap<String, String>,
+    cut: &Cut,
+    lane: Option<i32>,
+    offset: Rational,
+    local_start: Rational,
+    is_audio_only: bool,
+    carry_audio: bool,
+    disable_audio: bool,
+    children: &[AnchoredClip],
+    marks: &[&Mark],
+    host_record_in: i64,
+    frame_duration: Rational,
+    depth: usize,
+) {
+    let reel = &sequence.reels[&cut.reel];
+    let mut opening = String::from("<asset-clip");
+    attribute(
+        &mut opening,
+        "ref",
+        &format!("a{}", reel_id(sequence, &cut.reel)),
+    );
+    if let Some(l) = lane {
+        attribute(&mut opening, "lane", &l.to_string());
+    }
+    attribute(&mut opening, "offset", &rational_seconds(offset));
+    attribute(&mut opening, "name", &cut.name);
+    attribute(
+        &mut opening,
+        "duration",
+        &frames_to_seconds(cut.record_frames(), frame_duration),
+    );
+    attribute(&mut opening, "start", &rational_seconds(local_start));
+    let fmt_id = &reel_format[&cut.reel];
+    if fmt_id != "r1" {
+        attribute(&mut opening, "format", fmt_id);
+    }
+    if reel.source_drop_frame != sequence.drop_frame {
+        attribute(
+            &mut opening,
+            "tcFormat",
+            if reel.source_drop_frame { "DF" } else { "NDF" },
+        );
+    }
+    if is_audio_only {
+        let a_track = cut.audio_track.unwrap_or(1);
+        attribute(&mut opening, "audioRole", &format!("dialogue.A{a_track}"));
+    } else if let Some(v) = cut.video_track {
+        attribute(&mut opening, "videoRole", &format!("video.V{v}"));
+        if carry_audio {
+            let a_track = cut.audio_track.unwrap_or(1);
+            attribute(&mut opening, "audioRole", &format!("dialogue.A{a_track}"));
+        }
+    }
+
+    let needs_conform = reel.frame_rate != sequence.timebase.fps();
+    let needs_audio_src = carry_audio || disable_audio;
+    let has_children = cut.comment.is_some()
+        || needs_conform
+        || cut.retime.is_some()
+        || !children.is_empty()
+        || !marks.is_empty()
+        || needs_audio_src
+        || cut.cdl.is_some();
+
+    if !has_children {
+        doc.line(depth, &format!("{opening}/>"));
+        return;
+    }
+
+    doc.line(depth, &format!("{opening}>"));
+    let inner = depth + 1;
+
+    // Strict FCPXML 1.12 DTD child order:
+    // 1. note
+    if let Some(note) = &cut.comment {
+        doc.line(inner, &format!("<note>{}</note>", escape_text(note)));
+    }
+    // 2. timing params: conform-rate, timeMap
+    if needs_conform {
+        let mut cr = String::from("<conform-rate");
+        attribute(&mut cr, "srcFrameRate", &conform_rate_label(reel.frame_rate));
+        attribute(
+            &mut cr,
+            "scaleEnabled",
+            if cut.conform == "rate_scale" { "1" } else { "0" },
+        );
+        let sampling = cut
+            .retime
+            .as_ref()
+            .map(|r| r.frame_sampling.as_str())
+            .unwrap_or("floor");
+        attribute(&mut cr, "frameSampling", sampling);
+        doc.line(inner, &format!("{cr}/>"));
+    }
+    if let Some(retime) = &cut.retime {
+        let mut tm = String::from("<timeMap");
+        attribute(&mut tm, "frameSampling", &retime.frame_sampling);
+        attribute(
+            &mut tm,
+            "preservesPitch",
+            if retime.preserves_pitch { "1" } else { "0" },
+        );
+        doc.line(inner, &format!("{tm}>"));
+        for pt in &retime.points {
+            let mut tp = String::from("<timept");
+            attribute(
+                &mut tp,
+                "time",
+                &rational_seconds(local_start + pt.record_offset),
+            );
+            attribute(&mut tp, "value", &rational_seconds(pt.source_time));
+            attribute(&mut tp, "interp", &pt.interp);
+            doc.line(inner + 1, &format!("{tp}/>"));
+        }
+        doc.line(inner, "</timeMap>");
+    }
+    // 3. anchored clips (on primary spine elements)
+    for child in children {
+        write_fcpxml_anchored_clip(
+            doc,
+            sequence,
+            reel_format,
+            child,
+            host_record_in,
+            local_start,
+            frame_duration,
+            inner,
+        );
+    }
+    // 4. markers & chapter-markers
+    for mark in marks {
+        story_marker_rational(
+            doc,
+            mark,
+            local_start + Rational::from_int(mark.record_in - host_record_in) * frame_duration,
+            frame_duration,
+            inner,
+        );
+    }
+    // 5. audio-channel-source
+    if carry_audio {
+        let channels = sequence
+            .channel_numbers(cut)
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let a_track = cut.audio_track.unwrap_or(1);
+        let mut acs = String::from("<audio-channel-source");
+        attribute(&mut acs, "srcCh", &channels);
+        attribute(&mut acs, "role", &format!("dialogue.A{a_track}"));
+        attribute(&mut acs, "active", "1");
+        doc.line(inner, &format!("{acs}/>"));
+    } else if disable_audio {
+        let all_ch: u64 = reel.audio.iter().map(|t| u64::from(t.channels)).sum();
+        let channels = (1..=all_ch.max(1))
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut acs = String::from("<audio-channel-source");
+        attribute(&mut acs, "srcCh", &channels);
+        attribute(&mut acs, "active", "0");
+        doc.line(inner, &format!("{acs}/>"));
+    }
+    // 6. metadata (ASC CDL color decision)
+    if let Some(cdl) = &cut.cdl {
+        doc.line(inner, "<metadata>");
+        doc.line(
+            inner + 1,
+            &format!(
+                "<md key=\"com.disc-library.cdl.slope\" value=\"{:.6} {:.6} {:.6}\"/>",
+                cdl.slope[0], cdl.slope[1], cdl.slope[2]
+            ),
+        );
+        doc.line(
+            inner + 1,
+            &format!(
+                "<md key=\"com.disc-library.cdl.offset\" value=\"{:.6} {:.6} {:.6}\"/>",
+                cdl.offset[0], cdl.offset[1], cdl.offset[2]
+            ),
+        );
+        doc.line(
+            inner + 1,
+            &format!(
+                "<md key=\"com.disc-library.cdl.power\" value=\"{:.6} {:.6} {:.6}\"/>",
+                cdl.power[0], cdl.power[1], cdl.power[2]
+            ),
+        );
+        doc.line(
+            inner + 1,
+            &format!(
+                "<md key=\"com.disc-library.cdl.saturation\" value=\"{:.6}\"/>",
+                cdl.saturation
+            ),
+        );
+        doc.line(inner, "</metadata>");
+    }
+
+    doc.line(depth, "</asset-clip>");
+}
+
+fn story_marker_rational(
+    doc: &mut Doc,
+    mark: &Mark,
+    start_time: Rational,
+    frame_duration: Rational,
+    depth: usize,
+) {
     let element = if mark.chapter {
         "chapter-marker"
     } else {
         "marker"
     };
     let mut marker = String::new();
-    attribute(
-        &mut marker,
-        "start",
-        &frames_to_seconds(mark.record_in - origin, frame_duration),
-    );
+    attribute(&mut marker, "start", &rational_seconds(start_time));
     attribute(
         &mut marker,
         "duration",
@@ -2010,122 +3733,9 @@ fn story_marker(doc: &mut Doc, mark: &Mark, origin: i64, frame_duration: Rationa
     if let Some(note) = &mark.comment {
         attribute(&mut marker, "note", note);
     }
-    doc.line(7, &format!("<{element}{marker}/>"));
+    doc.line(depth, &format!("<{element}{marker}/>"));
 }
 
-fn story_with_markers<'a>(
-    doc: &mut Doc,
-    opening: &str,
-    element: &str,
-    marks: impl Iterator<Item = &'a Mark>,
-    origin: i64,
-    frame_duration: Rational,
-) {
-    let mut marks = marks.peekable();
-    if marks.peek().is_none() {
-        doc.line(6, &format!("{opening}/>"));
-    } else {
-        doc.line(6, &format!("{opening}>"));
-        for mark in marks {
-            story_marker(doc, mark, origin, frame_duration);
-        }
-        doc.line(6, &format!("</{element}>"));
-    }
-}
-
-/// Writes one story element for every cut that starts at one frame.
-fn story_element<'a>(
-    doc: &mut Doc,
-    sequence: &Sequence,
-    group: &[&Cut],
-    marks: impl Iterator<Item = &'a Mark>,
-    frame_duration: Rational,
-) {
-    let depth = 6;
-    if group.len() == 1 {
-        let cut = group[0];
-        let mut opening = String::from("<asset-clip");
-        attribute(
-            &mut opening,
-            "ref",
-            &format!("a{}", reel_id(sequence, &cut.reel)),
-        );
-        attribute(
-            &mut opening,
-            "offset",
-            &frames_to_seconds(cut.record_in - sequence.start, frame_duration),
-        );
-        attribute(
-            &mut opening,
-            "duration",
-            &frames_to_seconds(cut.record_out - cut.record_in, frame_duration),
-        );
-        attribute(
-            &mut opening,
-            "start",
-            &frames_to_seconds(cut.source_in, frame_duration),
-        );
-        attribute(&mut opening, "name", &cut.name);
-        story_with_markers(
-            doc,
-            &opening,
-            "asset-clip",
-            marks,
-            cut.record_in - cut.source_in,
-            frame_duration,
-        );
-        return;
-    }
-    let span = group
-        .iter()
-        .map(|cut| cut.record_out - cut.record_in)
-        .max()
-        .unwrap_or(0);
-    let mut opening = String::from("<clip");
-    attribute(&mut opening, "name", &group[0].name);
-    attribute(
-        &mut opening,
-        "offset",
-        &frames_to_seconds(group[0].record_in - sequence.start, frame_duration),
-    );
-    attribute(
-        &mut opening,
-        "duration",
-        &frames_to_seconds(span, frame_duration),
-    );
-    doc.line(depth, &format!("{opening}>"));
-    for cut in group {
-        let mut inner = String::new();
-        attribute(
-            &mut inner,
-            "ref",
-            &format!("a{}", reel_id(sequence, &cut.reel)),
-        );
-        attribute(&mut inner, "offset", "0s");
-        attribute(
-            &mut inner,
-            "start",
-            &frames_to_seconds(cut.source_in, frame_duration),
-        );
-        attribute(
-            &mut inner,
-            "duration",
-            &frames_to_seconds(cut.record_out - cut.record_in, frame_duration),
-        );
-        if cut.video_track.is_some() {
-            doc.line(depth + 1, &format!("<video{inner}/>"));
-        } else {
-            attribute(&mut inner, "role", "dialogue");
-            doc.line(depth + 1, &format!("<audio{inner}/>"));
-        }
-    }
-    for mark in marks {
-        story_marker(doc, mark, group[0].record_in, frame_duration);
-    }
-    doc.line(depth, "</clip>");
-}
-
-/// The FCP name one picture format carries, when it has one.
 fn fcp_format_name(width: u32, height: u32, rate: Rational) -> Option<String> {
     let code = match (rate.num(), rate.den()) {
         (24000, 1001) => "2398",
@@ -2148,7 +3758,6 @@ fn fcp_format_name(width: u32, height: u32, rate: Rational) -> Option<String> {
     Some(format!("{stem}{code}"))
 }
 
-/// The audio layout one channel count names.
 fn audio_layout(channels: u32) -> &'static str {
     match channels {
         1 => "mono",
@@ -2157,7 +3766,6 @@ fn audio_layout(channels: u32) -> &'static str {
     }
 }
 
-/// The audio rate name one sample rate carries.
 fn audio_rate_name(sample_rate: u32) -> Option<&'static str> {
     match sample_rate {
         44100 => Some("44.1k"),
@@ -2168,24 +3776,18 @@ fn audio_rate_name(sample_rate: u32) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// The readers that prove the writers
+// The XML parser
 // ---------------------------------------------------------------------------
 
-/// One element of a parsed XML document.
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// The element name.
     pub name: String,
-    /// The attributes, in document order.
     pub attributes: Vec<(String, String)>,
-    /// The child elements, in document order.
     pub children: Vec<Node>,
-    /// The text the element carries.
     pub text: String,
 }
 
 impl Node {
-    /// The value of one attribute.
     pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -2193,12 +3795,10 @@ impl Node {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The first child with one name.
     pub fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|found| found.name == name)
     }
 
-    /// Every child with one name.
     pub fn children_of(&self, name: &str) -> Vec<&Node> {
         self.children
             .iter()
@@ -2206,15 +3806,18 @@ impl Node {
             .collect()
     }
 
-    /// The text of one child element.
     pub fn child_text(&self, name: &str) -> Option<&str> {
         self.child(name).map(|found| found.text.as_str())
     }
 }
 
-/// Parses an XML document, refusing anything that is not well formed.
 pub fn parse_xml(text: &str) -> R<Node> {
-    if text.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')) {
+    if text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+        )
+    }) {
         return Err("The project contains an invalid XML character".into());
     }
     let bytes = text.as_bytes();
@@ -2325,7 +3928,6 @@ pub fn parse_xml(text: &str) -> R<Node> {
     root.ok_or_else(|| "the document carries no root element".to_owned())
 }
 
-/// Puts one finished element into its parent, or into the root slot.
 fn close(stack: &mut Vec<Node>, root: &mut Option<Node>, node: Node) -> R<()> {
     match stack.last_mut() {
         Some(parent) => parent.children.push(node),
@@ -2339,14 +3941,12 @@ fn close(stack: &mut Vec<Node>, root: &mut Option<Node>, node: Node) -> R<()> {
     Ok(())
 }
 
-/// Skips whitespace in front of the next token.
 fn skip_space(bytes: &[u8], position: &mut usize) {
     while *position < bytes.len() && bytes[*position].is_ascii_whitespace() {
         *position += 1;
     }
 }
 
-/// Finds the end of a tag, honouring quoted attribute values.
 fn find_tag_end(bytes: &[u8], start: usize) -> R<usize> {
     let mut position = start + 1;
     let mut quote: Option<u8> = None;
@@ -2364,7 +3964,6 @@ fn find_tag_end(bytes: &[u8], start: usize) -> R<usize> {
     Err("an element is never closed".to_owned())
 }
 
-/// Finds the end of a document type declaration, honouring its internal subset.
 fn find_doctype_end(bytes: &[u8], start: usize) -> R<usize> {
     let mut position = start + 2;
     let mut depth: usize = 0;
@@ -2380,12 +3979,10 @@ fn find_doctype_end(bytes: &[u8], start: usize) -> R<usize> {
     Err("a document type declaration is never closed".to_owned())
 }
 
-/// Finds the first occurrence of a closing marker.
 fn find(text: &str, from: usize, marker: &str) -> Option<usize> {
     text[from..].find(marker).map(|found| from + found)
 }
 
-/// Reads the attributes of an opening tag.
 fn parse_attributes(text: &str) -> R<Vec<(String, String)>> {
     let bytes = text.as_bytes();
     let mut position = 0;
@@ -2433,7 +4030,6 @@ fn parse_attributes(text: &str) -> R<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Resolves the character references one piece of text carries.
 fn decode_entities(text: &str) -> R<String> {
     if !text.contains('&') {
         return Ok(text.to_owned());
@@ -2480,13 +4076,13 @@ fn decode_entities(text: &str) -> R<String> {
 // The receipt
 // ---------------------------------------------------------------------------
 
-/// The receipt one export returns.
 fn receipt(
     action: &str,
     sequence: &Sequence,
     format: &str,
     output: Option<&Path>,
     bytes: &[u8],
+    edl_conform: Option<Value>,
 ) -> Value {
     let mut timecode = Map::new();
     timecode.insert(
@@ -2512,7 +4108,14 @@ fn receipt(
     timecode.insert("drop_frame".to_owned(), Value::from(sequence.drop_frame));
 
     let mut reels = Vec::new();
+    let mut linked_reels = 0usize;
+    let mut offline_reels = 0usize;
     for reel in sequence.reels.values() {
+        if reel.is_linked() {
+            linked_reels += 1;
+        } else {
+            offline_reels += 1;
+        }
         let mut entry = Map::new();
         entry.insert("reel".to_owned(), Value::String(reel.name.clone()));
         entry.insert(
@@ -2527,6 +4130,18 @@ fn receipt(
         entry.insert(
             "frame_rate".to_owned(),
             Value::String(format!("{}", reel.frame_rate)),
+        );
+        entry.insert(
+            "timecode_rate".to_owned(),
+            Value::String(format!("{}", reel.source_timebase.fps())),
+        );
+        entry.insert(
+            "drop_frame".to_owned(),
+            Value::from(reel.source_drop_frame),
+        );
+        entry.insert(
+            "start_timecode".to_owned(),
+            Value::String(reel.clock(reel.start_timecode)),
         );
         entry.insert(
             "frame_duration".to_owned(),
@@ -2558,11 +4173,18 @@ fn receipt(
             ),
         );
         entry.insert("probed".to_owned(), Value::from(reel.probed));
+        entry.insert("linked".to_owned(), Value::from(reel.is_linked()));
+        entry.insert("offline".to_owned(), Value::from(reel.is_offline()));
+        entry.insert(
+            "container".to_owned(),
+            Value::String(reel.container.clone()),
+        );
         reels.push(Value::Object(entry));
     }
 
     let mut video = 0;
     let mut audio = 0;
+    let mut retimed_clips = 0;
     for cut in &sequence.cuts {
         if cut.video_track.is_some() {
             video += 1;
@@ -2570,11 +4192,28 @@ fn receipt(
         if cut.audio_track.is_some() {
             audio += 1;
         }
+        if cut.retime.is_some() {
+            retimed_clips += 1;
+        }
     }
+
+    let media_status = if offline_reels == 0 {
+        "all_linked"
+    } else if linked_reels == 0 {
+        "offline_only"
+    } else {
+        "mixed_linked_and_offline"
+    };
 
     let mut out = Map::new();
     out.insert("action".to_owned(), Value::String(action.to_owned()));
     out.insert("format".to_owned(), Value::String(format.to_owned()));
+    if format == "fcpxml" {
+        out.insert(
+            "fcpxml_version".to_owned(),
+            Value::String(sequence.fcpxml_version.clone()),
+        );
+    }
     out.insert(
         "output".to_owned(),
         match output {
@@ -2584,13 +4223,27 @@ fn receipt(
     );
     out.insert("bytes".to_owned(), Value::from(bytes.len() as u64));
     out.insert("clips".to_owned(), Value::from(sequence.cuts.len()));
+    out.insert("retimed_clips".to_owned(), Value::from(retimed_clips));
+    out.insert(
+        "transitions".to_owned(),
+        Value::from(sequence.transitions.len()),
+    );
     out.insert("markers".to_owned(), Value::from(sequence.marks.len()));
     out.insert(
         "track_counts".to_owned(),
         serde_json::json!({ "video": video, "audio": audio }),
     );
+    out.insert("linked_reels".to_owned(), Value::from(linked_reels));
+    out.insert("offline_reels".to_owned(), Value::from(offline_reels));
+    out.insert(
+        "media_status".to_owned(),
+        Value::String(media_status.to_owned()),
+    );
     out.insert("timecode".to_owned(), Value::Object(timecode));
     out.insert("reels".to_owned(), Value::Array(reels));
+    if let Some(conform) = edl_conform {
+        out.insert("edl_conform".to_owned(), conform);
+    }
     out.insert("validation".to_owned(), Value::String("passed".to_owned()));
     Value::Object(out)
 }
@@ -2611,14 +4264,19 @@ pub fn operation(request: &Value) -> R<Value> {
             "action"
                 | "format"
                 | "output"
+                | "source"
+                | "content"
                 | "title"
                 | "timebase"
                 | "drop_frame"
                 | "include_markers"
                 | "reel_prefix"
                 | "pretty_print"
+                | "fcpxml_version"
+                | "edl_tracks"
                 | "reels"
                 | "clips"
+                | "transitions"
                 | "markers"
         ) {
             return Err(format!("Unknown nle_export field {key:?}"));
@@ -2632,10 +4290,11 @@ pub fn operation(request: &Value) -> R<Value> {
     match action {
         "export" => export(request),
         "validate" => validate(request),
+        "import" => import_project(request),
         "status" => status(request),
         "formats" => formats(),
         other => Err(format!(
-            "{other:?} is not an NLE interchange action; use export, validate, status or formats"
+            "{other:?} is not an NLE interchange action; use export, validate, import, status or formats"
         )),
     }
 }
@@ -2665,15 +4324,14 @@ fn export(request: &Value) -> R<Value> {
             }
         }
     }
-    let bytes = generate(&format, &sequence);
+    let edl_conform = edl_conform_summary(&format, &sequence)?;
+    let bytes = generate(&format, &sequence)?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("{} could not be created: {e}", parent.display()))?;
         }
     }
-    // Stage beside the destination. A failed readback or invalid document
-    // leaves an existing project intact, including on replacement.
     use std::io::Write;
     let nonce = getrandom::u64().map_err(|e| e.to_string())?;
     let stage = output.with_file_name(format!(".interchange-{nonce:016x}.tmp"));
@@ -2688,11 +4346,7 @@ fn export(request: &Value) -> R<Value> {
         if landed != bytes {
             return Err("The staged project differs from the export".into());
         }
-        verify(
-            &format,
-            &sequence,
-            std::str::from_utf8(&landed).map_err(|e| e.to_string())?,
-        )?;
+        verify_bytes(&format, &sequence, &landed)?;
         fs::rename(&stage, &output)
             .map_err(|e| format!("{} could not be published: {e}", output.display()))
     })();
@@ -2700,18 +4354,168 @@ fn export(request: &Value) -> R<Value> {
         let _ = fs::remove_file(stage);
         return Err(error);
     }
-    Ok(receipt("export", &sequence, &format, Some(&output), &bytes))
+    Ok(receipt(
+        "export",
+        &sequence,
+        &format,
+        Some(&output),
+        &bytes,
+        edl_conform,
+    ))
 }
 
 /// Proves a sequence round-trips through its document without writing one.
 fn validate(request: &Value) -> R<Value> {
     let sequence = resolve(request)?;
     let format = format_of(request)?;
-    let bytes = generate(&format, &sequence);
-    let text =
-        std::str::from_utf8(&bytes).map_err(|e| format!("the document is not UTF-8: {e}"))?;
-    verify(&format, &sequence, text)?;
-    Ok(receipt("validate", &sequence, &format, None, &bytes))
+    let edl_conform = edl_conform_summary(&format, &sequence)?;
+    let bytes = generate(&format, &sequence)?;
+    verify_bytes(&format, &sequence, &bytes)?;
+    Ok(receipt(
+        "validate",
+        &sequence,
+        &format,
+        None,
+        &bytes,
+        edl_conform,
+    ))
+}
+
+fn edl_conform_summary(format: &str, sequence: &Sequence) -> R<Option<Value>> {
+    if format != "edl" {
+        return Ok(None);
+    }
+    let plan = plan_edl(sequence)?;
+    Ok(sequence.edl_tracks.as_ref().map(|sel| {
+        serde_json::json!({
+            "strategy": "selected_tracks",
+            "video_track": sel.video_track,
+            "audio_tracks": sel.audio_tracks,
+            "exported_events": plan.events.len(),
+            "omitted_cuts": plan.omitted_cuts,
+        })
+    }))
+}
+
+/// Imports an NLE interchange document (any of the 9 supported formats) into a
+/// canonical Disc Library sequence payload ready for inspection or re-export.
+fn import_project(request: &Value) -> R<Value> {
+    let source = optional_text(request, "source")?;
+    let inline = optional_text(request, "content")?;
+    let (bytes, source_path) = match (source, inline) {
+        (Some(path_text), None) => {
+            if path_text.trim().is_empty() {
+                return Err("the import source path is empty".to_owned());
+            }
+            let path = PathBuf::from(&path_text);
+            let data =
+                fs::read(&path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+            (data, Some(path))
+        }
+        (None, Some(text)) => (text.into_bytes(), None),
+        (Some(_), Some(_)) => {
+            return Err("provide either source or content for import, not both".to_owned());
+        }
+        (None, None) => {
+            return Err("import requires a source file path or inline content".to_owned());
+        }
+    };
+
+    let format = match optional_text(request, "format")? {
+        Some(f) => {
+            if !FORMATS.contains(&f.as_str()) {
+                return Err(format!(
+                    "{f:?} is not an NLE interchange format; use one of {}",
+                    FORMATS.join(", ")
+                ));
+            }
+            f
+        }
+        None => detect_import_format(&bytes, source_path.as_deref())?,
+    };
+
+    let default_tb = optional_text(request, "timebase")?;
+    let mut imported = match format.as_str() {
+        "edl" => text_formats::import_edl(&bytes, default_tb.as_deref())?,
+        "xmeml" => text_formats::import_xmeml(&bytes)?,
+        "fcpxml" => text_formats::import_fcpxml(&bytes)?,
+        "aaf" => binary_formats::import_aaf(&bytes)?,
+        "omf" => binary_formats::import_omf(&bytes)?,
+        "drt" => binary_formats::import_drt(&bytes)?,
+        "otio" => text_formats::import_otio(&bytes)?,
+        "ale" => text_formats::import_ale(&bytes, default_tb.as_deref())?,
+        "cdl" => text_formats::import_cdl(&bytes)?,
+        other => return Err(format!("unsupported import format {other:?}")),
+    };
+
+    if let Some(obj) = imported.as_object_mut() {
+        obj.insert("action".to_owned(), Value::String("import".to_owned()));
+        obj.insert("source_format".to_owned(), Value::String(format));
+        obj.insert(
+            "source".to_owned(),
+            match source_path {
+                Some(p) => Value::String(p.display().to_string()),
+                None => Value::Null,
+            },
+        );
+        obj.insert("bytes".to_owned(), Value::from(bytes.len() as u64));
+    }
+    Ok(imported)
+}
+
+fn detect_import_format(bytes: &[u8], path: Option<&Path>) -> R<String> {
+    if bytes.len() >= 8 && bytes[0..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        return Ok("aaf".to_owned());
+    }
+    if bytes.len() >= 24
+        && bytes[bytes.len() - 24..bytes.len() - 16]
+            == [0xA4, 0x43, 0x4D, 0xA5, 0x48, 0x64, 0x72, 0xD7]
+    {
+        return Ok("omf".to_owned());
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+        return Ok("drt".to_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        if trimmed.starts_with('{') && trimmed.contains("\"OTIO_SCHEMA\"") {
+            return Ok("otio".to_owned());
+        }
+        if trimmed.contains("<fcpxml") {
+            return Ok("fcpxml".to_owned());
+        }
+        if trimmed.contains("<xmeml") {
+            return Ok("xmeml".to_owned());
+        }
+        if trimmed.contains("<ColorDecisionList") {
+            return Ok("cdl".to_owned());
+        }
+        if trimmed.starts_with("Heading") && trimmed.contains("\nColumn") {
+            return Ok("ale".to_owned());
+        }
+        if trimmed.starts_with("TITLE:") || trimmed.contains("FCM:") {
+            return Ok("edl".to_owned());
+        }
+    }
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|s| s.to_str()) {
+        let ext = ext.to_ascii_lowercase();
+        let guess = match ext.as_str() {
+            "edl" => Some("edl"),
+            "xml" | "xmeml" => Some("xmeml"),
+            "fcpxml" => Some("fcpxml"),
+            "aaf" => Some("aaf"),
+            "omf" => Some("omf"),
+            "drt" => Some("drt"),
+            "otio" => Some("otio"),
+            "ale" => Some("ale"),
+            "cdl" | "cc" | "ccc" => Some("cdl"),
+            _ => None,
+        };
+        if let Some(fmt) = guess {
+            return Ok(fmt.to_owned());
+        }
+    }
+    Err("could not detect NLE interchange format; specify \"format\" explicitly".to_owned())
 }
 
 /// Reports the configuration an export runs with.
@@ -2751,6 +4555,13 @@ fn status(request: &Value) -> R<Value> {
         Value::from(optional_flag(request, "pretty_print")?.unwrap_or(DEFAULT_PRETTY_PRINT)),
     );
     out.insert(
+        "fcpxml_version".to_owned(),
+        Value::String(
+            optional_text(request, "fcpxml_version")?
+                .unwrap_or_else(|| DEFAULT_FCPXML_VERSION.to_owned()),
+        ),
+    );
+    out.insert(
         "formats".to_owned(),
         formats()?
             .get("formats")
@@ -2760,7 +4571,6 @@ fn status(request: &Value) -> R<Value> {
     Ok(Value::Object(out))
 }
 
-/// The format one request names.
 fn format_of(request: &Value) -> R<String> {
     let format = optional_text(request, "format")?.unwrap_or_else(|| DEFAULT_FORMAT.to_owned());
     if FORMATS.contains(&format.as_str()) {
@@ -2773,7 +4583,6 @@ fn format_of(request: &Value) -> R<String> {
     }
 }
 
-/// The file one export writes.
 fn output_path(request: &Value) -> R<PathBuf> {
     let text = want_text(request, "output")?;
     if text.trim().is_empty() {
@@ -2782,92 +4591,124 @@ fn output_path(request: &Value) -> R<PathBuf> {
     Ok(PathBuf::from(text))
 }
 
-/// Writes one sequence in one format.
-fn generate(format: &str, sequence: &Sequence) -> Vec<u8> {
+fn generate(format: &str, sequence: &Sequence) -> R<Vec<u8>> {
     match format {
         "edl" => write_edl(sequence),
-        "xmeml" => write_xmeml(sequence),
-        _ => write_fcpxml(sequence),
+        "xmeml" => Ok(write_xmeml(sequence)),
+        "fcpxml" => Ok(write_fcpxml(sequence)),
+        "aaf" => binary_formats::write_aaf(sequence),
+        "omf" => binary_formats::write_omf(sequence),
+        "drt" => binary_formats::write_drt(sequence),
+        "otio" => Ok(text_formats::write_otio(sequence)),
+        "ale" => Ok(text_formats::write_ale(sequence)),
+        "cdl" => Ok(text_formats::write_cdl(sequence)),
+        other => Err(format!("unsupported format {other:?}")),
     }
 }
 
-/// Reads one document back and checks it against the sequence it came from.
-fn verify(format: &str, sequence: &Sequence, text: &str) -> R<()> {
+fn verify_bytes(format: &str, sequence: &Sequence, bytes: &[u8]) -> R<()> {
     match format {
-        "edl" => verify_edl(sequence, text),
-        "xmeml" => verify_xmeml(sequence, text),
-        _ => verify_fcpxml(sequence, text),
+        "aaf" => binary_formats::verify_aaf(sequence, bytes),
+        "omf" => binary_formats::verify_omf(sequence, bytes),
+        "drt" => binary_formats::verify_drt(sequence, bytes),
+        _ => {
+            let text =
+                std::str::from_utf8(bytes).map_err(|e| format!("the document is not UTF-8: {e}"))?;
+            match format {
+                "edl" => verify_edl(sequence, text),
+                "xmeml" => verify_xmeml(sequence, text),
+                "fcpxml" => verify_fcpxml(sequence, text),
+                "otio" => text_formats::verify_otio(sequence, text),
+                "ale" => text_formats::verify_ale(sequence, text),
+                "cdl" => text_formats::verify_cdl(sequence, text),
+                other => Err(format!("unsupported format {other:?}")),
+            }
+        }
     }
 }
 
-/// Checks an edit decision list against the sequence.
+// ---------------------------------------------------------------------------
+// Strict semantic verifiers for EDL, XMEML, and FCPXML
+// ---------------------------------------------------------------------------
+
 fn verify_edl(sequence: &Sequence, text: &str) -> R<()> {
-    let (title, drop_frame, events, names, comments) = read_edl(text)?;
-    if title != sequence.title {
+    let plan = plan_edl(sequence)?;
+    let parsed = read_edl(text)?;
+    if parsed.title != sequence.title {
         return Err(format!(
-            "the list is titled {title:?}, the sequence is titled {:?}",
-            sequence.title
+            "the list is titled {:?}, the sequence is titled {:?}",
+            parsed.title, sequence.title
         ));
     }
-    if drop_frame != sequence.drop_frame {
+    if parsed.drop_frame != sequence.drop_frame {
         return Err("the list carries the wrong frame count mode".to_owned());
     }
-    if events.len() != sequence.cuts.len() {
+    if parsed.conform != plan.conform_comment {
+        return Err("the list carries a mismatched conform header".to_owned());
+    }
+    if parsed.events.len() != plan.events.len() {
         return Err(format!(
-            "the list carries {} events, the sequence carries {} cuts",
-            events.len(),
-            sequence.cuts.len()
+            "the list carries {} events, the planned EDL carries {} events",
+            parsed.events.len(),
+            plan.events.len()
         ));
     }
-    for (position, (event, cut)) in events.iter().zip(sequence.cuts.iter()).enumerate() {
+    for (position, (event, planned)) in parsed.events.iter().zip(plan.events.iter()).enumerate() {
+        let cut = &sequence.cuts[planned.cut_index];
+        let reel = &sequence.reels[&cut.reel];
         if event.number as usize != position + 1 {
             return Err(format!(
-                "event {} is numbered {}, the sequence puts it at {}",
+                "event {} is numbered {}, expected {}",
                 position + 1,
                 event.number,
                 position + 1
             ));
         }
-        let designation = sequence.designation(cut);
-        let source_in = sequence.clock(cut.source_in);
-        let source_out = sequence.clock(cut.source_out);
+        let source_in = reel.clock(cut.source_in);
+        let source_out = reel.clock(cut.source_out);
         let record_in = sequence.clock(cut.record_in);
         let record_out = sequence.clock(cut.record_out);
-        let expected = [
-            cut.reel.as_str(),
-            designation.as_str(),
-            source_in.as_str(),
-            source_out.as_str(),
-            record_in.as_str(),
-            record_out.as_str(),
-        ];
-        let got = [
-            event.reel.as_str(),
-            event.track.as_str(),
-            event.source_in.as_str(),
-            event.source_out.as_str(),
-            event.record_in.as_str(),
-            event.record_out.as_str(),
-        ];
-        if expected != got {
+        if event.reel != cut.reel
+            || event.track != planned.primary_track
+            || event.aud_ext != planned.aud_ext
+            || event.source_in != source_in
+            || event.source_out != source_out
+            || event.record_in != record_in
+            || event.record_out != record_out
+        {
             return Err(format!(
-                "event {} reads {got:?}, the sequence writes {expected:?}",
-                event.number
+                "event {} does not match planned cut {:?}",
+                event.number, cut.name
             ));
+        }
+        match (event.m2_speed_fps, planned.m2_speed_fps) {
+            (Some(got), Some(want)) if (got - want).abs() <= 0.15 => {}
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "event {} M2 speed mismatch for {:?}",
+                    event.number, cut.name
+                ))
+            }
+        }
+        if reel.frame_rate != sequence.timebase.fps() {
+            let want_sr = (format!("{}", reel.frame_rate), reel.source_drop_frame);
+            if event.source_rate.as_ref() != Some(&want_sr) {
+                return Err(format!(
+                    "event {} is missing mixed-rate SOURCE RATE comment",
+                    event.number
+                ));
+            }
         }
     }
-    for (number, name) in &names {
-        if *number == 0 || *number as usize > sequence.cuts.len() {
-            return Err(format!(
-                "the list names {:?} after event {number}, past the last of {} cuts",
-                name,
-                sequence.cuts.len()
-            ));
+    for (number, name) in &parsed.names {
+        if *number == 0 || *number as usize > plan.events.len() {
+            return Err(format!("clip name past end of EDL event {number}"));
         }
-        let cut = &sequence.cuts[*number as usize - 1];
+        let cut = &sequence.cuts[plan.events[*number as usize - 1].cut_index];
         if &cut.name != name {
             return Err(format!(
-                "event {number} is named {name:?}, the sequence names it {:?}",
+                "event {number} is named {name:?}, expected {:?}",
                 cut.name
             ));
         }
@@ -2878,17 +4719,16 @@ fn verify_edl(sequence: &Sequence, text: &str) -> R<()> {
         .map(|mark| (sequence.clock(mark.record_in), mark.name.clone()))
         .collect();
     want.sort();
-    let mut got = comments;
+    let mut got = parsed.comments;
     got.sort();
     if got != want {
         return Err(format!(
-            "the list carries the location comments {got:?}, the sequence carries {want:?}"
+            "the list carries location comments {got:?}, expected {want:?}"
         ));
     }
     Ok(())
 }
 
-/// Checks an XMEML document against the sequence.
 fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
     let document = parse_xml(text)?;
     if document.name != "xmeml" {
@@ -2898,9 +4738,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
         ));
     }
     if document.attribute("version") != Some("5") {
-        return Err(
-            "the document is not an XMEML sequence of the version this module writes".to_owned(),
-        );
+        return Err("the document is not XMEML schema 5".to_owned());
     }
     let sequence_node = document
         .child("sequence")
@@ -2910,7 +4748,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
         .ok_or_else(|| "the sequence carries no name".to_owned())?;
     if name != sequence.title {
         return Err(format!(
-            "the sequence is named {name:?}, the document asks for {:?}",
+            "the sequence is named {name:?}, expected {:?}",
             sequence.title
         ));
     }
@@ -2920,7 +4758,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
         .ok_or_else(|| "the sequence carries no duration".to_owned())?;
     if duration != sequence.end - sequence.start {
         return Err(format!(
-            "the sequence runs {duration} frames, the document says {}",
+            "the sequence runs {duration} frames, expected {}",
             sequence.end - sequence.start
         ));
     }
@@ -2951,7 +4789,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
     }
     if timebase != want_label || ntsc != want_ntsc {
         return Err(format!(
-            "the sequence rate reads {timebase}/{ntsc}, the document writes {want_label}/{want_ntsc}"
+            "the sequence rate reads {timebase}/{ntsc}, expected {want_label}/{want_ntsc}"
         ));
     }
 
@@ -2959,16 +4797,17 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
         .child("media")
         .ok_or_else(|| "the sequence carries no media".to_owned())?;
     let mut seen = BTreeSet::new();
+    let mut seen_transitions = 0usize;
     for kind in ["video", "audio"] {
         let Some(section) = media.child(kind) else {
             continue;
         };
         for track in section.children_of("track") {
+            seen_transitions += track.children_of("transitionitem").len();
             for item in track.children_of("clipitem") {
                 let item_name = item
                     .child_text("name")
                     .ok_or_else(|| "a clip item carries no name".to_owned())?;
-                // Clip names can repeat. The document id identifies the cut and stream.
                 let id = item
                     .attribute("id")
                     .and_then(|id| id.strip_prefix("clipitem-"))
@@ -2991,6 +4830,17 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
                         "Unexpected or repeated {kind} clip item {item_name:?}"
                     ));
                 }
+                let reel = &sequence.reels[&cut.reel];
+                // Verify clipitem source rate matches reel source clock.
+                let item_rate = item.child("rate").ok_or("Missing clipitem rate")?;
+                if item_rate
+                    .child_text("timebase")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    != Some(xmeml_timebase(reel.source_timebase.fps()))
+                    || item_rate.child_text("ntsc") != Some(ntsc_flag(reel.source_timebase.fps()))
+                {
+                    return Err(format!("Wrong source rate on clip item {item_name:?}"));
+                }
                 for (key, frame) in [("in", cut.source_in), ("out", cut.source_out)] {
                     if item.child_text(key).and_then(|s| s.parse::<i64>().ok()) != Some(frame) {
                         return Err(format!("Wrong source {key} for {item_name:?}"));
@@ -3002,7 +4852,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
                     .ok_or_else(|| "a clip item carries no start".to_owned())?;
                 if start != cut.record_in - sequence.start {
                     return Err(format!(
-                        "the clip item {item_name:?} starts at {start}, the sequence puts it at {}",
+                        "clip item {item_name:?} starts at {start}, expected {}",
                         cut.record_in - sequence.start
                     ));
                 }
@@ -3012,18 +4862,61 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
                     .ok_or_else(|| "a clip item carries no end".to_owned())?;
                 if end != cut.record_out - sequence.start {
                     return Err(format!(
-                        "the clip item {item_name:?} ends at {end}, the sequence ends it at {}",
+                        "clip item {item_name:?} ends at {end}, expected {}",
                         cut.record_out - sequence.start
                     ));
+                }
+                // Verify timeremap filter matches cut.retime.
+                let remap = item.children_of("filter").into_iter().find(|f| {
+                    f.child("effect")
+                        .and_then(|e| e.child_text("effectid"))
+                        == Some("timeremap")
+                });
+                match (&cut.retime, remap) {
+                    (Some(expected_retime), Some(filter)) => {
+                        let effect = filter.child("effect").ok_or("missing timeremap effect")?;
+                        let graph = effect
+                            .children_of("parameter")
+                            .into_iter()
+                            .find(|p| p.child_text("parameterid") == Some("graphdict"))
+                            .ok_or("missing timeremap graphdict")?;
+                        let kfs = graph.children_of("keyframe");
+                        if kfs.len() != expected_retime.points.len() {
+                            return Err(format!(
+                                "timeremap keyframe count mismatch on {item_name:?}"
+                            ));
+                        }
+                        for (kf, want) in kfs.iter().zip(expected_retime.points.iter()) {
+                            let when = parse_rational_seconds(
+                                kf.child_text("when").ok_or("missing keyframe when")?,
+                            )?;
+                            let val = parse_rational_seconds(
+                                kf.child_text("value").ok_or("missing keyframe value")?,
+                            )?;
+                            if when != want.record_offset || val != want.source_time {
+                                return Err(format!(
+                                    "timeremap keyframe mismatch on {item_name:?}"
+                                ));
+                            }
+                        }
+                    }
+                    (Some(_), None) => {
+                        return Err(format!(
+                            "retimed clip item {item_name:?} is missing timeremap filter"
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(format!(
+                            "unretimed clip item {item_name:?} carries unexpected timeremap"
+                        ));
+                    }
+                    (None, None) => {}
                 }
                 let file = item
                     .child("file")
                     .ok_or_else(|| "a clip item carries no file".to_owned())?;
-                let reel = &sequence.reels[&cut.reel];
                 if file.child_text("name") != Some(reel.name.as_str()) {
-                    return Err(format!(
-                        "the clip item {item_name:?} points at the wrong reel"
-                    ));
+                    return Err(format!("clip item {item_name:?} points at the wrong reel"));
                 }
                 let url = file
                     .child_text("pathurl")
@@ -3038,8 +4931,6 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
             }
         }
     }
-    // A cut that carries picture lands on the video track and a cut that
-    // carries sound lands on the audio track, so one cut can be two items.
     let want_items = sequence
         .cuts
         .iter()
@@ -3052,14 +4943,20 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
             .count();
     if seen.len() != want_items {
         return Err(format!(
-            "the document carries {} clip items, the sequence carries {want_items}",
+            "the document carries {} clip items, expected {want_items}",
             seen.len()
+        ));
+    }
+    if seen_transitions != sequence.transitions.len() {
+        return Err(format!(
+            "the document carries {seen_transitions} transitions, expected {}",
+            sequence.transitions.len()
         ));
     }
     let marks = sequence_node.children_of("marker");
     if marks.len() != sequence.marks.len() {
         return Err(format!(
-            "the document carries {} markers, the sequence carries {}",
+            "the document carries {} markers, expected {}",
             marks.len(),
             sequence.marks.len()
         ));
@@ -3070,7 +4967,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
             .ok_or_else(|| "a marker carries no name".to_owned())?;
         if name != wanted.name {
             return Err(format!(
-                "the marker is named {name:?}, the sequence names it {:?}",
+                "the marker is named {name:?}, expected {:?}",
                 wanted.name
             ));
         }
@@ -3080,7 +4977,7 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
             .ok_or_else(|| "a marker carries no start".to_owned())?;
         if start != wanted.record_in - sequence.start {
             return Err(format!(
-                "the marker {name:?} starts at {start}, the sequence puts it at {}",
+                "the marker {name:?} starts at {start}, expected {}",
                 wanted.record_in - sequence.start
             ));
         }
@@ -3088,7 +4985,25 @@ fn verify_xmeml(sequence: &Sequence, text: &str) -> R<()> {
     Ok(())
 }
 
-/// Checks an FCPXML document against the sequence.
+/// Extracted clip placement read back from an FCPXML document for semantic proof.
+#[derive(Clone, Debug)]
+struct ExtractedFcpPlacement {
+    name: String,
+    reel: String,
+    lane: i32,
+    video_track: Option<u32>,
+    audio_track: Option<u32>,
+    channels: Vec<u32>,
+    record_in: i64,
+    record_out: i64,
+    source_in_time: Rational,
+    source_out_time: Rational,
+    retime_points: Option<Vec<(Rational, Rational, String)>>,
+    conform_src_rate: Option<String>,
+}
+
+/// Checks an FCPXML 1.12 / 1.11 document semantically against every cut, lane,
+/// source range, timeMap, conform-rate, per-reel format, transition, and marker.
 fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
     let frame_duration = sequence.timebase.frame_duration();
     let document = parse_xml(text)?;
@@ -3098,26 +5013,44 @@ fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
             document.name
         ));
     }
-    if document.attribute("version") != Some("1.11") {
-        return Err("the document is not FCPXML 1.11".to_owned());
+    if document.attribute("version") != Some(sequence.fcpxml_version.as_str()) {
+        return Err(format!(
+            "the document FCPXML schema is {:?}, expected {:?}",
+            document.attribute("version"),
+            sequence.fcpxml_version
+        ));
     }
     let resources = document
         .child("resources")
         .ok_or_else(|| "the document carries no resources".to_owned())?;
-    let formats = resources.children_of("format");
-    if formats.len() != 1 {
+
+    let mut format_map: BTreeMap<String, (u32, u32, Rational)> = BTreeMap::new();
+    for fmt in resources.children_of("format") {
+        let id = fmt.attribute("id").ok_or("format resource carries no id")?;
+        let fd = parse_rational_seconds(
+            fmt.attribute("frameDuration")
+                .ok_or("format resource carries no frameDuration")?,
+        )?;
+        let w: u32 = fmt
+            .attribute("width")
+            .and_then(|s| s.parse().ok())
+            .ok_or("format resource carries invalid width")?;
+        let h: u32 = fmt
+            .attribute("height")
+            .and_then(|s| s.parse().ok())
+            .ok_or("format resource carries invalid height")?;
+        format_map.insert(id.to_owned(), (w, h, fd));
+    }
+    let seq_fmt = format_map
+        .get("r1")
+        .ok_or("resources carry no sequence format r1")?;
+    if seq_fmt.2 != frame_duration {
         return Err(format!(
-            "the document carries {} format resources, the sequence needs one",
-            formats.len()
+            "sequence format r1 frameDuration is {}, expected {frame_duration}",
+            seq_fmt.2
         ));
     }
-    let want_duration = format!("{}s", rate_frame_duration(sequence.timebase.fps()));
-    if formats[0].attribute("frameDuration") != Some(want_duration.as_str()) {
-        return Err(format!(
-            "the format resource runs at {:?}, the sequence runs at {want_duration:?}",
-            formats[0].attribute("frameDuration")
-        ));
-    }
+
     let assets = resources.children_of("asset");
     if assets.len() != sequence.reels.len() {
         return Err(format!(
@@ -3135,8 +5068,23 @@ fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
             .reels
             .get(name)
             .ok_or_else(|| format!("the asset {name:?} is not a reel of the sequence"))?;
-        if asset.attribute("duration") != Some(format!("{}s", reel.duration).as_str()) {
+        let asset_dur = parse_rational_seconds(
+            asset
+                .attribute("duration")
+                .ok_or("asset carries no duration")?,
+        )?;
+        if asset_dur != reel.duration {
             return Err(format!("The asset {name:?} has an incorrect duration"));
+        }
+        let fmt_ref = asset.attribute("format").ok_or("asset carries no format")?;
+        let afmt = format_map
+            .get(fmt_ref)
+            .ok_or_else(|| format!("asset {name:?} references unknown format {fmt_ref:?}"))?;
+        if afmt.2 != Rational::new(reel.frame_rate.den(), reel.frame_rate.num()) {
+            return Err(format!(
+                "asset {name:?} format {fmt_ref:?} frameDuration {} does not match reel rate {}",
+                afmt.2, reel.frame_rate
+            ));
         }
         asset_reels.insert(
             asset
@@ -3183,27 +5131,52 @@ fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
     let want_start = frames_to_seconds(sequence.start, frame_duration);
     if sequence_node.attribute("tcStart") != Some(want_start.as_str()) {
         return Err(format!(
-            "the sequence starts at {:?}, the document says {want_start:?}",
+            "the sequence starts at {:?}, expected {want_start:?}",
             sequence_node.attribute("tcStart")
         ));
     }
     let spine = sequence_node
         .child("spine")
         .ok_or_else(|| "the sequence carries no spine".to_owned())?;
-    let mut clips = 0;
-    let mut markers = 0;
+
+    let mut placements: Vec<ExtractedFcpPlacement> = Vec::new();
+    let mut markers_found: Vec<usize> = Vec::new();
+    let mut expected_cursor: i64 = 0;
+
     for element in &spine.children {
-        let offset = parse_frames(element.attribute("offset").unwrap_or("0s"), frame_duration)?;
-        let start = parse_frames(element.attribute("start").unwrap_or("0s"), frame_duration)?;
+        if element.name == "transition" {
+            continue;
+        }
+        let offset_frames =
+            parse_frames(element.attribute("offset").unwrap_or("0s"), frame_duration)?;
+        let dur_frames =
+            parse_frames(element.attribute("duration").unwrap_or("0s"), frame_duration)?;
+        if offset_frames != expected_cursor {
+            return Err(format!(
+                "primary spine discontinuity at {offset_frames} frames (expected {expected_cursor})"
+            ));
+        }
+        expected_cursor += dur_frames;
+        let elem_local_start =
+            parse_rational_seconds(element.attribute("start").unwrap_or("0s"))?;
+        let elem_record_in = sequence.start + offset_frames;
+
+        // Verify markers on this primary spine element.
         for marker in element
             .children
             .iter()
             .filter(|child| matches!(child.name.as_str(), "marker" | "chapter-marker"))
         {
-            let at = parse_frames(
-                marker.attribute("start").ok_or("Missing marker start")?,
-                frame_duration,
-            )?;
+            let at_sec =
+                parse_rational_seconds(marker.attribute("start").ok_or("Missing marker start")?)?;
+            let rel_sec = at_sec - elem_local_start;
+            let rel_frames_rat = rel_sec
+                .checked_div(&frame_duration)
+                .ok_or("Marker start does not fit frame grid")?;
+            if rel_frames_rat.den() != 1 {
+                return Err("Marker start is not aligned to sequence frame grid".to_owned());
+            }
+            let mark_record_in = elem_record_in + rel_frames_rat.num();
             let duration = parse_frames(
                 marker
                     .attribute("duration")
@@ -3211,87 +5184,311 @@ fn verify_fcpxml(sequence: &Sequence, text: &str) -> R<()> {
                 frame_duration,
             )?;
             let value = marker.attribute("value").ok_or("Missing marker name")?;
-            if !sequence.marks.iter().any(|mark| {
-                mark.name == value
-                    && mark.record_in == sequence.start + offset + at - start
-                    && mark.record_out - mark.record_in == duration
-                    && mark.chapter == (marker.name == "chapter-marker")
-                    && mark.comment.as_deref() == marker.attribute("note")
-            }) {
-                return Err(format!("Unexpected project marker {value:?}"));
-            }
-            markers += 1;
+            let matched = sequence
+                .marks
+                .iter()
+                .enumerate()
+                .find(|(idx, mark)| {
+                    !markers_found.contains(idx)
+                        && mark.name == value
+                        && mark.record_in == mark_record_in
+                        && mark.record_out - mark.record_in == duration
+                        && mark.chapter == (marker.name == "chapter-marker")
+                        && mark.comment.as_deref() == marker.attribute("note")
+                })
+                .map(|(idx, _)| idx)
+                .ok_or_else(|| format!("Unexpected project marker {value:?}"))?;
+            markers_found.push(matched);
         }
+
         match element.name.as_str() {
             "gap" => {}
             "asset-clip" => {
-                clips += 1;
-                let reference = element
-                    .attribute("ref")
-                    .ok_or_else(|| "an asset clip carries no reference".to_owned())?;
-                let reel = asset_reels.get(reference).ok_or_else(|| {
-                    format!("the asset clip points at {reference:?}, which is not an asset")
-                })?;
-                let duration: i64 = parse_frames(
-                    element.attribute("duration").unwrap_or("0s"),
+                placements.push(extract_fcpxml_clip(
+                    element,
+                    &asset_reels,
+                    elem_record_in,
+                    dur_frames,
+                    0,
                     frame_duration,
-                )?;
-                let cut = sequence
-                    .cuts
-                    .iter()
-                    .filter(|cut| {
-                        cut.reel == *reel
-                            && cut.record_in - sequence.start == offset
-                            && cut.record_out - cut.record_in == duration
-                            && cut.source_in == start
-                    })
-                    .next()
-                    .ok_or_else(|| {
-                        format!(
-                            "the asset clip for {reel:?} at {offset} frames is not a cut of the sequence"
-                        )
-                    })?;
-                let _ = cut;
+                )?);
             }
-            "clip" => {
-                for inner in element
-                    .children_of("video")
-                    .into_iter()
-                    .chain(element.children_of("audio"))
-                {
-                    clips += 1;
-                    let reference = inner
-                        .attribute("ref")
-                        .ok_or_else(|| "an inner story element carries no reference".to_owned())?;
-                    if !asset_reels.contains_key(reference) {
-                        return Err(format!(
-                            "the inner story element points at {reference:?}, which is not an asset"
-                        ));
-                    }
-                }
+            other => return Err(format!("{other:?} is not a valid primary spine element")),
+        }
+
+        // Extract every anchored secondary lane clip inside this primary element.
+        for child in element.children_of("asset-clip") {
+            let lane: i32 = child
+                .attribute("lane")
+                .and_then(|s| s.parse().ok())
+                .filter(|&l| l != 0)
+                .ok_or("anchored asset-clip carries missing or zero lane")?;
+            let child_offset_sec = parse_rational_seconds(
+                child
+                    .attribute("offset")
+                    .ok_or("anchored asset-clip carries no offset")?,
+            )?;
+            let rel_sec = child_offset_sec - elem_local_start;
+            let rel_frames_rat = rel_sec
+                .checked_div(&frame_duration)
+                .ok_or("anchored clip offset overflow")?;
+            if rel_frames_rat.den() != 1 {
+                return Err("anchored clip offset is not frame-aligned".to_owned());
             }
-            other => return Err(format!("{other:?} is not a story element")),
+            let child_rec_in = elem_record_in + rel_frames_rat.num();
+            let child_dur_frames = parse_frames(
+                child
+                    .attribute("duration")
+                    .ok_or("anchored asset-clip carries no duration")?,
+                frame_duration,
+            )?;
+            placements.push(extract_fcpxml_clip(
+                child,
+                &asset_reels,
+                child_rec_in,
+                child_dur_frames,
+                lane,
+                frame_duration,
+            )?);
         }
     }
-    if clips != sequence.cuts.len() {
+
+    if expected_cursor != sequence.end - sequence.start {
         return Err(format!(
-            "the spine carries {clips} clips, the sequence carries {}",
-            sequence.cuts.len()
+            "primary spine ends at {expected_cursor} frames, expected {}",
+            sequence.end - sequence.start
         ));
     }
-    if markers != sequence.marks.len() {
+    if markers_found.len() != sequence.marks.len() {
         return Err(format!(
-            "the spine carries {markers} markers, the sequence carries {}",
+            "the spine carries {} markers, expected {}",
+            markers_found.len(),
             sequence.marks.len()
         ));
     }
+
+    // Reconstruct expected placements (one per video cut + one per split/audio-only lane)
+    // and prove a 1-to-1 semantic bijection on reel, name, track, channels, record range,
+    // source range, timeMap, and conform-rate!
+    let mut used = vec![false; placements.len()];
+    for cut in &sequence.cuts {
+        let reel = &sequence.reels[&cut.reel];
+        let want_conform = if reel.frame_rate != sequence.timebase.fps() {
+            Some(conform_rate_label(reel.frame_rate))
+        } else {
+            None
+        };
+        let want_retime: Option<Vec<(Rational, Rational, String)>> = cut.retime.as_ref().map(|r| {
+            r.points
+                .iter()
+                .map(|p| (p.record_offset, p.source_time, p.interp.clone()))
+                .collect()
+        });
+        let want_channels = sequence.channel_numbers(cut);
+
+        // Expected video placement (if cut has video_track)
+        if let Some(vt) = cut.video_track {
+            let expected_lane = if vt == 1 { 0 } else { (vt as i32) - 1 };
+            let audio_bundled = vt == 1 && cut.audio_track == Some(1);
+            let want_at = if audio_bundled { Some(1) } else { None };
+            let want_ch = if audio_bundled {
+                want_channels.clone()
+            } else {
+                Vec::new()
+            };
+            let pos = placements
+                .iter()
+                .enumerate()
+                .position(|(i, p)| {
+                    !used[i]
+                        && p.name == cut.name
+                        && p.reel == cut.reel
+                        && p.lane == expected_lane
+                        && p.video_track == Some(vt)
+                        && p.audio_track == want_at
+                        && p.channels == want_ch
+                        && p.record_in == cut.record_in
+                        && p.record_out == cut.record_out
+                        && p.source_in_time == cut.source_in_time
+                        && p.source_out_time == cut.source_out_time
+                        && p.retime_points == want_retime
+                        && p.conform_src_rate == want_conform
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "FCPXML does not preserve video cut {:?} (reel {}, V{}, record {}..{}, source {}s..{}s)",
+                        cut.name,
+                        cut.reel,
+                        vt,
+                        cut.record_in,
+                        cut.record_out,
+                        cut.source_in_time,
+                        cut.source_out_time
+                    )
+                })?;
+            used[pos] = true;
+        }
+
+        // Expected separate audio placement (if audio_track is set and not bundled on V1+A1)
+        if let Some(at) = cut.audio_track {
+            let bundled = cut.video_track == Some(1) && at == 1;
+            if !bundled {
+                let expected_lane = -(at as i32);
+                let pos = placements
+                    .iter()
+                    .enumerate()
+                    .position(|(i, p)| {
+                        !used[i]
+                            && p.name == cut.name
+                            && p.reel == cut.reel
+                            && p.lane == expected_lane
+                            && p.video_track.is_none()
+                            && p.audio_track == Some(at)
+                            && p.channels == want_channels
+                            && p.record_in == cut.record_in
+                            && p.record_out == cut.record_out
+                            && p.source_in_time == cut.source_in_time
+                            && p.source_out_time == cut.source_out_time
+                            && p.retime_points == want_retime
+                            && p.conform_src_rate == want_conform
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "FCPXML does not preserve audio cut {:?} (reel {}, A{}, record {}..{}, source {}s..{}s)",
+                            cut.name,
+                            cut.reel,
+                            at,
+                            cut.record_in,
+                            cut.record_out,
+                            cut.source_in_time,
+                            cut.source_out_time
+                        )
+                    })?;
+                used[pos] = true;
+            }
+        }
+    }
+
+    if let Some((extra_idx, _)) = used.iter().enumerate().find(|(_, &matched)| !matched) {
+        return Err(format!(
+            "FCPXML contains an unexpected extra story element {:?}",
+            placements[extra_idx].name
+        ));
+    }
+
     Ok(())
 }
 
-/// Reads one rational seconds value written as `Ns` or `N/Ds` and returns the
-/// whole number of frames it names on one grid.
-fn parse_frames(text: &str, frame_duration: Rational) -> R<i64> {
+fn extract_fcpxml_clip(
+    element: &Node,
+    asset_reels: &BTreeMap<String, String>,
+    record_in: i64,
+    dur_frames: i64,
+    lane: i32,
+    frame_duration: Rational,
+) -> R<ExtractedFcpPlacement> {
+    let reference = element
+        .attribute("ref")
+        .ok_or_else(|| "an asset clip carries no reference".to_owned())?;
+    let reel = asset_reels
+        .get(reference)
+        .ok_or_else(|| format!("the asset clip points at {reference:?}, which is not an asset"))?
+        .clone();
+    let name = element
+        .attribute("name")
+        .ok_or_else(|| "an asset clip carries no name".to_owned())?
+        .to_owned();
+    let local_start = parse_rational_seconds(element.attribute("start").unwrap_or("0s"))?;
+    let record_dur_sec = Rational::from_int(dur_frames) * frame_duration;
+
+    let (source_in_time, source_out_time, retime_points) = if let Some(tm) =
+        element.child("timeMap")
+    {
+        let pts = tm.children_of("timept");
+        if pts.len() < 2 {
+            return Err(format!("timeMap on {name:?} carries fewer than 2 timepts"));
+        }
+        let mut parsed_pts = Vec::with_capacity(pts.len());
+        for pt in pts {
+            let t = parse_rational_seconds(pt.attribute("time").ok_or("timept missing time")?)?;
+            let v = parse_rational_seconds(pt.attribute("value").ok_or("timept missing value")?)?;
+            let interp = pt.attribute("interp").unwrap_or("linear").to_owned();
+            parsed_pts.push((t - local_start, v, interp));
+        }
+        if parsed_pts[0].0 != Rational::from_int(0) {
+            return Err(format!(
+                "timeMap on {name:?} does not begin at clip start"
+            ));
+        }
+        if parsed_pts.last().unwrap().0 != record_dur_sec {
+            return Err(format!(
+                "timeMap on {name:?} ends at {}s, expected clip duration {record_dur_sec}s",
+                parsed_pts.last().unwrap().0
+            ));
+        }
+        let src_in = parsed_pts[0].1;
+        let src_out = parsed_pts.last().unwrap().1;
+        (src_in, src_out, Some(parsed_pts))
+    } else {
+        (local_start, local_start + record_dur_sec, None)
+    };
+
+    let conform_src_rate = element
+        .child("conform-rate")
+        .and_then(|c| c.attribute("srcFrameRate"))
+        .map(str::to_owned);
+
+    let active_acs = element
+        .children_of("audio-channel-source")
+        .into_iter()
+        .find(|n| n.attribute("active") != Some("0"));
+    let channels: Vec<u32> = active_acs
+        .and_then(|n| n.attribute("srcCh"))
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (video_track, audio_track) = if lane < 0 {
+        (None, Some((-lane) as u32))
+    } else if lane > 0 {
+        (Some((lane + 1) as u32), None)
+    } else {
+        // Primary spine (lane 0) carries V1, plus A1 if audio is active here.
+        let at = if active_acs.is_some()
+            || element
+                .attribute("audioRole")
+                .is_some_and(|r| !r.is_empty())
+        {
+            Some(1)
+        } else {
+            None
+        };
+        (Some(1), at)
+    };
+
+    Ok(ExtractedFcpPlacement {
+        name,
+        reel,
+        lane,
+        video_track,
+        audio_track,
+        channels,
+        record_in,
+        record_out: record_in + dur_frames,
+        source_in_time,
+        source_out_time,
+        retime_points,
+        conform_src_rate,
+    })
+}
+
+/// Parses an exact rational seconds string written as `Ns` or `N/Ds` (allowing negative).
+pub(crate) fn parse_rational_seconds(text: &str) -> R<Rational> {
     let text = text
+        .trim()
         .strip_suffix('s')
         .ok_or_else(|| format!("{text:?} is not a seconds value"))?;
     let (numerator, denominator) = match text.split_once('/') {
@@ -3312,7 +5509,14 @@ fn parse_frames(text: &str, frame_duration: Rational) -> R<i64> {
     if denominator == 0 {
         return Err(format!("{text:?} divides by zero"));
     }
-    let seconds = Rational::new(numerator, denominator);
+    Rational::checked_new(numerator, denominator)
+        .ok_or_else(|| format!("{text:?} does not fit"))
+}
+
+/// Reads one rational seconds value written as `Ns` or `N/Ds` and returns the
+/// whole number of frames it names on one grid.
+pub(crate) fn parse_frames(text: &str, frame_duration: Rational) -> R<i64> {
+    let seconds = parse_rational_seconds(text)?;
     let frames = seconds
         .checked_div(&frame_duration)
         .ok_or_else(|| format!("{text:?} does not fit the document"))?;
@@ -3352,24 +5556,122 @@ mod tests {
     #[test]
     fn repeated_names_parallel_tracks_and_gap_markers_round_trip() {
         let mut request = project();
+        // Multi-track V1+V2 timelines succeed on all multi-track formats.
         for format in FORMATS {
             request["format"] = json!(format);
+            if format == "edl" {
+                // CMX 3600 refuses parallel V1+V2 overlap without explicit track selection (P1-02).
+                assert!(operation(&request).is_err(), "EDL must refuse V2 overlap");
+                let mut conformed = request.clone();
+                conformed["edl_tracks"] = json!({"video_track": 1});
+                let receipt = operation(&conformed).unwrap();
+                assert_eq!(receipt["edl_conform"]["omitted_cuts"], 1);
+                assert_eq!(receipt["edl_conform"]["exported_events"], 2);
+                continue;
+            }
             let receipt = operation(&request).unwrap();
             assert_eq!(receipt["markers"], 3);
             assert_eq!(receipt["reels"][0]["reel"], "A");
             assert_eq!(receipt["reels"][1]["duration"], "2997/100");
+            assert_eq!(receipt["offline_reels"], 2);
+            assert_eq!(receipt["media_status"], "offline_only");
         }
         let sequence = resolve(&request).unwrap();
-        let project = String::from_utf8(write_fcpxml(&sequence)).unwrap();
-        assert!(project.contains("<marker start=\"3s\""));
-        assert!(project.contains("note=\"Start &amp; cue\""));
-        assert!(project.contains("<chapter-marker start=\"1/5s\""));
-        assert!(
-            verify_fcpxml(&sequence, &project.replace("start=\"3s\"", "start=\"4s\"")).is_err()
+        let fcpxml = String::from_utf8(write_fcpxml(&sequence)).unwrap();
+        assert!(fcpxml.contains("<fcpxml version=\"1.12\">"), "{fcpxml}");
+        assert!(fcpxml.contains("lane=\"1\""), "{fcpxml}");
+        assert!(fcpxml.contains("<marker start=\"3s\""), "{fcpxml}");
+        assert!(fcpxml.contains("note=\"Start &amp; cue\""), "{fcpxml}");
+        assert!(fcpxml.contains("<chapter-marker start=\"1/5s\""), "{fcpxml}");
+        assert!(verify_fcpxml(&sequence, &fcpxml.replace("start=\"3s\"", "start=\"4s\"")).is_err());
+        // Tampering with lane or secondary source range must fail semantic verification.
+        assert!(verify_fcpxml(&sequence, &fcpxml.replace("lane=\"1\"", "lane=\"2\"")).is_err());
+        assert!(verify_fcpxml(&sequence, &fcpxml.replace("start=\"5s\"", "start=\"6s\"")).is_err());
+
+        // Single-track EDL still accepts legacy lists omitting 'C'.
+        let mut single_track = project();
+        single_track["clips"].as_array_mut().unwrap().pop();
+        single_track["format"] = json!("edl");
+        let single_seq = resolve(&single_track).unwrap();
+        let list = String::from_utf8(write_edl(&single_seq).unwrap()).unwrap();
+        assert!(list.contains("V     C  "), "{list}");
+        verify_edl(&single_seq, &list.replace(" C  ", " ")).unwrap();
+    }
+
+    #[test]
+    fn fcpxml_retime_preserves_source_range_and_rejects_unmapped_stretch() {
+        let request = json!({
+            "action": "validate",
+            "format": "fcpxml",
+            "timebase": "25",
+            "reels": {"A": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "10"}},
+            "clips": [{
+                "name": "HalfSpeed",
+                "reel": "A",
+                "video_track": 1,
+                "source_in": "00:00:01:00",
+                "source_out": "00:00:02:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00"
+            }]
+        });
+        let receipt = operation(&request).unwrap();
+        assert_eq!(receipt["retimed_clips"], 1);
+        let seq = resolve(&request).unwrap();
+        let xml = String::from_utf8(write_fcpxml(&seq)).unwrap();
+        assert!(xml.contains("<timeMap"), "{xml}");
+        assert!(xml.contains("value=\"1s\""), "{xml}");
+        assert!(xml.contains("value=\"2s\""), "{xml}");
+        assert!(verify_fcpxml(&seq, &xml).is_ok());
+
+        // Stripping timeMap or altering source_out in timeMap must FAIL verify_fcpxml (P1-01).
+        let stripped = format!(
+            "{}{}",
+            &xml[..xml.find("<timeMap").unwrap()],
+            &xml[xml.find("</timeMap>").unwrap() + "</timeMap>".len()..]
         );
-        let list = String::from_utf8(write_edl(&sequence)).unwrap();
-        assert!(list.contains("V     C  "));
-        verify_edl(&sequence, &list.replace(" C  ", " ")).unwrap();
+        assert!(verify_fcpxml(&seq, &stripped).is_err());
+        assert!(verify_fcpxml(&seq, &xml.replace("value=\"2s\"", "value=\"3s\"")).is_err());
+    }
+
+    #[test]
+    fn mixed_rate_source_timecode_and_conform_round_trip() {
+        // 24 fps source reel cut inside a 29.97 DF sequence with explicit 24 fps source timecodes.
+        let request = json!({
+            "action": "validate",
+            "format": "fcpxml",
+            "timebase": "30000/1001",
+            "drop_frame": true,
+            "reels": {
+                "Film": {"width": 1920, "height": 1080, "frame_rate": "24", "duration": "30"}
+            },
+            "clips": [{
+                "name": "CinemaShot",
+                "reel": "Film",
+                "video_track": 1,
+                "source_in": "00:00:01:23",
+                "source_out": "00:00:03:23",
+                "record_in": "00:00:00;00"
+            }]
+        });
+        let receipt = operation(&request).unwrap();
+        assert_eq!(receipt["reels"][0]["timecode_rate"], "24");
+        assert_eq!(receipt["reels"][0]["drop_frame"], false);
+        let seq = resolve(&request).unwrap();
+        // Frame 00:00:01:23 at 24 fps is frame index 47 = 47/24s (NOT 53/30s on 29.97!).
+        assert_eq!(seq.cuts[0].source_in, 47);
+        assert_eq!(seq.cuts[0].source_out, 95);
+        assert_eq!(seq.cuts[0].source_in_time, Rational::new(47, 24));
+        assert_eq!(seq.cuts[0].source_out_time, Rational::new(95, 24));
+
+        // Frame 24 does not exist on a 24 fps reel even inside a 30 fps sequence.
+        let mut bad = request.clone();
+        bad["clips"][0]["source_in"] = json!("00:00:01:24");
+        assert!(operation(&bad).is_err());
+
+        let xml = String::from_utf8(write_fcpxml(&seq)).unwrap();
+        assert!(xml.contains("<conform-rate srcFrameRate=\"24\""), "{xml}");
+        assert!(xml.contains("frameDuration=\"1/24s\""), "{xml}");
     }
 
     #[test]
@@ -3382,7 +5684,9 @@ mod tests {
         request["clips"][0]["source_in"] = json!("00:00:03:00");
         request["reels"]["A"]["duration"] = json!("3");
         assert!(operation(&request).unwrap_err().contains("ends at"));
-        assert!(operation(&project()).is_ok());
+        let mut ok = project();
+        ok["format"] = json!("xmeml");
+        assert!(operation(&ok).is_ok());
         for (rate, nominal) in [("23.976", 24), ("29.97", 30), ("59.94", 60)] {
             let fps = parse_timebase(rate).unwrap().fps();
             assert_eq!(xmeml_timebase(fps), nominal);

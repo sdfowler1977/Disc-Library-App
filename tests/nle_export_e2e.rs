@@ -341,16 +341,17 @@ fn every_format_writes_a_real_document() {
     assert!(xmeml.contains("<channelgroup>"), "{xmeml}");
     assert!(xmeml.contains("<name>1,2</name>"), "{xmeml}");
 
-    // The project document is FCPXML 1.11 with a resource per reel and one
+    // The project document is FCPXML 1.12 with a resource per reel and one
     // story element per cut.
-    let mut request = sequence(clip);
+    let mut request = sequence(clip.clone());
     request["format"] = json!("fcpxml");
     request["output"] = json!(work.join("demo.fcpxml").display().to_string());
     let receipt = export(&data, &request);
     assert_eq!(receipt["format"], "fcpxml");
+    assert_eq!(receipt["fcpxml_version"], "1.12");
     assert_eq!(receipt["validation"], "passed");
     let fcpxml = xml_text(&work.join("demo.fcpxml"));
-    assert!(fcpxml.contains("<fcpxml version=\"1.11\">"), "{fcpxml}");
+    assert!(fcpxml.contains("<fcpxml version=\"1.12\">"), "{fcpxml}");
     assert!(fcpxml.contains("<format id=\"r1\""), "{fcpxml}");
     assert!(fcpxml.contains("<asset id=\"a1\" name=\"A\""), "{fcpxml}");
     assert_eq!(
@@ -359,6 +360,15 @@ fn every_format_writes_a_real_document() {
     );
     assert!(fcpxml.contains("<asset-clip ref=\"a1\""), "{fcpxml}");
     assert!(fcpxml.contains("<spine>"), "{fcpxml}");
+
+    // Legacy FCPXML 1.11 remains available when explicitly requested.
+    let mut legacy = sequence(clip);
+    legacy["format"] = json!("fcpxml");
+    legacy["fcpxml_version"] = json!("1.11");
+    legacy["output"] = json!(work.join("legacy.fcpxml").display().to_string());
+    let receipt = export(&data, &legacy);
+    assert_eq!(receipt["fcpxml_version"], "1.11");
+    assert!(xml_text(&work.join("legacy.fcpxml")).contains("<fcpxml version=\"1.11\">"));
 }
 
 #[test]
@@ -401,12 +411,15 @@ fn the_command_line_and_the_served_surface_agree() {
     let listed = formats["formats"]
         .as_array()
         .expect("the formats are listed");
-    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.len(), 9);
     let names: Vec<&str> = listed
         .iter()
         .map(|entry| entry["format"].as_str().expect("a format name"))
         .collect();
-    assert_eq!(names, ["edl", "xmeml", "fcpxml"]);
+    assert_eq!(
+        names,
+        ["edl", "xmeml", "fcpxml", "aaf", "omf", "drt", "otio", "ale", "cdl"]
+    );
 
     let status = server.structured("nle_export", json!({"action": "status"}));
     assert_eq!(status["action"], "status");
@@ -997,10 +1010,10 @@ fn a_refusal_names_what_was_wrong() {
     assert!(reason.contains("no cuts"), "{reason}");
 
     // An action the module does not carry.
-    let reason = refuses(&data, &json!({"action": "import"}));
-    assert!(reason.contains("import"), "{reason}");
+    let reason = refuses(&data, &json!({"action": "render_video"}));
+    assert!(reason.contains("render_video"), "{reason}");
     assert!(
-        reason.contains("export, validate, status or formats"),
+        reason.contains("export, validate, import, status or formats"),
         "{reason}"
     );
 }
@@ -1023,7 +1036,7 @@ fn the_operations_widget_binds_the_operation() {
         .iter()
         .map(|entry| entry.as_str().expect("an action name"))
         .collect();
-    assert_eq!(actions, ["export", "validate", "status", "formats"]);
+    assert_eq!(actions, ["export", "validate", "import", "status", "formats"]);
     let fields: Vec<&str> = control["fields"]
         .as_array()
         .expect("the control carries fields")
@@ -1032,7 +1045,8 @@ fn the_operations_widget_binds_the_operation() {
         .collect();
     for expected in [
         "output:path",
-        "format:choice:edl|xmeml|fcpxml",
+        "source:path",
+        "format:choice:edl|xmeml|fcpxml|aaf|omf|drt|otio|ale|cdl",
         "timebase:choice:24000/1001|24000/1000|25|30000/1001|30|50|60000/1001|60",
         "drop_frame:bool",
         "include_markers:bool",
@@ -1066,4 +1080,737 @@ fn canonical_digest(canonical: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// SOTA fidelity: FCPXML 1.12 lanes & timeMap, strict CMX EDL, mixed-rate
+// source clocks, all 9 formats + cross-format import, and multi-container probing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fcpxml_112_preserves_multi_lane_tracks_and_retime_timemap() {
+    let work = workspace("fcpxml-lanes-retime");
+    let data = work.join("data");
+    let out_path = work.join("multilane.fcpxml");
+
+    let req = json!({
+        "title": "MultiLane Retime",
+        "format": "fcpxml",
+        "timebase": "25",
+        "output": out_path.display().to_string(),
+        "reels": {
+            "CamA": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "30", "audio": [{"channels": 2, "sample_rate": 48000, "bit_depth": 24}]},
+            "CamB": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "30", "audio": [{"channels": 2, "sample_rate": 48000, "bit_depth": 24}]}
+        },
+        "clips": [
+            {
+                "name": "BaseSlowMo",
+                "reel": "CamA",
+                "video_track": 1,
+                "audio_track": 1,
+                "channels": [1, 2],
+                "source_in": "00:00:01:00",
+                "source_out": "00:00:02:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00",
+                "cdl": {"slope": [1.05, 1.0, 0.98], "offset": [0.01, 0.0, -0.01], "power": [1.0, 1.02, 1.0], "saturation": 1.1}
+            },
+            {
+                "name": "OverlayV2",
+                "reel": "CamB",
+                "video_track": 2,
+                "source_in": "00:00:04:00",
+                "source_out": "00:00:05:00",
+                "record_in": "00:00:00:10",
+                "record_out": "00:00:01:10"
+            },
+            {
+                "name": "SpeedRampV3",
+                "reel": "CamA",
+                "video_track": 3,
+                "source_in": "00:00:02:00",
+                "source_out": "00:00:06:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00",
+                "retime": {
+                    "frame_sampling": "optical-flow",
+                    "preserves_pitch": true,
+                    "keyframes": [
+                        {"record_offset": "0s", "source_time": "2s", "interp": "linear"},
+                        {"record_offset": "1s", "source_time": "3s", "interp": "smooth2"},
+                        {"record_offset": "2s", "source_time": "6s", "interp": "linear"}
+                    ]
+                }
+            },
+            {
+                "name": "DialogueA2",
+                "reel": "CamB",
+                "audio_track": 2,
+                "channels": [1, 2],
+                "source_in": "00:00:00:00",
+                "source_out": "00:00:02:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00"
+            }
+        ],
+        "markers": [
+            {"name": "SlowStart", "time": "00:00:00:00", "kind": "chapter"},
+            {"name": "OverlayHit", "time": "00:00:00:10", "comment": "B-roll in"}
+        ]
+    });
+
+    let receipt = export(&data, &req);
+    assert_eq!(receipt["validation"], "passed");
+    assert_eq!(receipt["fcpxml_version"], "1.12");
+    assert_eq!(receipt["retimed_clips"], 2);
+    assert_eq!(receipt["offline_reels"], 2);
+    assert_eq!(receipt["media_status"], "offline_only");
+
+    let xml = xml_text(&out_path);
+    assert!(xml.contains("<fcpxml version=\"1.12\">"), "{xml}");
+    assert!(xml.contains("lane=\"1\""), "V2 must map to lane 1: {xml}");
+    assert!(xml.contains("lane=\"2\""), "V3 must map to lane 2: {xml}");
+    assert!(xml.contains("lane=\"-2\""), "A2 must map to lane -2: {xml}");
+    assert!(xml.contains("<timeMap "), "retimed clips must emit timeMap: {xml}");
+    assert!(xml.contains("frameSampling=\"optical-flow\""), "{xml}");
+    assert!(xml.contains("<timept time=\"1s\" value=\"3s\" interp=\"smooth2\"/>"), "{xml}");
+    assert!(xml.contains("<audio-channel-source srcCh=\"1,2\""), "{xml}");
+    assert!(xml.contains("com.disc-library.mediaStatus\" value=\"offline\""), "{xml}");
+
+    // Contradicting explicit speed vs record_out must be refused locally.
+    let mut bad_speed = req.clone();
+    bad_speed["clips"][0]["speed"] = json!("2.0");
+    let err = refuses(&data, &bad_speed);
+    assert!(err.contains("contradicts"), "{err}");
+}
+
+#[test]
+fn cmx_edl_refuses_unsupported_overlap_and_supports_track_conform_aud_and_m2() {
+    let work = workspace("edl-strict");
+    let data = work.join("data");
+
+    // 1. Overlapping V1 + V2 must be refused on EDL without explicit edl_tracks conform.
+    let multi_v = json!({
+        "title": "OverlapV",
+        "format": "edl",
+        "timebase": "25",
+        "output": work.join("fail-v2.edl").display().to_string(),
+        "reels": {"A": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "20", "audio": [{"channels": 4, "sample_rate": 48000}]}},
+        "clips": [
+            {"name": "Main", "reel": "A", "video_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:02:00", "record_in": "00:00:00:00"},
+            {"name": "Overlay", "reel": "A", "video_track": 2, "source_in": "00:00:03:00", "source_out": "00:00:05:00", "record_in": "00:00:00:00"}
+        ]
+    });
+    let err = refuses(&data, &multi_v);
+    assert!(err.contains("single") || err.contains("one video track"), "{err}");
+    assert!(!work.join("fail-v2.edl").exists());
+
+    // 2. Explicit edl_tracks conform succeeds and documents conform strategy.
+    let mut conformed = multi_v.clone();
+    conformed["output"] = json!(work.join("conformed.edl").display().to_string());
+    conformed["edl_tracks"] = json!({"video_track": 1});
+    let receipt = export(&data, &conformed);
+    assert_eq!(receipt["edl_conform"]["strategy"], "selected_tracks");
+    assert_eq!(receipt["edl_conform"]["exported_events"], 1);
+    assert_eq!(receipt["edl_conform"]["omitted_cuts"], 1);
+    let edl = xml_text(&work.join("conformed.edl"));
+    assert!(edl.contains("* CONFORM: SELECTED_TRACKS VIDEO V1"), "{edl}");
+
+    // 3. Overlapping CMX audio channel slot (A1 stereo [1,2] overlapping A2) must be refused.
+    let overlap_a = json!({
+        "title": "OverlapA",
+        "format": "edl",
+        "timebase": "25",
+        "output": work.join("fail-aud.edl").display().to_string(),
+        "reels": {"A": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "20", "audio": [{"channels": 4, "sample_rate": 48000}]}},
+        "clips": [
+            {"name": "Stereo", "reel": "A", "audio_track": 1, "channels": [1, 2], "source_in": "00:00:00:00", "source_out": "00:00:02:00", "record_in": "00:00:00:00"},
+            {"name": "ConflictA2", "reel": "A", "audio_track": 2, "channels": [1], "source_in": "00:00:00:00", "source_out": "00:00:02:00", "record_in": "00:00:01:00"}
+        ]
+    });
+    let err = refuses(&data, &overlap_a);
+    assert!(err.contains("overlapping") && err.contains("A2"), "{err}");
+
+    // 4. Valid 4-channel audio (AUD 3 4) + constant speed M2 succeeds cleanly.
+    let valid_edl = json!({
+        "title": "FourChM2",
+        "format": "edl",
+        "timebase": "25",
+        "output": work.join("valid.edl").display().to_string(),
+        "reels": {"A": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "20", "audio": [{"channels": 4, "sample_rate": 48000}]}},
+        "clips": [
+            {"name": "SlowQuad", "reel": "A", "video_track": 1, "audio_track": 1, "channels": [1, 2, 3, 4], "source_in": "00:00:00:00", "source_out": "00:00:01:00", "record_in": "00:00:00:00", "record_out": "00:00:02:00"}
+        ]
+    });
+    let receipt = export(&data, &valid_edl);
+    assert_eq!(receipt["validation"], "passed");
+    let edl = xml_text(&work.join("valid.edl"));
+    assert!(edl.contains("AUD  3  4\n"), "{edl}");
+    assert!(edl.contains("AA/V  C  "), "{edl}");
+    assert!(edl.contains("M2   A         012.5"), "{edl}");
+
+    // 5. Non-linear variable speed ramp must be refused on EDL.
+    let var_edl = json!({
+        "title": "VarRamp",
+        "format": "edl",
+        "timebase": "25",
+        "output": work.join("fail-ramp.edl").display().to_string(),
+        "reels": {"A": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "20"}},
+        "clips": [{
+            "name": "Ramp",
+            "reel": "A",
+            "video_track": 1,
+            "source_in": "00:00:00:00",
+            "source_out": "00:00:04:00",
+            "record_in": "00:00:00:00",
+            "record_out": "00:00:02:00",
+            "retime": {
+                "keyframes": [
+                    {"record_offset": "0s", "source_time": "0s", "interp": "linear"},
+                    {"record_offset": "1s", "source_time": "1s", "interp": "smooth"},
+                    {"record_offset": "2s", "source_time": "4s", "interp": "linear"}
+                ]
+            }
+        }]
+    });
+    let err = refuses(&data, &var_edl);
+    assert!(err.contains("variable speed"), "{err}");
+}
+
+#[test]
+fn all_nine_formats_export_validate_and_cross_format_import_round_trip() {
+    let work = workspace("all-formats-roundtrip");
+    let data = work.join("data");
+
+    let base = json!({
+        "title": "Mastering Edit",
+        "timebase": "25",
+        "reels": {
+            "ReelA": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "30", "audio": [{"channels": 2, "sample_rate": 48000, "bit_depth": 24}]},
+            "ReelB": {"width": 1920, "height": 1080, "frame_rate": "24", "duration": "30", "audio": [{"channels": 2, "sample_rate": 48000, "bit_depth": 24}]}
+        },
+        "clips": [
+            {
+                "name": "Intro",
+                "reel": "ReelA",
+                "video_track": 1,
+                "audio_track": 1,
+                "channels": [1, 2],
+                "source_in": "00:00:01:00",
+                "source_out": "00:00:03:00",
+                "record_in": "00:00:00:00",
+                "record_out": "00:00:02:00",
+                "cdl": {"slope": [1.1, 1.0, 0.95], "offset": [0.02, 0.0, -0.01], "power": [1.0, 1.0, 1.05], "saturation": 1.15}
+            },
+            {
+                "name": "FilmCut",
+                "reel": "ReelB",
+                "video_track": 1,
+                "audio_track": 1,
+                "channels": [1, 2],
+                "source_in": "00:00:02:12",
+                "source_out": "00:00:04:12",
+                "record_in": "00:00:02:00",
+                "record_out": "00:00:04:00"
+            },
+            {
+                "name": "OverlaySlow",
+                "reel": "ReelA",
+                "video_track": 2,
+                "source_in": "00:00:05:00",
+                "source_out": "00:00:06:00",
+                "record_in": "00:00:01:00",
+                "record_out": "00:00:03:00"
+            }
+        ],
+        "transitions": [
+            {"kind": "cross_dissolve", "track_kind": "video", "track": 1, "at": "00:00:02:00", "duration": "00:00:00:10", "alignment": "center"}
+        ],
+        "markers": [
+            {"name": "ChapterOne", "kind": "chapter", "time": "00:00:00:00", "comment": "Reel A start"},
+            {"name": "FilmEntry", "kind": "cue", "time": "00:00:02:00"}
+        ]
+    });
+
+    // Export every multi-track format and verify real container/document signatures.
+    let mut paths = std::collections::BTreeMap::new();
+    for (fmt, ext) in [
+        ("xmeml", "xml"),
+        ("fcpxml", "fcpxml"),
+        ("aaf", "aaf"),
+        ("omf", "omf"),
+        ("drt", "drt"),
+        ("otio", "otio"),
+        ("ale", "ale"),
+        ("cdl", "cdl"),
+    ] {
+        let out = work.join(format!("master.{ext}"));
+        let mut req = base.clone();
+        req["format"] = json!(fmt);
+        req["output"] = json!(out.display().to_string());
+        let receipt = export(&data, &req);
+        assert_eq!(receipt["format"], fmt);
+        assert_eq!(receipt["validation"], "passed");
+        let raw = fs::read(&out).expect("exported file exists");
+        match fmt {
+            "aaf" => {
+                // MS-CFB magic header
+                assert_eq!(&raw[0..8], &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+            }
+            "omf" => {
+                // Bento CMHeader 8-byte signature in EOF 24-byte trailer
+                assert_eq!(
+                    &raw[raw.len() - 24..raw.len() - 16],
+                    &[0xA4, 0x43, 0x4D, 0xA5, 0x48, 0x64, 0x72, 0xD7]
+                );
+            }
+            "drt" => {
+                // Standard PKZIP archive carrying Resolve XML + OTIO companion
+                assert_eq!(&raw[0..4], b"PK\x03\x04");
+            }
+            "otio" => {
+                let v: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(v["OTIO_SCHEMA"], "Timeline.1");
+            }
+            "ale" => {
+                let s = String::from_utf8(raw).unwrap();
+                assert!(s.starts_with("Heading\nFIELD_DELIM\tTABS\n"), "{s}");
+                assert!(s.contains("\nColumn\n") && s.contains("\nData\n"));
+            }
+            "cdl" => {
+                let s = String::from_utf8(raw).unwrap();
+                assert!(s.contains("urn:ASC:CDL:v1.2") && s.contains("<SOPNode>"), "{s}");
+            }
+            _ => {}
+        }
+        paths.insert(fmt, out);
+    }
+
+    // Cross-format round-trip chain: FCPXML 1.12 -> import -> AAF -> import -> OMF -> import -> DRT -> import -> OTIO -> import -> XMEML -> import!
+    let mut current_path = paths["fcpxml"].clone();
+    for next_fmt in ["aaf", "omf", "drt", "otio", "xmeml"] {
+        let imported = export(
+            &data,
+            &json!({
+                "action": "import",
+                "source": current_path.display().to_string(),
+            }),
+        );
+        assert_eq!(imported["action"], "import");
+        assert_eq!(imported["clip_count"], 3, "lost clips importing {}", current_path.display());
+        assert_eq!(imported["marker_count"], 2, "lost markers importing {}", current_path.display());
+        assert_eq!(imported["reels"]["ReelB"]["frame_rate"], "24");
+
+        let next_path = work.join(format!("chain.{next_fmt}"));
+        let mut next_req = imported["sequence"].clone();
+        next_req["format"] = json!(next_fmt);
+        next_req["output"] = json!(next_path.display().to_string());
+        let next_receipt = export(&data, &next_req);
+        assert_eq!(next_receipt["validation"], "passed");
+        assert_eq!(next_receipt["clips"], 3);
+        assert_eq!(next_receipt["markers"], 2);
+        current_path = next_path;
+    }
+
+    // Verify ALE and CDL also import cleanly through MCP as well as CLI.
+    let server = Serve::start(&work.join("serve-import"));
+    let ale_imp = server.structured(
+        "nle_export",
+        json!({"action": "import", "source": paths["ale"].display().to_string()}),
+    );
+    assert_eq!(ale_imp["source_format"], "ale");
+    assert_eq!(ale_imp["clip_count"], 3);
+    let cdl_imp = server.structured(
+        "nle_export",
+        json!({"action": "import", "source": paths["cdl"].display().to_string()}),
+    );
+    assert_eq!(cdl_imp["source_format"], "cdl");
+    assert_eq!(cdl_imp["decision_count"], 3);
+}
+
+#[test]
+fn mixed_rate_source_clocks_preserve_exact_source_frames_across_formats() {
+    let work = workspace("mixed-rate");
+    let data = work.join("data");
+
+    let req = json!({
+        "title": "Mixed Rate Conform",
+        "timebase": "30000/1001",
+        "drop_frame": true,
+        "reels": {
+            "Film2398": {"width": 1920, "height": 1080, "frame_rate": "23.976", "timecode_rate": "24000/1001", "drop_frame": false, "start_timecode": "01:00:00:00", "duration": "120"},
+            "Pal25": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "120"},
+            "High5994": {"width": 1920, "height": 1080, "frame_rate": "59.94", "drop_frame": true, "duration": "120"}
+        },
+        "clips": [
+            {"name": "Shot2398", "reel": "Film2398", "video_track": 1, "source_in": "01:00:01:23", "source_out": "01:00:03:23", "record_in": "00:00:00;00"},
+            {"name": "Shot25", "reel": "Pal25", "video_track": 1, "source_in": "00:00:00:24", "source_out": "00:00:02:24", "record_in": "00:00:03;00", "conform": "rate_scale"},
+            {"name": "Shot5994", "reel": "High5994", "video_track": 1, "source_in": "00:01:00;04", "source_out": "00:01:02;04", "record_in": "00:00:06;00"}
+        ]
+    });
+
+    // Frame 24 is illegal on 23.976 reel even in a 29.97 sequence.
+    let mut bad_tc = req.clone();
+    bad_tc["clips"][0]["source_in"] = json!("01:00:01:24");
+    bad_tc["format"] = json!("fcpxml");
+    bad_tc["output"] = json!(work.join("bad.fcpxml").display().to_string());
+    assert!(refuses(&data, &bad_tc).contains("exceeds the 24 fps clock"));
+
+    // Frame 00:01:00;02 is dropped on 59.94 DF (drops 00..03), so must be refused!
+    let mut bad_df = req.clone();
+    bad_df["clips"][2]["source_in"] = json!("00:01:00;02");
+    bad_df["format"] = json!("fcpxml");
+    bad_df["output"] = json!(work.join("bad-df.fcpxml").display().to_string());
+    assert!(refuses(&data, &bad_df).contains("never reaches"));
+
+    // All timeline formats export, validate, and preserve mixed-rate source frames.
+    for fmt in ["edl", "xmeml", "fcpxml", "aaf", "omf", "drt", "otio", "ale"] {
+        let out = work.join(format!("mixed.{fmt}"));
+        let mut r = req.clone();
+        r["format"] = json!(fmt);
+        r["output"] = json!(out.display().to_string());
+        let receipt = export(&data, &r);
+        assert_eq!(receipt["validation"], "passed", "format {fmt}");
+        if fmt == "fcpxml" {
+            let xml = xml_text(&out);
+            assert!(xml.contains("frameDuration=\"1001/24000s\""), "{xml}");
+            assert!(xml.contains("frameDuration=\"1/25s\""), "{xml}");
+            assert!(xml.contains("frameDuration=\"1001/60000s\""), "{xml}");
+            assert!(xml.contains("<conform-rate srcFrameRate=\"23.98\""), "{xml}");
+            assert!(xml.contains("<conform-rate srcFrameRate=\"25\" scaleEnabled=\"1\""), "{xml}");
+            assert!(xml.contains("<conform-rate srcFrameRate=\"59.94\""), "{xml}");
+        }
+        if fmt == "edl" {
+            let edl = xml_text(&out);
+            assert!(edl.contains("01:00:01:23 01:00:03:23"), "{edl}");
+            assert!(edl.contains("* SOURCE RATE: 24000/1001 NDF"), "{edl}");
+            assert!(edl.contains("00:01:00;04 00:01:02;04"), "{edl}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic real container builders for linked-media probing (MKV, AVI, MXF, WAV)
+// ---------------------------------------------------------------------------
+
+fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let id_b = id.to_be_bytes();
+    let id_len = if id > 0x00FF_FFFF {
+        4
+    } else if id > 0xFFFF {
+        3
+    } else if id > 0xFF {
+        2
+    } else {
+        1
+    };
+    out.extend_from_slice(&id_b[4 - id_len..]);
+    let sz = payload.len();
+    if sz < 0x7F {
+        out.push((sz as u8) | 0x80);
+    } else {
+        let v = (sz as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mkv_fixture(path: &Path) -> PathBuf {
+    let mut out = ebml_elem(0x1A45_DFA3, &ebml_elem(0x4282, b"matroska"));
+    let mut info = Vec::new();
+    info.extend_from_slice(&ebml_elem(0x2AD7_B1, &1_000_000u32.to_be_bytes()));
+    info.extend_from_slice(&ebml_elem(0x4489, &10_000.0f64.to_be_bytes())); // 10s
+
+    let mut video = Vec::new();
+    video.extend_from_slice(&ebml_elem(0xB0, &1280u16.to_be_bytes()));
+    video.extend_from_slice(&ebml_elem(0xBA, &720u16.to_be_bytes()));
+    let mut vtrack = Vec::new();
+    vtrack.extend_from_slice(&ebml_elem(0xD7, &[1]));
+    vtrack.extend_from_slice(&ebml_elem(0x83, &[1]));
+    vtrack.extend_from_slice(&ebml_elem(0x23E3_83, &41_708_333u32.to_be_bytes())); // 24000/1001
+    vtrack.extend_from_slice(&ebml_elem(0x86, b"V_MPEG4/ISO/AVC"));
+    vtrack.extend_from_slice(&ebml_elem(0xE0, &video));
+
+    let mut audio = Vec::new();
+    audio.extend_from_slice(&ebml_elem(0xB5, &48_000.0f64.to_be_bytes()));
+    audio.extend_from_slice(&ebml_elem(0x9F, &[2]));
+    audio.extend_from_slice(&ebml_elem(0x6264, &[24]));
+    let mut atrack = Vec::new();
+    atrack.extend_from_slice(&ebml_elem(0xD7, &[2]));
+    atrack.extend_from_slice(&ebml_elem(0x83, &[2]));
+    atrack.extend_from_slice(&ebml_elem(0x86, b"A_PCM/INT/LIT"));
+    atrack.extend_from_slice(&ebml_elem(0xE1, &audio));
+
+    let mut tracks = Vec::new();
+    tracks.extend_from_slice(&ebml_elem(0xAE, &vtrack));
+    tracks.extend_from_slice(&ebml_elem(0xAE, &atrack));
+
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&ebml_elem(0x1549_A966, &info));
+    segment.extend_from_slice(&ebml_elem(0x1654_AE6B, &tracks));
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment));
+    fs::write(path, out).expect("write mkv fixture");
+    path.to_path_buf()
+}
+
+fn avi_fixture(path: &Path) -> PathBuf {
+    let mut hdrl = Vec::new();
+    hdrl.extend_from_slice(b"hdrl");
+    // avih
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&33_367u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&300u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&1920u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&1080u32.to_le_bytes());
+    hdrl.extend_from_slice(b"avih");
+    hdrl.extend_from_slice(&(avih.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&avih);
+
+    // strl video (exact 30000/1001, 300 frames)
+    let mut vstrl = Vec::new();
+    vstrl.extend_from_slice(b"strl");
+    let mut vstrh = vec![0u8; 56];
+    vstrh[0..4].copy_from_slice(b"vids");
+    vstrh[20..24].copy_from_slice(&1001u32.to_le_bytes()); // dwScale
+    vstrh[24..28].copy_from_slice(&30000u32.to_le_bytes()); // dwRate
+    vstrh[32..36].copy_from_slice(&300u32.to_le_bytes()); // dwLength
+    vstrl.extend_from_slice(b"strh");
+    vstrl.extend_from_slice(&(vstrh.len() as u32).to_le_bytes());
+    vstrl.extend_from_slice(&vstrh);
+    let mut vstrf = vec![0u8; 40];
+    vstrf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    vstrf[4..8].copy_from_slice(&1920u32.to_le_bytes());
+    vstrf[8..12].copy_from_slice(&1080u32.to_le_bytes());
+    vstrl.extend_from_slice(b"strf");
+    vstrl.extend_from_slice(&(vstrf.len() as u32).to_le_bytes());
+    vstrl.extend_from_slice(&vstrf);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(vstrl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&vstrl);
+
+    // strl audio (2ch 48000 Hz 16-bit PCM)
+    let mut astrl = Vec::new();
+    astrl.extend_from_slice(b"strl");
+    let mut astrh = vec![0u8; 56];
+    astrh[0..4].copy_from_slice(b"auds");
+    astrh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    astrh[24..28].copy_from_slice(&48000u32.to_le_bytes());
+    astrh[32..36].copy_from_slice(&480000u32.to_le_bytes());
+    astrl.extend_from_slice(b"strh");
+    astrl.extend_from_slice(&(astrh.len() as u32).to_le_bytes());
+    astrl.extend_from_slice(&astrh);
+    let mut astrf = vec![0u8; 16];
+    astrf[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    astrf[2..4].copy_from_slice(&2u16.to_le_bytes()); // 2 channels
+    astrf[4..8].copy_from_slice(&48000u32.to_le_bytes()); // 48000 Hz
+    astrf[14..16].copy_from_slice(&16u16.to_le_bytes()); // 16-bit
+    astrl.extend_from_slice(b"strf");
+    astrl.extend_from_slice(&(astrf.len() as u32).to_le_bytes());
+    astrl.extend_from_slice(&astrf);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(astrl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&astrl);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    let riff_size = (4 + 8 + hdrl.len()) as u32;
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"AVI ");
+    out.extend_from_slice(b"LIST");
+    out.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hdrl);
+    fs::write(path, out).expect("write avi fixture");
+    path.to_path_buf()
+}
+
+fn klv_packet(key: &[u8; 16], val: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 5 + val.len());
+    out.extend_from_slice(key);
+    if val.len() < 128 {
+        out.push(val.len() as u8);
+    } else {
+        out.push(0x84);
+        out.extend_from_slice(&(val.len() as u32).to_be_bytes());
+    }
+    out.extend_from_slice(val);
+    out
+}
+
+fn mxf_tag(tag: u16, val: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + val.len());
+    out.extend_from_slice(&tag.to_be_bytes());
+    out.extend_from_slice(&(val.len() as u16).to_be_bytes());
+    out.extend_from_slice(val);
+    out
+}
+
+fn mxf_fixture(path: &Path) -> PathBuf {
+    let mut out = Vec::new();
+    // Header Partition Pack (SMPTE ST 377 OP1a)
+    let part_key: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02, 0x04,
+        0x00,
+    ];
+    let mut part_body = vec![0u8; 88];
+    part_body[40..48].copy_from_slice(&4096u64.to_be_bytes()); // HeaderByteCount
+    out.extend_from_slice(&klv_packet(&part_key, &part_body));
+
+    // Primer Pack
+    let primer_key: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x05, 0x01,
+        0x00,
+    ];
+    let mut primer = Vec::new();
+    primer.extend_from_slice(&0u32.to_be_bytes());
+    primer.extend_from_slice(&18u32.to_be_bytes());
+    out.extend_from_slice(&klv_packet(&primer_key, &primer));
+
+    // CDCI Picture Essence Descriptor (1920x1080 @ 25/1, 250 frames = 10s)
+    let cdci_key: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01, 0x01, 0x28,
+        0x00,
+    ];
+    let mut cdci = Vec::new();
+    cdci.extend_from_slice(&mxf_tag(0x3203, &1920u32.to_be_bytes()));
+    cdci.extend_from_slice(&mxf_tag(0x3202, &1080u32.to_be_bytes()));
+    let mut rate25 = Vec::new();
+    rate25.extend_from_slice(&25i32.to_be_bytes());
+    rate25.extend_from_slice(&1i32.to_be_bytes());
+    cdci.extend_from_slice(&mxf_tag(0x3001, &rate25));
+    cdci.extend_from_slice(&mxf_tag(0x3002, &250i64.to_be_bytes()));
+    out.extend_from_slice(&klv_packet(&cdci_key, &cdci));
+
+    // Wave/PCM Sound Essence Descriptor (2ch 48000 Hz 24-bit)
+    let pcm_key: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01, 0x01, 0x48,
+        0x00,
+    ];
+    let mut pcm = Vec::new();
+    let mut sr48k = Vec::new();
+    sr48k.extend_from_slice(&48000i32.to_be_bytes());
+    sr48k.extend_from_slice(&1i32.to_be_bytes());
+    pcm.extend_from_slice(&mxf_tag(0x3D03, &sr48k));
+    pcm.extend_from_slice(&mxf_tag(0x3D07, &2u32.to_be_bytes()));
+    pcm.extend_from_slice(&mxf_tag(0x3D01, &24u32.to_be_bytes()));
+    out.extend_from_slice(&klv_packet(&pcm_key, &pcm));
+
+    // Timecode Component (starts at 01:00:00:00 @ 25 fps NDF = frame 90000)
+    let tc_key: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01, 0x01, 0x14,
+        0x00,
+    ];
+    let mut tc = Vec::new();
+    tc.extend_from_slice(&mxf_tag(0x1501, &90_000i64.to_be_bytes()));
+    tc.extend_from_slice(&mxf_tag(0x1502, &25u16.to_be_bytes()));
+    tc.extend_from_slice(&mxf_tag(0x1503, &[0u8]));
+    out.extend_from_slice(&klv_packet(&tc_key, &tc));
+
+    fs::write(path, out).expect("write mxf fixture");
+    path.to_path_buf()
+}
+
+fn wav_fixture(path: &Path) -> PathBuf {
+    // 2ch 48000 Hz 24-bit PCM, 5 seconds = 240,000 frames * 6 bytes = 1,440,000 bytes (header declares data size cleanly).
+    let data_bytes: u32 = 48_000 * 6 * 5;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // channels
+    out.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
+    out.extend_from_slice(&(48_000u32 * 6).to_le_bytes()); // byte rate
+    out.extend_from_slice(&6u16.to_le_bytes()); // block align
+    out.extend_from_slice(&24u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(out.len() + data_bytes as usize, 0);
+    fs::write(path, out).expect("write wav fixture");
+    path.to_path_buf()
+}
+
+#[test]
+fn linked_media_probing_supports_mp4_mkv_avi_mxf_and_wav_and_surfaces_offline_status() {
+    let work = workspace("multi-container-probe");
+    let data = work.join("data");
+
+    let mp4_path = mp4_fixture(&work.join("clip.mp4"));
+    let mkv_path = mkv_fixture(&work.join("clip.mkv"));
+    let avi_path = avi_fixture(&work.join("clip.avi"));
+    let mxf_path = mxf_fixture(&work.join("clip.mxf"));
+    let wav_path = wav_fixture(&work.join("stem.wav"));
+    let out_path = work.join("multi-container.fcpxml");
+
+    let req = json!({
+        "title": "MultiContainer",
+        "format": "fcpxml",
+        "timebase": "25",
+        "output": out_path.display().to_string(),
+        "reels": {
+            "R1_MP4": {"path": mp4_path.display().to_string()},
+            "R2_MKV": {"path": mkv_path.display().to_string()},
+            "R3_AVI": {"path": avi_path.display().to_string()},
+            "R4_MXF": {"path": mxf_path.display().to_string()},
+            "R5_WAV": {"path": wav_path.display().to_string()},
+            "R6_OFFLINE": {"width": 1920, "height": 1080, "frame_rate": "25", "duration": "10"}
+        },
+        "clips": [
+            {"name": "Mp4Cut", "reel": "R1_MP4", "video_track": 1, "audio_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:01:00", "record_in": "00:00:00:00"},
+            {"name": "MkvCut", "reel": "R2_MKV", "video_track": 1, "audio_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:01:00", "record_in": "00:00:01:00"},
+            {"name": "AviCut", "reel": "R3_AVI", "video_track": 1, "audio_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:01:00", "record_in": "00:00:02:00"},
+            {"name": "MxfCut", "reel": "R4_MXF", "video_track": 1, "audio_track": 1, "source_in": "01:00:00:00", "source_out": "01:00:02:00", "record_in": "00:00:03:00"},
+            {"name": "WavStem", "reel": "R5_WAV", "audio_track": 2, "channels": [1, 2], "source_in": "00:00:00:00", "source_out": "00:00:02:00", "record_in": "00:00:00:00"},
+            {"name": "OfflineCut", "reel": "R6_OFFLINE", "video_track": 1, "source_in": "00:00:00:00", "source_out": "00:00:01:00", "record_in": "00:00:05:00"}
+        ]
+    });
+
+    let receipt = export(&data, &req);
+    assert_eq!(receipt["validation"], "passed");
+    assert_eq!(receipt["linked_reels"], 5);
+    assert_eq!(receipt["offline_reels"], 1);
+    assert_eq!(receipt["media_status"], "mixed_linked_and_offline");
+
+    let by_name = |n: &str| -> Value {
+        receipt["reels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["reel"] == n)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by_name("R1_MP4")["container"], "mp4");
+    assert_eq!(by_name("R1_MP4")["probed"], true);
+    assert_eq!(by_name("R2_MKV")["container"], "mkv");
+    assert_eq!(by_name("R2_MKV")["width"], 1280);
+    assert_eq!(by_name("R2_MKV")["frame_rate"], "24000/1001");
+    assert_eq!(by_name("R2_MKV")["audio_tracks"][0]["bit_depth"], 24);
+    assert_eq!(by_name("R3_AVI")["container"], "avi");
+    assert_eq!(by_name("R3_AVI")["frame_rate"], "30000/1001");
+    assert_eq!(by_name("R4_MXF")["container"], "mxf");
+    assert_eq!(by_name("R4_MXF")["width"], 1920);
+    assert_eq!(by_name("R4_MXF")["frame_rate"], "25");
+    assert_eq!(by_name("R4_MXF")["start_timecode"], "01:00:00:00");
+    assert_eq!(by_name("R4_MXF")["audio_tracks"][0]["bit_depth"], 24);
+    assert_eq!(by_name("R5_WAV")["container"], "wav");
+    assert_eq!(by_name("R5_WAV")["linked"], true);
+    assert_eq!(by_name("R5_WAV")["width"], 0);
+    assert_eq!(by_name("R6_OFFLINE")["container"], "offline");
+    assert_eq!(by_name("R6_OFFLINE")["probed"], false);
+    assert_eq!(by_name("R6_OFFLINE")["linked"], false);
+    assert_eq!(by_name("R6_OFFLINE")["offline"], true);
+
+    // Contradicting probed MXF geometry must be refused.
+    let mut bad_mxf = req.clone();
+    bad_mxf["reels"]["R4_MXF"]["width"] = json!(1280);
+    assert!(refuses(&data, &bad_mxf).contains("stated as"));
+
+    // Placing audio-only WAV reel on a video track must be refused.
+    let mut bad_wav = req.clone();
+    bad_wav["clips"][4]["video_track"] = json!(2);
+    assert!(refuses(&data, &bad_wav).contains("audio-only"));
 }

@@ -1202,7 +1202,9 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("xmeml".into()),
-            Rule::Choice(&["edl", "xmeml", "fcpxml"]),
+            Rule::Choice(&[
+                "edl", "xmeml", "fcpxml", "aaf", "omf", "drt", "otio", "ale", "cdl",
+            ]),
             BOTH_MODES,
             2,
         ),
@@ -3668,7 +3670,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "nle_export",
-        "NLE project interchange (export, validate, status, formats) for CMX 3600 EDL, XMEML and FCPXML. Export needs output, reels and clips. Validation checks the same sequence without writing a file.",
+        "NLE project interchange (export, validate, import, status, formats) for CMX 3600 EDL, XMEML, FCPXML 1.12, AAF, OMF, DRT, OTIO, ALE, and ASC CDL. Export needs output, reels and clips; import reads a source project file into a canonical sequence.",
         r#"{"format":"xmeml","timebase":"30000/1001","drop_frame":true,"include_markers":true,"reel_prefix":"","pretty_print":true}"#,
     ),
     (

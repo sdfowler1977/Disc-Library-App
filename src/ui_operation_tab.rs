@@ -3906,6 +3906,35 @@ fn interchange_lines(result: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Reel prefix   {prefix}"));
             }
         }
+        Some("import") => {
+            let src_fmt = result["source_format"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let clips = result["clip_count"]
+                .as_u64()
+                .or_else(|| result["decision_count"].as_u64())
+                .unwrap_or(0);
+            let markers = result["marker_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Import   {src_fmt}   {clips} item{}   {markers} marker{}   {}",
+                if clips == 1 { "" } else { "s" },
+                if markers == 1 { "" } else { "s" },
+                format_byte_count(result["bytes"].as_u64().unwrap_or(0))
+            ));
+            if let Some(title) = result["title"].as_str().filter(|s| !s.is_empty()) {
+                let tb = result["timebase"].as_str().unwrap_or_default();
+                let summary = if tb.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{title}   {tb} fps")
+                };
+                push_wrapped(&mut lines, summary);
+            }
+            if let Some(path) = result["source"].as_str() {
+                push_wrapped(&mut lines, path);
+            }
+        }
         Some("export" | "validate") => {
             let clock = &result["timecode"];
             let action = if result["action"] == "export" { "Export" } else { "Validation" };
@@ -3919,6 +3948,11 @@ fn interchange_lines(result: &OperationValue) -> Vec<String> {
             lines.push(format!("{} to {}   {} frames at {} fps",
                 clock["start"].as_str().unwrap_or_default(), clock["end"].as_str().unwrap_or_default(),
                 clock["frames"], clock["timebase"].as_str().unwrap_or_default()));
+            if let Some(status) = result["media_status"].as_str() {
+                let linked = result["linked_reels"].as_u64().unwrap_or(0);
+                let offline = result["offline_reels"].as_u64().unwrap_or(0);
+                lines.push(format!("Media   {status} ({linked} linked, {offline} offline)"));
+            }
             if let Some(path) = result["output"].as_str() {
                 push_wrapped(&mut lines, path);
             }
@@ -4340,9 +4374,13 @@ impl OperationPanel {
         if self.kind == "nle_export" {
             fields.retain(|field| match self.action {
                 "formats" => false,
-                "status" => !field.contains(":list:") && !matches!(*field, "output:path" | "title:text"),
-                "validate" => *field != "output:path",
-                _ => true,
+                "import" => *field == "source:path",
+                "status" => {
+                    !field.contains(":list:")
+                        && !matches!(*field, "output:path" | "source:path" | "title:text")
+                }
+                "validate" => !matches!(*field, "output:path" | "source:path"),
+                _ => *field != "source:path",
             });
         } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
@@ -4964,8 +5002,10 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
-            if self.kind == "nle_export" && (matches!(self.action, "status" | "formats")
-                || matches!(key.as_str(), "reels" | "reel_audio")) {
+            if self.kind == "nle_export"
+                && (matches!(self.action, "status" | "formats" | "import")
+                    || matches!(key.as_str(), "reels" | "reel_audio"))
+            {
                 continue;
             }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
@@ -6485,6 +6525,7 @@ impl App {
             let label = match (self.operation.kind, *a) {
                 ("nle_export", "export") => "Export",
                 ("nle_export", "validate") => "Validate",
+                ("nle_export", "import") => "Import",
                 ("nle_export", "formats") => "Formats",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
@@ -6690,11 +6731,12 @@ impl App {
                         .position(|&option| option == current)
                         .map_or(0, |i| (i + 1) % choices.len());
                     let label = if current.is_empty() {
-                        "Choose"
+                        "Choose".to_owned()
+                    } else if self.operation.kind == "nle_export" && key == "format" {
+                        current.to_ascii_uppercase()
                     } else {
-                        current
-                    }
-                    .replace('_', " ");
+                        current.replace('_', " ")
+                    };
                     self.btn(
                         c,
                         fx,
@@ -8074,7 +8116,7 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:nle_export").unwrap();
         app.draw(&mut canvas);
-        for action in ["export", "validate", "formats", "status"] {
+        for action in ["export", "validate", "import", "formats", "status"] {
             assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{action}")));
         }
         assert_eq!(app.operation.action, "export");
@@ -8130,11 +8172,24 @@ mod operation_tests {
             assert!(!interchange_lines(result).is_empty());
         }
         let text = std::fs::read_to_string(&project).unwrap();
+        assert!(text.contains("<fcpxml version=\"1.12\">"), "{text}");
         assert!(text.contains("name=\"SourceA\"") && text.contains("value=\"Cue\""), "{text}");
         assert!(app.operation.result.contains("50 frames"));
         if let Some(path) = std::env::var_os("DISC_LIBRARY_INTERCHANGE_SNAPSHOT") {
             std::fs::write(path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
         }
+        // Verify the native Import action reads back the exported FCPXML project.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(project.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let imported = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(imported["action"], "import");
+        assert_eq!(imported["source_format"], "fcpxml");
+        assert_eq!(imported["clip_count"], 1);
+        assert_eq!(imported["marker_count"], 1);
+        assert!(app.operation.result.contains("Import   FCPXML"), "{}", app.operation.result);
     }
 
     #[test]

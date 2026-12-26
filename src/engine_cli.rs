@@ -4894,9 +4894,10 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 --nle-export formats
 --nle-export status
+--nle-export import     '{"source":"sequence.fcpxml"}'
 --nle-export validate   '{"reels":{"A":{"path":"source.mp4"}},"clips":[{"name":"Opening","reel":"A","video_track":1,"source_in":"00:00:00:00","source_out":"00:00:01:00","record_in":"00:00:00:00"}]}'
---nle-export export     '{"format":"xmeml","output":"sequence.xml","reels":{"A":{"path":"source.mp4"}},"clips":[{"name":"Opening","reel":"A","video_track":1,"source_in":"00:00:00:00","source_out":"00:00:01:00","record_in":"00:00:00:00"}]}'
-NLE settings: nle_export.format, nle_export.timebase, nle_export.drop_frame, nle_export.include_markers, nle_export.reel_prefix, nle_export.pretty_print.
+--nle-export export     '{"format":"fcpxml","output":"sequence.fcpxml","reels":{"A":{"path":"source.mp4"}},"clips":[{"name":"Opening","reel":"A","video_track":1,"source_in":"00:00:00:00","source_out":"00:00:01:00","record_in":"00:00:00:00"}]}'
+NLE settings: nle_export.format (edl|xmeml|fcpxml|aaf|omf|drt|otio|ale|cdl), nle_export.timebase, nle_export.drop_frame, nle_export.include_markers, nle_export.reel_prefix, nle_export.pretty_print.
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -5647,8 +5648,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if name == "nle_export" && explicit.get("action").is_some_and(|v| v == "formats") {
-        // Discovery is independent of the selected sequence and its preferences.
+    if name == "nle_export"
+        && explicit
+            .get("action")
+            .is_some_and(|v| v == "formats" || v == "import")
+    {
+        // Discovery and project import are independent of export defaults.
         return Ok(Value::Object(explicit));
     }
     if matches!(

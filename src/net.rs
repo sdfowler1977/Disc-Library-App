@@ -290,25 +290,58 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["timebase"] = json!({"type":"string","examples":["30000/1001","25","23.976"]});
                 props["reel_prefix"] = json!({"type":"string","minLength":0});
                 props["title"] = json!({"type":"string","minLength":0});
+                props["source"] = json!({"type":"string"});
+                props["content"] = json!({"type":"string"});
+                props["fcpxml_version"] = json!({"type":"string","enum":["1.12","1.11"]});
                 let positive = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
                 let text = json!({"type":"string"});
+                let boolean = json!({"type":"boolean"});
+                props["edl_tracks"] = json!({"type":"object","properties":{
+                    "video_track":positive,
+                    "audio_tracks":{"type":"array","items":positive}
+                }});
                 let audio = json!({"type":"object","required":["channels","sample_rate"],
                     "properties":{"channels":positive,"sample_rate":positive,"bit_depth":positive}});
                 let reel = json!({"type":"object","properties":{
                     "path":text,"width":positive,"height":positive,
-                    "frame_rate":text,"duration":text,"audio":{"type":"array","items":audio}
-                },"anyOf":[{"required":["path"]},{"required":["width","height","frame_rate","duration"]}]});
+                    "frame_rate":text,"timecode_rate":text,"drop_frame":boolean,
+                    "start_timecode":text,"duration":text,"audio":{"type":"array","items":audio}
+                },"anyOf":[{"required":["path"]},{"required":["width","height","frame_rate","duration"]},{"required":["duration","audio"]}]});
                 let mut named_reel = reel.clone();
                 named_reel["properties"]["reel"] = text.clone();
                 named_reel["required"] = json!(["reel"]);
                 props["reels"] = json!({"type":["object","array"],
                     "additionalProperties":reel,"items":named_reel});
+                let retime = json!({"type":"object","properties":{
+                    "speed":{"type":["string","number"]},
+                    "frame_sampling":{"type":"string","enum":["floor","nearest-neighbor","frame-blending","optical-flow","optical-flow-frc"]},
+                    "preserves_pitch":boolean,
+                    "keyframes":{"type":"array","minItems":2,"items":{
+                        "type":"object","required":["record_offset","source_time"],
+                        "properties":{"record_offset":text,"source_time":text,"interp":{"type":"string","enum":["linear","smooth","smooth2"]}}
+                    }}
+                }});
+                let triple = json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
+                let cdl = json!({"type":"object","properties":{
+                    "slope":triple,"offset":triple,"power":triple,
+                    "saturation":{"type":"number","minimum":0.0},"description":text
+                }});
                 props["clips"] = json!({"type":"array","minItems":1,"items":{
                     "type":"object","required":["name","reel","source_in","source_out","record_in"],
                     "allOf":[{"anyOf":[{"required":["video_track"]},{"required":["audio_track"]}]}],
                     "properties":{"name":text,"reel":text,"video_track":positive,"audio_track":positive,
                         "channels":{"type":"array","items":positive},"source_in":text,"source_out":text,
-                        "record_in":text,"record_out":text}
+                        "record_in":text,"record_out":text,"speed":{"type":["string","number"]},
+                        "retime":retime,"conform":{"type":"string","enum":["real_time","rate_scale"]},
+                        "cdl":cdl,"comment":{"type":"string","minLength":0}}
+                }});
+                props["transitions"] = json!({"type":"array","items":{
+                    "type":"object","required":["at","duration"],"properties":{
+                        "kind":{"type":"string","enum":["cross_dissolve","dip_to_black","audio_crossfade"]},
+                        "track_kind":{"type":"string","enum":["video","audio"]},
+                        "track":positive,"at":text,"duration":text,
+                        "alignment":{"type":"string","enum":["center","start","end"]}
+                    }
                 }});
                 props["markers"] = json!({"type":"array","items":{
                     "type":"object","required":["name","time"],"properties":{
