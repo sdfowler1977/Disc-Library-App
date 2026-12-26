@@ -27,6 +27,16 @@ pub struct Clip {
     pub audio: Vec<Soundtrack>,
 }
 
+/// Decoded clip carrying optional native 10-bit 4:2:2 frames alongside the
+/// 8-bit preview surface so 10-bit sources (`ProRes`, `v210`, 10/16-bit stills)
+/// preserve full code-value precision through crop, overlay removal, and export.
+#[derive(Debug, Clone)]
+pub struct PrecisionClip {
+    pub clip: Clip,
+    pub frames_10bit: Option<Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>>,
+    pub source_bit_depth: u8,
+}
+
 pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     let pcm = ac3::decode_pcm(bytes)?;
     let frames = pcm.planes.first().map_or(0, Vec::len);
@@ -164,18 +174,29 @@ fn decode_mpeg_video(video: &[u8], fps: (u32, u32), soundtracks: Vec<Soundtrack>
 }
 
 fn read_mp4(path: &Path) -> Result<Clip, String> {
-    read_mp4_with_sound(path, true, true)
+    read_mp4_with_sound_precision(path, true, true).map(|p| p.clip)
 }
 
 pub(crate) fn read_mp4_for_edit(path: &Path, decode_sound: bool) -> Result<Clip, String> {
-    read_mp4_with_sound(path, decode_sound, false)
+    read_mp4_with_sound_precision(path, decode_sound, false).map(|p| p.clip)
 }
 
-fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) -> Result<Clip, String> {
+pub(crate) fn read_mp4_for_edit_precision(
+    path: &Path,
+    decode_sound: bool,
+) -> Result<PrecisionClip, String> {
+    read_mp4_with_sound_precision(path, decode_sound, false)
+}
+
+fn read_mp4_with_sound_precision(
+    path: &Path,
+    decode_sound: bool,
+    playback_order: bool,
+) -> Result<PrecisionClip, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let (width, height, fps, frames) = if let Some(video) = video {
+    let (width, height, fps, frames, frames_10bit, source_bit_depth) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
             "avc1" | "avc3" | "hvc1" | "hev1" | "apcn" | "apch" | "v210"
@@ -190,6 +211,9 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
         }
         let mut timed = Vec::with_capacity(video.sizes.len());
         let mut decode_tick = 0i128;
+        let mut native_10bit: Option<Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>> =
+            None;
+        let mut bit_depth = 8u8;
         let pictures = if matches!(video.codec.as_str(), "hvc1" | "hev1") {
             let mut samples = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
@@ -202,6 +226,7 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
             pictures
         } else if matches!(video.codec.as_str(), "apcn" | "apch") {
             let mut pictures = Vec::with_capacity(video.sizes.len());
+            let mut yuv10_list = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
                 let yuv = disc_library::media_pipeline::mezzanine::decode_prores_frame(&sample)?;
@@ -209,10 +234,14 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
                     return Err("ProRes picture dimensions differ from the track".into());
                 }
                 pictures.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
+                yuv10_list.push(yuv);
             }
+            native_10bit = Some(yuv10_list);
+            bit_depth = 10;
             pictures
         } else if video.codec == "v210" {
             let mut pictures = Vec::with_capacity(video.sizes.len());
+            let mut yuv10_list = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
                 let yuv = disc_library::media_pipeline::mezzanine::decode_v210_frame(
@@ -221,7 +250,10 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
                     video.height as usize,
                 )?;
                 pictures.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
+                yuv10_list.push(yuv);
             }
+            native_10bit = Some(yuv10_list);
+            bit_depth = 10;
             pictures
         } else {
             let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -236,17 +268,26 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
         if pictures.len() != video.sizes.len() {
             return Err("Video decoder returned an incomplete picture sequence".into());
         }
+        let mut yuv10_iter = native_10bit.map(Vec::into_iter);
         for (index, picture) in pictures.into_iter().enumerate() {
             let display_tick = decode_tick
                 + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
-            timed.push((display_tick, index, picture));
+            let yuv10 = yuv10_iter.as_mut().and_then(Iterator::next);
+            timed.push((display_tick, index, picture, yuv10));
             decode_tick += i128::from(video.sample_durations[index]);
         }
         if timed.is_empty() {
             return Err("The movie contains no decodable pictures".into());
         }
-        timed.sort_by_key(|(tick, index, _)| (*tick, *index));
-        let frames = timed.into_iter().map(|(_, _, picture)| picture).collect();
+        timed.sort_by_key(|(tick, index, _, _)| (*tick, *index));
+        let mut frames = Vec::with_capacity(timed.len());
+        let mut ordered_10bit = (bit_depth >= 10).then(|| Vec::with_capacity(timed.len()));
+        for (_, _, picture, yuv10) in timed {
+            frames.push(picture);
+            if let (Some(dst), Some(y10)) = (ordered_10bit.as_mut(), yuv10) {
+                dst.push(y10);
+            }
+        }
         let uniform = video
             .sample_durations
             .iter()
@@ -271,9 +312,16 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
                     .map_err(|_| "Picture duration exceeds clip precision")?,
             )
         };
-        (video.width as usize, video.height as usize, fps, frames)
+        (
+            video.width as usize,
+            video.height as usize,
+            fps,
+            frames,
+            ordered_10bit,
+            bit_depth,
+        )
     } else {
-        (0, 0, (0, 1), Vec::new())
+        (0, 0, (0, 1), Vec::new(), None, 8)
     };
     let mut audio = Vec::new();
     if decode_sound {
@@ -377,18 +425,22 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
     if frames.is_empty() && audio.is_empty() {
         return Err("The file has no decodable picture or sound track".into());
     }
-    Ok(Clip {
-        width,
-        height,
-        fps,
-        frames,
-        audio,
+    Ok(PrecisionClip {
+        clip: Clip {
+            width,
+            height,
+            fps,
+            frames,
+            audio,
+        },
+        frames_10bit,
+        source_bit_depth,
     })
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
     match source::detect(path) {
-        Ok(SourceKind::Mp4) => read_mp4_with_sound(path, false, false),
+        Ok(SourceKind::Mp4) => read_mp4_with_sound_precision(path, false, false).map(|p| p.clip),
         Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_picture_only(path),
         _ => read(path),
     }

@@ -383,7 +383,7 @@ impl App {
             c.fill_rect(x, lb + 204, sw, 1, LINE);
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
-            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            let mut choices: Vec<String> = crate::catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
             let devices = crate::accelerator::cached_devices();
             for device in &devices {
                 if device["available"] == true {
@@ -395,8 +395,8 @@ impl App {
             if !choices.contains(&requested) { choices.push(requested.clone()); }
             let accel_y = lb + 236;
             c.seg_track(x, accel_y, sw, 30);
-            let count = crate::dazzle_catalog_widgets::accelerator_choices().len().max(1) as i32;
-            for (i, value) in crate::dazzle_catalog_widgets::accelerator_choices().iter().enumerate() {
+            let count = crate::catalog_widgets::accelerator_choices().len().max(1) as i32;
+            for (i, value) in crate::catalog_widgets::accelerator_choices().iter().enumerate() {
                 let label = if *value == "auto" { "Auto".into() } else { value.to_uppercase() };
                 let sx = x + (i as i32 * sw) / count;
                 let nx = x + ((i as i32 + 1) * sw) / count;

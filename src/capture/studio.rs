@@ -62,7 +62,7 @@ use crate::hw_encoder_tuning::CodecAdjustment;
 use crate::sr_engine::SrModel;
 use std::collections::HashMap;
 
-use compositor::render_scene;
+use compositor::render_scene_in_set;
 use encoder::{audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, Packetizer, PacketKind, PacketSink};
 use effects::{apply_camera_effects, apply_mic_effects, CameraEffects, MicEffects};
 use scene::{SceneSet, SourceSpec};
@@ -295,11 +295,9 @@ impl StudioSession {
 
     /// Render any scene by index (`0..scenes.len()`) through the live source registry.
     pub fn render_scene_frame(&mut self, scene_idx: usize, pts_ms: u64) -> R<Frame> {
-        let scene = self
-            .scenes
-            .scenes
-            .get(scene_idx)
-            .ok_or("Scene index out of range")?;
+        if scene_idx >= self.scenes.scenes.len() {
+            return Err("Scene index out of range".into());
+        }
         let sources = &mut self.registry;
         let failures = &mut self.source_failures;
         let camera_fx = &self.camera_fx;
@@ -330,7 +328,7 @@ impl StudioSession {
             }
             Ok(Some(frame))
         };
-        render_scene(scene, pts_ms, &mut resolve)
+        render_scene_in_set(&self.scenes, scene_idx, pts_ms, &mut resolve)
     }
 
     pub fn settings(&self) -> &EngineSettings {

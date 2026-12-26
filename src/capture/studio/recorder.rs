@@ -35,7 +35,10 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, ColorSource};
+use super::sources::{
+    BrowserSource, ColorSource, FrameSource, GameCaptureSource, ImageSlideShowSource, ImageSource,
+    SourceKind, TextSource,
+};
 use super::stream::{
     Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
     StreamTracks,
@@ -1939,6 +1942,37 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     }),
                 );
             }
+            SourceKind::Text => {
+                session
+                    .registry_mut()
+                    .register(&id, Box::new(TextSource::from_source_id(&id, w, h)));
+            }
+            SourceKind::Browser => {
+                session
+                    .registry_mut()
+                    .register(&id, Box::new(BrowserSource::new(&id, w, h)));
+            }
+            SourceKind::Image => {
+                if let Ok(src) = ImageSource::open(Path::new(&id)) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::ImageSlideShow => {
+                let paths: Vec<PathBuf> = id
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if let Ok(src) = ImageSlideShowSource::open_paths(&paths, 3_000) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::GameCapture => {
+                if let Ok(src) = GameCaptureSource::open_for_target(&id) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
             SourceKind::MediaFile => {
                 if let Ok(src) = MediaFileSource::open(Path::new(&id), clock.clone()) {
                     session.registry_mut().register(&id, Box::new(src));
@@ -1948,6 +1982,125 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
         }
     }
     session.render_scene_frame(scene_index, 0).ok()
+}
+
+/// Headless authoritative scene renderer used by `streaming_backend` when no
+/// live interactive capture loop is running: renders the user's persisted
+/// active [`SceneSet`] scene through the real Studio compositor and real
+/// registered scene sources without ever fabricating a synthetic test pattern.
+pub(crate) fn render_persisted_scene_frame(
+    scenes: &super::scene::SceneSet,
+    pts_ms: u64,
+) -> R<Frame> {
+    let active = scenes
+        .active_scene()
+        .ok_or("streaming_outputs: persisted scene collection has no active scene")?;
+    let visible_layers: Vec<(SourceKind, String, u32, u32)> = scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| {
+            scene
+                .layers
+                .iter()
+                .filter(|layer| layer.visible)
+                .map(move |layer| {
+                    (
+                        layer.source.kind,
+                        layer.source.id.clone(),
+                        scene.width,
+                        scene.height,
+                    )
+                })
+        })
+        .collect();
+    if !active.layers.iter().any(|l| l.visible) {
+        return Err(
+            "streaming_outputs: active studio scene has no visible layers to publish".into(),
+        );
+    }
+    let clock: Clock = Arc::new(AtomicU64::new(pts_ms));
+    let mut registry = super::sources::SourceRegistry::new();
+    let mut resolved_sources = 0usize;
+    for (kind, id, w, h) in visible_layers {
+        if registry.contains(&id) {
+            continue;
+        }
+        match kind {
+            SourceKind::Color => {
+                registry.register(
+                    &id,
+                    Box::new(ColorSource {
+                        color: parse_color_source_bgra(&id),
+                        width: w,
+                        height: h,
+                        pts_ms,
+                    }),
+                );
+                resolved_sources += 1;
+            }
+            SourceKind::Text => {
+                let mut src = TextSource::from_source_id(&id, w, h);
+                src.pts_ms = pts_ms;
+                registry.register(&id, Box::new(src));
+                resolved_sources += 1;
+            }
+            SourceKind::Browser => {
+                registry.register(&id, Box::new(BrowserSource::new(&id, w, h)));
+                resolved_sources += 1;
+            }
+            SourceKind::Image => {
+                let src = ImageSource::open(Path::new(&id))?;
+                registry.register(&id, Box::new(src));
+                resolved_sources += 1;
+            }
+            SourceKind::ImageSlideShow => {
+                let paths: Vec<PathBuf> = id
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                let src = ImageSlideShowSource::open_paths(&paths, 3_000)?;
+                registry.register(&id, Box::new(src));
+                resolved_sources += 1;
+            }
+            SourceKind::MediaFile => {
+                let src = MediaFileSource::open(Path::new(&id), clock.clone())?;
+                registry.register(&id, Box::new(src));
+                resolved_sources += 1;
+            }
+            SourceKind::GameCapture => {
+                if let Ok(src) = GameCaptureSource::open_for_target(&id) {
+                    registry.register(&id, Box::new(src));
+                    resolved_sources += 1;
+                }
+            }
+            SourceKind::Screen | SourceKind::Window => {
+                if let Ok(rect) = DisplaySource::primary_display() {
+                    registry.register(&id, Box::new(DisplaySource::new(rect, clock.clone())));
+                    resolved_sources += 1;
+                }
+            }
+            SourceKind::Scene => {
+                // Resolved recursively by `render_scene_in_set`.
+                resolved_sources += 1;
+            }
+            _ => {}
+        }
+    }
+    if resolved_sources == 0 {
+        return Err(
+            "streaming_outputs: active studio scene has no renderable live or file-backed sources"
+                .into(),
+        );
+    }
+    let mut resolve = |spec: &SourceSpec| -> R<Option<Frame>> {
+        let Some(src) = registry.get_mut(&spec.id) else {
+            return Ok(None);
+        };
+        src.read_frame()
+    };
+    super::compositor::render_scene_in_set(scenes, scenes.active, pts_ms, &mut resolve)
 }
 
 fn register_scene_sources(
@@ -2002,6 +2155,45 @@ fn register_scene_sources(
                         pts_ms: 0,
                     }),
                 );
+            }
+            SourceKind::Text => {
+                session
+                    .registry_mut()
+                    .register(&id, Box::new(TextSource::from_source_id(&id, width, height)));
+            }
+            SourceKind::Browser => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(BrowserSource::new(&id, width, height)));
+                }
+            }
+            SourceKind::Image => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(ImageSource::open(Path::new(&id))?));
+                }
+            }
+            SourceKind::ImageSlideShow => {
+                if !session.registry_mut().contains(&id) {
+                    let paths: Vec<PathBuf> = id
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(ImageSlideShowSource::open_paths(&paths, 3_000)?));
+                }
+            }
+            SourceKind::GameCapture => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(GameCaptureSource::open_for_target(&id)?));
+                }
             }
             SourceKind::MediaFile => {
                 if !session.registry_mut().contains(&id) {

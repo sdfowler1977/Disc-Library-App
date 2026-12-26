@@ -9,10 +9,7 @@
 //! reads the pixels that came out of the compositor, and a check that reads
 //! the sound reads the samples that came out of the mixer.
 
-#[path = "../src/studio_compositor.rs"]
-mod studio_compositor;
-
-use studio_compositor::*;
+use disc_library::studio_compositor::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 

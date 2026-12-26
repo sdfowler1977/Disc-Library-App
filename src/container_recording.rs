@@ -4941,13 +4941,23 @@ impl ExportVideoProfile {
     }
 }
 
-/// Measured encoding receipt returned by `write_rgb_container_streamed`.
+/// Frame payload fed into [`write_media_container_streamed`], supporting both
+/// 8-bit RGB24 and native 10-bit 4:2:2 YCbCr without down-conversion loss.
+pub(crate) enum StreamFrame<'a> {
+    Rgb24(std::borrow::Cow<'a, [u8]>),
+    Yuv422p10(std::borrow::Cow<'a, disc_library::media_pipeline::mezzanine::Yuv422p10Frame>),
+}
+
+/// Measured encoding receipt returned by `write_media_container_streamed`.
 #[derive(Clone, Debug)]
 pub(crate) struct ExportSummary {
     pub bytes: u64,
     pub video_codec: &'static str,
     pub pixel_format: &'static str,
     pub bit_depth: u8,
+    pub source_bit_depth: u8,
+    pub working_bit_depth: u8,
+    pub precision_preserved: bool,
     pub chroma_subsampling: &'static str,
     pub rate_control: &'static str,
     pub passes: u8,
@@ -5165,6 +5175,36 @@ pub(crate) fn write_rgb_container_streamed<'a, F>(
 where
     F: FnMut(usize) -> R<std::borrow::Cow<'a, [u8]>>,
 {
+    write_media_container_streamed(
+        path,
+        container,
+        width,
+        height,
+        fps,
+        export_profile,
+        total_frames,
+        soundtracks,
+        8,
+        move |idx| produce_frame(idx).map(StreamFrame::Rgb24),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_media_container_streamed<'a, F>(
+    path: &Path,
+    container: RecordingContainer,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    export_profile: &ExportVideoProfile,
+    total_frames: usize,
+    soundtracks: ExportAudio<'_>,
+    source_bit_depth: u8,
+    mut produce_frame: F,
+) -> R<ExportSummary>
+where
+    F: FnMut(usize) -> R<StreamFrame<'a>>,
+{
     if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
         return Err(format!(
             "Container output needs even dimensions of at least 16 pixels (requested {width}x{height})"
@@ -5254,11 +5294,22 @@ where
             let mut complexities = Vec::with_capacity(total_frames);
             let mut prev_y: Option<Vec<u8>> = None;
             for idx in 0..total_frames {
-                let rgb = produce_frame(idx)?;
-                if rgb.len() != expected_rgb {
-                    return Err("A processed picture has an invalid RGB24 length".into());
-                }
-                let (y, _u, _v) = rgb24_to_yuv420p(&rgb, width, height)?;
+                let frame = produce_frame(idx)?;
+                let y = match &frame {
+                    StreamFrame::Rgb24(rgb) => {
+                        if rgb.len() != expected_rgb {
+                            return Err("A processed picture has an invalid RGB24 length".into());
+                        }
+                        let (y, _u, _v) = rgb24_to_yuv420p(rgb, width, height)?;
+                        y
+                    }
+                    StreamFrame::Yuv422p10(yuv10) => {
+                        if yuv10.width != width || yuv10.height != height {
+                            return Err("A processed 10-bit picture has invalid dimensions".into());
+                        }
+                        yuv10.y.iter().map(|&v| ((v >> 2).min(255)) as u8).collect()
+                    }
+                };
                 let c = crate::media_pipeline::h264::measure_frame_complexity(
                     &y,
                     prev_y.as_deref(),
@@ -5508,18 +5559,30 @@ where
     let mut keyframe_count = 0usize;
     let mut total_video_bits = 0u64;
     let mut raw_peak_kbps = 0u32;
+    let mut saw_native_10bit_frame = false;
 
     let mut encode_one = |idx: usize,
-                          rgb: &[u8],
+                          frame: StreamFrame<'_>,
                           pts_us: u64,
                           enc: &mut StreamVideoEncoder|
      -> R<(Vec<u8>, bool)> {
-        if rgb.len() != expected_rgb {
-            return Err("A processed picture has an invalid RGB24 length".into());
-        }
+        let to_yuv420p8 = |frame: &StreamFrame<'_>| -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+            match frame {
+                StreamFrame::Rgb24(rgb) => {
+                    if rgb.len() != expected_rgb {
+                        return Err("A processed picture has an invalid RGB24 length".into());
+                    }
+                    rgb24_to_yuv420p(rgb, width, height)
+                }
+                StreamFrame::Yuv422p10(yuv10) => {
+                    let rgb = disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(yuv10)?;
+                    rgb24_to_yuv420p(&rgb, width, height)
+                }
+            }
+        };
         match enc {
             StreamVideoEncoder::H264(h264) => {
-                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                let (y, u, v) = to_yuv420p8(&frame)?;
                 if let Some(plan) = two_pass_plan.as_ref() {
                     h264.set_planned_frame_bits(plan.get(idx).copied());
                 }
@@ -5532,7 +5595,7 @@ where
                 Ok((sample.avcc_sample, sample.keyframe))
             }
             StreamVideoEncoder::HevcIntra(hevc) => {
-                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                let (y, u, v) = to_yuv420p8(&frame)?;
                 if let Some(plan) = two_pass_plan.as_ref() {
                     hevc.set_planned_frame_bits(plan.get(idx).copied());
                 }
@@ -5542,20 +5605,54 @@ where
                 Ok((sample, true))
             }
             StreamVideoEncoder::ProRes(prores) => {
-                let yuv10 =
-                    disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(rgb, width, height)?;
+                let yuv10_owned;
+                let yuv10 = match &frame {
+                    StreamFrame::Yuv422p10(native) => {
+                        if native.width != width || native.height != height {
+                            return Err("A processed 10-bit picture has invalid dimensions".into());
+                        }
+                        saw_native_10bit_frame = true;
+                        native.as_ref()
+                    }
+                    StreamFrame::Rgb24(rgb) => {
+                        if rgb.len() != expected_rgb {
+                            return Err("A processed picture has an invalid RGB24 length".into());
+                        }
+                        yuv10_owned = disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(
+                            rgb, width, height,
+                        )?;
+                        &yuv10_owned
+                    }
+                };
                 if let Some(plan) = two_pass_plan.as_ref() {
                     prores.set_planned_frame_bits(plan.get(idx).copied());
                 }
-                let sample = prores.encode_frame(&yuv10);
+                let sample = prores.encode_frame(yuv10);
                 total_video_bits = total_video_bits.saturating_add((sample.len() as u64) * 8);
                 keyframe_count += 1;
                 Ok((sample, true))
             }
             StreamVideoEncoder::V210 => {
-                let yuv10 =
-                    disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(rgb, width, height)?;
-                let sample = disc_library::media_pipeline::mezzanine::encode_v210_frame(&yuv10)?;
+                let yuv10_owned;
+                let yuv10 = match &frame {
+                    StreamFrame::Yuv422p10(native) => {
+                        if native.width != width || native.height != height {
+                            return Err("A processed 10-bit picture has invalid dimensions".into());
+                        }
+                        saw_native_10bit_frame = true;
+                        native.as_ref()
+                    }
+                    StreamFrame::Rgb24(rgb) => {
+                        if rgb.len() != expected_rgb {
+                            return Err("A processed picture has an invalid RGB24 length".into());
+                        }
+                        yuv10_owned = disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(
+                            rgb, width, height,
+                        )?;
+                        &yuv10_owned
+                    }
+                };
+                let sample = disc_library::media_pipeline::mezzanine::encode_v210_frame(yuv10)?;
                 let bits = (sample.len() as u64) * 8;
                 total_video_bits = total_video_bits.saturating_add(bits);
                 let inst_kbps = ((bits as u128 * u128::from(fps.0))
@@ -5604,10 +5701,10 @@ where
                 track_ids.push(id);
             }
             for idx in 0..total_frames {
-                let rgb = produce_frame(idx)?;
+                let frame = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
-                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                let (sample, keyframe) = encode_one(idx, frame, pts_us, &mut video_enc)?;
                 writer.write_video_sample(&sample, keyframe)?;
             }
             for (id, track) in track_ids.into_iter().zip(&prepared_audio) {
@@ -5631,10 +5728,10 @@ where
                 !prepared_audio.is_empty(),
             )?;
             for idx in 0..total_frames {
-                let rgb = produce_frame(idx)?;
+                let frame = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
-                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                let (sample, keyframe) = encode_one(idx, frame, pts_us, &mut video_enc)?;
                 writer.write_video(&sample, options.fps.1, keyframe)?;
             }
             for (t_idx, track) in prepared_audio.iter().enumerate() {
@@ -5664,13 +5761,13 @@ where
             )?;
             let mut audio_cursors = vec![0usize; prepared_audio.len()];
             for idx in 0..total_frames {
-                let rgb = produce_frame(idx)?;
+                let frame = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
                 let pts_ms = pts_us / 1_000;
                 let next_video_us = (((idx + 1) as u128) * 1_000_000 * u128::from(fps.1)
                     / u128::from(fps.0)) as u64;
-                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                let (sample, keyframe) = encode_one(idx, frame, pts_us, &mut video_enc)?;
                 writer.write_video(&sample, pts_ms, keyframe)?;
                 for (t_idx, track) in prepared_audio.iter().enumerate() {
                     match track {
@@ -5757,12 +5854,21 @@ where
     };
     let (pixel_format, bit_depth, chroma_subsampling) =
         export_profile.pixel_format.resolve(export_profile.codec);
+    let working_bit_depth = if saw_native_10bit_frame { 10 } else { 8 };
+    let precision_preserved = if source_bit_depth >= 10 {
+        bit_depth >= 10 && working_bit_depth >= 10
+    } else {
+        true
+    };
 
     Ok(ExportSummary {
         bytes,
         video_codec: export_profile.codec.key(),
         pixel_format,
         bit_depth,
+        source_bit_depth,
+        working_bit_depth,
+        precision_preserved,
         chroma_subsampling,
         rate_control: export_profile.rate_control.key(),
         passes: if two_pass_plan.is_some() { 2 } else { 1 },

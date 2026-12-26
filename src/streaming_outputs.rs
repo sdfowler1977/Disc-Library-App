@@ -5304,6 +5304,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         };
 
     let mut refused: Vec<(String, String)> = Vec::new();
+    let mut connected_count = 0usize;
     let mut master_width = 0u32;
     let mut master_height = 0u32;
 
@@ -5317,6 +5318,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 manager.add_target(stream_target, sink)?;
                 manager.start(&target.id)?;
                 manager.connected(&target.id)?;
+                connected_count += 1;
             }
             Err(reason) => {
                 let clean = redactor.redact(&reason);
@@ -5331,6 +5333,21 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 refused.push((target.id.clone(), clean));
             }
         }
+    }
+    if connected_count == 0 {
+        let detail = if refused.is_empty() {
+            "no live destination accepted the stream".to_string()
+        } else {
+            refused
+                .iter()
+                .map(|(id, reason)| format!("{id}: {}", redactor.redact(reason)))
+                .collect::<Vec<String>>()
+                .join("; ")
+        };
+        drop(manager);
+        return Err(format!(
+            "the streaming_outputs fan-out delivered 0 frames ({detail})"
+        ));
     }
     let master_width = master_width.max(16);
     let master_height = master_height.max(16);

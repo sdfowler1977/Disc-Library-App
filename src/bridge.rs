@@ -431,7 +431,7 @@ impl StudioState {
             let doc: V = serde_json::from_str(raw)
                 .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             let (studio_widget, pad_widget) =
-                crate::dazzle_capture_studio_widgets::validate_persisted_document(&doc)
+                crate::capture_studio_widgets::validate_persisted_document(&doc)
                     .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             settings.studio.fps = studio_widget.frame_rate();
             settings.basic.fps = studio_widget.frame_rate();
@@ -2576,7 +2576,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, media, image, image_slideshow, text, browser, scene, srt, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2589,6 +2589,10 @@ impl Studio {
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image, Some(path)) if Path::new(path).is_file() => path.to_string(),
+                (SourceKind::Image, Some(_)) => return Err("Image source needs an existing image file path".into()),
+                (SourceKind::Browser, Some(url)) if !url.trim().is_empty() => url.trim().to_string(),
+                (SourceKind::Text, Some(text)) if !text.trim().is_empty() => text.to_string(),
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());
@@ -3838,10 +3842,10 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
-    fn live_runtime_state(&self) -> crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+    fn live_runtime_state(&self) -> crate::capture_studio_widgets::LiveRuntimeState {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
-        crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+        crate::capture_studio_widgets::LiveRuntimeState {
             recording: st.capture.is_some(),
             streaming: st.stream.is_some(),
             retained_packets: window.packet_count as u64,
@@ -3892,7 +3896,7 @@ impl Studio {
                             if let Some(cs) = doc
                                 .get_mut("state")
                                 .and_then(|s| {
-                                    s.get_mut(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
                                 })
                                 .and_then(V::as_object_mut)
                             {
@@ -4092,7 +4096,7 @@ impl Studio {
 
     fn apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.refresh_settings()?;
         self.set_mode(&studio.mode().label().to_ascii_lowercase())?;
@@ -4112,7 +4116,7 @@ impl Studio {
         let state = result
             .get("state")
             .and_then(|state| {
-                state.get(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                state.get(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
             })
             .cloned()
             .unwrap_or(V::Null);
@@ -4634,7 +4638,7 @@ impl State {
     }
     pub(crate) fn studio_apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
@@ -4852,17 +4856,17 @@ impl State {
         // The serve bridge answers widget commands against the shipped widget
         // documents, so the declarations are proven to match the binding before
         // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+        crate::capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
+        crate::studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
+        crate::hdr_replay_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+        crate::codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
+        crate::monitor_picker::validate_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
+        crate::restore_widgets::validate_shipped_restore_declarations()
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
@@ -5556,6 +5560,8 @@ impl Desktop {
                     "inpaint_conductance": {"type": "number", "exclusiveMinimum": 0.0},
                     "inpaint_epsilon": {"type": "number", "exclusiveMinimum": 0.0}
                 });
+                entry["inputSchema"]["properties"]["repair_passes"] = json!({"type": "integer", "minimum": 0, "maximum": disc_library::semantic_repair::MAX_REPAIR_PASSES});
+                entry["inputSchema"]["properties"]["learning_enabled"] = json!({"type": "boolean"});
             } else if name == "frame_crop" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5583,7 +5589,9 @@ impl Desktop {
                     "min_bar": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "max_bar_percent": {"type": "integer", "minimum": 0, "maximum": 100},
                     "peer_max_shrink_percent": {"type": "integer", "minimum": 0, "maximum": 100},
-                    "accepted_crop": {"type": "string", "minLength": 1, "description": "Apply a reviewed crop in even pixels (x,y,width,height) inside measured content."}
+                    "accepted_crop": {"type": "string", "minLength": 1, "description": "Apply a reviewed crop in even pixels (x,y,width,height) inside measured content."},
+                    "repair_passes": {"type": "integer", "minimum": 0, "maximum": disc_library::semantic_repair::MAX_REPAIR_PASSES},
+                    "learning_enabled": {"type": "boolean"}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
@@ -6048,7 +6056,7 @@ impl Desktop {
                 });
             } else if name == "radio_podcast" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] = json!({
+                let mut props = json!({
                     "input": {"type": ["object", "string"]},
                     "action": {
                         "type": "string",
@@ -6060,13 +6068,32 @@ impl Desktop {
                     "feed_url": {"type": "string", "minLength": 1},
                     "source": {"type": "string", "minLength": 1},
                     "playlist_text": {"type": "string", "minLength": 1},
+                    "catalog_text": {"type": "string", "minLength": 1},
+                    "query": {"type": "string"},
                     "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "homepage": {"type": "string"},
+                    "tags": {"type": ["array", "string"]},
+                    "favorite": {"type": "boolean"},
+                    "favorites_only": {"type": "boolean"},
+                    "min_bitrate_kbps": {"type": "integer", "minimum": 0, "maximum": 10000},
                     "bitrate_kbps": {"type": "integer", "minimum": 0, "maximum": 10000},
                     "format": {"type": "string"},
                     "artist": {"type": "string"},
                     "title": {"type": "string"},
                     "enabled": {"type": "boolean"},
                     "max_matches": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "station_id": {"type": "string", "minLength": 1}
+                });
+                let extra = json!({
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "duration_secs": {"type": "integer", "minimum": 1, "maximum": 604800},
+                    "repeat": {"type": "string", "enum": ["once", "daily", "weekly", "weekdays"]},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "saved_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100000},
+                    "output": {"type": "string", "minLength": 1},
                     "stations": {
                         "type": "array",
                         "items": {
@@ -6095,14 +6122,22 @@ impl Desktop {
                     "split_on_metadata": {"type": "boolean"},
                     "write_tags": {"type": "boolean"},
                     "wishlist_only": {"type": "boolean"},
-                    "min_track_bytes": {"type": "integer", "minimum": 1, "maximum": 67108864},
-                    "max_bytes": {"type": "integer", "minimum": 64, "maximum": 536870912},
-                    "max_tracks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "skip_duplicates": {"type": "boolean"},
+                    "min_track_bytes": {"type": "integer", "minimum": 1},
+                    "max_bytes": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_tracks": {"type": "integer", "minimum": 1},
                     "overwrite": {"type": "boolean"},
                     "max_episodes": {"type": "integer", "minimum": 1, "maximum": 10000},
                     "episode_guid": {"type": "string", "minLength": 1},
-                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
                 });
+                if let (Some(dst), Some(src)) = (props.as_object_mut(), extra.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                entry["inputSchema"]["properties"] = props;
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
@@ -6582,7 +6617,7 @@ impl App for Desktop {
                 let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
-                let mut result = crate::dazzle_capture_studio_widgets::operation_with_live(
+                let mut result = crate::capture_studio_widgets::operation_with_live(
                     &merged,
                     live,
                     &playbooks,
@@ -6591,7 +6626,7 @@ impl App for Desktop {
                 let after = self.studio.live_runtime_state();
                 // Rebuild tallies against actual post-apply live studio state.
                 if let Ok((mut studio_state, mut pad_state)) =
-                    crate::dazzle_capture_studio_widgets::states_from_document(&result)
+                    crate::capture_studio_widgets::states_from_document(&result)
                 {
                     studio_state.sync_live_state(
                         after.recording,
@@ -6599,13 +6634,13 @@ impl App for Desktop {
                         after.retained_packets,
                         after.retained_bytes,
                     );
-                    crate::dazzle_capture_studio_widgets::sync_tallies(
+                    crate::capture_studio_widgets::sync_tallies(
                         &studio_state,
                         &mut pad_state,
                     );
                     result["state"] = json!({
-                        crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
-                        crate::dazzle_capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
+                        crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
+                        crate::capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
                     });
                 }
                 result["live"] = json!({

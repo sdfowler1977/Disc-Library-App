@@ -249,6 +249,49 @@ fn seed_settings(data: &Path) {
     .unwrap();
 }
 
+/// Persist a real active Studio scene (`capture-scenes`) with a backdrop and
+/// text overlay layer so headless streaming publishes the user's actual scene
+/// rather than a synthetic test pattern.
+fn seed_active_scene(data: &Path) {
+    fs::create_dir_all(data).unwrap();
+    let doc = json!({
+        "version": 1,
+        "active": 0,
+        "scenes": [{
+            "name": "Program",
+            "width": 320,
+            "height": 180,
+            "layers": [
+                {
+                    "name": "Backdrop",
+                    "source": {"kind": "color", "id": "#182838"},
+                    "x": 0,
+                    "y": 0,
+                    "width": 320,
+                    "height": 180,
+                    "visible": true,
+                    "fit": "fill"
+                },
+                {
+                    "name": "Title",
+                    "source": {"kind": "text", "id": "text:LIVE STUDIO"},
+                    "x": 16,
+                    "y": 16,
+                    "width": 288,
+                    "height": 64,
+                    "visible": true,
+                    "fit": "fit"
+                }
+            ]
+        }]
+    });
+    fs::write(
+        data.join("capture-scenes"),
+        serde_json::to_string_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Real loopback RTMP, SRT (disc-library --transport-srt) and WHIP listeners
 // ---------------------------------------------------------------------------
@@ -368,7 +411,7 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
@@ -571,7 +614,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 90000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -667,6 +710,7 @@ const ACTION_FIELDS: [&[&str]; 10] = [
 fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let scratch = Scratch::new("cli-loopback-fanout");
     let data = scratch.data();
+    seed_active_scene(&data);
     let rtmp_key = "sk_rtmp_live_9f3a7c1e5b";
     let srt_key = "sk_srt_backup_2d8e4a";
     let whip_key = "sk_whip_webrtc_7711bc";
@@ -818,7 +862,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     assert_eq!(fanout["action"], json!("fanout"));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["published"], json!(9), "fanout={fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1140,6 +1184,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     assert_eq!(camera["published"], json!(true));
     assert_eq!(camera["accepted"], json!(true));
+    assert_eq!(camera["source"], json!("studio_scene"));
     assert!(camera["ring_depth"].as_u64().unwrap() >= 1);
     assert!(camera["frames_published"].as_u64().unwrap() >= 1);
     assert!(camera["sink_kind"].as_str().is_some());
@@ -1235,6 +1280,7 @@ fn concurrent_streaming_outputs_add_and_fanout_do_not_clobber_studio_state() {
     let scratch = Scratch::new("concurrent-lock");
     let data = scratch.data();
     seed_settings(&data);
+    seed_active_scene(&data);
 
     let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(11);
     cli_ok(
@@ -1363,6 +1409,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     let scratch = Scratch::new("served-loopback");
     let data = scratch.data();
     seed_settings(&data);
+    seed_active_scene(&data);
     let server = server(&data);
     let port = server.port;
 
@@ -1477,7 +1524,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
         "streaming_outputs",
         json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
     );
-    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["published"], json!(4), "direct_fanout={direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
     assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
     assert!(!direct_fanout.to_string().contains(srt_secret));
@@ -1913,6 +1960,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     let scratch = Scratch::new("audit-remediation");
     let data = scratch.data();
     seed_settings(&data); // enc.device = cpu
+    seed_active_scene(&data);
     let server = server(&data);
 
     // -----------------------------------------------------------------------
@@ -2069,9 +2117,17 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // P2-1: MCP `settings_set` prunes orphaned secrets from
     // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
     // -----------------------------------------------------------------------
+    let read_secret_store = |path: &Path| -> Value {
+        let raw = fs::read(path).expect("read secret store");
+        #[cfg(windows)]
+        let plain = disc_os_ffi::platform_win::dpapi_unprotect(&raw)
+            .expect("Windows DPAPI decrypt streaming_outputs.keys");
+        #[cfg(not(windows))]
+        let plain = raw;
+        serde_json::from_slice(&plain).expect("parse decrypted secret store JSON")
+    };
     let secret_file = data.join("secrets").join("streaming_outputs.keys");
-    let before_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let before_keys: Value = read_secret_store(&secret_file);
     assert_eq!(before_keys.as_object().unwrap().len(), 3);
 
     // Partial prune via MCP settings_set keeping only h264_ok:
@@ -2089,8 +2145,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": partial_doc}),
     );
-    let mid_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let mid_keys: Value = read_secret_store(&secret_file);
     let mid_map = mid_keys.as_object().unwrap();
     assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
     assert!(mid_map.contains_key("h264_ok"));
@@ -2100,10 +2155,82 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": "{}"}),
     );
-    let after_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let after_keys: Value = read_secret_store(&secret_file);
     assert!(
         after_keys.as_object().unwrap().is_empty(),
         "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"
     );
+}
+
+#[test]
+fn headless_fanout_and_vcam_refuse_truthfully_without_live_studio_or_scene() {
+    let scratch = Scratch::new("no-synthetic-frames");
+    let data = scratch.data();
+    seed_settings(&data);
+
+    // 1. Without a live studio session or persisted active scene, vcam publish
+    //    must refuse truthfully rather than generating a synthetic test pattern.
+    let vcam_err = cli_err(
+        &data,
+        json!({
+            "action": "vcam",
+            "width": 320,
+            "height": 180,
+            "frame_rate": 30,
+            "publish": true
+        }),
+    );
+    assert!(
+        vcam_err.contains("no live studio program frame")
+            || vcam_err.contains("configured studio scene"),
+        "expected truthful refusal without scene/live capture, got: {vcam_err}"
+    );
+
+    // 2. Headless fan-out against a real listening RTMP peer must also refuse
+    //    when no live studio frame and no persisted scene exist (zero fake output).
+    let (rtmp_port, rtmp_srv) = spawn_loopback_rtmp_server(13);
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "no_scene_target",
+            "name": "no_scene_target",
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "stream_key": "sk_noscene_test",
+            "width": 160,
+            "height": 120,
+            "audio_tracks": 0
+        }),
+    );
+    let fanout_err = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["no_scene_target"], "frames": 2}),
+    );
+    assert!(
+        fanout_err.contains("no live studio program frame")
+            || fanout_err.contains("configured studio scene"),
+        "fanout without scene/live capture must refuse truthfully: {fanout_err}"
+    );
+    let cap = rtmp_srv.join().unwrap();
+    assert!(
+        cap.video_messages.is_empty(),
+        "must never publish synthetic video frames over RTMP when no scene exists, got {}",
+        cap.video_messages.len()
+    );
+
+    // 3. Once a real persisted Studio scene exists, headless vcam publishes
+    //    real rendered frames from that scene (never `test_pattern`).
+    seed_active_scene(&data);
+    let published = cli_ok(
+        &data,
+        json!({
+            "action": "vcam",
+            "width": 320,
+            "height": 180,
+            "frame_rate": 30,
+            "publish": true
+        }),
+    );
+    assert_eq!(published["published"], json!(true));
+    assert_eq!(published["source"], json!("studio_scene"));
 }

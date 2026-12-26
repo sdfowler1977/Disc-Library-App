@@ -4594,6 +4594,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
+        "radio_podcast.skip_duplicates",
+        "Skip songs already recorded in song history",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
         "radio_podcast.min_track_bytes",
         "Minimum saved radio track size",
         ValueType::Int,
@@ -4605,11 +4615,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "radio_podcast.max_bytes",
-        "Maximum bytes captured per radio station",
+        "Maximum bytes captured per radio station (0 = uncapped)",
         ValueType::Int,
         Unit::Bytes,
-        SettingValue::Int(8_388_608),
-        Rule::Positive,
+        SettingValue::Int(0),
+        Rule::IntMin(0),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.max_duration_seconds",
+        "Maximum seconds captured per radio session (0 = uncapped)",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(0),
+        Rule::IntMin(0),
         BOTH_MODES,
         1,
     ));

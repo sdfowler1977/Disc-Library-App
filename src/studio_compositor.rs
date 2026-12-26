@@ -1356,7 +1356,7 @@ fn blend_channel(mode: BlendMode, below: f32, above: f32) -> f32 {
 }
 
 /// The pixel one source leaves on the canvas, laid over the pixel below it.
-fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
+pub fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
     let source_alpha = above[3] as f32 / 255.0 * opacity.clamp(0.0, 1.0);
     let below_alpha = below[3] as f32 / 255.0;
     let out_alpha = source_alpha + below_alpha * (1.0 - source_alpha);
@@ -1400,6 +1400,20 @@ pub enum SourceKind {
     Audio,
     /// Another scene of the same collection.
     Scene,
+    /// A self-contained HTML/CSS/SVG browser overlay source.
+    Browser,
+    /// A rendered text source.
+    Text,
+    /// A timed image slide show source.
+    ImageSlideShow,
+    /// System or application audio output capture.
+    AudioOutput,
+    /// A live SRT stream source.
+    Srt,
+    /// A live network stream source.
+    NetworkStream,
+    /// A live WebRTC WHEP/WHIP stream source.
+    WhepStream,
 }
 
 impl SourceKind {
@@ -1415,21 +1429,35 @@ impl SourceKind {
             SourceKind::Image => "image",
             SourceKind::Audio => "audio",
             SourceKind::Scene => "scene",
+            SourceKind::Browser => "browser",
+            SourceKind::Text => "text",
+            SourceKind::ImageSlideShow => "image_slideshow",
+            SourceKind::AudioOutput => "audio_output",
+            SourceKind::Srt => "srt",
+            SourceKind::NetworkStream => "network_stream",
+            SourceKind::WhepStream => "whep_stream",
         }
     }
 
     /// The kind a stored name names, if it names one.
     pub fn parse(name: &str) -> Option<SourceKind> {
         Some(match name {
-            "display" => SourceKind::Display,
+            "display" | "screen" => SourceKind::Display,
             "window" => SourceKind::Window,
-            "game_hook" => SourceKind::GameHook,
+            "game_hook" | "game_capture" => SourceKind::GameHook,
             "camera" => SourceKind::Camera,
             "media" => SourceKind::Media,
             "color" => SourceKind::Color,
             "image" => SourceKind::Image,
-            "audio" => SourceKind::Audio,
+            "audio" | "microphone" => SourceKind::Audio,
             "scene" => SourceKind::Scene,
+            "browser" => SourceKind::Browser,
+            "text" => SourceKind::Text,
+            "image_slideshow" | "slideshow" => SourceKind::ImageSlideShow,
+            "audio_output" => SourceKind::AudioOutput,
+            "srt" => SourceKind::Srt,
+            "network_stream" => SourceKind::NetworkStream,
+            "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
     }
@@ -4280,4 +4308,560 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> R<()> {
         let _ = directory.sync_all();
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust PNG decoder for Studio image/mask/slideshow sources
+// ---------------------------------------------------------------------------
+
+const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const PNG_LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const PNG_LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const PNG_DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+const PNG_DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in kind.iter().chain(data.iter()) {
+        let mut v = (crc ^ u32::from(b)) & 0xFF;
+        for _ in 0..8 {
+            v = if v & 1 != 0 { 0xEDB8_8320 ^ (v >> 1) } else { v >> 1 };
+        }
+        crc = v ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn png_adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+struct PngBits<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> PngBits<'a> {
+    fn bits(&mut self, count: usize) -> R<u32> {
+        let mut v = 0u32;
+        for i in 0..count {
+            let pos = self.bit + i;
+            let byte = *self
+                .bytes
+                .get(pos / 8)
+                .ok_or_else(|| "PNG deflate stream truncated".to_owned())?;
+            v |= u32::from((byte >> (pos % 8)) & 1) << i;
+        }
+        self.bit += count;
+        Ok(v)
+    }
+
+    fn align(&mut self) {
+        self.bit = (self.bit + 7) / 8 * 8;
+    }
+}
+
+struct PngHuff {
+    counts: [u16; 16],
+    bases: [u32; 16],
+    offsets: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+fn png_huff_build(lengths: &[u8]) -> R<PngHuff> {
+    let mut counts = [0u16; 16];
+    for &l in lengths {
+        let li = usize::from(l);
+        if li >= 16 {
+            return Err("PNG Huffman length out of range".to_owned());
+        }
+        if li != 0 {
+            counts[li] += 1;
+        }
+    }
+    let mut left = 1i32;
+    for &c in &counts[1..16] {
+        left = (left << 1) - i32::from(c);
+        if left < 0 {
+            return Err("PNG Huffman table oversubscribed".to_owned());
+        }
+    }
+    let (mut bases, mut offsets) = ([0u32; 16], [0u16; 16]);
+    let (mut next, mut total) = (0u32, 0u16);
+    for len in 1..16 {
+        bases[len] = next;
+        next = (next + u32::from(counts[len])) << 1;
+        offsets[len] = total;
+        total = total
+            .checked_add(counts[len])
+            .ok_or_else(|| "PNG Huffman symbol count overflow".to_owned())?;
+    }
+    let mut symbols = vec![0u16; usize::from(total)];
+    let mut cur = offsets;
+    for (sym, &l) in lengths.iter().enumerate() {
+        if l != 0 {
+            let li = usize::from(l);
+            symbols[usize::from(cur[li])] = sym as u16;
+            cur[li] += 1;
+        }
+    }
+    Ok(PngHuff { counts, bases, offsets, symbols })
+}
+
+fn png_huff_decode(r: &mut PngBits<'_>, h: &PngHuff) -> R<u16> {
+    let mut v = 0u32;
+    for len in 1..=15 {
+        v = (v << 1) | r.bits(1)?;
+        let span = u32::from(h.counts[len]);
+        if span > 0 && v >= h.bases[len] && v - h.bases[len] < span {
+            let idx = usize::from(h.offsets[len]) + (v - h.bases[len]) as usize;
+            return h
+                .symbols
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "PNG Huffman symbol index out of range".to_owned());
+        }
+    }
+    Err("PNG invalid Huffman code".to_owned())
+}
+
+fn png_inflate(data: &[u8], max_bytes: usize) -> R<Vec<u8>> {
+    if data.len() < 6 {
+        return Err("PNG zlib stream truncated".to_owned());
+    }
+    let (cmf, flg) = (data[0], data[1]);
+    if (cmf & 0x0F) != 8
+        || (cmf >> 4) > 7
+        || ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0
+        || (flg & 0x20) != 0
+    {
+        return Err("PNG zlib header invalid".to_owned());
+    }
+    let deflate = &data[2..];
+    let mut r = PngBits { bytes: deflate, bit: 0 };
+    let mut out = Vec::new();
+    loop {
+        let final_blk = r.bits(1)? == 1;
+        let kind = r.bits(2)?;
+        match kind {
+            0 => {
+                r.align();
+                let off = r.bit / 8;
+                if off + 4 > deflate.len() {
+                    return Err("PNG stored block truncated".to_owned());
+                }
+                let len = u16::from_le_bytes([deflate[off], deflate[off + 1]]);
+                let nlen = u16::from_le_bytes([deflate[off + 2], deflate[off + 3]]);
+                if len != !nlen {
+                    return Err("PNG stored block length check failed".to_owned());
+                }
+                let s = off + 4;
+                let e = s + usize::from(len);
+                if e > deflate.len() || out.len().saturating_add(usize::from(len)) > max_bytes {
+                    return Err("PNG stored block out of bounds".to_owned());
+                }
+                out.extend_from_slice(&deflate[s..e]);
+                r.bit = e * 8;
+            }
+            1 | 2 => {
+                let (lit, dist) = if kind == 1 {
+                    let mut ll = [0u8; 288];
+                    for (i, l) in ll.iter_mut().enumerate() {
+                        *l = match i {
+                            0..=143 => 8,
+                            144..=255 => 9,
+                            256..=279 => 7,
+                            _ => 8,
+                        };
+                    }
+                    (png_huff_build(&ll)?, png_huff_build(&[5u8; 30])?)
+                } else {
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let hlit = 257 + r.bits(5)? as usize;
+                    let hdist = 1 + r.bits(5)? as usize;
+                    let hclen = 4 + r.bits(4)? as usize;
+                    let mut cl = [0u8; 19];
+                    for i in 0..hclen {
+                        cl[ORDER[i]] = r.bits(3)? as u8;
+                    }
+                    let cl_h = png_huff_build(&cl)?;
+                    let mut lens = vec![0u8; hlit + hdist];
+                    let mut pos = 0usize;
+                    while pos < lens.len() {
+                        let sym = png_huff_decode(&mut r, &cl_h)?;
+                        match sym {
+                            0..=15 => {
+                                lens[pos] = sym as u8;
+                                pos += 1;
+                            }
+                            16 => {
+                                if pos == 0 {
+                                    return Err("PNG dynamic Huffman repeat before symbol".to_owned());
+                                }
+                                let prev = lens[pos - 1];
+                                let rep = 3 + r.bits(2)? as usize;
+                                for _ in 0..rep {
+                                    if pos >= lens.len() {
+                                        return Err("PNG dynamic Huffman table overflow".to_owned());
+                                    }
+                                    lens[pos] = prev;
+                                    pos += 1;
+                                }
+                            }
+                            17 => {
+                                let rep = 3 + r.bits(3)? as usize;
+                                for _ in 0..rep {
+                                    if pos >= lens.len() {
+                                        return Err("PNG dynamic Huffman table overflow".to_owned());
+                                    }
+                                    lens[pos] = 0;
+                                    pos += 1;
+                                }
+                            }
+                            18 => {
+                                let rep = 11 + r.bits(7)? as usize;
+                                for _ in 0..rep {
+                                    if pos >= lens.len() {
+                                        return Err("PNG dynamic Huffman table overflow".to_owned());
+                                    }
+                                    lens[pos] = 0;
+                                    pos += 1;
+                                }
+                            }
+                            _ => return Err("PNG unknown Huffman code-length symbol".to_owned()),
+                        }
+                    }
+                    (png_huff_build(&lens[..hlit])?, png_huff_build(&lens[hlit..])?)
+                };
+                loop {
+                    let sym = png_huff_decode(&mut r, &lit)?;
+                    match sym {
+                        0..=255 => {
+                            if out.len() >= max_bytes {
+                                return Err("PNG exceeds image decode budget".to_owned());
+                            }
+                            out.push(sym as u8);
+                        }
+                        256 => break,
+                        ls => {
+                            let idx = usize::from(ls).checked_sub(257).ok_or_else(|| {
+                                "PNG invalid deflate length symbol".to_owned()
+                            })?;
+                            if idx >= PNG_LEN_EXTRA.len() {
+                                return Err("PNG invalid deflate length code".to_owned());
+                            }
+                            let len = usize::from(PNG_LEN_BASE[idx])
+                                + r.bits(usize::from(PNG_LEN_EXTRA[idx]))? as usize;
+                            let dsym = usize::from(png_huff_decode(&mut r, &dist)?);
+                            if dsym >= PNG_DIST_EXTRA.len() {
+                                return Err("PNG invalid deflate distance code".to_owned());
+                            }
+                            let d = usize::from(PNG_DIST_BASE[dsym])
+                                + r.bits(usize::from(PNG_DIST_EXTRA[dsym]))? as usize;
+                            if d == 0 || d > out.len() || out.len().saturating_add(len) > max_bytes
+                            {
+                                return Err("PNG deflate back-reference out of range".to_owned());
+                            }
+                            let start = out.len() - d;
+                            for k in 0..len {
+                                let b = out[start + k];
+                                out.push(b);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Err("PNG invalid deflate block type".to_owned()),
+        }
+        if final_blk {
+            break;
+        }
+    }
+    r.align();
+    let tr = r.bit / 8;
+    if tr + 4 > deflate.len() {
+        return Err("PNG zlib checksum truncated".to_owned());
+    }
+    let expected = u32::from_be_bytes([deflate[tr], deflate[tr + 1], deflate[tr + 2], deflate[tr + 3]]);
+    if png_adler32(&out) != expected {
+        return Err("PNG zlib checksum mismatch".to_owned());
+    }
+    Ok(out)
+}
+
+fn png_defilter(kind: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> R<()> {
+    let n = cur.len();
+    match kind {
+        0 => {}
+        1 => {
+            for x in bpp..n {
+                cur[x] = cur[x].wrapping_add(cur[x - bpp]);
+            }
+        }
+        2 => {
+            for x in 0..n {
+                cur[x] = cur[x].wrapping_add(prev[x]);
+            }
+        }
+        3 => {
+            for x in 0..n {
+                let l = if x >= bpp { u32::from(cur[x - bpp]) } else { 0 };
+                let u = u32::from(prev[x]);
+                cur[x] = cur[x].wrapping_add(((l + u) / 2) as u8);
+            }
+        }
+        4 => {
+            for x in 0..n {
+                let l = if x >= bpp { i32::from(cur[x - bpp]) } else { 0 };
+                let u = i32::from(prev[x]);
+                let ul = if x >= bpp { i32::from(prev[x - bpp]) } else { 0 };
+                let p = l + u - ul;
+                let (pa, pb, pc) = ((p - l).abs(), (p - u).abs(), (p - ul).abs());
+                let pr = if pa <= pb && pa <= pc { l } else if pb <= pc { u } else { ul };
+                cur[x] = cur[x].wrapping_add(pr as u8);
+            }
+        }
+        _ => return Err(format!("PNG unsupported filter type {kind}")),
+    }
+    Ok(())
+}
+
+fn png_sample(
+    row: &[u8],
+    x: u32,
+    color: u8,
+    channels: u8,
+    depth: u8,
+    palette: &[u8],
+    trns: Option<&[u8]>,
+) -> R<[u8; 4]> {
+    let (d, c) = (usize::from(depth), usize::from(channels));
+    let read_bits = |bit: usize, bits: usize| -> R<u32> {
+        let mut v = 0u32;
+        for b in 0..bits {
+            let pos = bit + b;
+            let src = *row.get(pos / 8).ok_or_else(|| "PNG sample truncated".to_owned())?;
+            v = (v << 1) | u32::from((src >> (7 - (pos % 8))) & 1);
+        }
+        Ok(v)
+    };
+    let scale = |v: u32| -> u8 {
+        match depth {
+            16 => (v >> 8) as u8,
+            8 => v as u8,
+            4 => (v * 17) as u8,
+            2 => (v * 85) as u8,
+            _ => (v * 255) as u8,
+        }
+    };
+    let base = x as usize * c * d;
+    match color {
+        0 => {
+            let v = read_bits(base, d)?;
+            let g = scale(v);
+            let a = trns
+                .filter(|t| t.len() == 2 && u32::from(u16::from_be_bytes([t[0], t[1]])) == v)
+                .map_or(255, |_| 0);
+            Ok([g, g, g, a])
+        }
+        2 => {
+            let (r, g, b) = (read_bits(base, d)?, read_bits(base + d, d)?, read_bits(base + 2 * d, d)?);
+            let a = trns
+                .filter(|t| {
+                    t.len() == 6
+                        && u32::from(u16::from_be_bytes([t[0], t[1]])) == r
+                        && u32::from(u16::from_be_bytes([t[2], t[3]])) == g
+                        && u32::from(u16::from_be_bytes([t[4], t[5]])) == b
+                })
+                .map_or(255, |_| 0);
+            Ok([scale(r), scale(g), scale(b), a])
+        }
+        3 => {
+            let idx = read_bits(base, d)? as usize;
+            let s = idx * 3;
+            if s + 2 >= palette.len() {
+                return Err("PNG palette index out of range".to_owned());
+            }
+            let a = trns.and_then(|t| t.get(idx).copied()).unwrap_or(255);
+            Ok([palette[s], palette[s + 1], palette[s + 2], a])
+        }
+        4 => {
+            let g = scale(read_bits(base, d)?);
+            let a = scale(read_bits(base + d, d)?);
+            Ok([g, g, g, a])
+        }
+        6 => Ok([
+            scale(read_bits(base, d)?),
+            scale(read_bits(base + d, d)?),
+            scale(read_bits(base + 2 * d, d)?),
+            scale(read_bits(base + 3 * d, d)?),
+        ]),
+        _ => Err("PNG unsupported colour type".to_owned()),
+    }
+}
+
+/// Decode a PNG byte stream into `(width, height, rgba_bytes)` in pure Rust.
+pub fn decode_png_rgba(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    if data.len() < 8 || data[..8] != PNG_SIG {
+        return Err("image is not a valid PNG".to_owned());
+    }
+    let mut off = 8usize;
+    let (mut w, mut h) = (0u32, 0u32);
+    let (mut depth, mut color, mut comp, mut filt, mut interlace) = (0u8, 0u8, 0u8, 0u8, 0u8);
+    let mut palette = Vec::new();
+    let mut trns = None;
+    let mut compressed = Vec::new();
+    let mut ended = false;
+    let max_bytes: usize = 256 * 1024 * 1024;
+    for _ in 0..8_192 {
+        if off + 12 > data.len() {
+            return Err("PNG chunk header truncated".to_owned());
+        }
+        let len = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let kind = [data[off + 4], data[off + 5], data[off + 6], data[off + 7]];
+        if off + 12 + len > data.len() {
+            return Err("PNG chunk payload truncated".to_owned());
+        }
+        let payload = &data[off + 8..off + 8 + len];
+        let crc = u32::from_be_bytes([
+            data[off + 8 + len],
+            data[off + 9 + len],
+            data[off + 10 + len],
+            data[off + 11 + len],
+        ]);
+        if png_crc32(&kind, payload) != crc {
+            return Err("PNG chunk CRC mismatch".to_owned());
+        }
+        match &kind {
+            b"IHDR" => {
+                if len != 13 {
+                    return Err("PNG IHDR invalid length".to_owned());
+                }
+                w = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                h = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                depth = payload[8];
+                color = payload[9];
+                comp = payload[10];
+                filt = payload[11];
+                interlace = payload[12];
+            }
+            b"PLTE" => {
+                if len % 3 != 0 || len > 768 {
+                    return Err("PNG PLTE malformed".to_owned());
+                }
+                palette = payload.to_vec();
+            }
+            b"tRNS" => trns = Some(payload.to_vec()),
+            b"IDAT" => {
+                if compressed.len().saturating_add(len) > max_bytes {
+                    return Err("PNG compressed stream exceeds budget".to_owned());
+                }
+                compressed.extend_from_slice(payload);
+            }
+            b"IEND" => {
+                ended = true;
+                break;
+            }
+            _ => {}
+        }
+        off += 12 + len;
+    }
+    if !ended || w == 0 || h == 0 || comp != 0 || filt != 0 || interlace > 1 {
+        return Err("PNG header or structure unsupported".to_owned());
+    }
+    let channels: u8 = match color {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err("PNG colour type unsupported".to_owned()),
+    };
+    if color == 3 && palette.is_empty() {
+        return Err("PNG indexed image missing palette".to_owned());
+    }
+    let out_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n <= max_bytes)
+        .ok_or_else(|| "PNG image dimensions exceed decode budget".to_owned())?;
+    let raw = png_inflate(&compressed, max_bytes)?;
+    let bpp = (usize::from(channels) * usize::from(depth)).div_ceil(8).max(1);
+    let mut rgba = vec![0u8; out_len];
+    let mut input = 0usize;
+    if interlace == 0 {
+        let stride = (w as usize * usize::from(channels) * usize::from(depth)).div_ceil(8);
+        let need = (stride + 1).checked_mul(h as usize).ok_or_else(|| "PNG overflow".to_owned())?;
+        if raw.len() < need {
+            return Err("PNG scanline data truncated".to_owned());
+        }
+        let mut prev = vec![0u8; stride];
+        let mut cur = vec![0u8; stride];
+        for y in 0..h {
+            let fk = raw[input];
+            input += 1;
+            cur.copy_from_slice(&raw[input..input + stride]);
+            input += stride;
+            png_defilter(fk, &mut cur, &prev, bpp)?;
+            for x in 0..w {
+                let px = png_sample(&cur, x, color, channels, depth, &palette, trns.as_deref())?;
+                let dst = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&px);
+            }
+            prev.copy_from_slice(&cur);
+        }
+    } else {
+        const ADAM7: [(u32, u32, u32, u32); 7] = [
+            (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+            (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+        ];
+        for (x0, y0, dx, dy) in ADAM7 {
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let pw = (w - x0).div_ceil(dx);
+            let ph = (h - y0).div_ceil(dy);
+            let stride = (pw as usize * usize::from(channels) * usize::from(depth)).div_ceil(8);
+            let need = (stride + 1).checked_mul(ph as usize).ok_or_else(|| "PNG overflow".to_owned())?;
+            if input.saturating_add(need) > raw.len() {
+                return Err("PNG interlaced scanlines truncated".to_owned());
+            }
+            let mut prev = vec![0u8; stride];
+            let mut cur = vec![0u8; stride];
+            for py in 0..ph {
+                let fk = raw[input];
+                input += 1;
+                cur.copy_from_slice(&raw[input..input + stride]);
+                input += stride;
+                png_defilter(fk, &mut cur, &prev, bpp)?;
+                let y = y0 + py * dy;
+                for px_i in 0..pw {
+                    let px = png_sample(&cur, px_i, color, channels, depth, &palette, trns.as_deref())?;
+                    let x = x0 + px_i * dx;
+                    let dst = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&px);
+                }
+                prev.copy_from_slice(&cur);
+            }
+        }
+    }
+    Ok((w, h, rgba))
 }

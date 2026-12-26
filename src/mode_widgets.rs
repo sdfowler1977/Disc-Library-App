@@ -20,7 +20,7 @@
 //!
 //! The binding is standalone: it carries its own document reading, slot
 //! checks and digest recomputation, and it is verified with
-//! `rustc --test --edition 2021 src/dazzle_mode_widgets.rs` with no
+//! `rustc --test --edition 2021 src/mode_widgets.rs` with no
 //! external crates. The declarations are embedded, so a changed file fails
 //! the checks here rather than drifting apart from the binding.
 

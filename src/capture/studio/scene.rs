@@ -9,7 +9,10 @@
 
 use serde_json::{json, Value};
 
-use super::filters::{ChromaKey, ColorCorrection, FitMode};
+use super::filters::{
+    ChromaKey, ColorCorrection, ColorKey, FitMode, LayerBlendMode, LayerFilter, LumaKey,
+    MaskBlendType, ToneMapMethod,
+};
 use super::super::frame::R;
 use super::sources::SourceKind;
 use crate::queue;
@@ -31,7 +34,8 @@ pub struct SourceSpec {
     pub id: String,
 }
 
-/// One layer of a scene: a source, where it sits, and its filters.
+/// One layer of a scene: a source, where it sits, its blend/transform state,
+/// and its ordered OBS-parity video filter chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub name: String,
@@ -41,6 +45,13 @@ pub struct Layer {
     pub fit: FitMode,
     pub chroma_key: Option<ChromaKey>,
     pub color: Option<ColorCorrection>,
+    pub opacity: f32,
+    pub blend_mode: LayerBlendMode,
+    pub rotation_degrees: f32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub locked: bool,
+    pub filters: Vec<LayerFilter>,
 }
 
 impl Layer {
@@ -59,6 +70,13 @@ impl Layer {
             fit: FitMode::Fit,
             chroma_key: None,
             color: None,
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            rotation_degrees: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            locked: false,
+            filters: Vec::new(),
         }
     }
 
@@ -66,11 +84,20 @@ impl Layer {
         if self.transform.width == 0 || self.transform.height == 0 {
             return Err(format!("The layer '{}' has no extent", self.name));
         }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err(format!("The layer '{}' opacity must be between 0 and 1", self.name));
+        }
+        if !self.rotation_degrees.is_finite() {
+            return Err(format!("The layer '{}' rotation must be finite", self.name));
+        }
         if let Some(key) = &self.chroma_key {
             key.validate()?;
         }
         if let Some(color) = &self.color {
             color.validate()?;
+        }
+        for filter in &self.filters {
+            filter.validate()?;
         }
         Ok(())
     }
@@ -282,6 +309,7 @@ impl Layer {
                 "saturation": cc.saturation,
             })
         });
+        let filters: Vec<Value> = self.filters.iter().map(layer_filter_to_json).collect();
         json!({
             "name": self.name,
             "source": {
@@ -296,6 +324,13 @@ impl Layer {
             "fit": self.fit.name(),
             "chroma_key": chroma_key,
             "color": color,
+            "opacity": self.opacity,
+            "blend_mode": self.blend_mode.name(),
+            "rotation_degrees": self.rotation_degrees,
+            "flip_horizontal": self.flip_horizontal,
+            "flip_vertical": self.flip_vertical,
+            "locked": self.locked,
+            "filters": filters,
         })
     }
 
@@ -384,6 +419,36 @@ impl Layer {
                 })
             }
         };
+        let opacity = value.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let blend_mode = match value.get("blend_mode").and_then(Value::as_str) {
+            Some(bm) => LayerBlendMode::parse(bm)
+                .ok_or(format!("The layer '{name}' names an unknown blend_mode: {bm}"))?,
+            None => LayerBlendMode::Normal,
+        };
+        let rotation_degrees = value
+            .get("rotation_degrees")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let flip_horizontal = value
+            .get("flip_horizontal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let flip_vertical = value
+            .get("flip_vertical")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let locked = value.get("locked").and_then(Value::as_bool).unwrap_or(false);
+        let filters = match value.get("filters") {
+            Some(Value::Array(items)) => {
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    parsed.push(layer_filter_from_json(item, &name)?);
+                }
+                parsed
+            }
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => return Err(format!("The layer '{name}' filters field must be an array")),
+        };
         let layer = Self {
             name,
             source: SourceSpec { kind, id },
@@ -392,10 +457,283 @@ impl Layer {
             fit,
             chroma_key,
             color,
+            opacity,
+            blend_mode,
+            rotation_degrees,
+            flip_horizontal,
+            flip_vertical,
+            locked,
+            filters,
         };
         layer.validate()?;
         Ok(layer)
     }
+}
+
+fn layer_filter_to_json(filter: &LayerFilter) -> Value {
+    match filter {
+        LayerFilter::ChromaKey {
+            color,
+            similarity,
+            smoothness,
+            spill,
+            opacity,
+        } => json!({
+            "kind": "chroma_key",
+            "color": color,
+            "similarity": similarity,
+            "smoothness": smoothness,
+            "spill": spill,
+            "opacity": opacity,
+        }),
+        LayerFilter::ColorKey(k) => json!({
+            "kind": "color_key",
+            "color": k.color,
+            "similarity": k.similarity,
+            "smoothness": k.smoothness,
+            "opacity": k.opacity,
+        }),
+        LayerFilter::LumaKey(k) => json!({
+            "kind": "luma_key",
+            "luma_min": k.luma_min,
+            "luma_min_smooth": k.luma_min_smooth,
+            "luma_max": k.luma_max,
+            "luma_max_smooth": k.luma_max_smooth,
+        }),
+        LayerFilter::ColorCorrection {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+            hue_shift,
+            opacity,
+        } => json!({
+            "kind": "color_correction",
+            "brightness": brightness,
+            "contrast": contrast,
+            "saturation": saturation,
+            "gamma": gamma,
+            "hue_shift": hue_shift,
+            "opacity": opacity,
+        }),
+        LayerFilter::ApplyLut { lut_path, amount } => json!({
+            "kind": "apply_lut",
+            "lut_path": lut_path,
+            "amount": amount,
+        }),
+        LayerFilter::CropPad {
+            left,
+            top,
+            right,
+            bottom,
+            pad_left,
+            pad_top,
+            pad_right,
+            pad_bottom,
+            fill_color,
+        } => json!({
+            "kind": "crop_pad",
+            "left": left,
+            "top": top,
+            "right": right,
+            "bottom": bottom,
+            "pad_left": pad_left,
+            "pad_top": pad_top,
+            "pad_right": pad_right,
+            "pad_bottom": pad_bottom,
+            "fill_color": fill_color,
+        }),
+        LayerFilter::ScaleAspect {
+            width,
+            height,
+            filter,
+        } => json!({
+            "kind": "scale_aspect",
+            "width": width,
+            "height": height,
+            "filter": filter,
+        }),
+        LayerFilter::Sharpen { amount } => json!({
+            "kind": "sharpen",
+            "amount": amount,
+        }),
+        LayerFilter::Scroll {
+            horizontal_speed,
+            vertical_speed,
+            loop_wrap,
+        } => json!({
+            "kind": "scroll",
+            "horizontal_speed": horizontal_speed,
+            "vertical_speed": vertical_speed,
+            "loop_wrap": loop_wrap,
+        }),
+        LayerFilter::ImageMaskBlend {
+            mode,
+            mask_path,
+            color,
+            opacity,
+        } => json!({
+            "kind": "image_mask_blend",
+            "mode": mode.name(),
+            "mask_path": mask_path,
+            "color": color,
+            "opacity": opacity,
+        }),
+        LayerFilter::RenderDelay { delay_ms } => json!({
+            "kind": "render_delay",
+            "delay_ms": delay_ms,
+        }),
+        LayerFilter::HdrToneMapping {
+            method,
+            sdr_white_nits,
+            hdr_peak_nits,
+        } => json!({
+            "kind": "hdr_tone_mapping",
+            "method": method.name(),
+            "sdr_white_nits": sdr_white_nits,
+            "hdr_peak_nits": hdr_peak_nits,
+        }),
+    }
+}
+
+fn parse_bgra_array(value: &Value, default: [u8; 4]) -> [u8; 4] {
+    let Some(arr) = value.as_array() else {
+        return default;
+    };
+    if arr.len() != 4 {
+        return default;
+    }
+    let mut out = default;
+    for (slot, item) in out.iter_mut().zip(arr.iter()) {
+        *slot = item.as_u64().unwrap_or(0).min(255) as u8;
+    }
+    out
+}
+
+fn layer_filter_from_json(v: &Value, layer_name: &str) -> R<LayerFilter> {
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("The layer '{layer_name}' filter holds no kind"))?;
+    let f32_or = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
+    let u32_or = |k: &str, d: u32| v.get(k).and_then(Value::as_u64).unwrap_or(u64::from(d)) as u32;
+    let filter = match kind {
+        "chroma_key" => LayerFilter::ChromaKey {
+            color: v
+                .get("color")
+                .map(|c| parse_bgra_array(c, [0, 255, 0, 255]))
+                .unwrap_or([0, 255, 0, 255]),
+            similarity: f32_or("similarity", 0.2),
+            smoothness: f32_or("smoothness", 0.1),
+            spill: f32_or("spill", 0.1),
+            opacity: f32_or("opacity", 1.0),
+        },
+        "color_key" => LayerFilter::ColorKey(ColorKey {
+            color: v
+                .get("color")
+                .map(|c| parse_bgra_array(c, [0, 255, 0, 255]))
+                .unwrap_or([0, 255, 0, 255]),
+            similarity: f32_or("similarity", 0.2),
+            smoothness: f32_or("smoothness", 0.1),
+            opacity: f32_or("opacity", 1.0),
+        }),
+        "luma_key" => LayerFilter::LumaKey(LumaKey {
+            luma_min: f32_or("luma_min", 0.0),
+            luma_min_smooth: f32_or("luma_min_smooth", 0.0),
+            luma_max: f32_or("luma_max", 1.0),
+            luma_max_smooth: f32_or("luma_max_smooth", 0.0),
+        }),
+        "color_correction" => LayerFilter::ColorCorrection {
+            brightness: f32_or("brightness", 0.0),
+            contrast: f32_or("contrast", 1.0),
+            saturation: f32_or("saturation", 1.0),
+            gamma: f32_or("gamma", 1.0),
+            hue_shift: f32_or("hue_shift", 0.0),
+            opacity: f32_or("opacity", 1.0),
+        },
+        "apply_lut" => LayerFilter::ApplyLut {
+            lut_path: v
+                .get("lut_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            amount: f32_or("amount", 1.0),
+        },
+        "crop_pad" => LayerFilter::CropPad {
+            left: u32_or("left", 0),
+            top: u32_or("top", 0),
+            right: u32_or("right", 0),
+            bottom: u32_or("bottom", 0),
+            pad_left: u32_or("pad_left", 0),
+            pad_top: u32_or("pad_top", 0),
+            pad_right: u32_or("pad_right", 0),
+            pad_bottom: u32_or("pad_bottom", 0),
+            fill_color: v
+                .get("fill_color")
+                .map(|c| parse_bgra_array(c, [0, 0, 0, 255]))
+                .unwrap_or([0, 0, 0, 255]),
+        },
+        "scale_aspect" => LayerFilter::ScaleAspect {
+            width: u32_or("width", 1920),
+            height: u32_or("height", 1080),
+            filter: v
+                .get("filter")
+                .and_then(Value::as_str)
+                .unwrap_or("bicubic")
+                .to_owned(),
+        },
+        "sharpen" => LayerFilter::Sharpen {
+            amount: f32_or("amount", 0.25),
+        },
+        "scroll" => LayerFilter::Scroll {
+            horizontal_speed: f32_or("horizontal_speed", 0.0),
+            vertical_speed: f32_or("vertical_speed", 0.0),
+            loop_wrap: v.get("loop_wrap").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "image_mask_blend" => {
+            let mode_name = v
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("alpha_color");
+            let mode = MaskBlendType::parse(mode_name).ok_or_else(|| {
+                format!("The layer '{layer_name}' image_mask_blend has unknown mode '{mode_name}'")
+            })?;
+            LayerFilter::ImageMaskBlend {
+                mode,
+                mask_path: v
+                    .get("mask_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                color: v
+                    .get("color")
+                    .map(|c| parse_bgra_array(c, [255, 255, 255, 255]))
+                    .unwrap_or([255, 255, 255, 255]),
+                opacity: f32_or("opacity", 1.0),
+            }
+        }
+        "render_delay" => LayerFilter::RenderDelay {
+            delay_ms: u32_or("delay_ms", 0),
+        },
+        "hdr_tone_mapping" => {
+            let mname = v.get("method").and_then(Value::as_str).unwrap_or("reinhard");
+            let method = ToneMapMethod::parse(mname).ok_or_else(|| {
+                format!("The layer '{layer_name}' hdr_tone_mapping has unknown method '{mname}'")
+            })?;
+            LayerFilter::HdrToneMapping {
+                method,
+                sdr_white_nits: f32_or("sdr_white_nits", 203.0),
+                hdr_peak_nits: f32_or("hdr_peak_nits", 1000.0),
+            }
+        }
+        other => {
+            return Err(format!(
+                "The layer '{layer_name}' names an unknown filter kind: {other}"
+            ))
+        }
+    };
+    filter.validate()?;
+    Ok(filter)
 }
 
 #[cfg(test)]

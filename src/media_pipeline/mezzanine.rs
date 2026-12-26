@@ -25,6 +25,145 @@ pub struct Yuv422p10Frame {
     pub cr: Vec<u16>,
 }
 
+impl Yuv422p10Frame {
+    /// Approximate heap byte footprint for R16 memory budget accounting.
+    pub fn byte_len(&self) -> usize {
+        (self.y.len() + self.cb.len() + self.cr.len()) * std::mem::size_of::<u16>()
+    }
+
+    /// Crop this planar 10-bit 4:2:2 picture directly in 10-bit YCbCr space
+    /// without ever down-converting through 8-bit RGB24.
+    pub fn crop(&self, x0: usize, y0: usize, crop_w: usize, crop_h: usize) -> R<Self> {
+        if crop_w < 2 || crop_h < 2 || crop_w % 2 != 0 {
+            return Err(format!(
+                "10-bit 4:2:2 crop requires even width >= 2 and height >= 2 (got {crop_w}x{crop_h})"
+            ));
+        }
+        if x0.checked_add(crop_w).is_none_or(|e| e > self.width)
+            || y0.checked_add(crop_h).is_none_or(|e| e > self.height)
+        {
+            return Err(format!(
+                "10-bit crop ({x0},{y0},{crop_w}x{crop_h}) lies outside {}x{} picture",
+                self.width, self.height
+            ));
+        }
+        let src_cw = self.width / 2;
+        let dst_cw = crop_w / 2;
+        let mut y = Vec::with_capacity(crop_w * crop_h);
+        let mut cb = Vec::with_capacity(dst_cw * crop_h);
+        let mut cr = Vec::with_capacity(dst_cw * crop_h);
+
+        for row in 0..crop_h {
+            let sy = y0 + row;
+            let y_start = sy * self.width + x0;
+            y.extend_from_slice(&self.y[y_start..y_start + crop_w]);
+            let c_row = sy * src_cw;
+            if x0 % 2 == 0 {
+                let cx0 = x0 / 2;
+                cb.extend_from_slice(&self.cb[c_row + cx0..c_row + cx0 + dst_cw]);
+                cr.extend_from_slice(&self.cr[c_row + cx0..c_row + cx0 + dst_cw]);
+            } else {
+                // Odd horizontal crop start: resample 4:2:2 chroma in native 10-bit u16 precision.
+                let cx0 = x0 / 2;
+                for cx in 0..dst_cw {
+                    let i0 = (cx0 + cx).min(src_cw - 1);
+                    let i1 = (i0 + 1).min(src_cw - 1);
+                    cb.push(((u32::from(self.cb[c_row + i0]) + u32::from(self.cb[c_row + i1]) + 1) >> 1) as u16);
+                    cr.push(((u32::from(self.cr[c_row + i0]) + u32::from(self.cr[c_row + i1]) + 1) >> 1) as u16);
+                }
+            }
+        }
+        Ok(Self {
+            width: crop_w,
+            height: crop_h,
+            y,
+            cb,
+            cr,
+        })
+    }
+}
+
+/// Convert packed high-bit-depth RGB (`u16` samples in `0..=maxval`, e.g.
+/// 10-bit `1023` or 16-bit `65535`) directly to studio-range 10-bit 4:2:2
+/// YCbCr without passing through an 8-bit working surface.
+pub fn rgb16_to_yuv422p10(
+    rgb16: &[u16],
+    maxval: u16,
+    width: usize,
+    height: usize,
+) -> R<Yuv422p10Frame> {
+    if width < 2 || height < 2 || width % 2 != 0 {
+        return Err(format!(
+            "10-bit 4:2:2 requires even width >= 2 and height >= 2 (got {width}x{height})"
+        ));
+    }
+    if maxval == 0 {
+        return Err("maxval must be positive".into());
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if rgb16.len() != expected {
+        return Err(format!(
+            "RGB16 buffer length mismatch: got {}, expected {expected}",
+            rgb16.len()
+        ));
+    }
+    let (kr, kb) = if height >= 720 {
+        (0.2126f64, 0.0722f64)
+    } else {
+        (0.299f64, 0.114f64)
+    };
+    let kg = 1.0 - kr - kb;
+    let cb_scale = 896.0 / (2.0 * (1.0 - kb));
+    let cr_scale = 896.0 / (2.0 * (1.0 - kr));
+    let inv_max = 1.0 / f64::from(maxval);
+
+    let cw = width / 2;
+    let mut y = vec![64u16; width * height];
+    let mut cb = vec![512u16; cw * height];
+    let mut cr = vec![512u16; cw * height];
+
+    for py in 0..height {
+        let row = py * width * 3;
+        for cx in 0..cw {
+            let p0 = row + (cx * 2) * 3;
+            let p1 = p0 + 3;
+            let r0 = f64::from(rgb16[p0]) * inv_max;
+            let g0 = f64::from(rgb16[p0 + 1]) * inv_max;
+            let b0 = f64::from(rgb16[p0 + 2]) * inv_max;
+            let r1 = f64::from(rgb16[p1]) * inv_max;
+            let g1 = f64::from(rgb16[p1 + 1]) * inv_max;
+            let b1 = f64::from(rgb16[p1 + 2]) * inv_max;
+
+            let y0_lin = kr * r0 + kg * g0 + kb * b0;
+            let y1_lin = kr * r1 + kg * g1 + kb * b1;
+            y[py * width + cx * 2] = (64.0 + 876.0 * y0_lin).round().clamp(64.0, 940.0) as u16;
+            y[py * width + cx * 2 + 1] =
+                (64.0 + 876.0 * y1_lin).round().clamp(64.0, 940.0) as u16;
+
+            let r_avg = 0.5 * (r0 + r1);
+            let b_avg = 0.5 * (b0 + b1);
+            let y_avg = 0.5 * (y0_lin + y1_lin);
+            cb[py * cw + cx] = (512.0 + (b_avg - y_avg) * cb_scale)
+                .round()
+                .clamp(64.0, 960.0) as u16;
+            cr[py * cw + cx] = (512.0 + (r_avg - y_avg) * cr_scale)
+                .round()
+                .clamp(64.0, 960.0) as u16;
+        }
+    }
+
+    Ok(Yuv422p10Frame {
+        width,
+        height,
+        y,
+        cb,
+        cr,
+    })
+}
+
 /// Convert packed 8-bit RGB24 to studio-range 10-bit 4:2:2 YCbCr (`[64..=940]`
 /// luma, `[64..=960]` chroma, preserving full vertical chroma resolution).
 ///

@@ -58,7 +58,7 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -106,6 +106,30 @@ impl<'a> ProductStreamingRuntime<'a> {
             parallel_targets: parallel_targets.max(1),
         }
     }
+
+    /// Resolve a real program picture from either the live Studio bridge or
+    /// the user's persisted active Studio scene collection. Never fabricates a
+    /// synthetic test pattern when neither a live session nor a configured
+    /// scene is present.
+    fn resolve_program_frame_bgra(&self, sequence: u64) -> R<(StudioBgraFrame, &'static str)> {
+        if let Some(studio) = self.live_studio {
+            if let Some(bgra_frame) = studio.latest_program_frame() {
+                if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
+                    return Ok((bgra_frame, "live_studio_program"));
+                }
+            }
+        }
+        let scenes = crate::screen_capture::studio::scene::SceneSet::load().map_err(|_| {
+            "streaming_outputs: no live studio program frame or configured studio scene is available; start studio capture or save an active scene before publishing".to_string()
+        })?;
+        let pts_ms = sequence.saturating_mul(33);
+        let frame =
+            crate::screen_capture::studio::recorder::render_persisted_scene_frame(&scenes, pts_ms)?;
+        if frame.width < 2 || frame.height < 2 {
+            return Err("streaming_outputs: rendered studio scene has invalid dimensions".into());
+        }
+        Ok((frame, "studio_scene"))
+    }
 }
 
 impl StreamingRuntime for ProductStreamingRuntime<'_> {
@@ -128,36 +152,28 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
     }
 
     fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
-        if let Some(studio) = self.live_studio {
-            if let Some(bgra_frame) = studio.latest_program_frame() {
-                if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
-                    let i420 = bgra_to_i420(&bgra_frame.bgra, bgra_frame.width, bgra_frame.height);
-                    let pixels = if bgra_frame.width == width && bgra_frame.height == height {
-                        i420
-                    } else {
-                        rescale_i420_bytes(
-                            &i420,
-                            bgra_frame.width as usize,
-                            bgra_frame.height as usize,
-                            width as usize,
-                            height as usize,
-                        )
-                    };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
-                }
-            }
-        }
-        Ok(generate_structured_i420_frame(sequence, width, height))
+        let (bgra_frame, _source) = self.resolve_program_frame_bgra(sequence)?;
+        let i420 = bgra_to_i420(&bgra_frame.bgra, bgra_frame.width, bgra_frame.height);
+        let pixels = if bgra_frame.width == width && bgra_frame.height == height {
+            i420
+        } else {
+            rescale_i420_bytes(
+                &i420,
+                bgra_frame.width as usize,
+                bgra_frame.height as usize,
+                width as usize,
+                height as usize,
+            )
+        };
+        Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels))
     }
 
     fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
-        let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
-        let source = if live_bgra.is_some() {
-            "live_studio_program"
-        } else {
-            "test_pattern"
-        };
         let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = guard
+            .as_ref()
+            .map_or(0, |st| st.camera.published_frames());
+        let (live_frame, source) = self.resolve_program_frame_bgra(next_seq)?;
         let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
         if needs_reinit {
             let mut cam = disc_library::streaming_outputs::VirtualCamera::new(config.clone())?;
@@ -178,25 +194,18 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             .ok_or("virtual camera ring failed to initialize")?;
         let seq = st.camera.published_frames();
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
-            Some(frame) if frame.width == config.width && frame.height == config.height => {
-                frame.bgra
-            }
-            Some(frame) => {
-                let i420 = bgra_to_i420(&frame.bgra, frame.width, frame.height);
-                let scaled = rescale_i420_bytes(
-                    &i420,
-                    frame.width as usize,
-                    frame.height as usize,
-                    config.width as usize,
-                    config.height as usize,
-                );
-                i420_to_bgra(&scaled, config.width, config.height)
-            }
-            None => {
-                let i420 = generate_structured_i420_frame(seq, config.width, config.height);
-                i420_to_bgra(i420.as_slice(), config.width, config.height)
-            }
+        let bgra_bytes = if live_frame.width == config.width && live_frame.height == config.height {
+            live_frame.bgra
+        } else {
+            let i420 = bgra_to_i420(&live_frame.bgra, live_frame.width, live_frame.height);
+            let scaled = rescale_i420_bytes(
+                &i420,
+                live_frame.width as usize,
+                live_frame.height as usize,
+                config.width as usize,
+                config.height as usize,
+            );
+            i420_to_bgra(&scaled, config.width, config.height)
         };
         let frame_pixels = match format {
             PixelFormat::Rgba => {
@@ -1549,42 +1558,22 @@ fn length_prefixed_to_annex_b(sample: &[u8], param_sets: &[Vec<u8>]) -> Vec<u8> 
 }
 
 // ---------------------------------------------------------------------------
-// Pixel format conversion & structured program frame helpers
+// Pixel format conversion helpers
 // ---------------------------------------------------------------------------
 
-fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Frame {
+#[cfg(test)]
+fn test_i420_frame(sequence: u64, width: u32, height: u32) -> Frame {
     let w = width as usize;
     let h = height as usize;
     let uv_w = w / 2;
     let uv_h = h / 2;
     let mut pixels = vec![128u8; w * h + 2 * uv_w * uv_h];
-    // 8-bar SMPTE color bars with a moving horizontal scan bar so temporal
-    // prediction and bitrates exercise real spatial + motion content.
-    const BARS_YUV: [(u8, u8, u8); 8] = [
-        (235, 128, 128), // white
-        (210, 16, 146),  // yellow
-        (170, 166, 16),  // cyan
-        (145, 54, 34),   // green
-        (106, 202, 222), // magenta
-        (81, 90, 240),   // red
-        (41, 240, 110),  // blue
-        (16, 128, 128),  // black
-    ];
     let shift = ((sequence as usize).saturating_mul(11)) % w.max(1);
     for row in 0..h {
         let row_off = row * w;
         for col in 0..w {
-            let bar = (((col + shift) * 8) / w.max(1)) & 7;
-            pixels[row_off + col] = BARS_YUV[bar].0;
-        }
-    }
-    let u_off = w * h;
-    let v_off = u_off + uv_w * uv_h;
-    for row in 0..uv_h {
-        for col in 0..uv_w {
-            let bar = ((((col * 2) + shift) * 8) / w.max(1)) & 7;
-            pixels[u_off + row * uv_w + col] = BARS_YUV[bar].1;
-            pixels[v_off + row * uv_w + col] = BARS_YUV[bar].2;
+            pixels[row_off + col] =
+                (32u32 + ((((col + shift) % w.max(1)) * 200) / w.max(1)) as u32).min(235) as u8;
         }
     }
     Frame::new(sequence, width, height, PixelFormat::I420, pixels)
@@ -2118,7 +2107,7 @@ mod tests {
         )
         .unwrap();
         for seq in 0..3u64 {
-            let frame = generate_structured_i420_frame(seq, 64, 48);
+            let frame = test_i420_frame(seq, 64, 48);
             sink.submit(&frame).unwrap();
         }
         let neg = sink.negotiation().expect("negotiation metadata");

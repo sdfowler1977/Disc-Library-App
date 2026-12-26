@@ -2034,10 +2034,60 @@ fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
                 ),
             );
         }
-        "station_remove" | "wishlist_remove" | "podcast_unsubscribe" => {
+        "station_remove" | "wishlist_remove" | "podcast_unsubscribe" | "timer_remove" => {
             push_wrapped(
                 &mut lines,
                 format!("Removed: {}", response["removed"].as_str().unwrap_or("")),
+            );
+        }
+        "station_search" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Matched {} of {} station(s)",
+                    response["match_count"].as_u64().unwrap_or(0),
+                    response["total_catalog_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "station_catalog_import" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Imported {} station(s)  ·  total {}",
+                    response["imported_count"].as_u64().unwrap_or(0),
+                    response["station_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "station_favorite" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Station {} favorite: {}",
+                    response["id"].as_str().unwrap_or(""),
+                    response["favorite"].as_bool().unwrap_or(false),
+                ),
+            );
+        }
+        "timer_add" | "timer_list" | "timer_run_due" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Timers: {}  ·  Executed: {}",
+                    response["timer_count"].as_u64().unwrap_or(0),
+                    response["executed_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "song_history" | "song_history_clear" | "song_history_export" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Song history entries: {}  ·  Total: {}",
+                    response["entry_count"].as_u64().unwrap_or(0),
+                    response["total_history_count"].as_u64().unwrap_or(0),
+                ),
             );
         }
         "station_list" => {
@@ -4320,7 +4370,7 @@ fn operation_result_lines(
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4502,7 +4552,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -6961,8 +7011,18 @@ impl App {
                 ("radio_podcast", "station_add") => "Add station",
                 ("radio_podcast", "station_remove") => "Del station",
                 ("radio_podcast", "station_list") => "Stations",
+                ("radio_podcast", "station_search") => "Search",
+                ("radio_podcast", "station_catalog_import") => "Import",
+                ("radio_podcast", "station_favorite") => "Favorite",
                 ("radio_podcast", "record_station") => "Record",
                 ("radio_podcast", "record_parallel") => "Rec parallel",
+                ("radio_podcast", "timer_add") => "Add timer",
+                ("radio_podcast", "timer_remove") => "Del timer",
+                ("radio_podcast", "timer_list") => "Timers",
+                ("radio_podcast", "timer_run_due") => "Run timers",
+                ("radio_podcast", "song_history") => "History",
+                ("radio_podcast", "song_history_clear") => "Clr hist",
+                ("radio_podcast", "song_history_export") => "Exp hist",
                 ("radio_podcast", "wishlist_add") => "Add wish",
                 ("radio_podcast", "wishlist_remove") => "Del wish",
                 ("radio_podcast", "wishlist_list") => "Wish list",

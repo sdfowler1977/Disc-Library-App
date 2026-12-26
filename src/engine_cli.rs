@@ -193,7 +193,7 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -413,7 +413,7 @@ pub fn disc_identify_operation(input: &Value) -> R<Value> {
 
 /// Measures one regular file as a drive read session and reports the drive health.
 fn drive_health_of_file(path: &Path) -> R<(Value, u64, Option<String>)> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::new();
+    let mut surface = crate::drive_widgets::DriveHealthSurface::new();
     surface.run("clear", None)?;
     let (sectors, size) = scan_as_read_session(&mut surface, path)?;
     let fault = if sectors == 0 {
@@ -446,7 +446,7 @@ fn drive_health_scan_optical(root: &Path, attempts: u64) -> R<crate::drive_healt
 
 /// The measurement of one drive as a JSON document.
 fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::from_scan(scan);
+    let mut surface = crate::drive_widgets::DriveHealthSurface::from_scan(scan);
     let mut document = health_document(&mut surface)?;
     if let Some(object) = document.as_object_mut() {
         object.insert("name".into(), json!(scan.device.name));
@@ -472,7 +472,7 @@ fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
 /// The document carries both the engine's raw figures and the drive widget
 /// view models derived from the same session, so the CLI, the RPC server and
 /// the GUI show the widget's own lines rather than restating a number.
-fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface) -> R<Value> {
+fn health_document(surface: &mut crate::drive_widgets::DriveHealthSurface) -> R<Value> {
     let report = surface.run("report", None)?;
     let status = surface.condition();
     let retry_rows = surface.retry_rows();
@@ -488,7 +488,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
     let heatmap = health.region_heatmap();
     let gaps = health.splice_gap_audit();
     let advice = health.care_advice();
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut widget_lines = status.lines();
     widget_lines.extend(rate_lines.iter().cloned());
     for row in &gap_rows {
@@ -575,8 +575,8 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
         "report": report,
         "widget": {
             "id": surface.declaration().id,
-            "file": crate::dazzle_drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
-            "contract": crate::dazzle_drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
+            "file": crate::drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
+            "contract": crate::drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
             "commands": declared.iter().map(|(node, command)| json!({
                 "node": node,
                 "command": command,
@@ -625,7 +625,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
 /// Read one file as a drive read session: every sector is one first-pass
 /// read and every group of sectors is one measured read window.
 fn scan_as_read_session(
-    surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface,
+    surface: &mut crate::drive_widgets::DriveHealthSurface,
     path: &Path,
 ) -> R<(u64, u64)> {
     let mut file =
@@ -721,7 +721,7 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -741,14 +741,14 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     // backoff and reserve, exactly as they do for --deliver-network.
     let resolved = operation_input("network_delivery", r#"{"action":"deliver"}"#, false)?;
     let options = delivery_options(&resolved)?;
-    let mut surface = crate::dazzle_drive_widgets::NetworkDeliverySurface::new();
+    let mut surface = crate::drive_widgets::NetworkDeliverySurface::new();
     let recover = json!({ "destination": destination.display().to_string() }).to_string();
     surface.run("recover", Some(&recover))?;
     let receipt = surface.deliver(source, destination, &file_name, Some(options))?;
     let rows = surface.delivery_rows();
     let recoveries = surface.recovery_rows();
     let geometry = surface.geometry()?;
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut lines = surface.status_lines();
     for row in &rows {
         lines.extend(row.lines());
@@ -759,8 +759,8 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     let mut document = delivery_receipt_json(&receipt);
     document["widget"] = json!({
         "id": surface.declaration().id,
-        "file": crate::dazzle_drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
-        "contract": crate::dazzle_drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
+        "file": crate::drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
+        "contract": crate::drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
         "commands": declared.iter().map(|(node, command)| json!({
             "node": node,
             "command": command,
@@ -1857,6 +1857,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "inpaint_iterations",
                     "inpaint_conductance",
                     "inpaint_epsilon",
+                    "repair_passes",
+                    "learning_enabled",
                 ],
                 "remove" => &[
                     "action",
@@ -1897,6 +1899,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "inpaint_iterations",
                     "inpaint_conductance",
                     "inpaint_epsilon",
+                    "repair_passes",
+                    "learning_enabled",
                 ],
                 _ => unreachable!(),
             };
@@ -1928,6 +1932,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "min_bar",
                     "max_bar_percent",
                     "peer_max_shrink_percent",
+                    "repair_passes",
+                    "learning_enabled",
                 ],
                 "apply" => &[
                     "action",
@@ -1953,6 +1959,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "max_bar_percent",
                     "peer_max_shrink_percent",
                     "accepted_crop",
+                    "repair_passes",
+                    "learning_enabled",
                 ],
                 "layout" => &["action", "source", "layout"],
                 _ => unreachable!(),
@@ -2802,7 +2810,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
         Some(path) => PathBuf::from(path),
         None => crate::batch_queue::BatchQueue::default_path(),
     };
-    let surface = crate::dazzle_queue_widgets::BatchQueueSurface::bind(
+    let surface = crate::queue_widgets::BatchQueueSurface::bind(
         crate::batch_queue::BatchQueue::open(&path)?);
     let queue = surface.queue();
     let counts = queue.counts();
@@ -2845,7 +2853,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
 
 /// The answer of one item of the batch queue.
 fn item_json(item: &crate::batch_queue::Item) -> Value {
-    let row = crate::dazzle_queue_widgets::queue_row(item);
+    let row = crate::queue_widgets::queue_row(item);
     let origin = match &item.origin {
         crate::batch_queue::Origin::Disc { drive, volume } => json!({
             "kind": "disc",
@@ -2910,7 +2918,7 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         "size": [facts.width, facts.height],
         "frames": facts.frames,
         "receipt": receipt,
-        "flags": crate::dazzle_queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
+        "flags": crate::queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
             "defect": flag.defect, "receipt": flag.receipt,
             "first": flag.run.map(|run| run.first), "frames": flag.run.map(|run| run.frames),
         })).collect::<Vec<_>>(),
@@ -3773,7 +3781,8 @@ impl FpsSyncMode {
 }
 
 /// The pictures one overlay removal or frame crop request names, with their
-/// geometry, source/target picture rates, and soundtracks.
+/// geometry, source/target picture rates, optional native 10-bit 4:2:2 frames,
+/// and soundtracks.
 struct EngineMedia {
     width: u32,
     height: u32,
@@ -3781,6 +3790,8 @@ struct EngineMedia {
     fps: (u32, u32),
     fps_overridden: bool,
     frames: Vec<Vec<u8>>,
+    frames_10bit: Option<Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>>,
+    source_bit_depth: u8,
     audio: Vec<crate::audio_mastering::Soundtrack>,
     packets: Option<Vec<crate::container_recording::EncodedTrack>>,
     still: bool,
@@ -4685,8 +4696,17 @@ fn engine_ppm_token<'a>(bytes: &'a [u8], at: &mut usize) -> R<&'a str> {
     std::str::from_utf8(&bytes[start..*at]).map_err(|e| e.to_string())
 }
 
-/// A binary P6 PPM picture read into packed RGB24 bytes.
-fn engine_read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
+/// A binary P6 PPM picture (8-bit or high-bit-depth 10..16-bit) read into
+/// packed RGB24 bytes plus optional native 10-bit 4:2:2 YCbCr when `maxval > 255`.
+fn engine_read_ppm_precision(
+    path: &Path,
+) -> R<(
+    u32,
+    u32,
+    Vec<u8>,
+    Option<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>,
+    u8,
+)> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut at = 0;
     if engine_ppm_token(&bytes, &mut at)? != "P6" {
@@ -4701,13 +4721,16 @@ fn engine_read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
     let height = engine_ppm_token(&bytes, &mut at)?
         .parse::<u32>()
         .map_err(|_| "Invalid PPM height")?;
-    if engine_ppm_token(&bytes, &mut at)? != "255" {
-        return Err("Only 8-bit PPM pictures are supported".into());
-    }
+    let maxval = engine_ppm_token(&bytes, &mut at)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid PPM maxval")?;
     if width == 0 || height == 0 {
         return Err("The picture has no size".into());
     }
-    let len = (width as usize)
+    if maxval == 0 || maxval > 65535 {
+        return Err("Unsupported PPM bit depth".into());
+    }
+    let samples = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or("Picture dimensions overflow")?;
@@ -4715,10 +4738,39 @@ fn engine_read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
         return Err("Invalid PPM data separator".into());
     }
     at += 1;
-    if bytes.len() - at != len {
-        return Err("PPM pixel count mismatch".into());
+    let payload = &bytes[at..];
+    if maxval == 255 {
+        if payload.len() != samples {
+            return Err("PPM pixel count mismatch".into());
+        }
+        return Ok((width, height, payload.to_vec(), None, 8));
     }
-    Ok((width, height, bytes[at..].to_vec()))
+    if maxval < 255 {
+        return Err("Only 8-bit or 10..16-bit P6 PPM pictures are supported".into());
+    }
+    let expected_bytes = samples.checked_mul(2).ok_or("Picture dimensions overflow")?;
+    if payload.len() != expected_bytes {
+        return Err("16-bit PPM pixel count mismatch".into());
+    }
+    let mut rgb16 = Vec::with_capacity(samples);
+    let mut rgb8 = Vec::with_capacity(samples);
+    for pair in payload.chunks_exact(2) {
+        let v = u16::from_be_bytes([pair[0], pair[1]]);
+        rgb16.push(v);
+        rgb8.push(((u32::from(v) * 255 + maxval / 2) / maxval).min(255) as u8);
+    }
+    let yuv10 = if width >= 2 && height >= 2 && width % 2 == 0 {
+        Some(disc_library::media_pipeline::mezzanine::rgb16_to_yuv422p10(
+            &rgb16,
+            maxval as u16,
+            width as usize,
+            height as usize,
+        )?)
+    } else {
+        None
+    };
+    let bit_depth = if maxval <= 1023 { 10 } else { 16 };
+    Ok((width, height, rgb8, yuv10, bit_depth))
 }
 
 /// Write a brand new file; an existing path is refused instead of overwritten.
@@ -4816,6 +4868,10 @@ fn engine_load_media(
         frames
             .try_reserve_exact(items.len())
             .map_err(|_| "Memory allocation failed for frame list".to_string())?;
+        let mut frames_10bit: Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame> =
+            Vec::new();
+        let mut all_10bit = true;
+        let mut source_bit_depth = 8u8;
         let mut geometry: Option<(u32, u32)> = None;
         for item in items {
             let text = match item {
@@ -4833,7 +4889,7 @@ fn engine_load_media(
                 }
                 _ => return Err("Each frame must name a non-empty picture path".into()),
             };
-            let (width, height, rgb) = engine_read_ppm(Path::new(text))?;
+            let (width, height, rgb, yuv10, bd) = engine_read_ppm_precision(Path::new(text))?;
             match geometry {
                 Some(expected) if expected != (width, height) => {
                     return Err("All frame pictures must share one size".into())
@@ -4842,6 +4898,12 @@ fn engine_load_media(
                 None => geometry = Some((width, height)),
             }
             frames.push(rgb);
+            source_bit_depth = source_bit_depth.max(bd);
+            if let Some(y10) = yuv10 {
+                frames_10bit.push(y10);
+            } else {
+                all_10bit = false;
+            }
         }
         let (width, height) = geometry.ok_or("frames must carry at least one picture")?;
         let label = format!("{} frames", frames.len());
@@ -4853,6 +4915,8 @@ fn engine_load_media(
                 fps: requested_fps,
                 fps_overridden: false,
                 frames,
+                frames_10bit: (all_10bit && !frames_10bit.is_empty()).then_some(frames_10bit),
+                source_bit_depth,
                 audio: Vec::new(),
                 packets: None,
                 still: false,
@@ -4870,7 +4934,7 @@ fn engine_load_media(
         .extension()
         .is_some_and(|value| value.eq_ignore_ascii_case("ppm"))
     {
-        let (width, height, rgb) = engine_read_ppm(path)?;
+        let (width, height, rgb, yuv10, source_bit_depth) = engine_read_ppm_precision(path)?;
         return Ok((
             EngineMedia {
                 width,
@@ -4879,6 +4943,8 @@ fn engine_load_media(
                 fps: requested_fps,
                 fps_overridden: false,
                 frames: vec![rgb],
+                frames_10bit: yuv10.map(|f| vec![f]),
+                source_bit_depth,
                 audio: Vec::new(),
                 packets: None,
                 still: true,
@@ -4892,14 +4958,21 @@ fn engine_load_media(
         engine_audio_packets(path)
     };
     use crate::media_pipeline::source::{detect, SourceKind};
-    let clip = match detect(path) {
-        Ok(SourceKind::Mp4) => crate::footage::read_mp4_for_edit(path, packets.is_none()),
-        Ok(SourceKind::Matroska) => {
-            crate::legacy_footage::read_matroska_for_edit(path, packets.is_none())
+    let precision_clip = match detect(path) {
+        Ok(SourceKind::Mp4) => {
+            crate::footage::read_mp4_for_edit_precision(path, packets.is_none())
         }
-        _ => crate::footage::read(path),
+        Ok(SourceKind::Matroska) => {
+            crate::legacy_footage::read_matroska_for_edit_precision(path, packets.is_none())
+        }
+        _ => crate::footage::read(path).map(|clip| crate::footage::PrecisionClip {
+            clip,
+            frames_10bit: None,
+            source_bit_depth: 8,
+        }),
     }
     .map_err(|e| format!("{}: {e}", path.display()))?;
+    let clip = precision_clip.clip;
     if clip.frames.is_empty() {
         return Err(format!(
             "{}: the source carries no pictures",
@@ -4934,6 +5007,8 @@ fn engine_load_media(
             fps,
             fps_overridden: explicit_fps,
             frames: clip.frames,
+            frames_10bit: precision_clip.frames_10bit,
+            source_bit_depth: precision_clip.source_bit_depth,
             audio: clip.audio,
             packets,
             still: false,
@@ -4958,7 +5033,7 @@ fn engine_luma_plane(rgb: &[u8]) -> Vec<u8> {
 /// streaming frame production, ingest-ready codecs/rate-control, and
 /// synchronized multi-track audio.
 #[allow(clippy::too_many_arguments)]
-fn engine_write_media_streamed<'a, F>(
+fn engine_write_media_streamed_precision<'a, F>(
     path: &Path,
     format: EngineOutputFormat,
     media: &EngineMedia,
@@ -4969,7 +5044,7 @@ fn engine_write_media_streamed<'a, F>(
     mut produce_frame: F,
 ) -> R<Option<crate::container_recording::ExportSummary>>
 where
-    F: FnMut(usize) -> R<std::borrow::Cow<'a, [u8]>>,
+    F: FnMut(usize) -> R<crate::container_recording::StreamFrame<'a>>,
 {
     if path.exists() {
         return Err(format!("{}: the output already exists", path.display()));
@@ -4983,7 +5058,12 @@ where
         .ok_or("Picture dimensions overflow")?;
     match format {
         EngineOutputFormat::Png => {
-            let first = produce_frame(0)?;
+            let first = match produce_frame(0)? {
+                crate::container_recording::StreamFrame::Rgb24(rgb) => rgb.into_owned(),
+                crate::container_recording::StreamFrame::Yuv422p10(yuv10) => {
+                    disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv10)?
+                }
+            };
             if first.len() != expected {
                 return Err("A processed picture has an invalid RGB24 length".into());
             }
@@ -4998,7 +5078,12 @@ where
             Ok(None)
         }
         EngineOutputFormat::Ppm => {
-            let first = produce_frame(0)?;
+            let first = match produce_frame(0)? {
+                crate::container_recording::StreamFrame::Rgb24(rgb) => rgb.into_owned(),
+                crate::container_recording::StreamFrame::Yuv422p10(yuv10) => {
+                    disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv10)?
+                }
+            };
             if first.len() != expected {
                 return Err("A processed picture has an invalid RGB24 length".into());
             }
@@ -5049,7 +5134,7 @@ where
                 (Some(tracks), true) => crate::container_recording::ExportAudio::Aac(tracks),
                 _ => crate::container_recording::ExportAudio::Pcm(&audio_tracks),
             };
-            let summary = crate::container_recording::write_rgb_container_streamed(
+            let summary = crate::container_recording::write_media_container_streamed(
                 path,
                 container,
                 width as usize,
@@ -5058,11 +5143,38 @@ where
                 export_profile,
                 timeline.frame_map.len(),
                 soundtracks,
+                media.source_bit_depth,
                 produce_frame,
             )?;
             Ok(Some(summary))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn engine_write_media_streamed<'a, F>(
+    path: &Path,
+    format: EngineOutputFormat,
+    media: &EngineMedia,
+    timeline: &PreparedTimeline,
+    width: u32,
+    height: u32,
+    export_profile: &crate::container_recording::ExportVideoProfile,
+    mut produce_frame: F,
+) -> R<Option<crate::container_recording::ExportSummary>>
+where
+    F: FnMut(usize) -> R<std::borrow::Cow<'a, [u8]>>,
+{
+    engine_write_media_streamed_precision(
+        path,
+        format,
+        media,
+        timeline,
+        width,
+        height,
+        export_profile,
+        move |idx| produce_frame(idx).map(crate::container_recording::StreamFrame::Rgb24),
+    )
 }
 
 /// Build the overlay removal settings from a request and its saved defaults.
@@ -5207,6 +5319,55 @@ pub(crate) fn crop_defaults() -> R<crate::frame_crop::Settings> {
     frame_crop_operation_settings(&operation_input("frame_crop", "{}", false)?)
 }
 
+/// Truthful R13 optional AI critic status for recursive semantic repair.
+fn active_ai_critic_status() -> String {
+    let path = crate::ai_providers::config_path(&crate::queue::home());
+    let Ok(registry) = crate::ai_providers::Registry::read(&path) else {
+        return "provider not configured".to_owned();
+    };
+    if !registry.enabled {
+        return "provider not configured".to_owned();
+    }
+    let st = registry.status();
+    if st.usable > 0 {
+        if let Some(p) = registry.providers.iter().find(|p| p.transport_ready()) {
+            return format!("configured ({})", p.id);
+        }
+    }
+    "provider not configured".to_owned()
+}
+
+fn parse_repair_controls(x: &Value, policy_is_yolo: bool) -> R<(usize, bool)> {
+    let default_passes = if policy_is_yolo {
+        crate::semantic_repair::DEFAULT_REPAIR_PASSES + 2
+    } else {
+        crate::semantic_repair::DEFAULT_REPAIR_PASSES
+    };
+    let passes = match strict_opt_int(
+        x,
+        "repair_passes",
+        0,
+        Some(crate::semantic_repair::MAX_REPAIR_PASSES as i64),
+    )? {
+        Some(n) => n as usize,
+        None => default_passes,
+    };
+    let learning_enabled = match x.get("learning_enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("learning_enabled must be a boolean".into()),
+    };
+    Ok((passes, learning_enabled))
+}
+
+fn media_10bit_resident_bytes(media: &EngineMedia) -> u64 {
+    media
+        .frames_10bit
+        .as_ref()
+        .map(|frames| frames.iter().map(|f| f.byte_len() as u64).sum())
+        .unwrap_or(0)
+}
+
 /// The overlay removal operation: `detect` reads the overlay map a real
 /// source carries, `remove` rebuilds the covered pixels in bounded multicore
 /// windows and writes the result as a real media file of the requested
@@ -5260,6 +5421,7 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
         None
     };
 
+    let (repair_passes, learning_enabled) = parse_repair_controls(x, policy.mode.is_yolo())?;
     let (media, source) = engine_load_media(x, true, force_decode_audio)?;
     let w = media.width as usize;
     let h = media.height as usize;
@@ -5267,9 +5429,11 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     let source_bytes = px
         .saturating_mul(3)
         .saturating_mul(media.frames.len() as u64);
+    let frames_10bit_bytes = media_10bit_resident_bytes(&media);
     let audio_bytes = media_audio_resident_bytes(&media);
     let presence_bytes = px.saturating_mul(media.frames.len() as u64);
     let fixed_bytes = source_bytes
+        .saturating_add(frames_10bit_bytes)
         .saturating_add(audio_bytes)
         .saturating_add(presence_bytes)
         .saturating_add(px.saturating_mul(24));
@@ -5290,7 +5454,22 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     };
 
     let exec = ComputeExec(&topology);
-    let clip = crate::overlay_removal::detect_rgb_with_exec(&media.frames, w, h, &settings, &exec)?;
+    let initial_clip =
+        crate::overlay_removal::detect_rgb_with_exec(&media.frames, w, h, &settings, &exec)?;
+    let ai_critic_status = active_ai_critic_status();
+    let state_dir = crate::queue::home();
+    let (clip, settings, repair_report) = crate::semantic_repair::repair_overlay_removal(
+        &media.frames,
+        w,
+        h,
+        initial_clip,
+        &settings,
+        &exec,
+        repair_passes,
+        learning_enabled,
+        &state_dir,
+        &ai_critic_status,
+    )?;
     let regions = clip
         .regions
         .iter()
@@ -5330,6 +5509,7 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
         "still": media.still,
         "region_count": regions.len(),
         "regions": regions,
+        "recursive_repair": crate::semantic_repair::overlay_report_to_json(&repair_report),
         "execution": {
             "device_id": "cpu:0",
             "engine": "cpu-multicore",
@@ -5347,7 +5527,14 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     };
 
     let timeline = prepare_output_timeline(&media, fps_sync, &export_profile)?;
-    let reconstructor = if clip.regions.is_empty() {
+    let native_10bit_export = media.frames_10bit.is_some()
+        && matches!(
+            export_profile.codec,
+            crate::container_recording::ExportVideoCodec::ProRes422
+                | crate::container_recording::ExportVideoCodec::ProRes422Hq
+                | crate::container_recording::ExportVideoCodec::V210
+        );
+    let reconstructor = if clip.regions.is_empty() || native_10bit_export {
         None
     } else {
         Some(crate::overlay_removal::RgbReconstructor::prepare_with_exec(
@@ -5359,53 +5546,108 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     };
 
     let mut cached_window: Option<(usize, Vec<Vec<u8>>)> = None;
+    let mut cached_window_10: Option<(
+        usize,
+        Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>,
+    )> = None;
     let mut counted_source_frames = vec![false; media.frames.len()];
     let mut reconstructed_pixels = 0usize;
 
-    let summary = engine_write_media_streamed(
-        output,
-        format,
-        &media,
-        &timeline,
-        media.width,
-        media.height,
-        &export_profile,
-        |out_idx| {
-            let src_idx = timeline.frame_map[out_idx];
-            let Some(recon) = reconstructor.as_ref() else {
-                return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
-            };
-            let need_reload = match &cached_window {
-                Some((win_start, frames)) => {
-                    src_idx < *win_start || src_idx >= win_start + frames.len()
+    let summary = if native_10bit_export {
+        let frames_10 = media
+            .frames_10bit
+            .as_ref()
+            .ok_or("Missing 10-bit frame buffer")?;
+        engine_write_media_streamed_precision(
+            output,
+            format,
+            &media,
+            &timeline,
+            media.width,
+            media.height,
+            &export_profile,
+            |out_idx| {
+                let src_idx = timeline.frame_map[out_idx];
+                if clip.regions.is_empty() {
+                    return Ok(crate::container_recording::StreamFrame::Yuv422p10(
+                        std::borrow::Cow::Borrowed(&frames_10[src_idx]),
+                    ));
                 }
-                None => true,
-            };
-            if need_reload {
-                let win_start = (src_idx / window_frames) * window_frames;
-                let win_end = (win_start + window_frames).min(media.frames.len());
-                let (rebuilt, changed) = recon.reconstruct_window_with_exec(
-                    win_start,
-                    win_end,
-                    &media.frames,
-                    &clip,
-                    &settings,
-                    &exec,
-                )?;
-                if !counted_source_frames[win_start] {
-                    reconstructed_pixels = reconstructed_pixels.saturating_add(changed);
-                    for flag in &mut counted_source_frames[win_start..win_end] {
-                        *flag = true;
+                let need_reload = match &cached_window_10 {
+                    Some((win_start, frames)) => {
+                        src_idx < *win_start || src_idx >= win_start + frames.len()
                     }
+                    None => true,
+                };
+                if need_reload {
+                    let win_start = (src_idx / window_frames) * window_frames;
+                    let win_end = (win_start + window_frames).min(frames_10.len());
+                    let (rebuilt, changed) =
+                        crate::overlay_removal::reconstruct_yuv422p10_window_with_exec(
+                            win_start, win_end, frames_10, &clip, &settings, &exec,
+                        )?;
+                    if !counted_source_frames[win_start] {
+                        reconstructed_pixels = reconstructed_pixels.saturating_add(changed);
+                        for flag in &mut counted_source_frames[win_start..win_end] {
+                            *flag = true;
+                        }
+                    }
+                    cached_window_10 = Some((win_start, rebuilt));
                 }
-                cached_window = Some((win_start, rebuilt));
-            }
-            let (win_start, frames) = cached_window
-                .as_ref()
-                .ok_or("Missing reconstructed frame window")?;
-            Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
-        },
-    )?;
+                let (win_start, frames) = cached_window_10
+                    .as_ref()
+                    .ok_or("Missing reconstructed 10-bit frame window")?;
+                Ok(crate::container_recording::StreamFrame::Yuv422p10(
+                    std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()),
+                ))
+            },
+        )?
+    } else {
+        engine_write_media_streamed(
+            output,
+            format,
+            &media,
+            &timeline,
+            media.width,
+            media.height,
+            &export_profile,
+            |out_idx| {
+                let src_idx = timeline.frame_map[out_idx];
+                let Some(recon) = reconstructor.as_ref() else {
+                    return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
+                };
+                let need_reload = match &cached_window {
+                    Some((win_start, frames)) => {
+                        src_idx < *win_start || src_idx >= win_start + frames.len()
+                    }
+                    None => true,
+                };
+                if need_reload {
+                    let win_start = (src_idx / window_frames) * window_frames;
+                    let win_end = (win_start + window_frames).min(media.frames.len());
+                    let (rebuilt, changed) = recon.reconstruct_window_with_exec(
+                        win_start,
+                        win_end,
+                        &media.frames,
+                        &clip,
+                        &settings,
+                        &exec,
+                    )?;
+                    if !counted_source_frames[win_start] {
+                        reconstructed_pixels = reconstructed_pixels.saturating_add(changed);
+                        for flag in &mut counted_source_frames[win_start..win_end] {
+                            *flag = true;
+                        }
+                    }
+                    cached_window = Some((win_start, rebuilt));
+                }
+                let (win_start, frames) = cached_window
+                    .as_ref()
+                    .ok_or("Missing reconstructed frame window")?;
+                Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
+            },
+        )?
+    };
 
     let bytes = match &summary {
         Some(s) => s.bytes,
@@ -5429,6 +5671,9 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
             "video_codec": s.video_codec,
             "pixel_format": s.pixel_format,
             "bit_depth": s.bit_depth,
+            "source_bit_depth": s.source_bit_depth,
+            "working_bit_depth": s.working_bit_depth,
+            "precision_preserved": s.precision_preserved,
             "chroma_subsampling": s.chroma_subsampling,
             "rate_control": s.rate_control,
             "passes": s.passes,
@@ -5521,11 +5766,13 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
             None
         };
 
+    let (repair_passes, learning_enabled) = parse_repair_controls(x, policy.mode.is_yolo())?;
     let (media, source) = engine_load_media(x, false, force_decode_audio)?;
     let px = (media.width as u64).saturating_mul(media.height as u64);
     let source_bytes = px
         .saturating_mul(3)
         .saturating_mul(media.frames.len() as u64);
+    let frames_10bit_bytes = media_10bit_resident_bytes(&media);
     let audio_bytes = media_audio_resident_bytes(&media);
     let sample_luma_bytes = px.saturating_mul(
         media
@@ -5534,6 +5781,7 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
             .min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64,
     );
     let fixed_bytes = source_bytes
+        .saturating_add(frames_10bit_bytes)
         .saturating_add(audio_bytes)
         .saturating_add(sample_luma_bytes);
     let window_frames = compute_window_frames(
@@ -5559,10 +5807,70 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
         &settings,
     )?;
     let crop = &clip_crop.crop;
+    let state_dir = crate::queue::home();
+    let ai_critic_status = active_ai_critic_status();
+    let initial_box = [
+        crop.content.x.max(0) as u32,
+        crop.content.y.max(0) as u32,
+        crop.content.width,
+        crop.content.height,
+    ];
+    let effective_passes = if clip_crop.all_black || clip_crop.ambiguous {
+        0
+    } else {
+        repair_passes
+    };
+    let mut repair_report = crate::semantic_repair::repair_frame_crop(
+        &media.frames,
+        media.width,
+        media.height,
+        initial_box,
+        settings.black_luma,
+        settings.black_spread,
+        settings.max_bar_percent,
+        media.source_bit_depth,
+        effective_passes,
+        learning_enabled,
+        &state_dir,
+        &ai_critic_status,
+    );
     let explicit_accepted = x.get("accepted_crop").is_some();
     let content = match x.get("accepted_crop") {
-        None => crop.content,
-        Some(Value::String(bounds)) => crop.accepted_bounds(bounds, &settings)?,
+        None => {
+            if repair_report.improved {
+                crate::frame_crop::CaptureBounds {
+                    x: repair_report.final_crop[0] as i32,
+                    y: repair_report.final_crop[1] as i32,
+                    width: repair_report.final_crop[2],
+                    height: repair_report.final_crop[3],
+                }
+            } else {
+                crop.content
+            }
+        }
+        Some(Value::String(bounds)) => {
+            let parsed = crop.accepted_bounds(bounds, &settings)?;
+            if learning_enabled {
+                let user_box = [
+                    parsed.x.max(0) as u32,
+                    parsed.y.max(0) as u32,
+                    parsed.width,
+                    parsed.height,
+                ];
+                if let Ok(total_entries) = crate::semantic_repair::record_crop_user_correction(
+                    &state_dir,
+                    media.width,
+                    media.height,
+                    media.source_bit_depth,
+                    initial_box,
+                    user_box,
+                ) {
+                    repair_report.learning_recorded = true;
+                    repair_report.memory_entries = total_entries;
+                }
+            }
+            parsed
+        }
         Some(_) => return Err("accepted_crop must be x,y,width,height".into()),
     };
     let cropped = content.width != media.width || content.height != media.height;
@@ -5571,6 +5879,26 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
     } else {
         Value::Null
     };
+    let rec = &clip_crop.compute_receipt;
+    let execution = json!({
+        "device_id": rec.device_id,
+        "device_name": rec.device_name,
+        "engine": rec.engine,
+        "simd_isa": rec.simd_isa,
+        "gpu_attempted": rec.gpu_attempted,
+        "gpu_executed": rec.gpu_executed,
+        "fallback_reason": rec.fallback_reason,
+        "residency_bytes": rec.residency_bytes,
+        "transfer_bytes": rec.transfer_bytes,
+        "elapsed_us": rec.elapsed_us,
+        "threads": clip_crop.workers_used,
+        "resource_mode": policy.mode.key(),
+        "memory_ceiling_bytes": ceiling_json,
+        "reserved_bytes": _budget_guard.reserved_bytes(),
+        "decoded_audio_bytes": audio_bytes,
+        "window_frames": window_frames,
+        "accelerators_enabled": topology.accelerators_enabled,
+    });
     let mut report = json!({
         "operation": "frame_crop",
         "action": action,
@@ -5579,6 +5907,7 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
         "height": media.height,
         "source_width": media.width,
         "source_height": media.height,
+        "source_bit_depth": media.source_bit_depth,
         "frames": media.frames.len(),
         "still": media.still,
         "kind": crop.kind().name(),
@@ -5598,17 +5927,8 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
         "all_black": clip_crop.all_black,
         "ambiguous": clip_crop.ambiguous,
         "representative_frame": clip_crop.representative_frame,
-        "execution": {
-            "device_id": "cpu:0",
-            "engine": "cpu-multicore",
-            "threads": clip_crop.workers_used,
-            "resource_mode": policy.mode.key(),
-            "memory_ceiling_bytes": ceiling_json,
-            "reserved_bytes": _budget_guard.reserved_bytes(),
-            "decoded_audio_bytes": audio_bytes,
-            "window_frames": window_frames,
-            "accelerators_enabled": topology.accelerators_enabled,
-        },
+        "recursive_repair": crate::semantic_repair::crop_report_to_json(&repair_report),
+        "execution": execution,
     });
     let Some((output, format, export_profile, fps_sync)) = apply_target else {
         if settings.peer_max_shrink_percent > 0 && !clip_crop.all_black {
@@ -5666,61 +5986,132 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
     let x0_bytes = (x0 as usize) * 3;
     let identity_crop = x0 == 0 && y0 == 0 && crop_width == media.width && crop_height == media.height;
 
+    let native_10bit_export = media.frames_10bit.is_some()
+        && matches!(
+            export_profile.codec,
+            crate::container_recording::ExportVideoCodec::ProRes422
+                | crate::container_recording::ExportVideoCodec::ProRes422Hq
+                | crate::container_recording::ExportVideoCodec::V210
+        );
     let mut cached_window: Option<(usize, Vec<Vec<u8>>)> = None;
-    let summary = engine_write_media_streamed(
-        output,
-        format,
-        &media,
-        &timeline,
-        crop_width,
-        crop_height,
-        &export_profile,
-        |out_idx| {
-            let src_idx = timeline.frame_map[out_idx];
-            if identity_crop {
-                return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
-            }
-            let need_reload = match &cached_window {
-                Some((win_start, frames)) => {
-                    src_idx < *win_start || src_idx >= win_start + frames.len()
+    let mut cached_window_10: Option<(
+        usize,
+        Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>,
+    )> = None;
+    let summary = if native_10bit_export {
+        let frames_10 = media
+            .frames_10bit
+            .as_ref()
+            .ok_or("Missing 10-bit frame buffer")?;
+        engine_write_media_streamed_precision(
+            output,
+            format,
+            &media,
+            &timeline,
+            crop_width,
+            crop_height,
+            &export_profile,
+            |out_idx| {
+                let src_idx = timeline.frame_map[out_idx];
+                if identity_crop {
+                    return Ok(crate::container_recording::StreamFrame::Yuv422p10(
+                        std::borrow::Cow::Borrowed(&frames_10[src_idx]),
+                    ));
                 }
-                None => true,
-            };
-            if need_reload {
-                let win_start = (src_idx / window_frames) * window_frames;
-                let win_end = (win_start + window_frames).min(media.frames.len());
-                let slice = &media.frames[win_start..win_end];
-                let (cropped_results, _) = crate::media_pipeline::compute::parallel_map(
-                    &topology,
-                    "frame_crop_apply",
-                    slice,
-                    |rgb| -> R<Vec<u8>> {
-                        let mut out = Vec::new();
-                        out.try_reserve_exact(frame_bytes).map_err(|_| {
-                            "frame_crop: memory allocation failed while cropping frame".to_string()
-                        })?;
-                        for row in 0..crop_height as usize {
-                            let start = ((y0 as usize) + row) * src_stride + x0_bytes;
-                            out.extend_from_slice(&rgb[start..start + row_bytes]);
-                        }
-                        Ok(out)
-                    },
-                );
-                let mut rebuilt = Vec::new();
-                rebuilt
-                    .try_reserve_exact(cropped_results.len())
-                    .map_err(|_| "frame_crop: memory allocation failed for window".to_string())?;
-                for item in cropped_results {
-                    rebuilt.push(item?);
+                let need_reload = match &cached_window_10 {
+                    Some((win_start, frames)) => {
+                        src_idx < *win_start || src_idx >= win_start + frames.len()
+                    }
+                    None => true,
+                };
+                if need_reload {
+                    let win_start = (src_idx / window_frames) * window_frames;
+                    let win_end = (win_start + window_frames).min(frames_10.len());
+                    let slice = &frames_10[win_start..win_end];
+                    let (cropped_results, _) = crate::media_pipeline::compute::parallel_map(
+                        &topology,
+                        "frame_crop_apply_10bit",
+                        slice,
+                        |yuv10| {
+                            yuv10.crop(
+                                x0 as usize,
+                                y0 as usize,
+                                crop_width as usize,
+                                crop_height as usize,
+                            )
+                        },
+                    );
+                    let mut rebuilt = Vec::with_capacity(cropped_results.len());
+                    for item in cropped_results {
+                        rebuilt.push(item?);
+                    }
+                    cached_window_10 = Some((win_start, rebuilt));
                 }
-                cached_window = Some((win_start, rebuilt));
-            }
-            let (win_start, frames) = cached_window
-                .as_ref()
-                .ok_or("Missing cropped frame window")?;
-            Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
-        },
-    )?;
+                let (win_start, frames) = cached_window_10
+                    .as_ref()
+                    .ok_or("Missing cropped 10-bit frame window")?;
+                Ok(crate::container_recording::StreamFrame::Yuv422p10(
+                    std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()),
+                ))
+            },
+        )?
+    } else {
+        engine_write_media_streamed(
+            output,
+            format,
+            &media,
+            &timeline,
+            crop_width,
+            crop_height,
+            &export_profile,
+            |out_idx| {
+                let src_idx = timeline.frame_map[out_idx];
+                if identity_crop {
+                    return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
+                }
+                let need_reload = match &cached_window {
+                    Some((win_start, frames)) => {
+                        src_idx < *win_start || src_idx >= win_start + frames.len()
+                    }
+                    None => true,
+                };
+                if need_reload {
+                    let win_start = (src_idx / window_frames) * window_frames;
+                    let win_end = (win_start + window_frames).min(media.frames.len());
+                    let slice = &media.frames[win_start..win_end];
+                    let (cropped_results, _) = crate::media_pipeline::compute::parallel_map(
+                        &topology,
+                        "frame_crop_apply",
+                        slice,
+                        |rgb| -> R<Vec<u8>> {
+                            let mut out = Vec::new();
+                            out.try_reserve_exact(frame_bytes).map_err(|_| {
+                                "frame_crop: memory allocation failed while cropping frame"
+                                    .to_string()
+                            })?;
+                            for row in 0..crop_height as usize {
+                                let start = ((y0 as usize) + row) * src_stride + x0_bytes;
+                                out.extend_from_slice(&rgb[start..start + row_bytes]);
+                            }
+                            Ok(out)
+                        },
+                    );
+                    let mut rebuilt = Vec::new();
+                    rebuilt.try_reserve_exact(cropped_results.len()).map_err(|_| {
+                        "frame_crop: memory allocation failed for window".to_string()
+                    })?;
+                    for item in cropped_results {
+                        rebuilt.push(item?);
+                    }
+                    cached_window = Some((win_start, rebuilt));
+                }
+                let (win_start, frames) = cached_window
+                    .as_ref()
+                    .ok_or("Missing cropped frame window")?;
+                Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
+            },
+        )?
+    };
 
     let bytes = match &summary {
         Some(s) => s.bytes,
@@ -5743,6 +6134,9 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
             "video_codec": s.video_codec,
             "pixel_format": s.pixel_format,
             "bit_depth": s.bit_depth,
+            "source_bit_depth": s.source_bit_depth,
+            "working_bit_depth": s.working_bit_depth,
+            "precision_preserved": s.precision_preserved,
             "chroma_subsampling": s.chroma_subsampling,
             "rate_control": s.rate_control,
             "passes": s.passes,
@@ -7291,7 +7685,7 @@ mod tests {
 
         let dec_logo = crate::footage::read(&logo_mp4).unwrap();
         let dec_removed = crate::footage::read(&removed_mp4).unwrap();
-        let (_, _, ppm_rgb) = engine_read_ppm(&removed_ppm).unwrap();
+        let (_, _, ppm_rgb, _, _) = engine_read_ppm_precision(&removed_ppm).unwrap();
 
         // PPM output must be bit-for-bit identical outside the localized logo halo!
         for y in 0..240usize {
@@ -8134,7 +8528,7 @@ fn operation_defaults_inner(
         }
     }
     if name == "capture_studio_widgets" {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+        crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
     }
@@ -8205,7 +8599,7 @@ fn operation_defaults_inner(
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
     }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+        crate::scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
             false,
         )?;
@@ -8437,7 +8831,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         validate_strict_operation_fields(name, &explicit)?;
     }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
+        crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
     }
@@ -8956,8 +9350,8 @@ pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
 fn live_layout_context(
     request: &Value,
     raw_input: &str,
-) -> R<(Value, Vec<crate::dazzle_scaling_widgets::LiveMonitor>)> {
-    use crate::dazzle_scaling_widgets::LiveMonitor;
+) -> R<(Value, Vec<crate::scaling_widgets::LiveMonitor>)> {
+    use crate::scaling_widgets::LiveMonitor;
     use crate::layout_scaling::{
         DisplayScale, DPI_BASELINE, MAX_DISPLAY_DPI, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
         MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -9082,13 +9476,13 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
-        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "capture_studio_widgets" => capture_studio_widgets::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
-                dazzle_scaling_widgets::operation(&resolved)
+                scaling_widgets::operation(&resolved)
             } else {
-                dazzle_scaling_widgets::operation_with_monitors(&resolved, &monitors)
+                scaling_widgets::operation_with_monitors(&resolved, &monitors)
             }
         }
         "drive_health" => drive_health_operation(&x),
@@ -9114,7 +9508,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "codec_widgets" => {
-            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+            crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
@@ -10185,7 +10579,7 @@ fn persist_widget_state(
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    crate::capture_studio_widgets::validate_persisted_document(&wrapped)?;
     // If the widget operation explicitly executed a `mode_set` command,
     // propagate the new product mode to `capture.mode` in `studio.json` and
     // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
@@ -10233,8 +10627,8 @@ pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
 /// returning built-in defaults only when no override has been saved, and
 /// failing explicitly if saved state is corrupt.
 pub(crate) fn load_capture_studio_widgets() -> R<(
-    crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    crate::capture_studio_widgets::CaptureStudioState,
+    crate::capture_studio_widgets::StreamDeckPadState,
 )> {
     use crate::settings_registry::Origin;
     let settings = runtime_settings()?;
@@ -10247,19 +10641,19 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     if origin == Origin::BuiltInDefault {
-        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+        crate::capture_studio_widgets::states_from_document(&document)
     } else {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+        crate::capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
     }
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
-    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    studio: &crate::capture_studio_widgets::CaptureStudioState,
+    pad: &crate::capture_studio_widgets::StreamDeckPadState,
 ) -> R<()> {
-    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    use crate::capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
         "state": {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),

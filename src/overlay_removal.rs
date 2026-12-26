@@ -1841,6 +1841,161 @@ fn diffuse_full(
     }
 }
 
+/// Reconstruct a window of native 10-bit 4:2:2 YCbCr frames directly in
+/// 10-bit (`u16` `[0..=1023]`) precision so unmasked pixels preserve their
+/// exact 10-bit code values bit-for-bit and masked pixels are reconstructed
+/// via temporal background synthesis, semi-transparent unmixing, and
+/// edge-aware diffusion in full 10-bit precision without 8-bit collapse.
+pub fn reconstruct_yuv422p10_window_with_exec(
+    win_start: usize,
+    win_end: usize,
+    frames_10bit: &[crate::media_pipeline::mezzanine::Yuv422p10Frame],
+    clip: &OverlayClip,
+    settings: &Settings,
+    exec: &impl ParallelExec,
+) -> R<(Vec<crate::media_pipeline::mezzanine::Yuv422p10Frame>, usize)> {
+    settings.validate()?;
+    if frames_10bit.is_empty() {
+        return Err("overlay_removal: no 10-bit frames provided".into());
+    }
+    let width = frames_10bit[0].width;
+    let height = frames_10bit[0].height;
+    let cw = width / 2;
+    let y_count = width.saturating_mul(height);
+    let c_count = cw.saturating_mul(height);
+    let end = win_end.min(frames_10bit.len());
+    if win_start >= end {
+        return Ok((Vec::new(), 0));
+    }
+    let total_frames = frames_10bit.len();
+    if clip.present_in_frame.len() != total_frames {
+        return Err("overlay_removal: frame count mismatch between 10-bit clip and overlay map".into());
+    }
+
+    // Build half-width chroma presence map from luma mask (`true` if either horizontal pixel is masked).
+    let chroma_present: Vec<Vec<bool>> = (0..total_frames)
+        .map(|fi| {
+            let mut cm = vec![false; c_count];
+            for py in 0..height {
+                for cx in 0..cw {
+                    let p0 = py * width + cx * 2;
+                    cm[py * cw + cx] =
+                        clip.present_in_frame[fi][p0] || clip.present_in_frame[fi][p0 + 1];
+                }
+            }
+            cm
+        })
+        .collect();
+
+    // Scale diffusion conductance cleanly from 8-bit [0..255] to 10-bit [0..1023].
+    let mut settings_10 = settings.clone();
+    settings_10.inpaint_conductance = settings.inpaint_conductance * 4.0;
+    settings_10.inpaint_epsilon = settings.inpaint_epsilon * 4.0;
+
+    let reconstruct_plane = |frame_index: usize,
+                             plane_w: usize,
+                             plane_h: usize,
+                             present_fn: &dyn Fn(usize, usize) -> bool,
+                             sample_fn: &dyn Fn(usize, usize) -> u16,
+                             lo_clamp: f64,
+                             hi_clamp: f64|
+     -> (Vec<u16>, usize) {
+        let count = plane_w * plane_h;
+        let mut work: Vec<f64> = (0..count).map(|p| f64::from(sample_fn(frame_index, p))).collect();
+        let mut known: Vec<bool> = (0..count).map(|p| !present_fn(frame_index, p)).collect();
+        let mut changed = 0usize;
+
+        for p in 0..count {
+            if known[p] {
+                continue;
+            }
+            changed += 1;
+            let mut acc = 0.0f64;
+            let mut total = 0.0f64;
+            for other in 0..total_frames {
+                if present_fn(other, p) {
+                    continue;
+                }
+                let distance = (other as i64 - frame_index as i64).abs() as f64;
+                let weight = 0.5f64.powf(distance / settings.temporal_half_life);
+                acc += weight * f64::from(sample_fn(other, p));
+                total += weight;
+            }
+            if total > 0.0 {
+                work[p] = acc / total;
+                known[p] = true;
+            }
+        }
+        if known.iter().any(|&k| !k) && known.iter().any(|&k| k) {
+            diffuse(&mut work, &known, plane_w, plane_h, &settings_10);
+        }
+        let mut out = Vec::with_capacity(count);
+        for p in 0..count {
+            if !present_fn(frame_index, p) {
+                // Bit-exact preservation of untouched 10-bit code values.
+                out.push(sample_fn(frame_index, p));
+            } else {
+                out.push(work[p].round().clamp(lo_clamp, hi_clamp) as u16);
+            }
+        }
+        (out, changed)
+    };
+
+    let window_len = end - win_start;
+    let parts = exec.map_ranges(window_len, 1, |lo, hi| {
+        let mut batch = Vec::with_capacity(hi - lo);
+        let mut batch_changed = 0usize;
+        for offset in lo..hi {
+            let fi = win_start + offset;
+            let (y_out, y_changed) = reconstruct_plane(
+                fi,
+                width,
+                height,
+                &|f, p| clip.present_in_frame[f][p],
+                &|f, p| frames_10bit[f].y[p],
+                64.0,
+                940.0,
+            );
+            let (cb_out, _) = reconstruct_plane(
+                fi,
+                cw,
+                height,
+                &|f, p| chroma_present[f][p],
+                &|f, p| frames_10bit[f].cb[p],
+                64.0,
+                960.0,
+            );
+            let (cr_out, _) = reconstruct_plane(
+                fi,
+                cw,
+                height,
+                &|f, p| chroma_present[f][p],
+                &|f, p| frames_10bit[f].cr[p],
+                64.0,
+                960.0,
+            );
+            let _ = y_count;
+            batch_changed = batch_changed.saturating_add(y_changed);
+            batch.push(crate::media_pipeline::mezzanine::Yuv422p10Frame {
+                width,
+                height,
+                y: y_out,
+                cb: cb_out,
+                cr: cr_out,
+            });
+        }
+        (batch, batch_changed)
+    });
+
+    let mut out = Vec::with_capacity(window_len);
+    let mut total_changed = 0usize;
+    for (batch, changed) in parts {
+        out.extend(batch);
+        total_changed = total_changed.saturating_add(changed);
+    }
+    Ok((out, total_changed))
+}
+
 /// Whether a detected region is a genuine semi-transparent overlay whose
 /// underlying moving background can be unmixed cleanly without amplifying
 /// codec quantization noise into block artifacts.

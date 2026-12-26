@@ -1515,15 +1515,22 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
 }
 
 pub(crate) fn read_matroska_picture_only(path: &Path) -> Result<Clip, String> {
-    read_matroska_inner(path, true, false, false)
+    read_matroska_inner_precision(path, true, false, false).map(|p| p.clip)
 }
 
 pub(crate) fn read_matroska_for_edit(path: &Path, decode_sound: bool) -> Result<Clip, String> {
-    read_matroska_inner(path, true, decode_sound, false)
+    read_matroska_inner_precision(path, true, decode_sound, false).map(|p| p.clip)
+}
+
+pub(crate) fn read_matroska_for_edit_precision(
+    path: &Path,
+    decode_sound: bool,
+) -> Result<crate::footage::PrecisionClip, String> {
+    read_matroska_inner_precision(path, true, decode_sound, false)
 }
 
 pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
-    Ok(read_matroska_inner(path, false, true, true)?.audio)
+    Ok(read_matroska_inner_precision(path, false, true, true)?.clip.audio)
 }
 
 fn read_matroska_inner(
@@ -1532,6 +1539,15 @@ fn read_matroska_inner(
     decode_sound: bool,
     playback_order: bool,
 ) -> Result<Clip, String> {
+    read_matroska_inner_precision(path, decode_video, decode_sound, playback_order).map(|p| p.clip)
+}
+
+fn read_matroska_inner_precision(
+    path: &Path,
+    decode_video: bool,
+    decode_sound: bool,
+    playback_order: bool,
+) -> Result<crate::footage::PrecisionClip, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut tracks = Vec::new();
     let mut clusters = Vec::new();
@@ -1574,7 +1590,10 @@ fn read_matroska_inner(
         });
     }
     if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        if !matches!(
+            video.codec.as_str(),
+            "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_PRORES" | "V_UNCOMPRESSED"
+        ) {
             return Err(format!("Unsupported Matroska video codec {}", video.codec));
         }
     }
@@ -1691,30 +1710,76 @@ fn read_matroska_inner(
             Ok(())
         })?;
     }
-    let (width, height, fps) = if let Some(video) = video {
+    let (width, height, fps, frames_10bit, source_bit_depth) = if let Some(video) = video {
+        let mut native_10bit: Option<Vec<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>> =
+            None;
+        let mut bit_depth = 8u8;
         if decoder.is_none() {
-            let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-            shape = Some((w, h));
-            frames = decoded;
+            match video.codec.as_str() {
+                "V_MPEGH/ISO/HEVC" => {
+                    let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+                    shape = Some((w, h));
+                    frames = decoded;
+                }
+                "V_PRORES" => {
+                    let mut yuv10_list = Vec::with_capacity(video_samples.len());
+                    let mut rgb_list = Vec::with_capacity(video_samples.len());
+                    for sample in &video_samples {
+                        let yuv = disc_library::media_pipeline::mezzanine::decode_prores_frame(sample)?;
+                        shape.get_or_insert((yuv.width, yuv.height));
+                        rgb_list.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
+                        yuv10_list.push(yuv);
+                    }
+                    native_10bit = Some(yuv10_list);
+                    bit_depth = 10;
+                    frames = rgb_list;
+                }
+                "V_UNCOMPRESSED" => {
+                    let w = video.width;
+                    let h = video.height;
+                    if w == 0 || h == 0 {
+                        return Err("Matroska uncompressed track has no pixel geometry".into());
+                    }
+                    shape = Some((w, h));
+                    let mut yuv10_list = Vec::with_capacity(video_samples.len());
+                    let mut rgb_list = Vec::with_capacity(video_samples.len());
+                    for sample in &video_samples {
+                        let yuv = disc_library::media_pipeline::mezzanine::decode_v210_frame(sample, w, h)?;
+                        rgb_list.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
+                        yuv10_list.push(yuv);
+                    }
+                    native_10bit = Some(yuv10_list);
+                    bit_depth = 10;
+                    frames = rgb_list;
+                }
+                other => return Err(format!("Unsupported Matroska video codec {other}")),
+            }
         }
         if frames.is_empty() {
             return Err("Matroska contains no decodable pictures".into());
         }
         if frames.len() == ticks.len() && frames.len() > 1 {
-            let mut ordered: Vec<(i64, usize, Vec<u8>)> = ticks
-                .iter()
-                .copied()
-                .enumerate()
-                .zip(frames)
-                .map(|((idx, tick), frame)| (tick, idx, frame))
-                .collect();
-            ordered.sort_by_key(|(tick, idx, _)| (*tick, *idx));
+            let mut y10_iter = native_10bit.map(Vec::into_iter);
+            let mut ordered: Vec<(i64, usize, Vec<u8>, Option<disc_library::media_pipeline::mezzanine::Yuv422p10Frame>)> =
+                ticks
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .zip(frames)
+                    .map(|((idx, tick), frame)| (tick, idx, frame, y10_iter.as_mut().and_then(Iterator::next)))
+                    .collect();
+            ordered.sort_by_key(|(tick, idx, _, _)| (*tick, *idx));
             ticks.clear();
             frames = Vec::with_capacity(ordered.len());
-            for (tick, _, frame) in ordered {
+            let mut rebuilt_10 = (bit_depth >= 10).then(|| Vec::with_capacity(ordered.len()));
+            for (tick, _, frame, y10) in ordered {
                 ticks.push(tick);
                 frames.push(frame);
+                if let (Some(dst), Some(f10)) = (rebuilt_10.as_mut(), y10) {
+                    dst.push(f10);
+                }
             }
+            native_10bit = rebuilt_10;
         }
         let (width, height) = shape.ok_or("Matroska has no picture geometry")?;
         let fps = if ticks.len() > 1 {
@@ -1744,9 +1809,9 @@ fn read_matroska_inner(
         } else {
             (25, 1)
         };
-        (width, height, fps)
+        (width, height, fps, native_10bit, bit_depth)
     } else {
-        (0, 0, (0, 1))
+        (0, 0, (0, 1), None, 8)
     };
     let mut soundtracks = Vec::new();
     if decode_sound {
@@ -1894,12 +1959,16 @@ fn read_matroska_inner(
         soundtracks.push(sound);
     }
     }
-    Ok(Clip {
-        width,
-        height,
-        fps,
-        frames,
-        audio: soundtracks,
+    Ok(crate::footage::PrecisionClip {
+        clip: Clip {
+            width,
+            height,
+            fps,
+            frames,
+            audio: soundtracks,
+        },
+        frames_10bit,
+        source_bit_depth,
     })
 }
 

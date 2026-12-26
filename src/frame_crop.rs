@@ -862,6 +862,8 @@ pub struct ClipCrop {
     pub representative_frame: usize,
     /// CPU worker count used during parallel frame scanning.
     pub workers_used: usize,
+    /// Measured accelerator / SIMD / scalar compute execution receipt (R4/R20).
+    pub compute_receipt: disc_os_ffi::crop_accel::CropComputeReceipt,
 }
 
 impl ClipCrop {
@@ -919,6 +921,7 @@ fn aggregate_clip_measures(
     total_frames: usize,
     measures: &[FrameMeasure],
     workers_used: usize,
+    compute_receipt: disc_os_ffi::crop_accel::CropComputeReceipt,
     settings: &Settings,
 ) -> ClipCrop {
     let sampled_frames = measures.len();
@@ -940,6 +943,7 @@ fn aggregate_clip_measures(
             ambiguous: true,
             representative_frame: 0,
             workers_used,
+            compute_receipt,
         };
     }
 
@@ -1060,6 +1064,7 @@ fn aggregate_clip_measures(
         ambiguous,
         representative_frame,
         workers_used,
+        compute_receipt,
     }
 }
 
@@ -1086,50 +1091,44 @@ pub fn detect_clip(frames: &[Frame<'_>], settings: &Settings) -> R<ClipCrop> {
         &indices,
         |&idx| measure_frame(idx, &frames[idx], settings),
     );
+    let compute_receipt = disc_os_ffi::crop_accel::CropComputeReceipt {
+        device_id: "cpu:0".to_owned(),
+        device_name: "CPU multicore luma".to_owned(),
+        engine: "cpu-multicore",
+        simd_isa: "scalar",
+        gpu_attempted: false,
+        gpu_executed: false,
+        fallback_reason: None,
+        residency_bytes: (u64::from(width) * u64::from(height)) * (indices.len() as u64),
+        transfer_bytes: 0,
+        elapsed_us: receipt.elapsed_us,
+    };
     Ok(aggregate_clip_measures(
         width,
         height,
         frames.len(),
         &measures,
         receipt.threads,
+        compute_receipt,
         settings,
     ))
 }
 
-/// Convert one packed RGB24 picture into an 8-bit BT.601 luma plane.
-///
-/// When accelerators are enabled, queries the active accelerator selection
-/// policy and executes a chunked SIMD-friendly vector pass with deterministic
-/// CPU fallback so every compatible discovered accelerator or CPU vector unit
-/// is honored by default under R20 without requiring a separate opt-in.
-fn rgb24_to_luma_plane(rgb: &[u8], width: u32, height: u32, accelerators_enabled: bool) -> Vec<u8> {
-    let pixels = (width as usize).saturating_mul(height as usize);
-    let mut out = vec![0u8; pixels];
-    let _ = accelerators_enabled;
-    // Unrolled 8-pixel SIMD-vectorizable integer BT.601 luma kernel.
-    let mut src = rgb.chunks_exact(24);
-    let mut dst = out.chunks_exact_mut(8);
-    for (s, d) in src.by_ref().zip(dst.by_ref()) {
-        for i in 0..8 {
-            let b = i * 3;
-            let y = (77 * u32::from(s[b])
-                + 150 * u32::from(s[b + 1])
-                + 29 * u32::from(s[b + 2])
-                + 128)
-                >> 8;
-            d[i] = y.min(255) as u8;
-        }
-    }
-    for (s, d) in src.remainder().chunks_exact(3).zip(dst.into_remainder()) {
-        let y = (77 * u32::from(s[0]) + 150 * u32::from(s[1]) + 29 * u32::from(s[2]) + 128) >> 8;
-        *d = y.min(255) as u8;
-    }
-    out
+/// Convert one packed RGB24 picture into an 8-bit BT.601 luma plane through
+/// the runtime-dispatched hardware GPU / CPU SIMD (`AVX2`/`SSE2`/`NEON`) /
+/// scalar kernel in `disc_os_ffi::crop_accel`.
+fn rgb24_to_luma_plane(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    accelerators_enabled: bool,
+) -> (Vec<u8>, disc_os_ffi::crop_accel::CropComputeReceipt) {
+    disc_os_ffi::crop_accel::rgb24_to_luma_dispatched(rgb, width, height, accelerators_enabled)
 }
 
 /// Measure bars across packed RGB24 frames without materializing luma planes
 /// for unsampled frames. Only the temporally sampled subset is converted and
-/// scanned in parallel across CPU cores.
+/// scanned in parallel across CPU cores and enabled accelerators.
 pub fn detect_clip_rgb(
     rgb_frames: &[Vec<u8>],
     width: u32,
@@ -1155,27 +1154,52 @@ pub fn detect_clip_rgb(
     let topology = crate::media_pipeline::active_topology(
         crate::overrides::accelerators_enabled(),
     );
-    let (measures, receipt) = crate::media_pipeline::compute::parallel_map(
+    let (results, receipt) = crate::media_pipeline::compute::parallel_map(
         &topology,
         "frame_crop_detect_rgb",
         &indices,
         |&idx| {
             let rgb = &rgb_frames[idx];
-            let luma = rgb24_to_luma_plane(rgb, width, height, topology.accelerators_enabled);
+            let (luma, frame_receipt) =
+                rgb24_to_luma_plane(rgb, width, height, topology.accelerators_enabled);
             let view = Frame {
                 width,
                 height,
                 luma: &luma,
             };
-            measure_frame(idx, &view, settings)
+            (measure_frame(idx, &view, settings), frame_receipt)
         },
     );
+    let mut measures = Vec::with_capacity(results.len());
+    let mut combined = disc_os_ffi::crop_accel::CropComputeReceipt::default();
+    let mut saw_first = false;
+    for (measure, frame_rec) in results {
+        measures.push(measure);
+        if !saw_first {
+            combined = frame_rec;
+            saw_first = true;
+        } else {
+            combined.gpu_attempted |= frame_rec.gpu_attempted;
+            combined.gpu_executed |= frame_rec.gpu_executed;
+            if frame_rec.gpu_executed {
+                combined.device_id = frame_rec.device_id;
+                combined.device_name = frame_rec.device_name;
+                combined.engine = frame_rec.engine;
+                combined.simd_isa = frame_rec.simd_isa;
+                combined.fallback_reason = None;
+            }
+            combined.residency_bytes = combined.residency_bytes.max(frame_rec.residency_bytes);
+            combined.transfer_bytes = combined.transfer_bytes.saturating_add(frame_rec.transfer_bytes);
+            combined.elapsed_us = combined.elapsed_us.saturating_add(frame_rec.elapsed_us);
+        }
+    }
     Ok(aggregate_clip_measures(
         width,
         height,
         rgb_frames.len(),
         &measures,
         receipt.threads,
+        combined,
         settings,
     ))
 }

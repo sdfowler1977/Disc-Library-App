@@ -7,10 +7,15 @@
 //! skipped, never fatal; a resolver error propagates so the engine can
 //! decide whether the session survives it.
 
-use super::super::frame::{blend_over, Frame, R};
-use super::filters::{apply_chroma_key, apply_color_correction, fit_frame};
-use super::scene::{Layer, Scene};
-use super::sources::SourceSpec;
+use super::super::frame::{Frame, R};
+use super::filters::{
+    apply_chroma_key, apply_color_correction, apply_layer_filters, apply_layer_geometry,
+    blend_layer_over, fit_frame,
+};
+use super::scene::{Layer, Scene, SceneSet};
+use super::sources::{
+    bgra_frame_to_compositor, compositor_frame_to_bgra, SourceKind, SourceSpec,
+};
 
 /// Resolve one layer's source frame. `Ok(None)` means "no frame right now"
 /// and skips the layer; `Err` propagates out of the render.
@@ -18,24 +23,113 @@ pub type Resolver<'a> = &'a mut dyn FnMut(&SourceSpec) -> R<Option<Frame>>;
 
 /// Render the active scene at `pts_ms`. Layers are drawn in order - the first
 /// is the backdrop, the last is on top - each one keyed, colour-corrected,
-/// fitted into its transform box and blended over what is already there.
+/// filtered through the OBS-parity filter chain backed by
+/// [`disc_library::studio_compositor`], transformed, fitted into its transform
+/// box and blended over what is already there.
 pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
+    let mut stack = Vec::new();
+    render_scene_with_lookup(scene, None, pts_ms, resolve, &mut stack)
+}
+
+/// Render a scene inside a [`SceneSet`], resolving `SourceKind::Scene` nested
+/// scene layers recursively with cycle detection.
+pub fn render_scene_in_set(
+    scenes: &SceneSet,
+    scene_index: usize,
+    pts_ms: u64,
+    resolve: Resolver,
+) -> R<Frame> {
+    let scene = scenes
+        .scenes
+        .get(scene_index)
+        .ok_or("Scene index out of range")?;
+    let mut stack = vec![scene.name.clone()];
+    render_scene_with_lookup(scene, Some(scenes), pts_ms, resolve, &mut stack)
+}
+
+fn render_scene_with_lookup(
+    scene: &Scene,
+    scenes: Option<&SceneSet>,
+    pts_ms: u64,
+    resolve: Resolver,
+    stack: &mut Vec<String>,
+) -> R<Frame> {
     // The canvas is opaque black: it is the finished picture, and a gap
     // between layers is a black gap, never a transparent hole.
     let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
     for layer in &scene.layers {
-        render_layer(&mut canvas, layer, resolve)?;
+        render_layer_with_lookup(&mut canvas, layer, scenes, pts_ms, resolve, stack)?;
     }
     Ok(canvas)
 }
 
+/// Blend two Studio frames using [`disc_library::studio_compositor::TransitionEngine`].
+pub fn blend_transition_with_studio_compositor(
+    from: &Frame,
+    to: &Frame,
+    kind: &str,
+    duration_ms: u32,
+    elapsed_ms: u64,
+) -> R<Frame> {
+    use disc_library::studio_compositor::{Transition, TransitionEngine, TransitionKind};
+    let parsed_kind = TransitionKind::parse(kind).unwrap_or(TransitionKind::Fade);
+    let tr = Transition {
+        kind: parsed_kind,
+        duration_ms,
+        ..Transition::default()
+    };
+    let engine = TransitionEngine::new(
+        bgra_frame_to_compositor(from)?,
+        bgra_frame_to_compositor(to)?,
+        tr,
+    )?;
+    let out = engine.render(elapsed_ms);
+    compositor_frame_to_bgra(&out, to.pts_ms)
+}
+
 /// Draw one layer onto the canvas. Returns whether the layer contributed.
-fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool> {
+fn render_layer_with_lookup(
+    canvas: &mut Frame,
+    layer: &Layer,
+    scenes: Option<&SceneSet>,
+    pts_ms: u64,
+    resolve: Resolver,
+    stack: &mut Vec<String>,
+) -> R<bool> {
     if !layer.visible {
         return Ok(false);
     }
-    let Some(mut frame) = resolve(&layer.source)? else {
-        return Ok(false);
+    let mut frame = if layer.source.kind == SourceKind::Scene {
+        match scenes {
+            Some(set) => {
+                let target_name = layer.source.id.trim();
+                let Some(nested) = set
+                    .scenes
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(target_name))
+                else {
+                    return Ok(false);
+                };
+                if stack.iter().any(|seen| seen.eq_ignore_ascii_case(&nested.name)) {
+                    return Err(format!("Nested scene cycle detected on '{}'", nested.name));
+                }
+                stack.push(nested.name.clone());
+                let rendered = render_scene_with_lookup(nested, Some(set), pts_ms, resolve, stack);
+                stack.pop();
+                rendered?
+            }
+            None => {
+                let Some(f) = resolve(&layer.source)? else {
+                    return Ok(false);
+                };
+                f
+            }
+        }
+    } else {
+        let Some(f) = resolve(&layer.source)? else {
+            return Ok(false);
+        };
+        f
     };
     if frame.width == 0 || frame.height == 0 {
         return Ok(false);
@@ -46,8 +140,26 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool>
     if let Some(color) = &layer.color {
         apply_color_correction(&mut frame, color);
     }
+    if !layer.filters.is_empty() {
+        apply_layer_filters(&mut frame, &layer.filters)?;
+    }
+    if layer.flip_horizontal || layer.flip_vertical || layer.rotation_degrees.abs() > 1e-4 {
+        frame = apply_layer_geometry(
+            &frame,
+            layer.flip_horizontal,
+            layer.flip_vertical,
+            layer.rotation_degrees,
+        )?;
+    }
     frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
-    blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
+    blend_layer_over(
+        canvas,
+        &frame,
+        layer.transform.x,
+        layer.transform.y,
+        layer.blend_mode,
+        layer.opacity,
+    );
     Ok(true)
 }
 
@@ -291,5 +403,102 @@ mod tests {
         // Fill mode also reaches the canvas unchanged in geometry.
         let fill = FitMode::Fill;
         assert_eq!(fill, FitMode::Fill);
+    }
+
+    #[test]
+    fn obs_filter_chain_blend_modes_and_nested_scene_render_through_studio_compositor() {
+        use super::super::filters::{
+            ColorKey, LayerBlendMode, LayerFilter, LumaKey, MaskBlendType, ToneMapMethod,
+        };
+        let mut set = SceneSet::default_set();
+        let mut child = Scene::new("OverlayScene", 32, 32);
+        let mut badge = Layer::full_canvas(
+            "Badge",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "badge".into(),
+            },
+            32,
+            32,
+        );
+        badge.filters.push(LayerFilter::LumaKey(LumaKey {
+            luma_min: 0.1,
+            luma_min_smooth: 0.05,
+            luma_max: 1.0,
+            luma_max_smooth: 0.0,
+        }));
+        badge.filters.push(LayerFilter::Sharpen { amount: 0.3 });
+        badge.filters.push(LayerFilter::Scroll {
+            horizontal_speed: 4.0,
+            vertical_speed: 0.0,
+            loop_wrap: true,
+        });
+        badge.filters.push(LayerFilter::ColorKey(ColorKey {
+            color: [0, 0, 0, 255],
+            similarity: 0.05,
+            smoothness: 0.0,
+            opacity: 1.0,
+        }));
+        badge.filters.push(LayerFilter::ImageMaskBlend {
+            mode: MaskBlendType::Multiply,
+            mask_path: String::new(),
+            color: [200, 200, 200, 255],
+            opacity: 0.5,
+        });
+        badge.filters.push(LayerFilter::HdrToneMapping {
+            method: ToneMapMethod::Reinhard,
+            sdr_white_nits: 203.0,
+            hdr_peak_nits: 600.0,
+        });
+        badge.blend_mode = LayerBlendMode::Add;
+        badge.opacity = 0.75;
+        child.layers.push(badge);
+
+        let mut main = Scene::new("Program", 32, 32);
+        main.layers.push(Layer::full_canvas(
+            "BG",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "bg".into(),
+            },
+            32,
+            32,
+        ));
+        main.layers.push(Layer::full_canvas(
+            "Nested",
+            SourceSpec {
+                kind: SourceKind::Scene,
+                id: "OverlayScene".into(),
+            },
+            32,
+            32,
+        ));
+        set.scenes = vec![main, child];
+        set.active = 0;
+
+        let mut resolver = FixedResolver::new();
+        resolver.serve("bg", Frame::solid([40, 40, 40, 255], 32, 32, 0));
+        resolver.serve("badge", Frame::solid([120, 120, 120, 255], 32, 32, 500));
+        let rendered = render_scene_in_set(&set, 0, 500, &mut resolve_fixed(&mut resolver)).unwrap();
+        assert!(rendered.pixel(16, 16)[0] > 40, "nested additive layer must brighten canvas");
+
+        // Cycle detection refuses self-referencing scenes truthfully.
+        set.scenes[1].layers.push(Layer::full_canvas(
+            "Cycle",
+            SourceSpec {
+                kind: SourceKind::Scene,
+                id: "Program".into(),
+            },
+            32,
+            32,
+        ));
+        let err = render_scene_in_set(&set, 0, 500, &mut resolve_fixed(&mut resolver)).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        // studio_compositor TransitionEngine bridge blends frames smoothly.
+        let a = Frame::solid([0, 0, 200, 255], 16, 16, 0);
+        let b = Frame::solid([200, 0, 0, 255], 16, 16, 500);
+        let mid = blend_transition_with_studio_compositor(&a, &b, "fade", 1000, 500).unwrap();
+        assert!(mid.pixel(4, 4)[0] > 70 && mid.pixel(4, 4)[2] > 70);
     }
 }

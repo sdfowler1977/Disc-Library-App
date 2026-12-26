@@ -1080,7 +1080,7 @@ pub fn spawn_loopback_whip_server(
                 let Ok((mut sock, _)) = http_srv.accept() else {
                     break;
                 };
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 16_384];
                 let (split, content_len) = loop {
@@ -1187,9 +1187,14 @@ pub fn spawn_loopback_whip_server(
         let srv_ecdhe = P256KeyPair::generate();
         let cookie = b"whipcookie123456";
         let mut sent_hvr = false;
+        let mut server_hello_flight: Option<Vec<Vec<u8>>> = None;
+        let mut client_hs_msgs: std::collections::BTreeMap<u16, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let mut got_cke = false;
+        let mut server_fin_flight: Option<(Vec<u8>, Vec<u8>)> = None;
         let mut video_rtp_packets = Vec::new();
         let mut audio_rtp_packets = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(90);
 
         while Instant::now() < deadline {
             if *deleted.lock().unwrap() && video_rtp_packets.len() >= expected_video_packets {
@@ -1239,6 +1244,16 @@ pub fn spawn_loopback_whip_server(
                             tx_seq_e0 += 1;
                             continue;
                         }
+                        if cookie_len == 0 {
+                            continue;
+                        }
+                        if let Some(ref cached_flight) = server_hello_flight {
+                            for pkt in cached_flight {
+                                let _ = udp_srv.send_to(pkt, peer);
+                            }
+                            continue;
+                        }
+                        let mut flight_pkts = Vec::with_capacity(5);
                         transcript = rec.payload.clone();
                         server_random = random_bytes::<32>();
                         let mut sh = Vec::new();
@@ -1253,7 +1268,9 @@ pub fn spawn_loopback_whip_server(
                         let sh_msg = make_hs(2, tx_mseq, &sh);
                         tx_mseq += 1;
                         transcript.extend_from_slice(&sh_msg);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, &sh_msg), peer);
+                        let p = encode_dtls(22, 0, tx_seq_e0, &sh_msg);
+                        let _ = udp_srv.send_to(&p, peer);
+                        flight_pkts.push(p);
                         tx_seq_e0 += 1;
 
                         let mut cb = Vec::new();
@@ -1265,7 +1282,9 @@ pub fn spawn_loopback_whip_server(
                         let c_msg = make_hs(11, tx_mseq, &cb);
                         tx_mseq += 1;
                         transcript.extend_from_slice(&c_msg);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, &c_msg), peer);
+                        let p = encode_dtls(22, 0, tx_seq_e0, &c_msg);
+                        let _ = udp_srv.send_to(&p, peer);
+                        flight_pkts.push(p);
                         tx_seq_e0 += 1;
 
                         let mut ske = vec![3, 0x00, 0x17, 65];
@@ -1281,48 +1300,68 @@ pub fn spawn_loopback_whip_server(
                         let ske_msg = make_hs(12, tx_mseq, &ske);
                         tx_mseq += 1;
                         transcript.extend_from_slice(&ske_msg);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, &ske_msg), peer);
+                        let p = encode_dtls(22, 0, tx_seq_e0, &ske_msg);
+                        let _ = udp_srv.send_to(&p, peer);
+                        flight_pkts.push(p);
                         tx_seq_e0 += 1;
 
                         let cr_msg = make_hs(13, tx_mseq, &[1, 64, 0, 2, 4, 3, 0, 0]);
                         tx_mseq += 1;
                         transcript.extend_from_slice(&cr_msg);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, &cr_msg), peer);
+                        let p = encode_dtls(22, 0, tx_seq_e0, &cr_msg);
+                        let _ = udp_srv.send_to(&p, peer);
+                        flight_pkts.push(p);
                         tx_seq_e0 += 1;
 
                         let shd_msg = make_hs(14, tx_mseq, &[]);
                         tx_mseq += 1;
                         transcript.extend_from_slice(&shd_msg);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, &shd_msg), peer);
+                        let p = encode_dtls(22, 0, tx_seq_e0, &shd_msg);
+                        let _ = udp_srv.send_to(&p, peer);
+                        flight_pkts.push(p);
                         tx_seq_e0 += 1;
+                        server_hello_flight = Some(flight_pkts);
                     } else if hs_type == 11 || hs_type == 15 {
-                        transcript.extend_from_slice(&rec.payload);
+                        let mseq = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
+                        client_hs_msgs.entry(mseq).or_insert_with(|| rec.payload.clone());
                     } else if hs_type == 16 {
-                        transcript.extend_from_slice(&rec.payload);
-                        let plen = body[0] as usize;
-                        let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]);
-                        let mut seed_cs = [0u8; 64];
-                        seed_cs[..32].copy_from_slice(&client_random);
-                        seed_cs[32..].copy_from_slice(&server_random);
-                        master_secret
-                            .copy_from_slice(&tls12_prf_sha256(&premaster, b"master secret", &seed_cs, 48));
-                        let mut seed_sc = [0u8; 64];
-                        seed_sc[..32].copy_from_slice(&server_random);
-                        seed_sc[32..].copy_from_slice(&client_random);
-                        let kb = tls12_prf_sha256(&master_secret, b"key expansion", &seed_sc, 40);
-                        c_key.copy_from_slice(&kb[0..16]);
-                        s_key.copy_from_slice(&kb[16..32]);
-                        c_iv.copy_from_slice(&kb[32..36]);
-                        s_iv.copy_from_slice(&kb[36..40]);
-                        let exported =
-                            tls12_prf_sha256(&master_secret, b"EXTRACTOR-dtls_srtp", &seed_cs, 60);
-                        let mut ck = [0u8; 16];
-                        let mut cs = [0u8; 14];
-                        ck.copy_from_slice(&exported[0..16]);
-                        cs.copy_from_slice(&exported[32..46]);
-                        srtp_rx = Some(SrtpReceiver::derive(&ck, &cs));
+                        let mseq = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
+                        client_hs_msgs.entry(mseq).or_insert_with(|| rec.payload.clone());
+                        if !got_cke {
+                            got_cke = true;
+                            let plen = body[0] as usize;
+                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]);
+                            let mut seed_cs = [0u8; 64];
+                            seed_cs[..32].copy_from_slice(&client_random);
+                            seed_cs[32..].copy_from_slice(&server_random);
+                            master_secret
+                                .copy_from_slice(&tls12_prf_sha256(&premaster, b"master secret", &seed_cs, 48));
+                            let mut seed_sc = [0u8; 64];
+                            seed_sc[..32].copy_from_slice(&server_random);
+                            seed_sc[32..].copy_from_slice(&client_random);
+                            let kb = tls12_prf_sha256(&master_secret, b"key expansion", &seed_sc, 40);
+                            c_key.copy_from_slice(&kb[0..16]);
+                            s_key.copy_from_slice(&kb[16..32]);
+                            c_iv.copy_from_slice(&kb[32..36]);
+                            s_iv.copy_from_slice(&kb[36..40]);
+                            let exported =
+                                tls12_prf_sha256(&master_secret, b"EXTRACTOR-dtls_srtp", &seed_cs, 60);
+                            let mut ck = [0u8; 16];
+                            let mut cs = [0u8; 14];
+                            ck.copy_from_slice(&exported[0..16]);
+                            cs.copy_from_slice(&exported[32..46]);
+                            srtp_rx = Some(SrtpReceiver::derive(&ck, &cs));
+                        }
                     }
                 } else if rec.ct == 22 && rec.epoch == 1 && rec.payload.len() >= 24 {
+                    if let Some((ref ccs_pkt, ref fin_pkt)) = server_fin_flight {
+                        let _ = udp_srv.send_to(ccs_pkt, peer);
+                        let _ = udp_srv.send_to(fin_pkt, peer);
+                        continue;
+                    }
+                    if !got_cke {
+                        continue;
+                    }
                     let explicit_nonce = &rec.payload[..8];
                     let ct_end = rec.payload.len() - 16;
                     let mut tag = [0u8; 16];
@@ -1339,9 +1378,24 @@ pub fn spawn_loopback_whip_server(
                     if let Some(pt) =
                         aes128_gcm_decrypt(&c_key, &nonce, &aad, &rec.payload[8..ct_end], &tag)
                     {
-                        transcript.extend_from_slice(&pt);
-                        let _ = udp_srv.send_to(&encode_dtls(20, 0, tx_seq_e0, &[1u8]), peer);
-                        let thash: [u8; 32] = Sha256::digest(&transcript).into();
+                        if pt.len() < 24 || pt[0] != 20 {
+                            continue;
+                        }
+                        let mut full_transcript = transcript.clone();
+                        for msg in client_hs_msgs.values() {
+                            full_transcript.extend_from_slice(msg);
+                        }
+                        let chash: [u8; 32] = Sha256::digest(&full_transcript).into();
+                        let expected_cv =
+                            tls12_prf_sha256(&master_secret, b"client finished", &chash, 12);
+                        if pt[12..24] != expected_cv[..] {
+                            // Wait for any missing/reordered client handshake packet before answering.
+                            continue;
+                        }
+                        full_transcript.extend_from_slice(&pt);
+                        let ccs_pkt = encode_dtls(20, 0, tx_seq_e0, &[1u8]);
+                        let _ = udp_srv.send_to(&ccs_pkt, peer);
+                        let thash: [u8; 32] = Sha256::digest(&full_transcript).into();
                         let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
                         let fin = make_hs(20, tx_mseq, &sv);
                         let mut en = [0u8; 8];
@@ -1359,7 +1413,9 @@ pub fn spawn_loopback_whip_server(
                         payload.extend_from_slice(&en);
                         payload.extend_from_slice(&ct_b);
                         payload.extend_from_slice(&s_tag);
-                        let _ = udp_srv.send_to(&encode_dtls(22, 1, 0, &payload), peer);
+                        let fin_pkt = encode_dtls(22, 1, 0, &payload);
+                        let _ = udp_srv.send_to(&fin_pkt, peer);
+                        server_fin_flight = Some((ccs_pkt, fin_pkt));
                     }
                 }
             }

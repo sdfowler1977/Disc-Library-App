@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,11 +32,17 @@ use crate::stream_ingest::{fetch_url, resolve_url, ParsedUrl};
 pub type R<T> = Result<T, String>;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
-const DEFAULT_MAX_BYTES_PER_STATION: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_TRACK_BYTES: usize = 256;
+const STREAM_WORKING_BUFFER_RESERVE: u64 = 4 * 1024 * 1024;
 const MAX_ICY_METAINT: usize = 1024 * 1024;
 const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_EPISODE_BYTES: usize = 512 * 1024 * 1024;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 static BUDGET_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -102,6 +108,105 @@ pub struct RadioStation {
     pub bitrate_kbps: u32,
     #[serde(default)]
     pub format: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub homepage: String,
+}
+
+/// A scheduled radio recording timer (Audials-parity timed capture).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioTimer {
+    pub id: String,
+    pub station_id: String,
+    pub name: String,
+    pub start_epoch_secs: u64,
+    pub duration_secs: u64,
+    #[serde(default = "default_repeat_once")]
+    pub repeat: String,
+    #[serde(default)]
+    pub output_dir: String,
+    #[serde(default = "default_output_format")]
+    pub output_format: String,
+    #[serde(default = "default_true")]
+    pub split_on_metadata: bool,
+    #[serde(default)]
+    pub wishlist_only: bool,
+    #[serde(default)]
+    pub skip_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_run_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub runs_completed: u32,
+}
+
+fn default_repeat_once() -> String {
+    "once".to_owned()
+}
+
+fn default_output_format() -> String {
+    "source".to_owned()
+}
+
+impl RadioTimer {
+    pub fn is_due(&self, now_secs: u64) -> bool {
+        if !self.enabled || now_secs < self.start_epoch_secs {
+            return false;
+        }
+        match self.last_run_epoch_secs {
+            None => true,
+            Some(last) => match self.repeat.as_str() {
+                "once" => false,
+                "daily" => now_secs.saturating_sub(last) >= 86_400,
+                "weekly" => now_secs.saturating_sub(last) >= 604_800,
+                "weekdays" => {
+                    let day_of_week = ((now_secs / 86_400) + 4) % 7; // 0=Sun..6=Sat
+                    (1..=5).contains(&day_of_week) && now_secs.saturating_sub(last) >= 86_400
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+/// Persistent song history entry recording every captured or observed radio song.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongHistoryEntry {
+    pub id: String,
+    pub recorded_epoch_secs: u64,
+    pub station_id: String,
+    pub station_name: String,
+    #[serde(default)]
+    pub artist: String,
+    pub title: String,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub matched_wish_ids: Vec<String>,
+    #[serde(default)]
+    pub saved: bool,
+}
+
+fn normalized_song_key(artist: &str, title: &str) -> String {
+    format!(
+        "{}::{}",
+        artist.trim().to_ascii_lowercase(),
+        title.trim().to_ascii_lowercase()
+    )
 }
 
 /// A song wish-list rule used to selectively capture matching radio tracks.
@@ -204,6 +309,10 @@ struct RadioPodcastStore {
     wishlist: Vec<SongWish>,
     #[serde(default)]
     podcasts: Vec<PodcastSubscription>,
+    #[serde(default)]
+    timers: Vec<RadioTimer>,
+    #[serde(default)]
+    song_history: Vec<SongHistoryEntry>,
 }
 
 fn validate_safe_path(path: &Path, label: &str) -> R<()> {
@@ -342,6 +451,11 @@ fn parse_pls(text: &str) -> Vec<RadioStation> {
                 genre: String::new(),
                 bitrate_kbps: 0,
                 format: String::new(),
+                country: String::new(),
+                language: String::new(),
+                tags: Vec::new(),
+                favorite: false,
+                homepage: String::new(),
             }
         })
         .collect()
@@ -379,6 +493,11 @@ fn parse_m3u(text: &str) -> Vec<RadioStation> {
                 genre: String::new(),
                 bitrate_kbps: 0,
                 format: String::new(),
+                country: String::new(),
+                language: String::new(),
+                tags: Vec::new(),
+                favorite: false,
+                homepage: String::new(),
             });
         }
     }
@@ -406,6 +525,11 @@ fn parse_xspf(text: &str) -> Vec<RadioStation> {
             genre: String::new(),
             bitrate_kbps: 0,
             format: String::new(),
+            country: String::new(),
+            language: String::new(),
+            tags: Vec::new(),
+            favorite: false,
+            homepage: String::new(),
         });
     }
     out
@@ -471,6 +595,9 @@ fn split_artist_title(raw: &str) -> (String, String) {
 }
 
 /// Configuration for capturing one live radio station stream.
+///
+/// `max_bytes: None` (or `0` on JSON input) captures continuously without any
+/// fixed byte ceiling, streaming completed ICY tracks directly to disk.
 #[derive(Clone, Debug)]
 pub struct RadioRecordConfig {
     pub output_dir: PathBuf,
@@ -478,8 +605,10 @@ pub struct RadioRecordConfig {
     pub split_on_metadata: bool,
     pub write_tags: bool,
     pub wishlist_only: bool,
+    pub skip_duplicates: bool,
     pub min_track_bytes: usize,
-    pub max_bytes: usize,
+    pub max_bytes: Option<u64>,
+    pub max_duration_secs: Option<u64>,
     pub max_tracks: Option<usize>,
     pub timeout: Duration,
 }
@@ -492,8 +621,10 @@ impl Default for RadioRecordConfig {
             split_on_metadata: true,
             write_tags: true,
             wishlist_only: false,
+            skip_duplicates: false,
             min_track_bytes: DEFAULT_MIN_TRACK_BYTES,
-            max_bytes: DEFAULT_MAX_BYTES_PER_STATION,
+            max_bytes: None,
+            max_duration_secs: None,
             max_tracks: None,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         }
@@ -525,9 +656,11 @@ pub struct StationCaptureReport {
     pub icy_metaint: Option<usize>,
     pub bytes_received: u64,
     pub metadata_events: usize,
+    pub uncapped_streaming: bool,
     pub tracks_saved: Vec<SavedRadioTrack>,
     pub tracks_skipped_wishlist: usize,
     pub tracks_skipped_short: usize,
+    pub tracks_skipped_duplicate: usize,
 }
 
 fn infer_stream_ext(content_type: &str, url: &str) -> &'static str {
@@ -651,14 +784,34 @@ fn connect_icy_stream(
     Err(format!("radio_podcast: too many redirects for {url}"))
 }
 
-fn fetch_icy_stream_chunks(
+enum IcySourceReader {
+    HttpStream(TcpStream),
+    Buffered(std::io::Cursor<Vec<u8>>),
+}
+
+impl Read for IcySourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::HttpStream(stream) => stream.read(buf),
+            Self::Buffered(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+fn open_icy_reader(
     url: &str,
     timeout: Duration,
-    max_bytes: usize,
-) -> R<(Vec<(String, String)>, Vec<u8>)> {
+    max_bytes: Option<u64>,
+) -> R<(Vec<(String, String)>, IcySourceReader)> {
     let parsed = ParsedUrl::parse(url)?;
     if parsed.scheme == "https" {
-        // OS-native verified TLS HTTPS request with Icy-MetaData: 1 header.
+        let policy = memory_budget::shared_policy();
+        let max_reply = match max_bytes {
+            Some(cap) => usize::try_from(cap).unwrap_or(usize::MAX / 4),
+            None if policy.mode.is_yolo() => usize::MAX / 4,
+            None => usize::try_from(policy.system_ceiling().min(u64::MAX / 4))
+                .unwrap_or(usize::MAX / 4),
+        };
         let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
             verb: "GET",
             host: &parsed.host,
@@ -668,35 +821,15 @@ fn fetch_icy_stream_chunks(
             body: &[],
             connect_timeout: timeout,
             timeout,
-            max_reply: max_bytes.min(MAX_EPISODE_BYTES),
+            max_reply: max_reply.max(1024),
         })?;
         if !(200..300).contains(&reply.code) {
             return Err(format!("radio_podcast: HTTPS {} from {url}", reply.code));
         }
-        return Ok((reply.headers, reply.body));
+        return Ok((reply.headers, IcySourceReader::Buffered(std::io::Cursor::new(reply.body))));
     }
-    let (mut stream, headers, mut buf) = connect_icy_stream(url, timeout)?;
-    let mut chunk = [0u8; 8192];
-    while buf.len() < max_bytes {
-        let want = chunk.len().min(max_bytes - buf.len());
-        match stream.read(&mut chunk[..want]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                break;
-            }
-            Err(e) => {
-                if buf.is_empty() {
-                    return Err(format!("radio_podcast: stream read failed: {e}"));
-                }
-                break;
-            }
-        }
-    }
-    Ok((headers, buf))
+    let (stream, headers, _extra) = connect_icy_stream(url, timeout)?;
+    Ok((headers, IcySourceReader::HttpStream(stream)))
 }
 
 fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -760,20 +893,192 @@ fn write_tagged_audio_track(
     Ok((path, target_fmt.name().to_owned(), rendered.len() as u64))
 }
 
-/// Capture a live Icecast/Shoutcast radio stream, demuxing ICY inline metadata,
-/// splitting at track changes, applying song wish-list filtering when active,
-/// and writing playback-only tagged audio files.
+struct StreamFlushCtx<'a> {
+    station: &'a RadioStation,
+    icy_name: &'a str,
+    icy_genre: &'a str,
+    source_ext: &'a str,
+    station_dir: &'a Path,
+    cfg: &'a RadioRecordConfig,
+    wishlist: &'a mut [SongWish],
+    seen_songs: &'a mut BTreeSet<String>,
+    history_out: &'a mut Vec<SongHistoryEntry>,
+    segment_index: usize,
+    tracks_saved: Vec<SavedRadioTrack>,
+    tracks_skipped_wishlist: usize,
+    tracks_skipped_short: usize,
+    tracks_skipped_duplicate: usize,
+}
+
+impl<'a> StreamFlushCtx<'a> {
+    fn at_track_limit(&self) -> bool {
+        self.cfg
+            .max_tracks
+            .is_some_and(|limit| self.tracks_saved.len() >= limit)
+    }
+
+    fn flush_segment(&mut self, meta: IcyTrackMeta, audio_bytes: Vec<u8>) -> R<()> {
+        if audio_bytes.is_empty() || self.at_track_limit() {
+            return Ok(());
+        }
+        let idx = self.segment_index;
+        self.segment_index += 1;
+        if audio_bytes.len() < self.cfg.min_track_bytes {
+            self.tracks_skipped_short += 1;
+            return Ok(());
+        }
+        let song_key = normalized_song_key(&meta.artist, &meta.title);
+        if self.cfg.skip_duplicates && !meta.title.trim().is_empty() && self.seen_songs.contains(&song_key) {
+            self.tracks_skipped_duplicate += 1;
+            self.history_out.push(SongHistoryEntry {
+                id: format!("hist-{}", BUDGET_SEQ.fetch_add(1, Ordering::Relaxed)),
+                recorded_epoch_secs: now_epoch_secs(),
+                station_id: self.station.id.clone(),
+                station_name: self.icy_name.to_owned(),
+                artist: meta.artist,
+                title: meta.title,
+                genre: self.icy_genre.to_owned(),
+                format: self.source_ext.to_owned(),
+                bytes: audio_bytes.len() as u64,
+                path: None,
+                matched_wish_ids: Vec::new(),
+                saved: false,
+            });
+            return Ok(());
+        }
+
+        let mut matched_wish_ids = Vec::new();
+        for wish in self.wishlist.iter_mut() {
+            if wish.matches(&meta.artist, &meta.title, self.icy_genre) {
+                matched_wish_ids.push(wish.id.clone());
+            }
+        }
+        if self.cfg.wishlist_only && matched_wish_ids.is_empty() {
+            self.tracks_skipped_wishlist += 1;
+            self.history_out.push(SongHistoryEntry {
+                id: format!("hist-{}", BUDGET_SEQ.fetch_add(1, Ordering::Relaxed)),
+                recorded_epoch_secs: now_epoch_secs(),
+                station_id: self.station.id.clone(),
+                station_name: self.icy_name.to_owned(),
+                artist: meta.artist,
+                title: meta.title,
+                genre: self.icy_genre.to_owned(),
+                format: self.source_ext.to_owned(),
+                bytes: audio_bytes.len() as u64,
+                path: None,
+                matched_wish_ids: Vec::new(),
+                saved: false,
+            });
+            return Ok(());
+        }
+        for wish in self.wishlist.iter_mut() {
+            if matched_wish_ids.contains(&wish.id) {
+                wish.fulfilled_count = wish.fulfilled_count.saturating_add(1);
+            }
+        }
+        let track_num = (self.tracks_saved.len() + 1) as u16;
+        let tags = TrackTags {
+            title: Some(meta.title.clone()).filter(|s| !s.is_empty()),
+            artist: Some(meta.artist.clone()).filter(|s| !s.is_empty()),
+            album: Some(self.icy_name.to_owned()).filter(|s| !s.is_empty()),
+            genre: Some(self.icy_genre.to_owned()).filter(|s| !s.is_empty()),
+            track_number: Some(track_num),
+            ..TrackTags::default()
+        };
+        let label = if !meta.artist.is_empty() && !meta.title.is_empty() {
+            format!("{:02} - {} - {}", idx + 1, meta.artist, meta.title)
+        } else if !meta.title.is_empty() {
+            format!("{:02} - {}", idx + 1, meta.title)
+        } else {
+            format!("{:02} - {}", idx + 1, self.icy_name)
+        };
+        let stem = sanitize_filename(&label, &format!("track-{:02}", idx + 1));
+        let (path, fmt, bytes) = write_tagged_audio_track(
+            &audio_bytes,
+            self.source_ext,
+            &self.cfg.output_format,
+            self.station_dir,
+            &stem,
+            &tags,
+            self.cfg.write_tags,
+        )?;
+        let path_str = path.display().to_string();
+        if !meta.title.trim().is_empty() {
+            self.seen_songs.insert(song_key);
+        }
+        self.history_out.push(SongHistoryEntry {
+            id: format!("hist-{}", BUDGET_SEQ.fetch_add(1, Ordering::Relaxed)),
+            recorded_epoch_secs: now_epoch_secs(),
+            station_id: self.station.id.clone(),
+            station_name: self.icy_name.to_owned(),
+            artist: meta.artist.clone(),
+            title: meta.title.clone(),
+            genre: self.icy_genre.to_owned(),
+            format: fmt.clone(),
+            bytes,
+            path: Some(path_str.clone()),
+            matched_wish_ids: matched_wish_ids.clone(),
+            saved: true,
+        });
+        self.tracks_saved.push(SavedRadioTrack {
+            path: path_str,
+            artist: meta.artist,
+            title: meta.title,
+            station: self.icy_name.to_owned(),
+            genre: self.icy_genre.to_owned(),
+            format: fmt,
+            bytes,
+            matched_wish_ids,
+        });
+        Ok(())
+    }
+}
+
+/// Capture a live Icecast/Shoutcast radio stream incrementally, demuxing ICY
+/// inline metadata on the fly, flushing completed tracks directly to disk
+/// without a fixed session byte ceiling, applying song wish-list & duplicate
+/// filters, and recording song history.
 pub fn record_station(
     station: &RadioStation,
     cfg: &RadioRecordConfig,
     wishlist: &mut [SongWish],
 ) -> R<StationCaptureReport> {
-    validate_safe_path(&cfg.output_dir, "output_dir")?;
-    let reserve_bytes = (cfg.max_bytes as u64).saturating_mul(2).max(64 * 1024);
-    let _budget = RadioBudgetGuard::acquire("record_station", reserve_bytes)?;
+    let mut seen = BTreeSet::new();
+    let mut history = Vec::new();
+    record_station_with_history(station, cfg, wishlist, &mut seen, &mut history)
+}
 
-    let (headers, raw_stream) =
-        fetch_icy_stream_chunks(&station.url, cfg.timeout, cfg.max_bytes)?;
+fn record_station_with_history(
+    station: &RadioStation,
+    cfg: &RadioRecordConfig,
+    wishlist: &mut [SongWish],
+    seen_songs: &mut BTreeSet<String>,
+    history_out: &mut Vec<SongHistoryEntry>,
+) -> R<StationCaptureReport> {
+    validate_safe_path(&cfg.output_dir, "output_dir")?;
+    let policy = memory_budget::shared_policy();
+    // Under Standard/Performance reserve only the live streaming working buffer
+    // (never refusing long continuous recordings with a 512 MiB total ceiling).
+    // Under YOLO mode (R16), software caps are completely lifted.
+    let _budget = if policy.mode.is_yolo() {
+        None
+    } else {
+        let reserve = cfg
+            .max_bytes
+            .map(|b| b.min(STREAM_WORKING_BUFFER_RESERVE).max(64 * 1024))
+            .unwrap_or(STREAM_WORKING_BUFFER_RESERVE);
+        Some(RadioBudgetGuard::acquire("record_station", reserve)?)
+    };
+
+    let effective_max_bytes = if policy.mode.is_yolo() {
+        // Explicit user-provided max_bytes is still respected as a stop trigger,
+        // while None means completely uncapped continuous capture.
+        cfg.max_bytes
+    } else {
+        cfg.max_bytes
+    };
+
+    let (headers, mut reader) = open_icy_reader(&station.url, cfg.timeout, effective_max_bytes)?;
 
     let find_hdr = |key: &str| -> Option<String> {
         headers
@@ -796,8 +1101,28 @@ pub fn record_station(
         .filter(|&n| n > 0 && n <= MAX_ICY_METAINT);
     let source_ext = infer_stream_ext(&content_type, &station.url);
 
-    // Demux ICY inline metadata frames into ordered `(meta, audio_bytes)` segments.
-    let mut segments: Vec<(IcyTrackMeta, Vec<u8>)> = Vec::new();
+    let station_dir = cfg
+        .output_dir
+        .join("Radio")
+        .join(sanitize_filename(&icy_name, "Station"));
+
+    let mut ctx = StreamFlushCtx {
+        station,
+        icy_name: &icy_name,
+        icy_genre: &icy_genre,
+        source_ext,
+        station_dir: &station_dir,
+        cfg,
+        wishlist,
+        seen_songs,
+        history_out,
+        segment_index: 0,
+        tracks_saved: Vec::new(),
+        tracks_skipped_wishlist: 0,
+        tracks_skipped_short: 0,
+        tracks_skipped_duplicate: 0,
+    };
+
     let mut current_meta = IcyTrackMeta {
         raw_title: icy_name.clone(),
         artist: String::new(),
@@ -805,118 +1130,134 @@ pub fn record_station(
     };
     let mut current_audio: Vec<u8> = Vec::new();
     let mut metadata_events = 0usize;
+    let mut bytes_received = 0u64;
+    let started = Instant::now();
 
-    if let Some(metaint) = icy_metaint {
-        let mut cursor = 0usize;
-        while cursor < raw_stream.len() {
-            let audio_take = metaint.min(raw_stream.len() - cursor);
-            current_audio.extend_from_slice(&raw_stream[cursor..cursor + audio_take]);
-            cursor += audio_take;
-            if audio_take < metaint || cursor >= raw_stream.len() {
+    // Streaming ICY state machine: demux audio & metadata incrementally on the wire.
+    enum DemuxState {
+        RawAudio,
+        IcyAudio { remaining: usize },
+        IcyMetaLen,
+        IcyMetaBody { expected: usize, buf: Vec<u8> },
+    }
+    let mut state = match icy_metaint {
+        Some(metaint) => DemuxState::IcyAudio { remaining: metaint },
+        None => DemuxState::RawAudio,
+    };
+
+    let mut chunk = [0u8; 8192];
+    loop {
+        if ctx.at_track_limit() {
+            break;
+        }
+        if let Some(max_dur) = cfg.max_duration_secs {
+            if started.elapsed() >= Duration::from_secs(max_dur) {
                 break;
             }
-            let meta_len = usize::from(raw_stream[cursor]) * 16;
-            cursor += 1;
-            if meta_len > 0 && cursor + meta_len <= raw_stream.len() {
-                let meta_bytes = &raw_stream[cursor..cursor + meta_len];
-                cursor += meta_len;
-                if let Some(parsed_meta) = parse_icy_metadata(meta_bytes) {
-                    metadata_events += 1;
-                    if cfg.split_on_metadata
-                        && parsed_meta.raw_title != current_meta.raw_title
-                    {
-                        if !current_audio.is_empty() {
-                            segments.push((
-                                current_meta.clone(),
-                                std::mem::take(&mut current_audio),
-                            ));
-                        }
-                        current_meta = parsed_meta;
-                    } else if current_meta.raw_title == icy_name {
-                        current_meta = parsed_meta;
+        }
+        let want = match effective_max_bytes {
+            Some(cap) => {
+                if bytes_received >= cap {
+                    break;
+                }
+                chunk.len().min((cap - bytes_received) as usize)
+            }
+            None => chunk.len(),
+        };
+        let n = match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(e) => {
+                if bytes_received == 0 {
+                    return Err(format!("radio_podcast: stream read failed: {e}"));
+                }
+                break;
+            }
+        };
+        bytes_received = bytes_received.saturating_add(n as u64);
+        let mut cursor = 0usize;
+        while cursor < n {
+            match &mut state {
+                DemuxState::RawAudio => {
+                    current_audio.extend_from_slice(&chunk[cursor..n]);
+                    cursor = n;
+                }
+                DemuxState::IcyAudio { remaining } => {
+                    let take = (*remaining).min(n - cursor);
+                    current_audio.extend_from_slice(&chunk[cursor..cursor + take]);
+                    cursor += take;
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        state = DemuxState::IcyMetaLen;
                     }
                 }
-            } else {
-                cursor = (cursor + meta_len).min(raw_stream.len());
+                DemuxState::IcyMetaLen => {
+                    let meta_len = usize::from(chunk[cursor]) * 16;
+                    cursor += 1;
+                    if meta_len == 0 {
+                        state = DemuxState::IcyAudio {
+                            remaining: icy_metaint.unwrap_or(1),
+                        };
+                    } else {
+                        state = DemuxState::IcyMetaBody {
+                            expected: meta_len,
+                            buf: Vec::with_capacity(meta_len),
+                        };
+                    }
+                }
+                DemuxState::IcyMetaBody { expected, buf } => {
+                    let need = (*expected).saturating_sub(buf.len());
+                    let take = need.min(n - cursor);
+                    buf.extend_from_slice(&chunk[cursor..cursor + take]);
+                    cursor += take;
+                    if buf.len() >= *expected {
+                        let completed = std::mem::take(buf);
+                        state = DemuxState::IcyAudio {
+                            remaining: icy_metaint.unwrap_or(1),
+                        };
+                        if let Some(parsed_meta) = parse_icy_metadata(&completed) {
+                            metadata_events += 1;
+                            if cfg.split_on_metadata
+                                && parsed_meta.raw_title != current_meta.raw_title
+                            {
+                                if current_meta.raw_title == icy_name {
+                                    current_meta = parsed_meta;
+                                } else {
+                                    let finished_audio = std::mem::take(&mut current_audio);
+                                    let finished_meta =
+                                        std::mem::replace(&mut current_meta, parsed_meta);
+                                    ctx.flush_segment(finished_meta, finished_audio)?;
+                                    if ctx.at_track_limit() {
+                                        break;
+                                    }
+                                }
+                            } else if current_meta.raw_title == icy_name {
+                                current_meta = parsed_meta;
+                            }
+                        }
+                    }
+                }
             }
         }
-    } else {
-        current_audio.extend_from_slice(&raw_stream);
-    }
-    if !current_audio.is_empty() {
-        segments.push((current_meta, current_audio));
     }
 
-    let station_dir = cfg
-        .output_dir
-        .join("Radio")
-        .join(sanitize_filename(&icy_name, "Station"));
-    let mut tracks_saved = Vec::new();
-    let mut tracks_skipped_wishlist = 0usize;
-    let mut tracks_skipped_short = 0usize;
-
-    for (idx, (meta, audio_bytes)) in segments.into_iter().enumerate() {
-        if let Some(limit) = cfg.max_tracks {
-            if tracks_saved.len() >= limit {
-                break;
-            }
-        }
-        if audio_bytes.len() < cfg.min_track_bytes {
-            tracks_skipped_short += 1;
-            continue;
-        }
-        let mut matched_wish_ids = Vec::new();
-        for wish in wishlist.iter_mut() {
-            if wish.matches(&meta.artist, &meta.title, &icy_genre) {
-                matched_wish_ids.push(wish.id.clone());
-            }
-        }
-        if cfg.wishlist_only && matched_wish_ids.is_empty() {
-            tracks_skipped_wishlist += 1;
-            continue;
-        }
-        for wish in wishlist.iter_mut() {
-            if matched_wish_ids.contains(&wish.id) {
-                wish.fulfilled_count = wish.fulfilled_count.saturating_add(1);
-            }
-        }
-        let track_num = (tracks_saved.len() + 1) as u16;
-        let tags = TrackTags {
-            title: Some(meta.title.clone()).filter(|s| !s.is_empty()),
-            artist: Some(meta.artist.clone()).filter(|s| !s.is_empty()),
-            album: Some(icy_name.clone()).filter(|s| !s.is_empty()),
-            genre: Some(icy_genre.clone()).filter(|s| !s.is_empty()),
-            track_number: Some(track_num),
-            ..TrackTags::default()
-        };
-        let label = if !meta.artist.is_empty() && !meta.title.is_empty() {
-            format!("{:02} - {} - {}", idx + 1, meta.artist, meta.title)
-        } else if !meta.title.is_empty() {
-            format!("{:02} - {}", idx + 1, meta.title)
-        } else {
-            format!("{:02} - {}", idx + 1, icy_name)
-        };
-        let stem = sanitize_filename(&label, &format!("track-{:02}", idx + 1));
-        let (path, fmt, bytes) = write_tagged_audio_track(
-            &audio_bytes,
-            source_ext,
-            &cfg.output_format,
-            &station_dir,
-            &stem,
-            &tags,
-            cfg.write_tags,
-        )?;
-        tracks_saved.push(SavedRadioTrack {
-            path: path.display().to_string(),
-            artist: meta.artist,
-            title: meta.title,
-            station: icy_name.clone(),
-            genre: icy_genre.clone(),
-            format: fmt,
-            bytes,
-            matched_wish_ids,
-        });
+    if !current_audio.is_empty() && !ctx.at_track_limit() {
+        ctx.flush_segment(current_meta, current_audio)?;
     }
+
+    let StreamFlushCtx {
+        tracks_saved,
+        tracks_skipped_wishlist,
+        tracks_skipped_short,
+        tracks_skipped_duplicate,
+        ..
+    } = ctx;
 
     Ok(StationCaptureReport {
         station_id: station.id.clone(),
@@ -926,11 +1267,13 @@ pub fn record_station(
         bitrate_kbps: icy_br,
         content_type,
         icy_metaint,
-        bytes_received: raw_stream.len() as u64,
+        bytes_received,
         metadata_events,
+        uncapped_streaming: effective_max_bytes.is_none(),
         tracks_saved,
         tracks_skipped_wishlist,
         tracks_skipped_short,
+        tracks_skipped_duplicate,
     })
 }
 
@@ -942,11 +1285,26 @@ pub fn record_stations_parallel(
     wishlist: &mut [SongWish],
     max_parallel: Option<usize>,
 ) -> R<(Vec<StationCaptureReport>, Vec<(String, String)>, usize)> {
+    let mut seen = BTreeSet::new();
+    let mut history = Vec::new();
+    record_stations_parallel_with_history(stations, cfg, wishlist, &mut seen, &mut history, max_parallel)
+}
+
+fn record_stations_parallel_with_history(
+    stations: &[RadioStation],
+    cfg: &RadioRecordConfig,
+    wishlist: &mut [SongWish],
+    seen_songs: &mut BTreeSet<String>,
+    history_out: &mut Vec<SongHistoryEntry>,
+    max_parallel: Option<usize>,
+) -> R<(Vec<StationCaptureReport>, Vec<(String, String)>, usize)> {
     if stations.is_empty() {
         return Err("radio_podcast: supply at least one station to record".into());
     }
     let workers = parallel_station_limit(max_parallel, stations.len());
     let shared_wish = std::sync::Mutex::new(wishlist.to_vec());
+    let shared_seen = std::sync::Mutex::new(seen_songs.clone());
+    let shared_hist: std::sync::Mutex<Vec<SongHistoryEntry>> = std::sync::Mutex::new(Vec::new());
     let results: std::sync::Mutex<Vec<Result<StationCaptureReport, (String, String)>>> =
         std::sync::Mutex::new(Vec::with_capacity(stations.len()));
 
@@ -956,24 +1314,48 @@ pub fn record_stations_parallel(
                 let st_clone = st.clone();
                 let cfg_clone = cfg.clone();
                 let wish_ref = &shared_wish;
+                let seen_ref = &shared_seen;
+                let hist_ref = &shared_hist;
                 let res_ref = &results;
                 scope.spawn(move || {
                     let mut local_wish = wish_ref
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let outcome = record_station(&st_clone, &cfg_clone, &mut local_wish);
+                    let mut local_seen = seen_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let mut local_hist = Vec::new();
+                    let outcome = record_station_with_history(
+                        &st_clone,
+                        &cfg_clone,
+                        &mut local_wish,
+                        &mut local_seen,
+                        &mut local_hist,
+                    );
                     match outcome {
                         Ok(rep) => {
-                            let mut guard = wish_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            for saved in &rep.tracks_saved {
-                                for wid in &saved.matched_wish_ids {
-                                    if let Some(w) = guard.iter_mut().find(|w| &w.id == wid) {
-                                        w.fulfilled_count = w.fulfilled_count.saturating_add(1);
+                            {
+                                let mut guard = wish_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                for saved in &rep.tracks_saved {
+                                    for wid in &saved.matched_wish_ids {
+                                        if let Some(w) = guard.iter_mut().find(|w| &w.id == wid) {
+                                            w.fulfilled_count = w.fulfilled_count.saturating_add(1);
+                                        }
                                     }
                                 }
                             }
-                            drop(guard);
+                            {
+                                let mut sg = seen_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                for k in local_seen {
+                                    sg.insert(k);
+                                }
+                            }
+                            {
+                                let mut hg = hist_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                hg.extend(local_hist);
+                            }
                             res_ref
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -995,6 +1377,8 @@ pub fn record_stations_parallel(
     for (dst, src) in wishlist.iter_mut().zip(updated_wish.into_iter()) {
         dst.fulfilled_count = src.fulfilled_count;
     }
+    *seen_songs = shared_seen.into_inner().unwrap_or_else(|e| e.into_inner());
+    history_out.extend(shared_hist.into_inner().unwrap_or_else(|e| e.into_inner()));
 
     let mut reports = Vec::new();
     let mut errors = Vec::new();
@@ -1237,8 +1621,19 @@ pub fn download_podcast_episodes(
             continue;
         }
 
-        let est_bytes = ep.byte_length.unwrap_or(4 * 1024 * 1024).min(MAX_EPISODE_BYTES as u64);
-        let _guard = RadioBudgetGuard::acquire("podcast_download", est_bytes.saturating_mul(2))?;
+        let policy = memory_budget::shared_policy();
+        let _guard = if policy.mode.is_yolo() {
+            None
+        } else {
+            let est_bytes = ep
+                .byte_length
+                .unwrap_or(4 * 1024 * 1024)
+                .min(STREAM_WORKING_BUFFER_RESERVE.saturating_mul(4));
+            Some(RadioBudgetGuard::acquire(
+                "podcast_download",
+                est_bytes.saturating_mul(2),
+            )?)
+        };
 
         let raw_bytes = fetch_url(&ep.audio_url, &[], timeout)?;
         let src_ext = infer_stream_ext(&ep.mime_type, &ep.audio_url);
@@ -1288,8 +1683,18 @@ pub const RADIO_PODCAST_ACTIONS: &[&str] = &[
     "station_add",
     "station_remove",
     "station_list",
+    "station_search",
+    "station_catalog_import",
+    "station_favorite",
     "record_station",
     "record_parallel",
+    "timer_add",
+    "timer_remove",
+    "timer_list",
+    "timer_run_due",
+    "song_history",
+    "song_history_clear",
+    "song_history_export",
     "wishlist_add",
     "wishlist_remove",
     "wishlist_list",
@@ -1308,8 +1713,10 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "split_on_metadata",
     "write_tags",
     "wishlist_only",
+    "skip_duplicates",
     "min_track_bytes",
     "max_bytes",
+    "max_duration_seconds",
     "timeout_seconds",
 ];
 
@@ -1332,7 +1739,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
             }
             Ok(())
         }
-        "split_on_metadata" | "write_tags" | "wishlist_only" => {
+        "split_on_metadata" | "write_tags" | "wishlist_only" | "skip_duplicates" => {
             if value.is_boolean() {
                 Ok(())
             } else {
@@ -1343,30 +1750,33 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
             let n = value
                 .as_u64()
                 .ok_or("radio_podcast: min_track_bytes must be a positive whole number")?;
-            if !(1..=(64 * 1024 * 1024)).contains(&n) {
-                return Err(
-                    "radio_podcast: min_track_bytes must be between 1 and 67108864".into(),
-                );
+            if n == 0 {
+                return Err("radio_podcast: min_track_bytes must be at least 1".into());
             }
             Ok(())
         }
         "max_bytes" => {
+            // 0 = uncapped continuous streaming to disk (no fixed 512 MiB ceiling).
             let n = value
                 .as_u64()
-                .ok_or("radio_podcast: max_bytes must be a positive whole number")?;
-            if !(64..=(MAX_EPISODE_BYTES as u64)).contains(&n) {
-                return Err(format!(
-                    "radio_podcast: max_bytes must be between 64 and {MAX_EPISODE_BYTES}"
-                ));
+                .ok_or("radio_podcast: max_bytes must be a non-negative whole number (0 = uncapped)")?;
+            if n > 0 && n < 64 {
+                return Err("radio_podcast: max_bytes must be 0 (uncapped) or at least 64".into());
             }
+            Ok(())
+        }
+        "max_duration_seconds" => {
+            let _ = value
+                .as_u64()
+                .ok_or("radio_podcast: max_duration_seconds must be a non-negative whole number (0 = uncapped)")?;
             Ok(())
         }
         "timeout_seconds" => {
             let n = value
                 .as_u64()
                 .ok_or("radio_podcast: timeout_seconds must be a positive whole number")?;
-            if !(1..=600).contains(&n) {
-                return Err("radio_podcast: timeout_seconds must be between 1 and 600".into());
+            if !(1..=3600).contains(&n) {
+                return Err("radio_podcast: timeout_seconds must be between 1 and 3600".into());
             }
             Ok(())
         }
@@ -1383,10 +1793,45 @@ pub fn validate_defaults(map: &serde_json::Map<String, Value>) -> R<()> {
 
 pub fn allowed_fields_for_action(action: &str) -> Option<&'static [&'static str]> {
     Some(match action {
-        "status" | "station_list" | "wishlist_list" | "podcast_list" => &["action"],
+        "status" | "station_list" | "wishlist_list" | "podcast_list" | "timer_list" => &["action"],
         "parse_playlist" => &["action", "source", "url", "playlist_text", "timeout_seconds"],
-        "station_add" => &["action", "id", "name", "url", "genre", "bitrate_kbps", "format"],
-        "station_remove" | "wishlist_remove" | "podcast_unsubscribe" => &["action", "id"],
+        "station_add" => &[
+            "action",
+            "id",
+            "name",
+            "url",
+            "genre",
+            "bitrate_kbps",
+            "format",
+            "country",
+            "language",
+            "tags",
+            "favorite",
+            "homepage",
+        ],
+        "station_remove" | "wishlist_remove" | "podcast_unsubscribe" | "timer_remove" => {
+            &["action", "id"]
+        }
+        "station_search" => &[
+            "action",
+            "query",
+            "genre",
+            "country",
+            "language",
+            "min_bitrate_kbps",
+            "format",
+            "favorites_only",
+            "limit",
+        ],
+        "station_catalog_import" => &[
+            "action",
+            "source",
+            "url",
+            "playlist_text",
+            "catalog_text",
+            "timeout_seconds",
+        ],
+        "station_favorite" => &["action", "id", "favorite"],
         "wishlist_add" => &["action", "id", "artist", "title", "genre", "enabled", "max_matches"],
         "record_station" => &[
             "action",
@@ -1399,8 +1844,10 @@ pub fn allowed_fields_for_action(action: &str) -> Option<&'static [&'static str]
             "split_on_metadata",
             "write_tags",
             "wishlist_only",
+            "skip_duplicates",
             "min_track_bytes",
             "max_bytes",
+            "max_duration_seconds",
             "max_tracks",
             "timeout_seconds",
         ],
@@ -1413,11 +1860,49 @@ pub fn allowed_fields_for_action(action: &str) -> Option<&'static [&'static str]
             "split_on_metadata",
             "write_tags",
             "wishlist_only",
+            "skip_duplicates",
+            "min_track_bytes",
+            "max_bytes",
+            "max_duration_seconds",
+            "max_tracks",
+            "timeout_seconds",
+        ],
+        "timer_add" => &[
+            "action",
+            "id",
+            "station_id",
+            "name",
+            "start_epoch_secs",
+            "duration_secs",
+            "repeat",
+            "output_dir",
+            "output_format",
+            "split_on_metadata",
+            "wishlist_only",
+            "skip_duplicates",
+            "enabled",
+        ],
+        "timer_run_due" => &[
+            "action",
+            "now_epoch_secs",
+            "output_dir",
             "min_track_bytes",
             "max_bytes",
             "max_tracks",
             "timeout_seconds",
         ],
+        "song_history" => &[
+            "action",
+            "station_id",
+            "artist",
+            "title",
+            "genre",
+            "query",
+            "saved_only",
+            "limit",
+        ],
+        "song_history_clear" => &["action", "station_id"],
+        "song_history_export" => &["action", "output", "format", "station_id", "saved_only"],
         "podcast_subscribe" => &["action", "id", "feed_url", "url", "timeout_seconds"],
         "podcast_refresh" => &["action", "id", "timeout_seconds"],
         "podcast_download" => &[
@@ -1500,22 +1985,40 @@ fn record_config_from(x: &Value, default_output_dir: &Path) -> R<RadioRecordConf
     let split_on_metadata = opt_bool(x, "split_on_metadata", true)?;
     let write_tags = opt_bool(x, "write_tags", true)?;
     let wishlist_only = opt_bool(x, "wishlist_only", false)?;
-    let min_track_bytes = opt_u64(x, "min_track_bytes", 1, 64 * 1024 * 1024)?
-        .map(|n| n as usize)
+    let skip_duplicates = opt_bool(x, "skip_duplicates", false)?;
+    let min_track_bytes = opt_u64(x, "min_track_bytes", 1, u64::MAX)?
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_MIN_TRACK_BYTES);
-    let max_bytes = opt_u64(x, "max_bytes", 64, MAX_EPISODE_BYTES as u64)?
-        .map(|n| n as usize)
-        .unwrap_or(DEFAULT_MAX_BYTES_PER_STATION);
-    let max_tracks = opt_u64(x, "max_tracks", 1, 10_000)?.map(|n| n as usize);
-    let timeout_secs = opt_u64(x, "timeout_seconds", 1, 600)?.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    // 0 or omitted = uncapped continuous streaming to disk (no 512 MiB cap).
+    let max_bytes = match x.get("max_bytes") {
+        None => None,
+        Some(val) => {
+            let n = val
+                .as_u64()
+                .ok_or("radio_podcast: max_bytes must be a non-negative whole number")?;
+            if n == 0 {
+                None
+            } else if n < 64 {
+                return Err("radio_podcast: max_bytes must be 0 (uncapped) or at least 64".into());
+            } else {
+                Some(n)
+            }
+        }
+    };
+    let max_duration_secs = opt_u64(x, "max_duration_seconds", 0, u64::MAX)?.filter(|&n| n > 0);
+    let max_tracks = opt_u64(x, "max_tracks", 1, u64::MAX)?
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let timeout_secs = opt_u64(x, "timeout_seconds", 1, 3600)?.unwrap_or(DEFAULT_TIMEOUT_SECS);
     Ok(RadioRecordConfig {
         output_dir,
         output_format,
         split_on_metadata,
         write_tags,
         wishlist_only,
+        skip_duplicates,
         min_track_bytes,
         max_bytes,
+        max_duration_secs,
         max_tracks,
         timeout: Duration::from_secs(timeout_secs),
     })
@@ -1547,11 +2050,16 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
                 "operation": "radio_podcast",
                 "action": "status",
                 "station_count": store.stations.len(),
+                "favorite_station_count": store.stations.iter().filter(|s| s.favorite).count(),
+                "timer_count": store.timers.len(),
+                "active_timer_count": store.timers.iter().filter(|t| t.enabled).count(),
+                "song_history_count": store.song_history.len(),
                 "wishlist_count": store.wishlist.len(),
                 "active_wishlist_count": store.wishlist.iter().filter(|w| w.enabled).count(),
                 "podcast_count": store.podcasts.len(),
                 "downloaded_episode_count": downloaded_total,
                 "resource_mode": policy.mode.key(),
+                "uncapped_recording_supported": true,
                 "default_parallel_stations": parallel_station_limit(None, 8),
                 "supported_playlists": ["pls", "m3u", "m3u8", "xspf"],
                 "supported_feeds": ["rss", "atom"],
@@ -1595,6 +2103,24 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
             let genre = opt_nonempty_str(x, "genre")?.unwrap_or("").to_owned();
             let bitrate_kbps = opt_u64(x, "bitrate_kbps", 0, 10_000)?.unwrap_or(0) as u32;
             let format = opt_nonempty_str(x, "format")?.unwrap_or("").to_owned();
+            let country = opt_nonempty_str(x, "country")?.unwrap_or("").to_owned();
+            let language = opt_nonempty_str(x, "language")?.unwrap_or("").to_owned();
+            let homepage = opt_nonempty_str(x, "homepage")?.unwrap_or("").to_owned();
+            let favorite = opt_bool(x, "favorite", false)?;
+            let tags: Vec<String> = match x.get("tags") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Some(Value::String(csv)) => csv
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Some(_) => return Err("radio_podcast: tags must be an array or comma-separated text".into()),
+            };
             let station = RadioStation {
                 id: id.clone(),
                 name: name.to_owned(),
@@ -1602,6 +2128,11 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
                 genre,
                 bitrate_kbps,
                 format,
+                country,
+                language,
+                tags,
+                favorite,
+                homepage,
             };
             let mut store = load_store(state_dir)?;
             store.stations.retain(|s| s.id != id);
@@ -1638,6 +2169,575 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
                 "action": "station_list",
                 "station_count": store.stations.len(),
                 "stations": store.stations,
+            }))
+        }
+        "station_search" => {
+            let store = load_store(state_dir)?;
+            let query = opt_nonempty_str(x, "query")?.unwrap_or("").to_ascii_lowercase();
+            let genre = opt_nonempty_str(x, "genre")?.unwrap_or("").to_ascii_lowercase();
+            let country = opt_nonempty_str(x, "country")?.unwrap_or("").to_ascii_lowercase();
+            let language = opt_nonempty_str(x, "language")?.unwrap_or("").to_ascii_lowercase();
+            let format = opt_nonempty_str(x, "format")?.unwrap_or("").to_ascii_lowercase();
+            let min_br = opt_u64(x, "min_bitrate_kbps", 0, 10_000)?.unwrap_or(0) as u32;
+            let fav_only = opt_bool(x, "favorites_only", false)?;
+            let limit = opt_u64(x, "limit", 1, 10_000)?.map(|n| n as usize);
+
+            let mut matched: Vec<&RadioStation> = store
+                .stations
+                .iter()
+                .filter(|st| {
+                    if fav_only && !st.favorite {
+                        return false;
+                    }
+                    if st.bitrate_kbps < min_br {
+                        return false;
+                    }
+                    if !genre.is_empty() && !st.genre.to_ascii_lowercase().contains(&genre) {
+                        return false;
+                    }
+                    if !country.is_empty() && !st.country.to_ascii_lowercase().contains(&country) {
+                        return false;
+                    }
+                    if !language.is_empty() && !st.language.to_ascii_lowercase().contains(&language) {
+                        return false;
+                    }
+                    if !format.is_empty() && !st.format.to_ascii_lowercase().contains(&format) {
+                        return false;
+                    }
+                    if !query.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {} {} {}",
+                            st.name,
+                            st.genre,
+                            st.country,
+                            st.language,
+                            st.url,
+                            st.tags.join(" ")
+                        )
+                        .to_ascii_lowercase();
+                        if !hay.contains(&query) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            matched.sort_by(|a, b| {
+                b.favorite
+                    .cmp(&a.favorite)
+                    .then_with(|| b.bitrate_kbps.cmp(&a.bitrate_kbps))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            if let Some(cap) = limit {
+                matched.truncate(cap);
+            }
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "station_search",
+                "match_count": matched.len(),
+                "total_catalog_count": store.stations.len(),
+                "stations": matched,
+            }))
+        }
+        "station_catalog_import" => {
+            let text = if let Some(raw) = opt_nonempty_str(x, "catalog_text")?
+                .or(opt_nonempty_str(x, "playlist_text")?)
+            {
+                raw.to_owned()
+            } else if let Some(path_str) = opt_nonempty_str(x, "source")? {
+                let path = Path::new(path_str);
+                validate_safe_path(path, "source")?;
+                fs::read_to_string(path)
+                    .map_err(|e| format!("radio_podcast: cannot read {}: {e}", path.display()))?
+            } else if let Some(url) = opt_nonempty_str(x, "url")? {
+                let timeout = Duration::from_secs(
+                    opt_u64(x, "timeout_seconds", 1, 3600)?.unwrap_or(DEFAULT_TIMEOUT_SECS),
+                );
+                let bytes = fetch_url(url, &[], timeout)?;
+                String::from_utf8(bytes)
+                    .map_err(|_| "radio_podcast: catalog document is not valid UTF-8".to_owned())?
+            } else {
+                return Err(
+                    "radio_podcast: station_catalog_import requires source, url, catalog_text, or playlist_text"
+                        .into(),
+                );
+            };
+
+            let imported: Vec<RadioStation> = if text.trim_start().starts_with('[')
+                || text.trim_start().starts_with('{')
+            {
+                let parsed: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("radio_podcast: invalid JSON station catalog: {e}"))?;
+                let arr = parsed
+                    .as_array()
+                    .or_else(|| parsed.get("stations").and_then(Value::as_array))
+                    .ok_or("radio_podcast: JSON catalog must be an array or {stations:[...]}")?;
+                let mut list = Vec::new();
+                for item in arr {
+                    let Some(obj) = item.as_object() else { continue };
+                    let Some(url) = obj
+                        .get("url")
+                        .or_else(|| obj.get("url_resolved"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    if ParsedUrl::parse(url).is_err() {
+                        continue;
+                    }
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Station");
+                    let id = obj
+                        .get("id")
+                        .or_else(|| obj.get("stationuuid"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| slug_id(name, "station"));
+                    let genre = obj
+                        .get("genre")
+                        .or_else(|| obj.get("tags"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let bitrate_kbps = obj
+                        .get("bitrate_kbps")
+                        .or_else(|| obj.get("bitrate"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let format = obj
+                        .get("format")
+                        .or_else(|| obj.get("codec"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let country = obj
+                        .get("country")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let language = obj
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let homepage = obj
+                        .get("homepage")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let favorite = obj
+                        .get("favorite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let tags = match obj.get("tags") {
+                        Some(Value::Array(t)) => t
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        Some(Value::String(s)) => s
+                            .split(',')
+                            .map(|part| part.trim().to_owned())
+                            .filter(|part| !part.is_empty())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    list.push(RadioStation {
+                        id,
+                        name: name.to_owned(),
+                        url: url.to_owned(),
+                        genre,
+                        bitrate_kbps,
+                        format,
+                        country,
+                        language,
+                        tags,
+                        favorite,
+                        homepage,
+                    });
+                }
+                list
+            } else {
+                parse_station_playlist(&text)
+            };
+
+            let mut store = load_store(state_dir)?;
+            let mut added_count = 0usize;
+            for st in imported {
+                store.stations.retain(|existing| existing.id != st.id && existing.url != st.url);
+                store.stations.push(st);
+                added_count += 1;
+            }
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "station_catalog_import",
+                "imported_count": added_count,
+                "station_count": store.stations.len(),
+            }))
+        }
+        "station_favorite" => {
+            let id = opt_nonempty_str(x, "id")?
+                .ok_or("radio_podcast: station_favorite requires id")?;
+            let mut store = load_store(state_dir)?;
+            let st = store
+                .stations
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| format!("radio_podcast: station {id:?} not found"))?;
+            st.favorite = match x.get("favorite") {
+                Some(Value::Bool(b)) => *b,
+                None => !st.favorite,
+                Some(_) => return Err("radio_podcast: favorite must be a boolean".into()),
+            };
+            let fav = st.favorite;
+            let updated = st.clone();
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "station_favorite",
+                "id": id,
+                "favorite": fav,
+                "station": updated,
+            }))
+        }
+        "timer_add" => {
+            let station_id = opt_nonempty_str(x, "station_id")?
+                .ok_or("radio_podcast: timer_add requires station_id")?;
+            let start_epoch_secs = opt_u64(x, "start_epoch_secs", 0, u64::MAX)?
+                .ok_or("radio_podcast: timer_add requires start_epoch_secs")?;
+            let duration_secs = opt_u64(x, "duration_secs", 1, 604_800)?
+                .ok_or("radio_podcast: timer_add requires duration_secs")?;
+            let repeat = opt_nonempty_str(x, "repeat")?.unwrap_or("once").to_owned();
+            if !matches!(repeat.as_str(), "once" | "daily" | "weekly" | "weekdays") {
+                return Err(format!(
+                    "radio_podcast: unknown repeat {repeat:?} (expected once, daily, weekly, or weekdays)"
+                ));
+            }
+            let output_format = opt_nonempty_str(x, "output_format")?
+                .unwrap_or("source")
+                .to_owned();
+            OutputFormat::from_option(&output_format).map_err(|e| format!("radio_podcast: {e}"))?;
+            let output_dir = match opt_nonempty_str(x, "output_dir")? {
+                Some(p) => {
+                    validate_safe_path(Path::new(p), "output_dir")?;
+                    p.to_owned()
+                }
+                None => String::new(),
+            };
+            let mut store = load_store(state_dir)?;
+            if !store.stations.iter().any(|s| s.id == station_id) {
+                return Err(format!("radio_podcast: station {station_id:?} not found"));
+            }
+            let name = opt_nonempty_str(x, "name")?
+                .unwrap_or(station_id)
+                .to_owned();
+            let id = opt_nonempty_str(x, "id")?
+                .map(str::to_owned)
+                .unwrap_or_else(|| slug_id(&format!("timer-{name}"), "timer"));
+            let timer = RadioTimer {
+                id: id.clone(),
+                station_id: station_id.to_owned(),
+                name,
+                start_epoch_secs,
+                duration_secs,
+                repeat,
+                output_dir,
+                output_format,
+                split_on_metadata: opt_bool(x, "split_on_metadata", true)?,
+                wishlist_only: opt_bool(x, "wishlist_only", false)?,
+                skip_duplicates: opt_bool(x, "skip_duplicates", false)?,
+                enabled: opt_bool(x, "enabled", true)?,
+                last_run_epoch_secs: None,
+                runs_completed: 0,
+            };
+            store.timers.retain(|t| t.id != id);
+            store.timers.push(timer.clone());
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "timer_add",
+                "timer": timer,
+                "timer_count": store.timers.len(),
+            }))
+        }
+        "timer_remove" => {
+            let id = opt_nonempty_str(x, "id")?
+                .ok_or("radio_podcast: timer_remove requires id")?;
+            let mut store = load_store(state_dir)?;
+            let before = store.timers.len();
+            store.timers.retain(|t| t.id != id);
+            if store.timers.len() == before {
+                return Err(format!("radio_podcast: timer {id:?} not found"));
+            }
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "timer_remove",
+                "removed": id,
+                "timer_count": store.timers.len(),
+            }))
+        }
+        "timer_list" => {
+            let store = load_store(state_dir)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "timer_list",
+                "timer_count": store.timers.len(),
+                "timers": store.timers,
+            }))
+        }
+        "timer_run_due" => {
+            let now_secs = opt_u64(x, "now_epoch_secs", 0, u64::MAX)?.unwrap_or_else(now_epoch_secs);
+            let override_out = opt_nonempty_str(x, "output_dir")?.map(PathBuf::from);
+            if let Some(ref p) = override_out {
+                validate_safe_path(p, "output_dir")?;
+            }
+            let min_track_bytes = opt_u64(x, "min_track_bytes", 1, u64::MAX)?
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .unwrap_or(DEFAULT_MIN_TRACK_BYTES);
+            let max_bytes = opt_u64(x, "max_bytes", 0, u64::MAX)?.filter(|&n| n > 0);
+            let max_tracks = opt_u64(x, "max_tracks", 1, u64::MAX)?
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            let timeout = Duration::from_secs(
+                opt_u64(x, "timeout_seconds", 1, 3600)?.unwrap_or(DEFAULT_TIMEOUT_SECS),
+            );
+            let mut store = load_store(state_dir)?;
+            let mut seen: BTreeSet<String> = store
+                .song_history
+                .iter()
+                .filter(|h| h.saved)
+                .map(|h| normalized_song_key(&h.artist, &h.title))
+                .collect();
+            let mut new_history = Vec::new();
+            let mut executed = Vec::new();
+            let mut errors = Vec::new();
+            let stations_snapshot = store.stations.clone();
+
+            for timer in &mut store.timers {
+                if !timer.is_due(now_secs) {
+                    continue;
+                }
+                let Some(station) = stations_snapshot
+                    .iter()
+                    .find(|s| s.id == timer.station_id)
+                else {
+                    errors.push(json!({
+                        "timer_id": timer.id,
+                        "error": format!("station {:?} not found", timer.station_id)
+                    }));
+                    continue;
+                };
+                let out_dir = override_out
+                    .clone()
+                    .or_else(|| {
+                        (!timer.output_dir.is_empty()).then(|| PathBuf::from(&timer.output_dir))
+                    })
+                    .unwrap_or_else(|| default_output_dir.to_path_buf());
+                let cfg = RadioRecordConfig {
+                    output_dir: out_dir,
+                    output_format: timer.output_format.clone(),
+                    split_on_metadata: timer.split_on_metadata,
+                    write_tags: true,
+                    wishlist_only: timer.wishlist_only,
+                    skip_duplicates: timer.skip_duplicates,
+                    min_track_bytes,
+                    max_bytes,
+                    max_duration_secs: Some(timer.duration_secs),
+                    max_tracks,
+                    timeout,
+                };
+                match record_station_with_history(
+                    station,
+                    &cfg,
+                    &mut store.wishlist,
+                    &mut seen,
+                    &mut new_history,
+                ) {
+                    Ok(report) => {
+                        timer.last_run_epoch_secs = Some(now_secs);
+                        timer.runs_completed = timer.runs_completed.saturating_add(1);
+                        if timer.repeat == "once" {
+                            timer.enabled = false;
+                        }
+                        executed.push(json!({
+                            "timer_id": timer.id,
+                            "timer_name": timer.name,
+                            "report": report,
+                        }));
+                    }
+                    Err(err) => {
+                        errors.push(json!({
+                            "timer_id": timer.id,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            store.song_history.extend(new_history);
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "timer_run_due",
+                "now_epoch_secs": now_secs,
+                "executed_count": executed.len(),
+                "error_count": errors.len(),
+                "executed": executed,
+                "errors": errors,
+            }))
+        }
+        "song_history" => {
+            let store = load_store(state_dir)?;
+            let station_id = opt_nonempty_str(x, "station_id")?;
+            let artist = opt_nonempty_str(x, "artist")?.unwrap_or("").to_ascii_lowercase();
+            let title = opt_nonempty_str(x, "title")?.unwrap_or("").to_ascii_lowercase();
+            let genre = opt_nonempty_str(x, "genre")?.unwrap_or("").to_ascii_lowercase();
+            let query = opt_nonempty_str(x, "query")?.unwrap_or("").to_ascii_lowercase();
+            let saved_only = opt_bool(x, "saved_only", false)?;
+            let limit = opt_u64(x, "limit", 1, 100_000)?.map(|n| n as usize);
+
+            let mut entries: Vec<&SongHistoryEntry> = store
+                .song_history
+                .iter()
+                .rev()
+                .filter(|h| {
+                    if saved_only && !h.saved {
+                        return false;
+                    }
+                    if let Some(sid) = station_id {
+                        if h.station_id != sid {
+                            return false;
+                        }
+                    }
+                    if !artist.is_empty() && !h.artist.to_ascii_lowercase().contains(&artist) {
+                        return false;
+                    }
+                    if !title.is_empty() && !h.title.to_ascii_lowercase().contains(&title) {
+                        return false;
+                    }
+                    if !genre.is_empty() && !h.genre.to_ascii_lowercase().contains(&genre) {
+                        return false;
+                    }
+                    if !query.is_empty() {
+                        let hay = format!("{} {} {} {}", h.artist, h.title, h.station_name, h.genre)
+                            .to_ascii_lowercase();
+                        if !hay.contains(&query) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            if let Some(cap) = limit {
+                entries.truncate(cap);
+            }
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "song_history",
+                "entry_count": entries.len(),
+                "total_history_count": store.song_history.len(),
+                "entries": entries,
+            }))
+        }
+        "song_history_clear" => {
+            let station_id = opt_nonempty_str(x, "station_id")?;
+            let mut store = load_store(state_dir)?;
+            let before = store.song_history.len();
+            match station_id {
+                Some(sid) => store.song_history.retain(|h| h.station_id != sid),
+                None => store.song_history.clear(),
+            }
+            let removed = before.saturating_sub(store.song_history.len());
+            save_store(state_dir, &store)?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "song_history_clear",
+                "cleared_count": removed,
+                "remaining_count": store.song_history.len(),
+            }))
+        }
+        "song_history_export" => {
+            let output = opt_nonempty_str(x, "output")?
+                .ok_or("radio_podcast: song_history_export requires output")?;
+            let out_path = Path::new(output);
+            validate_safe_path(out_path, "output")?;
+            let fmt = opt_nonempty_str(x, "format")?.unwrap_or("json").to_ascii_lowercase();
+            let station_id = opt_nonempty_str(x, "station_id")?;
+            let saved_only = opt_bool(x, "saved_only", false)?;
+            let store = load_store(state_dir)?;
+            let filtered: Vec<&SongHistoryEntry> = store
+                .song_history
+                .iter()
+                .filter(|h| {
+                    (!saved_only || h.saved)
+                        && station_id.is_none_or(|sid| h.station_id == sid)
+                })
+                .collect();
+            let payload = match fmt.as_str() {
+                "json" => serde_json::to_string_pretty(&filtered)
+                    .map_err(|e| format!("radio_podcast: serialize history failed: {e}"))?,
+                "csv" => {
+                    let mut csv = String::from(
+                        "recorded_epoch_secs,station_id,station_name,artist,title,genre,format,bytes,saved,path\n",
+                    );
+                    for h in &filtered {
+                        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+                        csv.push_str(&format!(
+                            "{},{},{},{},{},{},{},{},{},{}\n",
+                            h.recorded_epoch_secs,
+                            esc(&h.station_id),
+                            esc(&h.station_name),
+                            esc(&h.artist),
+                            esc(&h.title),
+                            esc(&h.genre),
+                            esc(&h.format),
+                            h.bytes,
+                            h.saved,
+                            esc(h.path.as_deref().unwrap_or("")),
+                        ));
+                    }
+                    csv
+                }
+                "m3u" => {
+                    let mut m3u = String::from("#EXTM3U\n");
+                    for h in &filtered {
+                        if let Some(ref p) = h.path {
+                            let label = if h.artist.is_empty() {
+                                h.title.clone()
+                            } else {
+                                format!("{} - {}", h.artist, h.title)
+                            };
+                            m3u.push_str(&format!("#EXTINF:-1,{label}\n{p}\n"));
+                        }
+                    }
+                    m3u
+                }
+                other => {
+                    return Err(format!(
+                        "radio_podcast: unsupported history export format {other:?} (expected json, csv, or m3u)"
+                    ))
+                }
+            };
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("radio_podcast: cannot create {}: {e}", parent.display()))?;
+                }
+            }
+            fs::write(out_path, &payload)
+                .map_err(|e| format!("radio_podcast: write {} failed: {e}", out_path.display()))?;
+            Ok(json!({
+                "operation": "radio_podcast",
+                "action": "song_history_export",
+                "output": out_path.display().to_string(),
+                "format": fmt,
+                "entry_count": filtered.len(),
+                "bytes": payload.len(),
             }))
         }
         "wishlist_add" => {
@@ -1721,11 +2821,30 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
                     genre: opt_nonempty_str(x, "genre")?.unwrap_or("").to_owned(),
                     bitrate_kbps: 0,
                     format: String::new(),
+                    country: String::new(),
+                    language: String::new(),
+                    tags: Vec::new(),
+                    favorite: false,
+                    homepage: String::new(),
                 }
             } else {
                 return Err("radio_podcast: record_station requires id or url".into());
             };
-            let report = record_station(&station, &cfg, &mut store.wishlist)?;
+            let mut seen: BTreeSet<String> = store
+                .song_history
+                .iter()
+                .filter(|h| h.saved)
+                .map(|h| normalized_song_key(&h.artist, &h.title))
+                .collect();
+            let mut new_history = Vec::new();
+            let report = record_station_with_history(
+                &station,
+                &cfg,
+                &mut store.wishlist,
+                &mut seen,
+                &mut new_history,
+            )?;
+            store.song_history.extend(new_history);
             save_store(state_dir, &store)?;
             Ok(json!({
                 "operation": "radio_podcast",
@@ -1780,6 +2899,11 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
                             genre,
                             bitrate_kbps: 0,
                             format: String::new(),
+                            country: String::new(),
+                            language: String::new(),
+                            tags: Vec::new(),
+                            favorite: false,
+                            homepage: String::new(),
                         });
                     } else {
                         return Err("radio_podcast: stations entries must be station IDs or objects".into());
@@ -1789,12 +2913,22 @@ pub fn operation(x: &Value, state_dir: &Path, default_output_dir: &Path) -> R<Va
             } else {
                 store.stations.clone()
             };
-            let (reports, errors, workers) = record_stations_parallel(
+            let mut seen: BTreeSet<String> = store
+                .song_history
+                .iter()
+                .filter(|h| h.saved)
+                .map(|h| normalized_song_key(&h.artist, &h.title))
+                .collect();
+            let mut new_history = Vec::new();
+            let (reports, errors, workers) = record_stations_parallel_with_history(
                 &target_stations,
                 &cfg,
                 &mut store.wishlist,
+                &mut seen,
+                &mut new_history,
                 max_parallel,
             )?;
+            store.song_history.extend(new_history);
             save_store(state_dir, &store)?;
             let total_tracks: usize = reports.iter().map(|r| r.tracks_saved.len()).sum();
             Ok(json!({
@@ -2245,6 +3379,160 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dl2["downloaded_count"], 0);
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn radio_catalog_search_timers_song_history_dedup_and_uncapped_recording_work() {
+        let metaint = 512usize;
+        let song_a = vec![0xFFu8; 600];
+        let song_b = vec![0xEEu8; 600];
+        let stream_body = make_icy_payload(
+            &[
+                ("Miles Davis - So What", &song_a),
+                ("Miles Davis - So What", &song_a),
+                ("Herbie Hancock - Cantaloupe Island", &song_b),
+            ],
+            metaint,
+        );
+        let (port, srv) = spawn_test_server(
+            vec![(
+                "/live".into(),
+                stream_body,
+                vec![
+                    ("Content-Type".into(), "audio/mpeg".into()),
+                    ("icy-name".into(), "Classic Jazz 24".into()),
+                    ("icy-genre".into(), "Jazz".into()),
+                    ("icy-br".into(), "320".into()),
+                    ("icy-metaint".into(), metaint.to_string()),
+                ],
+            )],
+            1,
+        );
+
+        let dir = crate::media_pipeline::scratch_dir("radio-podcast", "audials-parity");
+        let state = dir.join("state");
+        let out = dir.join("out");
+
+        // 1. Validate uncapped max_bytes (0) and > 512 MiB values are never refused.
+        assert!(validate_default_field("max_bytes", json!(0)).is_ok());
+        assert!(validate_default_field("max_bytes", json!(2_000_000_000u64)).is_ok());
+
+        // 2. Import JSON catalog, favorite a station, and search by genre/country/bitrate.
+        let catalog = json!([
+            {
+                "id": "jazz-24",
+                "name": "Classic Jazz 24",
+                "url": format!("http://127.0.0.1:{port}/live"),
+                "genre": "Jazz",
+                "bitrate_kbps": 320,
+                "format": "mp3",
+                "country": "US",
+                "language": "English",
+                "tags": ["bebop", "acoustic"]
+            },
+            {
+                "id": "rock-96",
+                "name": "Classic Rock 96",
+                "url": "http://127.0.0.1:9/rock",
+                "genre": "Rock",
+                "bitrate_kbps": 96,
+                "format": "aac",
+                "country": "UK",
+                "language": "English"
+            }
+        ])
+        .to_string();
+        let imp = operation(
+            &json!({"action": "station_catalog_import", "catalog_text": catalog}),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(imp["imported_count"], 2);
+        operation(
+            &json!({"action": "station_favorite", "id": "jazz-24", "favorite": true}),
+            &state,
+            &out,
+        )
+        .unwrap();
+        let search = operation(
+            &json!({
+                "action": "station_search",
+                "query": "bebop",
+                "genre": "Jazz",
+                "country": "US",
+                "min_bitrate_kbps": 256,
+                "favorites_only": true
+            }),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(search["match_count"], 1);
+        assert_eq!(search["stations"][0]["id"], "jazz-24");
+
+        // 3. Schedule a recording timer with skip_duplicates=true and run it due with uncapped max_bytes (0).
+        let t = operation(
+            &json!({
+                "action": "timer_add",
+                "id": "nightly-jazz",
+                "station_id": "jazz-24",
+                "name": "Nightly Jazz",
+                "start_epoch_secs": 1_700_000_000u64,
+                "duration_secs": 10,
+                "repeat": "daily",
+                "skip_duplicates": true
+            }),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(t["timer_count"], 1);
+
+        let due = operation(
+            &json!({
+                "action": "timer_run_due",
+                "now_epoch_secs": 1_700_000_005u64,
+                "output_dir": out.display().to_string(),
+                "min_track_bytes": 128,
+                "max_bytes": 0
+            }),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(due["executed_count"], 1);
+        let rep = &due["executed"][0]["report"];
+        assert_eq!(rep["uncapped_streaming"], true);
+        assert_eq!(rep["tracks_saved"].as_array().unwrap().len(), 2);
+
+        // 4. Query and export song history (JSON + CSV + M3U).
+        let hist = operation(
+            &json!({"action": "song_history", "station_id": "jazz-24", "saved_only": true}),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(hist["entry_count"], 2);
+
+        let csv_path = dir.join("history.csv");
+        let exp = operation(
+            &json!({
+                "action": "song_history_export",
+                "output": csv_path.display().to_string(),
+                "format": "csv",
+                "saved_only": true
+            }),
+            &state,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(exp["entry_count"], 2);
+        let csv_text = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("Miles Davis") && csv_text.contains("Herbie Hancock"));
 
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);

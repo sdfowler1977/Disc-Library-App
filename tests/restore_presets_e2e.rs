@@ -5,7 +5,7 @@
 //! request outranks them, every door refuses a bad request with its reason,
 //! and the operations widget carries the operation with validated fields.
 
-use disc_library::dazzle_capture_studio_widgets::canonical_digest;
+use disc_library::capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 pub use disc_library::memory_budget;

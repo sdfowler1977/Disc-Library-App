@@ -6,6 +6,7 @@ pub mod accel;
 pub mod audio_precision;
 pub mod capture_devices;
 pub mod compute;
+pub mod crop_accel;
 pub mod drives;
 pub mod encode_settings;
 pub mod dvd_css_io;

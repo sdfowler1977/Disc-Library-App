@@ -63,8 +63,10 @@ fn cli_ok(data: &Path, args: &[&str]) -> V {
     let output = run_cli(data, args);
     assert!(
         output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "{args:?} failed (status={:?}): stderr={} stdout={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
     );
     serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
         panic!(
@@ -3378,4 +3380,368 @@ fn radio_podcast_cli_mcp_parallel_icy_wishlist_and_rss_e2e() {
 
     let _ = icy_server.join();
     let _ = rss_server.join();
+}
+
+#[test]
+fn ten_bit_v210_preserves_native_10bit_code_values_through_crop_and_overlay_removal_e2e() {
+    use disc_library::media_pipeline::mezzanine::{
+        decode_v210_frame, encode_v210_frame, Yuv422p10Frame,
+    };
+    use disc_library::media_pipeline::mp4::{self, Mp4Writer};
+    use disc_library::media_pipeline::types::MediaTags;
+
+    let dir = ScratchDir::new("ten-bit-precision-e2e");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Build a 48x48 10-bit 4:2:2 v210 QuickTime MOV with 8-px black letterbox
+    // bars (Y=64) top & bottom, and 4 adjacent 10-bit luma shades (512, 513,
+    // 514, 515) in the active region that ALL collapse to identical 8-bit 128
+    // if truncated through an 8-bit RGB24 working surface!
+    let (w, h) = (48usize, 48usize);
+    let src_mov = dir.path().join("src_10bit_v210.mov");
+    {
+        let mut writer = Mp4Writer::create(&src_mov, w as u32, h as u32, 24, &MediaTags::default(), &[])
+            .expect("create v210 mov");
+        writer.set_picture_rate(24, 1).unwrap();
+        writer.set_video_codec(*b"v210", *b"    ", Vec::new());
+        for fi in 0..3usize {
+            let mut y = vec![64u16; w * h];
+            let cb = vec![512u16; (w / 2) * h];
+            let cr = vec![512u16; (w / 2) * h];
+            for py in 8..40 {
+                for px in 0..w {
+                    // Preserve exact 10-bit adjacent ramp [512, 513, 514, 515] in rows 16..32,
+                    // plus moving content elsewhere so overlay detection does not flag active rows.
+                    let val = if (16..24).contains(&py) && (8..12).contains(&px) {
+                        512 + (px - 8) as u16
+                    } else {
+                        ((200 + ((px * 9 + py * 7 + fi * 43) % 600)) as u16).clamp(120, 900)
+                    };
+                    y[py * w + px] = val;
+                }
+            }
+            let frame = Yuv422p10Frame {
+                width: w,
+                height: h,
+                y,
+                cb,
+                cr,
+            };
+            let sample = encode_v210_frame(&frame).unwrap();
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    // 1. Frame crop apply -> v210 MOV must preserve 10-bit precision end-to-end!
+    let cropped_mov = dir.path().join("cropped_10bit.mov");
+    let crop_rep = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": src_mov.display().to_string(),
+                "output": cropped_mov.display().to_string(),
+                "export_profile": "uncompressed_10bit",
+                "accepted_crop": "0,8,48,32",
+                "repair_passes": 0
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(crop_rep["export"]["video_codec"], "v210");
+    assert_eq!(crop_rep["export"]["bit_depth"], 10);
+    assert_eq!(crop_rep["export"]["source_bit_depth"], 10);
+    assert_eq!(crop_rep["export"]["working_bit_depth"], 10);
+    assert_eq!(crop_rep["export"]["precision_preserved"], true);
+
+    let out_tracks = mp4::read_tracks(&cropped_mov).unwrap();
+    let vtrack = out_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(vtrack.codec, "v210");
+    assert_eq!((vtrack.width, vtrack.height), (48, 32));
+    let mut f = fs::File::open(&cropped_mov).unwrap();
+    let sample0 = mp4::read_sample(&mut f, vtrack, 0).unwrap();
+    let decoded = decode_v210_frame(&sample0, 48, 32).unwrap();
+    // Row 16 in source is row 8 after y0=8 crop; pixels x=8..12 must be BIT-EXACT [512, 513, 514, 515]!
+    let preserved: Vec<u16> = (8..12).map(|x| decoded.y[8 * 48 + x]).collect();
+    assert_eq!(
+        preserved,
+        vec![512, 513, 514, 515],
+        "10-bit frame_crop export collapsed 10-bit luma shades through 8-bit!"
+    );
+
+    // 2. Overlay removal -> v210 MOV must also preserve exact 10-bit unmasked pixels!
+    let overlay_out = dir.path().join("overlay_10bit.mov");
+    let ov_rep = cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": src_mov.display().to_string(),
+                "output": overlay_out.display().to_string(),
+                "export_profile": "uncompressed_10bit",
+                "repair_passes": 1
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ov_rep["export"]["source_bit_depth"], 10);
+    assert_eq!(ov_rep["export"]["working_bit_depth"], 10);
+    assert_eq!(ov_rep["export"]["precision_preserved"], true);
+    let ov_tracks = mp4::read_tracks(&overlay_out).unwrap();
+    let ov_v = ov_tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut of = fs::File::open(&overlay_out).unwrap();
+    let ov_s0 = mp4::read_sample(&mut of, ov_v, 0).unwrap();
+    let ov_dec = decode_v210_frame(&ov_s0, 48, 48).unwrap();
+    let ov_preserved: Vec<u16> = (8..12).map(|x| ov_dec.y[16 * 48 + x]).collect();
+    assert_eq!(
+        ov_preserved,
+        vec![512, 513, 514, 515],
+        "10-bit overlay_removal export must preserve exact 10-bit code values"
+    );
+}
+
+#[test]
+fn frame_crop_measured_accelerator_receipt_recursive_repair_learning_and_scoped_isolation_e2e() {
+    let dir = ScratchDir::new("accel-repair-learning-e2e");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Create a 64x64 P6 PPM with 8-px black letterbox top/bottom so GPU/SIMD dispatch (>=4096 px) fires.
+    let src_ppm = dir.path().join("letterbox_64x64.ppm");
+    let mut ppm = b"P6\n64 64\n255\n".to_vec();
+    for y in 0..64usize {
+        for _x in 0..64usize {
+            if (8..56).contains(&y) {
+                ppm.extend_from_slice(&[180, 140, 100]);
+            } else {
+                ppm.extend_from_slice(&[0, 0, 0]);
+            }
+        }
+    }
+    fs::write(&src_ppm, &ppm).unwrap();
+
+    // 1. Ordinary artifact-free detect run: verifies real measured compute receipt + recursive repair block.
+    let det1 = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({"source": src_ppm.display().to_string()}).to_string(),
+        ],
+    );
+    assert_eq!(det1["y"], 8);
+    assert_eq!(det1["crop_height"], 48);
+    assert!(det1["execution"]["engine"].as_str().is_some());
+    assert!(det1["execution"]["simd_isa"].as_str().is_some());
+    assert_eq!(det1["execution"]["gpu_attempted"], true);
+    assert!(det1["execution"]["residency_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(det1["recursive_repair"]["domain"], "frame_crop");
+    assert_eq!(det1["recursive_repair"]["ai_critic"], "provider not configured");
+
+    // 2. Apply user correction via accepted_crop -> persists into global recursive_learning_memory.json.
+    let out_ppm = dir.path().join("cropped_user.ppm");
+    let app = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": src_ppm.display().to_string(),
+                "output": out_ppm.display().to_string(),
+                "accepted_crop": "2,8,60,48"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(app["recursive_repair"]["learning_recorded"], true);
+    assert!(data.join("recursive_learning_memory.json").is_file());
+
+    // 3. Subsequent detect on matching source signature automatically queries global learned prior.
+    let det2 = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({"source": src_ppm.display().to_string()}).to_string(),
+        ],
+    );
+    assert!(
+        det2["recursive_repair"]["memory_entries"].as_u64().unwrap() >= 1,
+        "global learning memory must persist across runs: {det2}"
+    );
+
+    // 4. Scoped failure isolation (closure-gate eradication): a bad path fails locally
+    //    without degrading backend readiness or breaking subsequent ordinary execution.
+    let missing_err = cli_fail(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({"source": dir.path().join("nonexistent.ppm").display().to_string()}).to_string(),
+        ],
+    );
+    assert!(!missing_err.trim().is_empty());
+    let det3 = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({"source": src_ppm.display().to_string()}).to_string(),
+        ],
+    );
+    assert_eq!(det3["crop_width"].as_u64().unwrap() > 0, true);
+}
+
+#[test]
+fn radio_podcast_audials_parity_yolo_uncapped_catalog_timers_and_history_e2e() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let dir = ScratchDir::new("radio-audials-yolo-e2e");
+    let data = dir.path().join("data");
+    let out_dir = dir.path().join("recordings");
+    fs::create_dir_all(&data).unwrap();
+
+    let icy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let icy_addr = icy_listener.local_addr().unwrap();
+    let icy_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = icy_listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let metaint = 512usize;
+            let mut body = Vec::new();
+            let push_meta = |dst: &mut Vec<u8>, s: &str| {
+                let mut b = s.as_bytes().to_vec();
+                while b.len() % 16 != 0 {
+                    b.push(0);
+                }
+                dst.push((b.len() / 16) as u8);
+                dst.extend_from_slice(&b);
+            };
+            body.extend_from_slice(&vec![0xFFu8; metaint]);
+            push_meta(&mut body, "StreamTitle='Bill Evans - Autumn Leaves';");
+            body.extend_from_slice(&vec![0xAAu8; metaint]);
+            push_meta(&mut body, "StreamTitle='Chet Baker - Almost Blue';");
+            body.extend_from_slice(&vec![0xBBu8; metaint]);
+            push_meta(&mut body, "StreamTitle='Bill Evans - Autumn Leaves';");
+            body.extend_from_slice(&vec![0xCCu8; metaint]);
+            let resp = format!(
+                "ICY 200 OK\r\nicy-name:Night Jazz\r\nicy-genre:Jazz\r\nicy-br:320\r\ncontent-type:audio/mpeg\r\nicy-metaint:{metaint}\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    // Import catalog, mark favorite, search catalog.
+    let catalog = json!([
+        {
+            "id": "night-jazz",
+            "name": "Night Jazz",
+            "url": format!("http://{icy_addr}/live"),
+            "genre": "Jazz",
+            "bitrate_kbps": 320,
+            "country": "US",
+            "language": "English",
+            "format": "mp3"
+        }
+    ])
+    .to_string();
+    cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--radio-podcast",
+            "station_catalog_import",
+            &json!({"catalog_text": catalog}).to_string(),
+        ],
+    );
+    cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--radio-podcast",
+            "station_favorite",
+            &json!({"id": "night-jazz", "favorite": true}).to_string(),
+        ],
+    );
+    let found = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--radio-podcast",
+            "station_search",
+            &json!({"genre": "Jazz", "country": "US", "min_bitrate_kbps": 256, "favorites_only": true}).to_string(),
+        ],
+    );
+    assert_eq!(found["match_count"], 1);
+
+    // Schedule recording timer with duplicate skip and run uncapped (max_bytes: 0) in YOLO mode.
+    cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--radio-podcast",
+            "timer_add",
+            &json!({
+                "id": "t1",
+                "station_id": "night-jazz",
+                "start_epoch_secs": 1_700_000_000u64,
+                "duration_secs": 15,
+                "repeat": "daily",
+                "skip_duplicates": true
+            })
+            .to_string(),
+        ],
+    );
+    let due = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--radio-podcast",
+            "timer_run_due",
+            &json!({
+                "now_epoch_secs": 1_700_000_010u64,
+                "output_dir": out_dir.display().to_string(),
+                "min_track_bytes": 128,
+                "max_bytes": 0
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(due["executed_count"], 1);
+    let rep = &due["executed"][0]["report"];
+    assert_eq!(rep["uncapped_streaming"], true);
+    assert_eq!(rep["tracks_saved"].as_array().unwrap().len(), 2);
+    assert_eq!(rep["tracks_skipped_duplicate"], 1);
+
+    // Verify song history and export.
+    let hist = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "song_history",
+            &json!({"station_id": "night-jazz", "saved_only": true}).to_string(),
+        ],
+    );
+    assert_eq!(hist["entry_count"], 2);
+    let csv_out = dir.path().join("songs.csv");
+    let exported = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "song_history_export",
+            &json!({"output": csv_out.display().to_string(), "format": "csv", "saved_only": true})
+                .to_string(),
+        ],
+    );
+    assert_eq!(exported["entry_count"], 2);
+    assert!(fs::read_to_string(&csv_out).unwrap().contains("Bill Evans"));
+
+    let _ = icy_server.join();
 }
