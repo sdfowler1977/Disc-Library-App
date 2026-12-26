@@ -233,9 +233,9 @@ api!(xlib,
  XDisplayWidth(d:P,s:i32)->i32;XDisplayHeight(d:P,s:i32)->i32;
  XCreateSimpleWindow(d:P,parent:H,x:i32,y:i32,w:u32,h:u32,b:u32,bc:usize,bg:usize)->H;
  XSetWMNormalHints(d:P,w:H,hints:*const i32)->i32;
- XStoreName(d:P,w:H,name:*const i8)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
+ XStoreName(d:P,w:H,name:*const c_char)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
  XChangeProperty(d:P,w:H,property:H,prop_type:H,format:i32,mode:i32,data:*const u8,nelements:i32)->i32;
- XInternAtom(d:P,name:*const i8,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
+ XInternAtom(d:P,name:*const c_char,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
  XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XMoveWindow(d:P,w:H,x:i32,y:i32)->i32;XResizeWindow(d:P,w:H,width:u32,height:u32)->i32;XFlush(d:P)->i32;
  XCreateFontCursor(d:P,shape:u32)->H;XDefineCursor(d:P,w:H,c:H)->i32;
  XPending(d:P)->i32;XNextEvent(d:P,e:*mut i64)->i32;
@@ -264,11 +264,11 @@ api!(xlib,
  XFree(data:P)->i32;
 );
 api!(gtk,
- gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const i8,parent:P,action:i32,accept:*const i8,cancel:*const i8)->P;
- gtk_native_dialog_run(dialog:P)->i32;gtk_file_chooser_get_filename(d:P)->*mut i8;gtk_native_dialog_destroy(d:P)->();
+ gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const c_char,parent:P,action:i32,accept:*const c_char,cancel:*const c_char)->P;
+ gtk_native_dialog_run(dialog:P)->i32;gtk_file_chooser_get_filename(d:P)->*mut c_char;gtk_native_dialog_destroy(d:P)->();
  gtk_dialog_run(d:P)->i32;gtk_widget_destroy(d:P)->();gtk_events_pending()->i32;gtk_main_iteration_do(block:i32)->i32;
- gtk_clipboard_get(a:P)->P;gdk_atom_intern_static_string(s:*const i8)->P;gtk_clipboard_set_text(c:P,s:*const i8,n:i32)->();gtk_clipboard_store(c:P)->();
- gtk_clipboard_wait_for_text(c:P)->*mut i8;g_free(s:P)->();g_object_unref(p:P)->();
+ gtk_clipboard_get(a:P)->P;gdk_atom_intern_static_string(s:*const c_char)->P;gtk_clipboard_set_text(c:P,s:*const c_char,n:i32)->();gtk_clipboard_store(c:P)->();
+ gtk_clipboard_wait_for_text(c:P)->*mut c_char;g_free(s:P)->();g_object_unref(p:P)->();
 );
 api!(cairo,
  cairo_image_surface_create_for_data(data:P,fmt:i32,w:i32,h:i32,stride:i32)->P;
@@ -277,9 +277,9 @@ api!(cairo,
 );
 api!(pango,
  pango_cairo_create_layout(c:P)->P;pango_cairo_show_layout(c:P,l:P)->();pango_layout_set_width(l:P,w:i32)->();
- pango_layout_set_text(l:P,s:*const i8,n:i32)->();pango_layout_set_ellipsize(l:P,e:i32)->();pango_layout_set_single_paragraph_mode(l:P,e:i32)->();
+ pango_layout_set_text(l:P,s:*const c_char,n:i32)->();pango_layout_set_ellipsize(l:P,e:i32)->();pango_layout_set_single_paragraph_mode(l:P,e:i32)->();
  pango_layout_set_font_description(l:P,f:P)->();pango_layout_set_alignment(l:P,a:i32)->();pango_layout_get_pixel_size(l:P,w:*mut i32,h:*mut i32)->();
- pango_font_description_from_string(s:*const i8)->P;pango_font_description_set_absolute_size(f:P,n:f64)->();pango_font_description_free(f:P)->();
+ pango_font_description_from_string(s:*const c_char)->P;pango_font_description_set_absolute_size(f:P,n:f64)->();pango_font_description_free(f:P)->();
 );
 
 /// Safe wrapper for XInitThreads (xlib).
@@ -378,7 +378,7 @@ pub fn xclient_message_atom0(event: &[i64; 24]) -> H {
     ev.data_l[0] as H
 }
 /// Safe wrapper for XStoreName (xlib).
-pub fn safe_XStoreName(d:P, w:H, name:*const i8) -> i32 {
+pub fn safe_XStoreName(d:P, w:H, name:*const c_char) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XStoreName call sites; callers pass handles and buffers valid for the call.
     unsafe { XStoreName(d,w,name) }
 }
@@ -393,7 +393,7 @@ pub fn safe_XChangeProperty(d:P, w:H, property:H, prop_type:H, format:i32, mode:
     unsafe { XChangeProperty(d, w, property, prop_type, format, mode, data, nelements) }
 }
 /// Safe wrapper for XInternAtom (xlib).
-pub fn safe_XInternAtom(d:P, name:*const i8, only:i32) -> H {
+pub fn safe_XInternAtom(d:P, name:*const c_char, only:i32) -> H {
     // SAFETY: arguments are forwarded unchanged from the original XInternAtom call sites; callers pass handles and buffers valid for the call.
     unsafe { XInternAtom(d,name,only) }
 }
@@ -699,7 +699,7 @@ pub fn safe_gtk_init_check(argc:P, argv:P) -> i32 {
     unsafe { gtk_init_check(argc,argv) }
 }
 /// Safe wrapper for gtk_file_chooser_native_new (gtk).
-pub fn safe_gtk_file_chooser_native_new(title:*const i8, parent:P, action:i32, accept:*const i8, cancel:*const i8) -> P {
+pub fn safe_gtk_file_chooser_native_new(title:*const c_char, parent:P, action:i32, accept:*const c_char, cancel:*const c_char) -> P {
     // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_native_new call sites; callers pass handles and buffers valid for the call.
     unsafe { gtk_file_chooser_native_new(title,parent,action,accept,cancel) }
 }
@@ -709,7 +709,7 @@ pub fn safe_gtk_native_dialog_run(dialog:P) -> i32 {
     unsafe { gtk_native_dialog_run(dialog) }
 }
 /// Safe wrapper for gtk_file_chooser_get_filename (gtk).
-pub fn safe_gtk_file_chooser_get_filename(d:P) -> *mut i8 {
+pub fn safe_gtk_file_chooser_get_filename(d:P) -> *mut c_char {
     // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_get_filename call sites; callers pass handles and buffers valid for the call.
     unsafe { gtk_file_chooser_get_filename(d) }
 }
@@ -744,12 +744,12 @@ pub fn safe_gtk_clipboard_get(a:P) -> P {
     unsafe { gtk_clipboard_get(a) }
 }
 /// Safe wrapper for gdk_atom_intern_static_string (gtk).
-pub fn safe_gdk_atom_intern_static_string(s:*const i8) -> P {
+pub fn safe_gdk_atom_intern_static_string(s:*const c_char) -> P {
     // SAFETY: arguments are forwarded unchanged from the original gdk_atom_intern_static_string call sites; callers pass handles and buffers valid for the call.
     unsafe { gdk_atom_intern_static_string(s) }
 }
 /// Safe wrapper for gtk_clipboard_set_text (gtk).
-pub fn safe_gtk_clipboard_set_text(c:P, s:*const i8, n:i32) {
+pub fn safe_gtk_clipboard_set_text(c:P, s:*const c_char, n:i32) {
     // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_set_text call sites; callers pass handles and buffers valid for the call.
     unsafe { gtk_clipboard_set_text(c,s,n) }
 }
@@ -759,7 +759,7 @@ pub fn safe_gtk_clipboard_store(c:P) {
     unsafe { gtk_clipboard_store(c) }
 }
 /// Safe wrapper for gtk_clipboard_wait_for_text (gtk).
-pub fn safe_gtk_clipboard_wait_for_text(c:P) -> *mut i8 {
+pub fn safe_gtk_clipboard_wait_for_text(c:P) -> *mut c_char {
     // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_wait_for_text call sites; callers pass handles and buffers valid for the call.
     unsafe { gtk_clipboard_wait_for_text(c) }
 }
@@ -829,7 +829,7 @@ pub fn safe_pango_layout_set_width(l:P, w:i32) {
     unsafe { pango_layout_set_width(l,w) }
 }
 /// Safe wrapper for pango_layout_set_text (pango).
-pub fn safe_pango_layout_set_text(l:P, s:*const i8, n:i32) {
+pub fn safe_pango_layout_set_text(l:P, s:*const c_char, n:i32) {
     // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_text call sites; callers pass handles and buffers valid for the call.
     unsafe { pango_layout_set_text(l,s,n) }
 }
@@ -859,7 +859,7 @@ pub fn safe_pango_layout_get_pixel_size(l:P, w:*mut i32, h:*mut i32) {
     unsafe { pango_layout_get_pixel_size(l,w,h) }
 }
 /// Safe wrapper for pango_font_description_from_string (pango).
-pub fn safe_pango_font_description_from_string(s:*const i8) -> P {
+pub fn safe_pango_font_description_from_string(s:*const c_char) -> P {
     // SAFETY: arguments are forwarded unchanged from the original pango_font_description_from_string call sites; callers pass handles and buffers valid for the call.
     unsafe { pango_font_description_from_string(s) }
 }
@@ -891,20 +891,20 @@ pub fn init_threads() {
 pub fn gtk_message_dialog_new_text(msg: &CString) -> P {
     // SAFETY: the symbol resolves to gtk_message_dialog_new, a variadic function called here with a "%s" format and one C string.
     unsafe {
-        let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const i8, ...) -> P =
+        let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const c_char, ...) -> P =
             std::mem::transmute(symbol(gtk(), b"gtk_message_dialog_new\0".as_ptr()));
-        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr().cast(), msg.as_ptr())
+        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr(), msg.as_ptr())
     }
 }
 
 /// Copy a NUL-terminated GLib string into a String and free it with g_free.
-pub fn take_glib_string(p: *mut i8) -> Option<String> {
+pub fn take_glib_string(p: *mut c_char) -> Option<String> {
     if p.is_null() {
         return None;
     }
     // SAFETY: p is a NUL-terminated string allocated by GLib/GTK and is freed exactly once with g_free.
     unsafe {
-        let t = CStr::from_ptr(p.cast()).to_string_lossy().to_string();
+        let t = CStr::from_ptr(p).to_string_lossy().to_string();
         g_free(p.cast());
         Some(t)
     }

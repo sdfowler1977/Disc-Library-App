@@ -8,6 +8,24 @@ Initialize with JSON-RPC 2.0, a clientInfo object, capabilities and protocolVers
 
 Use resources/list and resources/read for **movie://queue**. To stream changes, issue resources/subscribe with that URI and open an authenticated GET on /mcp with the same session ID and Accept set to text/event-stream. When notifications/resources/updated arrives, read the queue again. Unsubscribe with resources/unsubscribe or close the session with DELETE. Periodic polling of get_job_status is also supported. The service does not send data to arbitrary callback URLs.
 
+## Autopilot
+
+Use **Operations → Autopilot** or `--autopilot status` to inspect active plans. To plan a file, run `--autopilot FILE` or pass the following object to `--autopilot`. The same object works as the arguments for the MCP tool `autopilot` and for `--studio CONNECTION_FILE autopilot`.
+
+```json
+{"action":"plan","source":"recording.m2v","peer_access":false}
+```
+
+For ACP `session/prompt` and A2A `message/send`, send this command as the text of a prompt or message part.
+
+```json
+{"operation":"autopilot","arguments":{"action":"plan","source":"recording.m2v","peer_access":false}}
+```
+
+The source path must be readable on the machine running the operation. Planning measures the file, creates the destination folder and saves a decision document and undo history. It leaves the source unchanged. Use `{"action":"undo"}` to reverse the most recent filing. Undo preserves existing folders and any files added after planning.
+
+Set the default under **Settings → Disc, Tape & Compute** or with `--settings-set 'autopilot={"peer_access":false}'`. An explicit request takes precedence over `DISC_LIBRARY_AUTOPILOT_PEER_ACCESS` and the saved preference. If peer access is off or no peer can answer, the local advisor chooses the plan.
+
 ## Tool sequence
 
 | Tool | How to use it |

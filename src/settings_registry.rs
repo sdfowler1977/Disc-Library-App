@@ -5128,7 +5128,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "motion_graphics"
     {
         "nle_color"
-    } else if key.starts_with("disc.")
+    } else if key == "autopilot"
+        || key.starts_with("disc.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")

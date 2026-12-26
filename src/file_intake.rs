@@ -1168,10 +1168,12 @@ fn mpeg_sequence(data: &[u8]) -> Option<VideoTrack> {
             // aspect and four of frame rate.
             let horizontal = (u16::from(header[0]) << 4) | (u16::from(header[1]) >> 4);
             let vertical = ((u16::from(header[1]) & 0x0F) << 8) | u16::from(header[2]);
-            let rate_code = header[4] >> 4;
-            // The second generation repeats a marker bit at bit sixty-four;
-            // the first generation has quantiser matrix data there instead.
-            let is_mpeg2 = header[8] & 0x01 != 0;
+            let rate_code = header[3] & 0x0f;
+            // A sequence extension (identifier 1) distinguishes MPEG-2.
+            // An eight-byte sequence header can end exactly at the probe boundary.
+            let is_mpeg2 = header[8..].windows(5)
+                .find(|bytes| bytes[..3] == [0, 0, 1])
+                .is_some_and(|bytes| bytes[3] == 0xb5 && bytes[4] >> 4 == 1);
             return Some(VideoTrack {
                 codec: if is_mpeg2 {
                     VideoCodec::Mpeg2
@@ -2794,14 +2796,20 @@ mod tests {
         out.push((width >> 4) as u8);
         out.push((((width & 0x0F) << 4) | (height >> 8)) as u8);
         out.push((height & 0xFF) as u8);
-        out.push((((height & 0x0F) << 4) | 0x01) as u8);
-        out.push(rate_code << 4);
-        out.push(0x00);
-        out.push(0x04);
-        out.push(0x00);
-        out.push(0x01);
-        out.push(0x00);
+        out.push(0x10 | rate_code);
+        out.extend_from_slice(&[0x00, 0x00, 0x20, 0x00]);
+        out.extend_from_slice(&[0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
         out
+    }
+
+    #[test]
+    fn sequence_fields_use_their_own_bits_at_the_probe_boundary() {
+        let header = mpeg2_sequence_header(704, 486, 4);
+        let picture = mpeg_sequence(&header[..12]).unwrap();
+        assert_eq!((picture.width, picture.height), (704, 486));
+        assert_eq!(picture.fps, Some((30000, 1001)));
+        assert_eq!(picture.codec, VideoCodec::Mpeg1);
+        assert_eq!(mpeg_sequence(&header).unwrap().codec, VideoCodec::Mpeg2);
     }
 
     /// A pack header of the second generation: ten bytes after the start

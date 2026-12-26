@@ -4860,6 +4860,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
+         --studio CONNECTION_FILE autopilot JSON       Automatic workflow operation\n\
+         --autopilot [status | plan JSON | undo | FILE | --disc NAME | --capture NAME | --undo]\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
@@ -4934,6 +4936,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "autopilot"
             | "render_queue"
             | "network_delivery"
             | "memory_budget"
@@ -4949,6 +4952,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
+    }
+    if name == "autopilot" {
+        reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5315,6 +5321,10 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "autopilot" {
+        crate::autopilot::validate_fields(&values, true)?;
+        return Ok(values);
+    }
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
@@ -5628,12 +5638,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "autopilot"
     ) {
         reject_duplicate_json_keys(input)?;
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    if name == "autopilot" {
+        autopilot::validate_fields(&explicit, false)?;
+    }
     if matches!(
         name,
         "network_delivery"
@@ -5705,7 +5718,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "autopilot") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5943,6 +5956,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
             }
             fields.insert(field.into(), value);
+        }
+    }
+    if name == "autopilot" && !explicit.contains_key("peer_access") {
+        if let Some((variable, raw)) = overrides::studio_environment("autopilot.peer_access")? {
+            let enabled = match raw.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(format!("{variable}: expected true or false")),
+            };
+            fields.insert("peer_access".into(), enabled.into());
         }
     }
     if name == "capture_studio_widgets" {

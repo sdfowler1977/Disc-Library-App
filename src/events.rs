@@ -1,14 +1,4 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
-        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
         snapshot.is_some(),
@@ -76,9 +66,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }

@@ -3885,12 +3885,66 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let peer = match (response["peer_access"].as_bool(), response["peer_ready"].as_bool()) {
+        (Some(false), _) => "Peer access off",
+        (_, Some(true)) => "Peer ready",
+        _ => "Peer unavailable",
+    };
+    match response["action"].as_str() {
+        Some("status") => {
+            if let Some(count) = response["filed"].as_u64() {
+                lines.push(format!("Filed decisions: {count}  ·  {peer}"));
+            }
+            if let Some(root) = response["library_root"].as_str() {
+                push_wrapped(&mut lines, format!("Library: {root}"));
+            }
+            for item in response["plans_in_force"].as_array().into_iter().flatten() {
+                if let (Some(subject), Some(target), Some(tier)) = (
+                    item["subject"].as_str(), item["plan"]["target"].as_str(), item["plan"]["tier"].as_str(),
+                ) {
+                    push_wrapped(&mut lines, format!("{subject}  ·  {tier} {target}"));
+                }
+            }
+        }
+        Some("plan" | "undo") => {
+            if let Some(receipt) = response["receipt"].as_str() {
+                push_wrapped(&mut lines, receipt);
+            }
+            if let Some(source) = response["source"].as_str() {
+                lines.push(format!("Decision: {source}  ·  {peer}"));
+            }
+            for (key, label) in [
+                ("destination", "Folder"), ("decision_document", "Decision"),
+                ("removed", "Removed"), ("fallback", "Fallback"),
+                ("journal_error", "Warning"), ("document_error", "Warning"), ("folder_error", "Warning"),
+            ] {
+                if let Some(text) = response[key].as_str() {
+                    push_wrapped(&mut lines, format!("{label}: {text}"));
+                }
+            }
+            if let Some(folder) = response["restored"]["destination"].as_str() {
+                push_wrapped(&mut lines, format!("Previous plan: {folder}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "autopilot" {
+            let lines = format_autopilot_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4086,6 +4140,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "autopilot"
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
@@ -5386,9 +5441,13 @@ impl App {
                 self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
                 self.operation.bool_defaults.insert("write_playlist".into(), true);
             }
+            if value == "autopilot" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                self.operation.bool_defaults.insert("peer_access".into(), defaults["peer_access"] == true);
+            }
             if matches!(
                 value,
-                "audio_restoration" | "audio_loudness" | "audio_mastering" | "audio_route" | "autopilot"
+                "audio_restoration" | "audio_loudness" | "audio_mastering" | "audio_route"
             ) {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -5399,7 +5458,6 @@ impl App {
                     "audio_loudness" => &["dialogue", "limit", "downmix"],
                     "audio_mastering" => &["limit", "cleanup", "downmix"],
                     "audio_route" => &["downmix"],
-                    "autopilot" => &["peer_access"],
                     _ => &[],
                 };
                 for &key in bools {
@@ -5690,6 +5748,10 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "autopilot" {
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             self.operation.editing = "";
             self.operation.dynamic_editing.clear();
             self.operation.menu_frame = None;
@@ -6304,9 +6366,13 @@ impl App {
         );
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
-        let hint = operation_widget()["controls"][self.operation.kind]["description"]
-            .as_str()
-            .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording.");
+        let hint = match (self.operation.kind, self.operation.action) {
+            ("autopilot", "status") => "Review active workflow plans, the library folder and peer availability.",
+            ("autopilot", "undo") => "Restore the previous plan. Autopilot removes only an empty folder it created.",
+            _ => operation_widget()["controls"][self.operation.kind]["description"]
+                .as_str()
+                .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
+        };
         c.txt(x + 24, 140, width - 48, hint, 14, false, SOFT);
         let operations = operation_names();
         let page = self.operation.choices_page;
@@ -6365,6 +6431,9 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("autopilot", "status") => "Status",
+                ("autopilot", "plan") => "Plan",
+                ("autopilot", "undo") => "Undo",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -6520,6 +6589,14 @@ impl App {
                     &format!("Edit list   ·   {rows} rows"),
                     0,
                 );
+            } else if self.operation.kind == "autopilot" && key == "peer_access" {
+                let enabled = self.operation.effective_bool(key);
+                c.txt(fx, fy, col, "Peer access for this plan", 14, true, SOFT);
+                self.btn(
+                    c, fx, fy + 22, col, 35, "op:toggle:peer_access",
+                    if enabled { "On" } else { "Off" },
+                    if enabled { 2 } else { 0 },
+                );
             } else if kind == "bool" {
                 self.btn(
                     c,
@@ -6633,7 +6710,9 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "autopilot" && key == "source" {
+                    "Source file".to_owned()
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -6691,6 +6770,12 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "autopilot" {
+                match self.operation.action {
+                    "plan" => "Save plan",
+                    "undo" => "Undo last plan",
+                    _ => "Show status",
+                }
             } else {
                 "Run operation"
             },
@@ -6947,6 +7032,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "autopilot"
                                     | "library_catalog"
                                     | "output_projector"
                                     | "layout_scaling"
@@ -7926,6 +8012,80 @@ mod operation_tests {
             thread::sleep(Duration::from_millis(5));
             app.draw(canvas);
         }
+    }
+
+    #[test]
+    fn autopilot_controls_file_a_measured_plan_and_undo_it() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-panel");
+        let clip = data.path.join("Studio reel.m2v");
+        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 32,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:4").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("autopilot");
+        app.draw(&mut canvas);
+        let off = r#"cfg:set:autopilot:{"peer_access":false}"#;
+        assert!(app.hits.iter().any(|hit| hit.action == off));
+        app.action(off).unwrap();
+        app.action("cfg:search_clear").unwrap();
+        assert!(app.apply_studio_json_setting("autopilot", r#"{"peer_access":0}"#).is_err());
+        app.action("operations_page").unwrap();
+        let index = operation_names().iter().position(|s| *s == "autopilot").unwrap();
+        app.action(&format!("op:page:{}", index / 4)).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:kind:autopilot"));
+        app.action("op:kind:autopilot").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:action:status", "op:action:plan", "op:action:undo", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["filed"], 0);
+        app.action("op:action:plan").unwrap();
+        app.draw(&mut canvas);
+        for field in ["op:pick:source", "op:field:source", "op:toggle:peer_access"] {
+            assert!(app.hits.iter().any(|hit| hit.action == field), "{field}");
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("no source file"), "{}", app.operation.result);
+        assert!(!app.operation.effective_bool("peer_access"));
+        app.action("op:toggle:peer_access").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["peer_access"], true);
+        let doc = PathBuf::from(response["decision_document"].as_str().unwrap());
+        assert!(doc.is_file());
+        let lines = format_autopilot_lines(response);
+        assert!(lines[0].contains("32 lines"), "{lines:?}");
+        assert!(lines.iter().all(|s| s.chars().count() <= 108 && !s.contains('{')));
+        app.action("op:action:status").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        let status = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(status["filed"], 1);
+        assert_eq!(status["peer_access"], false);
+        assert!(format_autopilot_lines(status).iter().any(|s| s.contains("Studio reel")));
+        app.action("op:action:undo").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["undone"], "Studio reel");
+        assert!(!doc.exists());
+        assert!(clip.is_file());
     }
     #[test]
     fn media_step_editor_pages_saves_and_reopens() {

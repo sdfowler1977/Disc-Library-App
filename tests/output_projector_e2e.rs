@@ -1244,50 +1244,43 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     );
 
     // A link is not a file to write over.
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+    let request = |path: &Path, overwrite: bool| json!({
+        "action": "render_frame", "projector": "projector-0",
+        "source_path": source, "output": path, "overwrite": overwrite, "badge": ""
+    });
+    match symlink(&link_target, &link_path) {
+        Ok(()) => {
+            let dangling = data.join("dangling.bmp");
+            symlink(data.join("nowhere.bmp"), &dangling).expect("the dangling link creates");
+            for path in [&link_path, &dangling] {
+                let refusal = run_cli_failure(&data, "--output-projector", request(path, true));
+                assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+            }
+        }
+        // Without the create-symbolic-link privilege, exercise replacement
+        // of a real second directory entry on the same filesystem.
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            fs::hard_link(&link_target, &link_path).expect("the hard link creates");
+            let refusal = run_cli_failure(&data, "--output-projector", request(&link_path, false));
+            assert!(refusal.contains("already exists"), "{refusal}");
+            run_cli(&data, "--output-projector", request(&link_path, true));
+            assert_eq!(fs::read(&link_path).unwrap(), written);
+        }
+        Err(e) => panic!("cannot create the test link: {e}"),
+    }
     assert_eq!(
         fs::read(&link_target).expect("the target reads"),
         b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
-
-    // A link that names nothing is refused as well.
-    let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
+        "the write reached through the link"
     );
 
     // A path that walks out of its folder is refused.
@@ -1340,11 +1333,6 @@ fn the_server_owns_a_native_projector_window() {
             }
         },
     };
-    #[cfg(not(target_os = "linux"))]
-    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
-        eprintln!("this host reports no display; the native window check needs one");
-        return;
-    };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
     #[cfg(target_os = "linux")]
@@ -1382,9 +1370,11 @@ fn the_server_owns_a_native_projector_window() {
     );
 
     // The window system lists the window the projector owns.
+    #[cfg(target_os = "linux")]
     let listed = std::process::Command::new("xwininfo")
         .args(["-root", "-tree", "-display", &display])
         .output();
+    #[cfg(target_os = "linux")]
     if let Ok(listed) = listed {
         let tree = String::from_utf8_lossy(&listed.stdout);
         assert!(
@@ -1408,7 +1398,18 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
+    #[cfg(target_os = "linux")]
     let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+    #[cfg(windows)]
+    let region = {
+        let mut pixels = vec![0; 320 * 240 * 4];
+        disc_os_ffi::capture_win::capture_window_bgra(window as isize, 320, 240, &mut pixels)
+            .expect("read the projector window");
+        pixels.chunks_exact(320 * 4).skip(88).take(64)
+            .flat_map(|row| row.chunks_exact(4).skip(128).take(64))
+            .map(|px| [px[2], px[1], px[0]])
+            .collect::<Vec<_>>()
+    };
     let sum: u64 = region
         .iter()
         .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))

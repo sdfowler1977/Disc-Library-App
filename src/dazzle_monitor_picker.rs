@@ -907,6 +907,16 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
 
 /// Validate one declaration document against the product contract.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    bind_source(source, true)
+}
+
+/// The compiled layout can supply the controls even if an optional copy on
+/// disk is damaged. Its digest is checked separately by declaration audits.
+pub fn embedded_layout() -> Result<Declaration, BindingError> {
+    bind_source(DECLARATION, false)
+}
+
+fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -980,17 +990,19 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
             )));
         }
     }
-    let declared = object
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
+    if verify_digest {
+        let declared = object
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
     let nodes = walk
         .nodes
         .into_iter()

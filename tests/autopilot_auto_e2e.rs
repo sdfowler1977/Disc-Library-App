@@ -34,14 +34,18 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("autopilot-auto-e2e")
-            .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "autopilot-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).unwrap();
-        let mut rows = ["", "", "", "", "", "", "", "", "", "true", ""];
+        let mut rows = [""; 16];
         rows[9] = "true";
-        fs::write(path.join("settings"), rows.join("\n")).unwrap();
+        let settings = format!(
+            "{}\nadv.serve_acp=true\nadv.serve_a2a=true",
+            rows.join("\n")
+        );
+        fs::write(path.join("settings"), settings).unwrap();
         Self(path)
     }
 
@@ -52,6 +56,7 @@ impl Scratch {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
         command.env("DISC_LIBRARY_DATA", &self.0);
+        command.env_remove("DISC_LIBRARY_AUTOPILOT_PEER_ACCESS");
         command.current_dir(&self.0);
         command
     }
@@ -184,33 +189,37 @@ impl Rpc {
             .local_addr()
             .unwrap()
             .port();
-        let mut server = scratch
+        let server = scratch
             .command()
             .args(["--serve", &port.to_string()])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut endpoint = String::new();
-        BufReader::new(server.stdout.take().unwrap())
-            .read_line(&mut endpoint)
-            .unwrap();
-        let addr = format!("127.0.0.1:{port}");
-        assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"), "{endpoint}");
-        let key = fs::read_to_string(scratch.path("harness-v2.key")).unwrap();
-        Self {
+        let mut rpc = Self {
             server,
-            addr,
-            key,
+            addr: format!("127.0.0.1:{port}"),
+            key: String::new(),
+        };
+        let mut reader = BufReader::new(rpc.server.stdout.take().unwrap());
+        for path in ["mcp", "acp", "a2a"] {
+            let mut endpoint = String::new();
+            reader.read_line(&mut endpoint).unwrap();
+            assert_eq!(endpoint.trim(), format!("http://{}/{path}", rpc.addr));
         }
+        rpc.key = fs::read_to_string(scratch.path("server.key")).unwrap();
+        rpc
     }
 
-    fn call(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    fn reply(&self, path: &str, method: &str, params: Value) -> Value {
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         write!(
             stream,
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             self.addr,
             self.key.trim(),
             body.len()
@@ -218,8 +227,11 @@ impl Rpc {
         .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
-        let envelope: Value =
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        let envelope = self.reply("mcp", method, params);
         assert!(envelope.get("error").is_none(), "{envelope}");
         envelope["result"].clone()
     }
@@ -266,10 +278,8 @@ fn the_autopilot_is_a_catalog_operation_on_every_surface() {
     assert_eq!(row["value"], json!(r#"{"peer_access":true}"#));
     assert_eq!(row["default"], json!(r#"{"peer_access":true}"#));
 
-    let help = String::from_utf8_lossy(
-        &scratch.command().arg("--help").output().unwrap().stdout,
-    )
-    .to_string();
+    let help = String::from_utf8_lossy(&scratch.command().arg("--help").output().unwrap().stdout)
+        .to_string();
     assert!(help.contains("--autopilot JSON"), "{help}");
 
     let rpc = Rpc::start(&scratch);
@@ -280,12 +290,13 @@ fn the_autopilot_is_a_catalog_operation_on_every_surface() {
 
     // The operations panel reads its controls from the shipped declaration,
     // and the digest binds the document to what it declares.
-    let text = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(OPERATIONS_WIDGET),
-    )
-    .unwrap();
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(OPERATIONS_WIDGET)).unwrap();
     let widget: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(declared_digest(&text), widget["content_digest"].as_str().unwrap());
+    assert_eq!(
+        declared_digest(&text),
+        widget["content_digest"].as_str().unwrap()
+    );
     let control = &widget["controls"]["autopilot"];
     assert_eq!(control["label"], "Autopilot");
     let actions: Vec<&str> = control["actions"]
@@ -337,7 +348,10 @@ fn a_plan_measures_a_real_file_files_the_work_and_writes_its_receipt() {
     assert!(destination.is_dir(), "the filing was not created");
     assert_eq!(
         destination,
-        scratch.path("Library").join("Broadcasts").join("Holiday Movie")
+        scratch
+            .path("Library")
+            .join("Broadcasts")
+            .join("Holiday Movie")
     );
 
     // The receipt journal carries the decision, and the decision document
@@ -355,7 +369,10 @@ fn a_plan_measures_a_real_file_files_the_work_and_writes_its_receipt() {
 
     let documents = scratch.documents();
     assert_eq!(documents.len(), 1);
-    assert_eq!(documents[0], scratch.path("autopilot").join("Holiday Movie.json"));
+    assert_eq!(
+        documents[0],
+        scratch.path("autopilot").join("Holiday Movie.json")
+    );
     let kept: Value = serde_json::from_str(&fs::read_to_string(&documents[0]).unwrap()).unwrap();
     let mut expected = answer.as_object().unwrap().clone();
     expected.remove("decision_document");
@@ -378,7 +395,15 @@ fn the_served_tool_and_the_command_line_agree_on_one_file() {
     );
     let asked = scratch.autopilot(json!({"action": "plan", "source": clip}));
 
-    for key in ["action", "source", "file", "subject", "plan", "destination", "receipt"] {
+    for key in [
+        "action",
+        "source",
+        "file",
+        "subject",
+        "plan",
+        "destination",
+        "receipt",
+    ] {
         assert_eq!(
             served[key], asked[key],
             "{key} differs between the served tool and the command line"
@@ -403,7 +428,10 @@ fn the_peer_access_setting_is_persisted_and_honoured() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), json!({"peer_access": false}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap(),
+        json!({"peer_access": false})
+    );
 
     let closed = scratch.autopilot(json!({"action": "plan", "source": clip.clone()}));
     assert_eq!(closed["peer_access"], false);
@@ -437,7 +465,10 @@ fn undo_takes_the_last_decision_back() {
     assert_eq!(undone["restored"], Value::Null);
 
     assert!(!destination.exists(), "the filing outlived its undo");
-    assert!(scratch.documents().is_empty(), "the decision document outlived its undo");
+    assert!(
+        scratch.documents().is_empty(),
+        "the decision document outlived its undo"
+    );
     let journal = fs::read_to_string(scratch.journal()).unwrap();
     assert!(
         journal.lines().all(|line| line.is_empty()),
@@ -512,7 +543,10 @@ fn a_refused_action_and_a_missing_source_are_reported() {
     let no_source = scratch.refused(&["--autopilot", r#"{"action":"plan"}"#]);
     assert!(no_source.contains("names no source file"), "{no_source}");
 
-    let missing = scratch.refused(&["--autopilot", r#"{"action":"plan","source":"/no/such/file.m2v"}"#]);
+    let missing = scratch.refused(&[
+        "--autopilot",
+        r#"{"action":"plan","source":"/no/such/file.m2v"}"#,
+    ]);
     assert!(missing.to_lowercase().contains("file"), "{missing}");
 
     let nothing = scratch.refused(&["--autopilot", r#"{"action":"undo"}"#]);
@@ -523,4 +557,292 @@ fn a_refused_action_and_a_missing_source_are_reported() {
     assert!(scratch.documents().is_empty());
     assert!(!scratch.journal().exists());
     assert!(clip.exists());
+}
+
+#[test]
+fn agent_protocols_share_one_plan_history_and_isolate_refusals() {
+    let scratch = Scratch::new("agents");
+    let clip = scratch.clip("Field recording.m2v");
+    // A stale design copy at the working directory must not close any endpoint.
+    let widget = scratch.path(disc_library::dazzle_monitor_picker::DOCUMENT_PATH);
+    fs::create_dir_all(widget.parent().unwrap()).unwrap();
+    fs::write(&widget, r#"{"content_digest":"stale"}"#).unwrap();
+    assert_eq!(scratch.cli(&["--autopilot"])["filed"], 0);
+    let rpc = Rpc::start(&scratch);
+    let catalog = rpc.call("tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "autopilot")
+        .unwrap();
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["status", "plan", "undo"])
+    );
+    assert_eq!(schema["properties"]["peer_access"]["type"], "boolean");
+    assert_eq!(schema["properties"]["source"]["type"], "string");
+    let card = rpc.reply("a2a", "agent/card", json!({}));
+    assert!(card["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skill| skill["id"] == "autopilot"));
+    let session = rpc.reply("acp", "session/new", json!({}));
+    let id = session["result"]["sessionId"]
+        .as_str()
+        .expect("ACP session");
+    let command = |args: Value| json!({"operation":"autopilot","arguments":args}).to_string();
+    let acp = |args: Value| {
+        rpc.reply(
+            "acp",
+            "session/prompt",
+            json!({
+                "sessionId":id, "prompt":[{"type":"text","text":command(args)}]
+            }),
+        )
+    };
+    let a2a = |id: &str, args: Value| {
+        rpc.reply(
+            "a2a",
+            "message/send",
+            json!({
+                "message":{"kind":"message","messageId":id,"role":"user",
+                    "parts":[{"kind":"text","text":command(args)}]}
+            }),
+        )
+    };
+    let bad = acp(json!({"action":"plan","source":scratch.path("missing.m2v")}));
+    assert!(
+        bad["error"]["message"].as_str().unwrap().contains("file"),
+        "{bad}"
+    );
+    assert!(!scratch.journal().exists());
+    let plan = acp(json!({"action":"plan","source":clip,"peer_access":false}));
+    assert_eq!(plan["result"]["stopReason"], "end_turn", "{plan}");
+    let planned: Value =
+        serde_json::from_str(plan["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(planned["subject"], "Field recording");
+    assert!(Path::new(planned["decision_document"].as_str().unwrap()).is_file());
+    let invalid = a2a("invalid", json!({"action":"undo","extra":true}));
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let status = rpc.call("autopilot", json!({"action":"status"}));
+    assert_eq!(status["plans_in_force"][0]["plan"], planned["plan"]);
+    let pair = scratch.path("connection");
+    fs::write(&pair, format!("{}\n{}\n", rpc.addr, rpc.key.trim())).unwrap();
+    let studio = scratch.cli(&[
+        "--studio",
+        pair.to_str().unwrap(),
+        "autopilot",
+        r#"{"action":"status"}"#,
+    ]);
+    assert_eq!(studio, status);
+    let task = a2a("undo", json!({"input":{"action":"undo"}}));
+    assert_eq!(task["result"]["status"]["state"], "completed", "{task}");
+    let fetched = rpc.reply("a2a", "tasks/get", json!({"id":task["result"]["id"]}));
+    let undone: Value = serde_json::from_str(
+        fetched["result"]["artifacts"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(undone["undone"], planned["subject"]);
+    assert!(scratch.documents().is_empty());
+    assert_eq!(rpc.tool("autopilot", json!({}))["filed"], 0);
+    assert_eq!(rpc.call("ping", json!({})), json!({}));
+    assert_eq!(
+        rpc.call("tools/call", json!({"name":"get_capabilities"}))["structuredContent"]["server"],
+        "disc-library"
+    );
+}
+
+#[test]
+fn invalid_preferences_and_envelopes_do_not_change_state_or_allow_peer_access() {
+    let scratch = Scratch::new("preferences");
+    let clip = scratch.clip("Local only.m2v");
+    let rpc = Rpc::start(&scratch);
+    let settings = |value: &str| {
+        rpc.call(
+            "tools/call",
+            json!({
+                "name":"settings_set", "arguments":{"key":"autopilot","value":value}
+            }),
+        )
+    };
+    let saved = settings(r#"{"peer_access":false}"#);
+    assert_eq!(saved["isError"], false, "{saved}");
+    let path = scratch.path("studio.json");
+    let before = fs::read(&path).unwrap();
+    for bad in [
+        r#"{"peer_access":"false"}"#,
+        r#"{"peer_access":null}"#,
+        r#"{"peer_access":0}"#,
+        r#"{"unknown":false}"#,
+        r#"{"action":"undo"}"#,
+        r#"{"source":"wrong"}"#,
+        r#"{"peer_access":true,"peer_access":false}"#,
+    ] {
+        scratch.refused(&["--settings-set", &format!("autopilot={bad}")]);
+        assert_eq!(settings(bad)["isError"], true, "{bad}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    for args in [
+        json!({"action":"plan","source":clip,"peer_access":"false"}),
+        json!({"input":{"action":"plan","source":clip,"peer_access":0}}),
+        json!({"input":json!({"action":"plan","source":clip,"extra":0}).to_string()}),
+        json!({"input":{},"action":"undo"}),
+        json!({"action":null}),
+        json!({"action":"status","source":clip}),
+    ] {
+        let result = rpc.call("tools/call", json!({"name":"autopilot","arguments":args}));
+        assert_eq!(result["isError"], true, "{args}: {result}");
+    }
+    scratch.refused(&["--autopilot", "plan", r#"{"action":"undo"}"#]);
+    scratch.refused(&["--autopilot", "plan", r#"{"source":"one","source":"two"}"#]);
+    assert!(!scratch.journal().exists());
+    let dropped = scratch.cli(&["--autopilot", clip.to_str().unwrap()]);
+    assert_eq!(dropped["peer_access"], false);
+    let explicit = rpc.call(
+        "autopilot",
+        json!({"action":"plan","source":clip,"peer_access":true}),
+    );
+    assert_eq!(explicit["peer_access"], true);
+    let from_env = scratch
+        .command()
+        .env("DISC_LIBRARY_AUTOPILOT_PEER_ACCESS", "true")
+        .args(["--autopilot", "status"])
+        .output()
+        .unwrap();
+    assert!(from_env.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&from_env.stdout).unwrap()["peer_access"],
+        true
+    );
+    assert_eq!(
+        scratch.cli(&["--autopilot", "status"])["peer_access"],
+        false
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn undo_restores_a_replaced_document_even_across_processes() {
+    let scratch = Scratch::new("repeated");
+    let clip = scratch.clip("Same reel.m2v");
+    let first = scratch.cli(&[
+        "--autopilot",
+        "plan",
+        &json!({"source":clip,"peer_access":false}).to_string(),
+    ]);
+    let doc = PathBuf::from(first["decision_document"].as_str().unwrap());
+    let original = fs::read(&doc).unwrap();
+    let second = scratch.autopilot(json!({"action":"plan","source":clip,"peer_access":true}));
+    assert_ne!(fs::read(&doc).unwrap(), original);
+    assert_eq!(second["destination"], first["destination"]);
+    let undo = scratch.cli(&["--autopilot", "--undo"]);
+    assert_eq!(undo["restored"], first["plan"]);
+    assert_eq!(fs::read(&doc).unwrap(), original);
+    assert!(Path::new(first["destination"].as_str().unwrap()).is_dir());
+    let mut record: Value = serde_json::from_slice(&fs::read(scratch.journal()).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("receipt");
+    fs::write(scratch.journal(), format!("{record}\n")).unwrap();
+    fs::remove_file(doc).unwrap();
+    assert_eq!(scratch.cli(&["--autopilot", "status"])["filed"], 1);
+    assert_eq!(scratch.cli(&["--autopilot", "undo"])["undone"], "Same reel");
+    assert!(clip.exists());
+}
+
+#[test]
+fn output_errors_are_scoped_and_do_not_publish_a_filing() {
+    let scratch = Scratch::new("output");
+    let clip = scratch.clip("Blocked.m2v");
+    let request = json!({"action":"plan","source":clip,"peer_access":false}).to_string();
+    fs::write(scratch.path("Library"), b"preserve").unwrap();
+    scratch.refused(&["--autopilot", &request]);
+    assert_eq!(fs::read(scratch.path("Library")).unwrap(), b"preserve");
+    assert!(!scratch.journal().exists());
+    fs::remove_file(scratch.path("Library")).unwrap();
+    fs::write(scratch.path("autopilot"), b"preserve").unwrap();
+    scratch.refused(&["--autopilot", &request]);
+    assert_eq!(scratch.cli(&["--autopilot", "status"])["filed"], 0);
+    assert!(!scratch.path("Library/Broadcasts/Blocked").exists());
+    fs::remove_file(scratch.path("autopilot")).unwrap();
+    assert_eq!(
+        scratch.cli(&["--autopilot", &request])["subject"],
+        "Blocked"
+    );
+    assert_eq!(scratch.cli(&["--autopilot", "undo"])["undone"], "Blocked");
+    for flag in ["--disc", "--capture"] {
+        let result = scratch.cli(&["--autopilot", flag, "Raw source"]);
+        assert_eq!(result["plan"]["label"], "Raw source");
+        assert_eq!(
+            scratch.cli(&["--autopilot", "--undo"])["undone"],
+            "Raw source"
+        );
+    }
+}
+
+#[test]
+fn overlapping_plans_share_the_configured_library_and_protect_user_files() {
+    let scratch = Scratch::new("shared");
+    let library = scratch.path("Movie library");
+    scratch.cli(&[
+        "--settings-set",
+        &format!("disc.movie_folder={}", library.display()),
+    ]);
+    let clip = scratch.clip("Camera roll.m2v");
+    let mut children = Vec::new();
+    for access in [true, false] {
+        children.push(
+            scratch
+                .command()
+                .args([
+                    "--autopilot",
+                    "plan",
+                    &json!({"source":clip,"peer_access":access}).to_string(),
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let decision: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(decision["library_root"], json!(library));
+    }
+    let folder = library.join("Broadcasts/Camera roll");
+    let movie = folder.join("saved.m2v");
+    fs::copy(&clip, &movie).unwrap();
+    let status = scratch.cli(&["--autopilot", "status"]);
+    assert_eq!(status["filed"], 2);
+    assert_eq!(status["plans_in_force"].as_array().unwrap().len(), 1);
+    let first_undo = scratch.cli(&["--autopilot", "undo"]);
+    assert!(first_undo["restored"].is_object());
+    assert!(first_undo["removed"].is_null());
+    let second_undo = scratch.cli(&["--autopilot", "undo"]);
+    assert!(second_undo["removed"].is_null());
+    assert!(second_undo["folder_error"].is_string());
+    assert_eq!(fs::read(movie).unwrap(), fs::read(clip).unwrap());
+    assert_eq!(scratch.cli(&["--autopilot", "status"])["filed"], 0);
+}
+
+#[test]
+fn undo_never_uses_an_untrusted_history_path_as_a_removal_target() {
+    let scratch = Scratch::new("paths");
+    let clip = scratch.clip("Archive.m2v");
+    let decision = scratch.autopilot(json!({"action":"plan","source":clip}));
+    let protected = scratch.path("outside");
+    fs::create_dir(&protected).unwrap();
+    let mut entry: Value = serde_json::from_slice(&fs::read(scratch.journal()).unwrap()).unwrap();
+    entry["destination"] = json!(protected);
+    fs::write(scratch.journal(), format!("{entry}\n")).unwrap();
+    scratch.refused(&["--autopilot", "undo"]);
+    assert!(protected.is_dir());
+    assert!(Path::new(decision["destination"].as_str().unwrap()).is_dir());
+    assert!(Path::new(decision["decision_document"].as_str().unwrap()).is_file());
+    assert_eq!(scratch.cli(&["--autopilot", "status"])["filed"], 1);
 }

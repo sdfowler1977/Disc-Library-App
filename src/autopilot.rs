@@ -29,7 +29,7 @@
 use crate::disc::R;
 use crate::{ai_providers, file_intake, queue};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -75,16 +75,18 @@ impl Observation {
     /// The survey is pure Rust: no external program runs and nothing is
     /// written.
     pub fn probe_file(path: &Path) -> R<Self> {
+        if !path.is_file() {
+            return Err(format!("Cannot read the source file {}", path.display()));
+        }
         let media = file_intake::probe(path)?;
+        if media.size_bytes == 0 {
+            return Err("The source file is empty".into());
+        }
         Ok(Self::measured(&label_from_path(path), Origin::File, media))
     }
 
     /// Build an observation from what a caller already measured.
-    pub fn measured(
-        label: &str,
-        origin: Origin,
-        media: file_intake::MediaInfo,
-    ) -> Self {
+    pub fn measured(label: &str, origin: Origin, media: file_intake::MediaInfo) -> Self {
         let survey = file_intake::classify(&media);
         Self {
             label: clean_label(label),
@@ -106,7 +108,11 @@ impl Observation {
 
     /// The picture size the source states.
     pub fn height(&self) -> Option<u32> {
-        self.media.as_ref()?.video.map(|v| v.height).filter(|h| *h > 0)
+        self.media
+            .as_ref()?
+            .video
+            .map(|v| v.height)
+            .filter(|h| *h > 0)
     }
 
     /// The running time the source states.
@@ -454,7 +460,10 @@ impl<'a> AiRouter<'a> {
         registry: &'a ai_providers::Registry,
         transport: &'a dyn ai_providers::Transport,
     ) -> Self {
-        Self { registry, transport }
+        Self {
+            registry,
+            transport,
+        }
     }
 
     /// The registry behind the door.
@@ -501,9 +510,7 @@ impl<'a> AiRouter<'a> {
         }
         let now = Instant::now();
         let book = ledger();
-        chosen.sort_by(|left, right| {
-            standing(left, &book, now).cmp(&standing(right, &book, now))
-        });
+        chosen.sort_by(|left, right| standing(left, &book, now).cmp(&standing(right, &book, now)));
         chosen
     }
 
@@ -532,8 +539,10 @@ impl<'a> AiRouter<'a> {
 }
 
 /// The capabilities the autopilot asks a peer for, in order of preference.
-const NEEDS: [ai_providers::Capability; 2] =
-    [ai_providers::Capability::Plan, ai_providers::Capability::Text];
+const NEEDS: [ai_providers::Capability; 2] = [
+    ai_providers::Capability::Plan,
+    ai_providers::Capability::Text,
+];
 
 /// The peers that can answer, the chosen one first.
 fn choose(
@@ -644,7 +653,9 @@ const REST: Duration = Duration::from_secs(30);
 /// The standing book, locked. A poisoned book is still a book: the entries
 /// stand and the run goes on.
 fn ledger() -> MutexGuard<'static, StandingBook> {
-    LEDGER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LEDGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The key the standing of one peer is kept under: the peer's own name, the
@@ -657,7 +668,12 @@ fn peer_key(peer: &ai_providers::Provider) -> String {
             format!("stdio {program} {}", args.join(" "))
         }
     };
-    format!("{} {} {}", peer.id, endpoint, peer.model.as_deref().unwrap_or(""))
+    format!(
+        "{} {} {}",
+        peer.id,
+        endpoint,
+        peer.model.as_deref().unwrap_or("")
+    )
 }
 
 /// A running average of the answer times: the first measure stands as it is
@@ -673,11 +689,7 @@ fn blend(current_ns: u64, sample_ns: u64) -> u64 {
 /// Where one peer ranks: set-aside peers rank last, and among the peers
 /// that are not set aside the unmeasured rank ahead of the measured and the
 /// faster answer ranks ahead of the slower one.
-fn standing(
-    peer: &ai_providers::Provider,
-    book: &StandingBook,
-    now: Instant,
-) -> (bool, u64) {
+fn standing(peer: &ai_providers::Provider, book: &StandingBook, now: Instant) -> (bool, u64) {
     match book.entries.get(&peer_key(peer)) {
         Some(entry) => (entry.resting(now), entry.latency_ns),
         None => (false, 0),
@@ -748,7 +760,10 @@ fn keep(baseline: Plan, reason: String) -> VerifiedProposal<Plan> {
 /// none of them fits the request, the router says so.
 fn closed_note(registry: &ai_providers::Registry) -> String {
     let mut note: Option<String> = None;
-    for need in [ai_providers::Capability::Plan, ai_providers::Capability::Text] {
+    for need in [
+        ai_providers::Capability::Plan,
+        ai_providers::Capability::Text,
+    ] {
         match registry.select(need) {
             ai_providers::Selection::Ready(_) => {
                 return "No configured peer answers this request".to_owned()
@@ -830,9 +845,7 @@ fn refine(baseline: &Plan, answer: &str) -> Result<Plan, String> {
     let body = object(answer).ok_or("The answer carried no JSON object")?;
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
-    let fields = value
-        .as_object()
-        .ok_or("The answer is not a JSON object")?;
+    let fields = value.as_object().ok_or("The answer is not a JSON object")?;
     let mut plan = baseline.clone();
     for (key, item) in fields {
         match key.as_str() {
@@ -841,12 +854,11 @@ fn refine(baseline: &Plan, answer: &str) -> Result<Plan, String> {
                     .ok_or("The answer named an unknown source class")?
             }
             "tier" => {
-                plan.tier =
-                    Tier::parse(&text(item)?).ok_or("The answer named an unknown tier")?
+                plan.tier = Tier::parse(&text(item)?).ok_or("The answer named an unknown tier")?
             }
             "target" => {
-                plan.target = Target::parse(&text(item)?)
-                    .ok_or("The answer named an unknown target")?
+                plan.target =
+                    Target::parse(&text(item)?).ok_or("The answer named an unknown target")?
             }
             "chaptering" => {
                 plan.chaptering = Chaptering::parse(&text(item)?)
@@ -999,6 +1011,8 @@ pub struct Undo {
     pub receipt: Receipt,
     /// The folder the undo took away, when it took one.
     pub removed: Option<PathBuf>,
+    previous_document: Option<Value>,
+    folder_error: Option<String>,
 }
 
 /// The autopilot's working state: the plans in force, the decisions made and
@@ -1006,6 +1020,7 @@ pub struct Undo {
 pub struct Engine {
     library_root: PathBuf,
     journal: Option<PathBuf>,
+    history_lock: Option<fs::File>,
     current: BTreeMap<String, Plan>,
     decisions: Vec<Decision>,
 }
@@ -1016,6 +1031,7 @@ impl Engine {
         Self {
             library_root,
             journal: None,
+            history_lock: None,
             current: BTreeMap::new(),
             decisions: Vec::new(),
         }
@@ -1025,6 +1041,13 @@ impl Engine {
     pub fn with_journal(mut self, path: PathBuf) -> Self {
         self.journal = Some(path);
         self
+    }
+
+    fn lock_history(&mut self) -> R<()> {
+        if self.history_lock.is_none() {
+            self.history_lock = self.journal.as_deref().map(writer).transpose()?;
+        }
+        Ok(())
     }
 
     /// The root finished work is filed under.
@@ -1039,33 +1062,29 @@ impl Engine {
 
     /// The plan in force for a subject, whether it was decided in this run
     /// or in an earlier one.
-    pub fn plan_for(&self, subject: &str) -> Option<Plan> {
+    pub fn plan_for(&self, subject: &str) -> R<Option<Plan>> {
         if let Some(plan) = self.current.get(subject) {
-            return Some(plan.clone());
+            return Ok(Some(plan.clone()));
         }
-        self.filed()
-            .iter()
+        Ok(self
+            .filed()?
+            .into_iter()
             .rev()
             .find(|f| f.subject == subject)
-            .map(|f| f.plan.clone())
+            .map(|f| f.plan))
     }
 
     /// Decide with the decision tree alone.
-    pub fn decide(&mut self, obs: &Observation) -> Decision {
+    pub fn decide(&mut self, obs: &Observation) -> R<Decision> {
         let plan = AutopilotAdvisor::propose_deterministic(obs);
         self.file(obs, plan, DecisionSource::Deterministic, None)
     }
 
     /// Decide with the decision tree and the user's peer.
-    pub fn decide_with_ai(&mut self, obs: &Observation, ai: &AiRouter<'_>) -> Decision {
+    pub fn decide_with_ai(&mut self, obs: &Observation, ai: &AiRouter<'_>) -> R<Decision> {
         let baseline = AutopilotAdvisor::propose_deterministic(obs);
         let verified = AutopilotAdvisor::refine_with_ai(obs, baseline, ai);
-        self.file(
-            obs,
-            verified.proposal,
-            verified.source,
-            verified.fallback,
-        )
+        self.file(obs, verified.proposal, verified.source, verified.fallback)
     }
 
     /// Take the last decision back: the plan in force goes back to what it
@@ -1074,8 +1093,10 @@ impl Engine {
     ///
     /// The journal holds the decisions, so a decision made in an earlier run
     /// can be taken back in this one.
-    pub fn undo(&mut self) -> Option<Undo> {
-        let (subject, previous, relative, created, mine) = match self.decisions.pop() {
+    pub fn undo(&mut self) -> R<Undo> {
+        self.lock_history()?;
+        let mut previous_document = None;
+        let (subject, previous, relative, created) = match self.decisions.last() {
             Some(decision) => {
                 let relative = decision
                     .destination
@@ -1087,20 +1108,32 @@ impl Engine {
                     decision.previous.clone(),
                     relative,
                     decision.created.is_some(),
-                    true,
                 )
             }
             None => {
-                let filed = self.filed().pop()?;
+                let filed = self.filed()?.pop().ok_or("There is nothing to undo")?;
+                if filed.subject != filed.plan.label
+                    || filed.destination != filed.plan.destination()
+                {
+                    return Err("The saved filing does not match its plan".into());
+                }
+                previous_document = filed.previous_document;
                 (
-                    filed.subject.clone(),
-                    filed.previous.clone(),
+                    filed.subject,
+                    filed.previous,
                     PathBuf::from(&filed.destination),
-                    filed.created,
-                    false,
+                    filed.created
+                        && filed
+                            .root
+                            .as_ref()
+                            .is_none_or(|root| root == &self.library_root),
                 )
             }
         };
+        if let Some(path) = &self.journal {
+            drop_filed(path, &subject)?;
+        }
+        self.decisions.pop();
         match &previous {
             Some(plan) => {
                 self.current.insert(subject.clone(), plan.clone());
@@ -1110,24 +1143,22 @@ impl Engine {
             }
         }
         let folder = self.library_root.join(&relative);
-        let removed = if created {
-            fs::remove_dir(&folder).ok().map(|()| folder.clone())
-        } else {
-            None
-        };
-        if let Some(path) = self.journal.clone() {
-            // The journal line goes only when it is the line this decision
-            // wrote.
-            let last = self.filed().last().map(|f| f.subject.clone());
-            if !mine || last.as_deref() == Some(subject.as_str()) {
-                drop_filed(&path).ok();
+        let (removed, folder_error) = if created {
+            match fs::remove_dir(&folder) {
+                Ok(()) => (Some(folder), None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+                Err(e) => (None, Some(format!("Kept {}: {e}", folder.display()))),
             }
-        }
-        Some(Undo {
+        } else {
+            (None, None)
+        };
+        Ok(Undo {
             receipt: undo_receipt(&subject),
             subject,
             restored: previous,
             removed,
+            previous_document,
+            folder_error,
         })
     }
 
@@ -1138,19 +1169,30 @@ impl Engine {
         plan: Plan,
         source: DecisionSource,
         fallback: Option<String>,
-    ) -> Decision {
+    ) -> R<Decision> {
         let subject = obs.label.clone();
         let receipt = receipt(obs, &plan);
-        let previous = self.current.insert(subject.clone(), plan.clone());
+        self.lock_history()?;
+        let previous = self.plan_for(&subject)?;
         let relative = plan.destination();
         let destination = self.library_root.join(&relative);
-        let made = if destination.exists() {
-            None
-        } else {
-            fs::create_dir_all(&destination)
-                .ok()
-                .map(|()| destination.clone())
+        fs::create_dir_all(self.library_root.join(plan.source_class.folder()))
+            .map_err(|e| format!("Cannot create the library folder: {e}"))?;
+        let made = match fs::create_dir(&destination) {
+            Ok(()) => Some(destination.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && destination.is_dir() => None,
+            Err(e) => return Err(format!("Cannot file {}: {e}", destination.display())),
         };
+        let previous_document = previous.as_ref().and_then(|prior| {
+            let path = self
+                .journal
+                .as_ref()?
+                .parent()?
+                .join("autopilot")
+                .join(format!("{subject}.json"));
+            let doc: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+            (doc["plan"] == prior.to_value()).then_some(doc)
+        });
         let filed = Filed {
             subject: subject.clone(),
             receipt: receipt.line().to_owned(),
@@ -1158,11 +1200,18 @@ impl Engine {
             previous: previous.clone(),
             destination: relative.clone(),
             created: made.is_some(),
+            previous_document,
+            root: Some(self.library_root.clone()),
         };
-        let journal_error = match self.journal.clone() {
-            Some(path) => write_filed(&path, &filed).err(),
-            None => None,
-        };
+        if let Some(path) = &self.journal {
+            if let Err(e) = write_filed(path, &filed) {
+                if let Some(created) = &made {
+                    let _ = fs::remove_dir(created);
+                }
+                return Err(format!("Cannot save the undo history: {e}"));
+            }
+        }
+        self.current.insert(subject.clone(), plan.clone());
         let decision = Decision {
             subject,
             plan,
@@ -1172,23 +1221,28 @@ impl Engine {
             destination,
             created: made,
             fallback,
-            journal_error,
+            journal_error: None,
         };
         self.decisions.push(decision.clone());
-        decision
+        Ok(decision)
     }
 
     /// The decisions the journal holds, oldest first.
-    fn filed(&self) -> Vec<Filed> {
+    fn filed(&self) -> R<Vec<Filed>> {
         let path = match &self.journal {
             Some(path) => path,
-            None => return Vec::new(),
+            None => return Ok(Vec::new()),
         };
-        let text = fs::read_to_string(path).unwrap_or_default();
-        text.lines()
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("Cannot read autopilot history: {e}")),
+        };
+        Ok(text
+            .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter_map(|value| Filed::from_value(&value))
-            .collect()
+            .collect())
     }
 }
 
@@ -1201,6 +1255,8 @@ struct Filed {
     previous: Option<Plan>,
     destination: String,
     created: bool,
+    previous_document: Option<Value>,
+    root: Option<PathBuf>,
 }
 
 impl Filed {
@@ -1212,13 +1268,15 @@ impl Filed {
             "previous": self.previous.as_ref().map(|p| p.to_value()),
             "destination": self.destination,
             "created": self.created,
+            "previous_document": self.previous_document,
+            "root": self.root,
         })
     }
 
     fn from_value(value: &Value) -> Option<Self> {
         Some(Self {
             subject: value["subject"].as_str()?.to_owned(),
-            receipt: value["receipt"].as_str()?.to_owned(),
+            receipt: value["receipt"].as_str().unwrap_or_default().to_owned(),
             plan: Plan::from_value(&value["plan"])?,
             previous: match value["previous"].as_object() {
                 Some(_) => Plan::from_value(&value["previous"]),
@@ -1226,6 +1284,11 @@ impl Filed {
             },
             destination: value["destination"].as_str()?.to_owned(),
             created: value["created"].as_bool().unwrap_or(false),
+            previous_document: value["previous_document"]
+                .as_object()
+                .cloned()
+                .map(Value::Object),
+            root: value["root"].as_str().map(PathBuf::from),
         })
     }
 }
@@ -1289,7 +1352,7 @@ fn label_from_path(path: &Path) -> String {
 fn clean_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || ch == '/' || ch == '\\' {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':') {
             out.push(' ');
         } else {
             out.push(ch);
@@ -1311,10 +1374,11 @@ fn clean_label(raw: &str) -> String {
     let joined = folded.split_whitespace().collect::<Vec<_>>().join(" ");
     let joined = if joined == "." { String::new() } else { joined };
     let trimmed: String = joined.chars().take(64).collect();
+    let trimmed = trimmed.trim_end_matches([' ', '.']);
     if trimmed.is_empty() {
         "Untitled".to_owned()
     } else {
-        trimmed
+        trimmed.to_owned()
     }
 }
 
@@ -1335,16 +1399,16 @@ fn write_filed(path: &Path, filed: &Filed) -> R<()> {
 }
 
 /// Take the last decision off the journal.
-fn drop_filed(path: &Path) -> R<()> {
+fn drop_filed(path: &Path, subject: &str) -> R<()> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut lines: Vec<&str> = text.lines().collect();
-    lines.pop();
-    let mut out = String::new();
-    for line in lines {
-        out.push_str(line);
-        out.push('\n');
+    let text = text.trim_end();
+    let (prior, last) = text.split_at(text.rfind('\n').map_or(0, |i| i + 1));
+    let entry =
+        serde_json::from_str::<Value>(last).map_err(|e| format!("Invalid undo history: {e}"))?;
+    if entry["subject"] != subject {
+        return Err("The most recent filing changed".into());
     }
-    queue::save(path, &out)
+    queue::save(path, prior)
 }
 
 /// The command line entry for the autopilot.
@@ -1353,68 +1417,46 @@ fn drop_filed(path: &Path) -> R<()> {
 /// plans a disc that has not been measured yet, `--autopilot --capture
 /// <name>` plans a capture session, and `--autopilot --undo` takes the last
 /// decision back.
-pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--autopilot") {
+pub fn cli(a: &[String]) -> Option<Value> {
+    if a.get(1)?.as_str() != "--autopilot" {
         return None;
     }
-    let home = queue::home();
-    let mut engine = engine();
-    if a.get(2).map(|s| s.as_str()) == Some("--undo") {
-        return Some(match engine.undo() {
-            Some(undo) => json!({
-                "undone": undo.subject,
-                "receipt": undo.receipt.line(),
-                "removed": undo.removed.map(|p| p.display().to_string()),
-            })
-            .to_string(),
-            None => json!({"error": "There is nothing to undo"}).to_string(),
-        });
+    let first = a.get(2)?;
+    // A real file named "plan", "status" or "undo" remains a valid drop.
+    if first.trim_start().starts_with('{')
+        || (ACTIONS.contains(&first.as_str()) && (a.len() != 3 || !Path::new(first).is_file()))
+    {
+        return None;
     }
-    let (obs, fault) = match subject(a) {
-        Ok(pair) => pair,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
-    let (registry, transport) = match peer(&home) {
-        Ok(pair) => pair,
-        Err(fault) => {
-            let decision = engine.decide(&obs);
-            return Some(report(&engine, &decision, false, Some(fault)).to_string());
+    let result = match first.as_str() {
+        "--undo" if a.len() == 3 => {
+            crate::engine_cli::operation("autopilot", r#"{"action":"undo"}"#)
         }
+        "--disc" | "--capture" => (|| {
+            let name = a
+                .get(3)
+                .filter(|s| !s.trim().is_empty() && a.len() == 4)
+                .ok_or("Give the disc or capture a name")?;
+            let origin = if first == "--disc" {
+                Origin::Disc
+            } else {
+                Origin::Capture
+            };
+            let settings = crate::engine_cli::operation_input("autopilot", "{}", false)?;
+            crate::engine_cli::sync_memory_budget_settings()?;
+            file_plan(
+                Observation::unmeasured(name, origin),
+                None,
+                settings["peer_access"] == true,
+            )
+        })(),
+        _ if a.len() == 3 => crate::engine_cli::operation(
+            "autopilot",
+            &json!({"action":"plan","source":first}).to_string(),
+        ),
+        _ => Err("Expected one file or an autopilot action and JSON object".into()),
     };
-    let ai = AiRouter::new(&registry, &transport);
-    let peer_ready = ai.is_ready();
-    let decision = engine.decide_with_ai(&obs, &ai);
-    let reason = fault.or_else(|| decision.fallback.clone());
-    Some(report(&engine, &decision, peer_ready, reason).to_string())
-}
-
-/// The source the command line names. A file the survey cannot read is not
-/// a source the autopilot can plan.
-fn subject(a: &[String]) -> R<(Observation, Option<String>)> {
-    match a.get(2).map(|s| s.as_str()) {
-        Some("--disc") => match a.get(3) {
-            Some(name) => Ok((Observation::unmeasured(name, Origin::Disc), None)),
-            None => Ok((
-                Observation::unmeasured("", Origin::Disc),
-                Some("Give the disc a name".to_owned()),
-            )),
-        },
-        Some("--capture") => match a.get(3) {
-            Some(name) => Ok((Observation::unmeasured(name, Origin::Capture), None)),
-            None => Ok((
-                Observation::unmeasured("", Origin::Capture),
-                Some("Give the capture a name".to_owned()),
-            )),
-        },
-        Some(path) => {
-            let obs = Observation::probe_file(Path::new(path))?;
-            Ok((obs, None))
-        }
-        None => Ok((
-            Observation::unmeasured("", Origin::File),
-            Some("Give the file to plan".to_owned()),
-        )),
-    }
+    Some(result.unwrap_or_else(|error| json!({"error":error})))
 }
 
 /// What the command line says about a decision.
@@ -1438,7 +1480,7 @@ fn report(
         "library_root": engine.library_root().display().to_string(),
         "destination": decision.destination.display().to_string(),
         "decisions": engine.decisions().len(),
-        "plan_in_force": engine.plan_for(&decision.subject).map(|p| p.to_value()),
+        "plan_in_force": decision.plan.to_value(),
         "plan": decision.plan.to_value(),
         "delivery": {
             "height": cfg.height,
@@ -1458,7 +1500,16 @@ fn peer(home: &Path) -> R<(ai_providers::Registry, ai_providers::HttpTransport)>
 fn library_root() -> PathBuf {
     let dest = queue::Config::load().dest;
     if dest.trim().is_empty() {
-        queue::home().join("Library")
+        crate::engine_cli::runtime_settings()
+            .and_then(|settings| {
+                settings
+                    .get_text("disc.movie_folder")
+                    .map_err(|e| e.to_string())
+            })
+            .ok()
+            .filter(|folder| !folder.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| queue::home().join("Library"))
     } else {
         PathBuf::from(dest)
     }
@@ -1480,38 +1531,63 @@ fn engine() -> Engine {
 /// The actions the operation answers.
 const ACTIONS: [&str; 3] = ["status", "plan", "undo"];
 
-/// The operation entry the catalog, the RPC and the UI drive.
-///
-/// `plan` measures one real file with the product's own container survey,
-/// decides its recipe with the decision tree and the user's peer, files the
-/// work under the library root, writes the receipt and leaves the decision
-/// document beside them. `undo` takes the last decision back. `status`
-/// reports what the engine holds and whether a peer can answer.
-pub fn operation(input: &Value) -> R<Value> {
-    let action = input["action"].as_str().unwrap_or("status").trim();
-    if !ACTIONS.contains(&action) {
-        return Err(format!(
-            "The autopilot action {action} is not one of {}",
-            names(ACTIONS.iter().copied())
-        ));
+/// Only the peer preference is persistent. A saved action or path could
+/// silently turn a status query into a write.
+pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults: bool) -> R<()> {
+    for (key, value) in fields {
+        match key.as_str() {
+            "peer_access" if value.is_boolean() => {}
+            "peer_access" => return Err("Autopilot peer_access must be a boolean".into()),
+            "action" | "source" if !defaults && value.is_string() => {}
+            "action" | "source" if !defaults => {
+                return Err(format!("Autopilot {key} must be text"))
+            }
+            _ => return Err(format!("Unknown autopilot field {key:?}")),
+        }
     }
-    match action {
-        "status" => Ok(status()),
-        "plan" => plan(input),
-        _ => undo(),
+    if !defaults {
+        let action = fields
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        if !ACTIONS.contains(&action) {
+            return Err(format!(
+                "The autopilot action {action} is not one of {}",
+                names(ACTIONS.iter().copied())
+            ));
+        }
+        if action != "plan" && fields.contains_key("source") {
+            return Err(format!("Autopilot {action} does not take a source file"));
+        }
+    }
+    Ok(())
+}
+
+/// Execute the same effective request on every surface.
+pub fn operation(input: &Value) -> R<Value> {
+    let consult = input["peer_access"]
+        .as_bool()
+        .ok_or("Invalid peer access setting")?;
+    match input["action"].as_str().unwrap_or("status") {
+        "status" => status(consult),
+        "plan" => {
+            let source = input["source"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("The autopilot plan names no source file")?;
+            file_plan(
+                Observation::probe_file(Path::new(source))?,
+                Some(source),
+                consult,
+            )
+        }
+        "undo" => undo(),
+        other => Err(format!("Unknown autopilot action {other}")),
     }
 }
 
-/// Measure one real file, decide its recipe and file the work.
-fn plan(value: &Value) -> R<Value> {
-    let source = value["source"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or("The autopilot plan names no source file")?;
-    let consult = value["peer_access"].as_bool().unwrap_or(true);
+fn file_plan(obs: Observation, source: Option<&str>, consult: bool) -> R<Value> {
     let mut engine = engine();
-    let obs = Observation::probe_file(Path::new(source))?;
     let mut peer_ready = false;
     let mut note = None;
     let decision = if consult {
@@ -1519,15 +1595,15 @@ fn plan(value: &Value) -> R<Value> {
             Ok((registry, transport)) => {
                 let ai = AiRouter::new(&registry, &transport);
                 peer_ready = ai.is_ready();
-                engine.decide_with_ai(&obs, &ai)
+                engine.decide_with_ai(&obs, &ai)?
             }
             Err(why) => {
                 note = Some(why);
-                engine.decide(&obs)
+                engine.decide(&obs)?
             }
         }
     } else {
-        engine.decide(&obs)
+        engine.decide(&obs)?
     };
     let fault = note.or_else(|| decision.fallback.clone());
     let mut document = report(&engine, &decision, peer_ready, fault);
@@ -1536,62 +1612,88 @@ fn plan(value: &Value) -> R<Value> {
     document["subject"] = json!(decision.subject);
     document["peer_access"] = json!(consult);
     let kept = decision_path(&decision.subject);
-    write_json(&kept, &document)?;
-    document["decision_document"] = json!(kept.display().to_string());
+    if let Err(error) = write_json(&kept, &document) {
+        engine.undo().map_err(|rollback| {
+            format!("Cannot save the decision: {error}. Undo failed: {rollback}")
+        })?;
+        return Err(format!("Cannot save the decision document: {error}"));
+    }
+    document["decision_document"] = json!(kept);
     Ok(document)
 }
 
-/// Take the last decision back, the filing and the decision document with it.
-fn undo() -> R<Value> {
-    let mut engine = engine();
-    let subject = engine.filed().last().map(|entry| entry.subject.clone());
-    let undone = engine
-        .undo()
-        .ok_or("There is nothing to undo".to_owned())?;
-    if let Some(subject) = subject {
-        let kept = decision_path(&subject);
-        if kept.exists() {
-            fs::remove_file(&kept).map_err(|e| format!("The decision document went: {e}"))?;
+/// Lock only the local filing and document update. Peer requests and source
+/// measurement finish before taking ownership. The OS releases it on exit.
+fn writer(path: &Path) -> R<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("Cannot lock autopilot history: {e}")),
         }
     }
+}
+
+fn undo() -> R<Value> {
+    let mut engine = engine();
+    let undone = engine.undo()?;
+    let kept = decision_path(&undone.subject);
+    let update = match undone.previous_document {
+        Some(document) => write_json(&kept, &document),
+        None => match fs::remove_file(&kept) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    };
     Ok(json!({
         "action": "undo",
         "undone": undone.subject,
         "receipt": undone.receipt.line(),
-        "removed": undone.removed.map(|p| p.display().to_string()),
+        "removed": undone.removed,
         "restored": undone.restored.as_ref().map(|p| p.to_value()),
+        "document_error": update.err(),
+        "folder_error": undone.folder_error,
     }))
 }
 
-/// What the engine holds and whether a peer can answer.
-fn status() -> Value {
+fn status(consult: bool) -> R<Value> {
     let engine = engine();
     let home = queue::home();
-    let peer_ready = match peer(&home) {
-        Ok((registry, transport)) => AiRouter::new(&registry, &transport).is_ready(),
-        Err(_) => false,
-    };
-    let filed = engine.filed();
-    let mut seen: Vec<String> = Vec::new();
+    let peer_ready = consult
+        && peer(&home)
+            .is_ok_and(|(registry, transport)| AiRouter::new(&registry, &transport).is_ready());
+    let filed = engine.filed()?;
+    let mut seen = BTreeSet::new();
     let mut plans = Vec::new();
     for entry in filed.iter().rev() {
-        if seen.iter().any(|subject| subject == &entry.subject) {
-            continue;
-        }
-        seen.push(entry.subject.clone());
-        if let Some(plan) = engine.plan_for(&entry.subject) {
-            plans.push(json!({"subject": entry.subject, "plan": plan.to_value()}));
+        if seen.insert(&entry.subject) {
+            plans.push(json!({"subject": entry.subject, "plan": entry.plan.to_value()}));
         }
     }
-    json!({
+    Ok(json!({
         "action": "status",
-        "library_root": engine.library_root().display().to_string(),
-        "journal": home.join(JOURNAL).display().to_string(),
-        "store": store().display().to_string(),
+        "library_root": engine.library_root(),
+        "journal": home.join(JOURNAL),
+        "store": store(),
+        "peer_access": consult,
         "peer_ready": peer_ready,
         "filed": filed.len(),
         "plans_in_force": plans,
-    })
+    }))
 }
 
 /// The folder the autopilot keeps its own decision documents in.
@@ -1880,7 +1982,7 @@ mod tests {
         let dir = scratch("file");
         let journal = dir.join("receipts.log");
         let mut engine = Engine::new(dir.join("library")).with_journal(journal.clone());
-        let decision = engine.decide(&tape());
+        let decision = engine.decide(&tape()).unwrap();
         assert!(decision.destination.is_dir());
         assert!(decision.created.is_some());
         assert_eq!(decision.source, DecisionSource::Deterministic);
@@ -1901,11 +2003,11 @@ mod tests {
         let folder = root.join("Tape Recordings/Christmas Morning");
         {
             let mut engine = Engine::new(root.clone()).with_journal(journal.clone());
-            engine.decide(&tape());
+            engine.decide(&tape()).unwrap();
         }
         assert!(folder.is_dir());
         let mut engine = Engine::new(root).with_journal(journal.clone());
-        assert!(engine.plan_for("Christmas Morning").is_some());
+        assert!(engine.plan_for("Christmas Morning").unwrap().is_some());
         let undo = engine.undo().expect("the decision can be taken back");
         assert_eq!(undo.subject, "Christmas Morning");
         assert!(undo.removed.is_some());
@@ -1919,14 +2021,14 @@ mod tests {
         let dir = scratch("undo");
         let journal = dir.join("receipts.log");
         let mut engine = Engine::new(dir.join("library")).with_journal(journal.clone());
-        let decision = engine.decide(&tape());
+        let decision = engine.decide(&tape()).unwrap();
         assert!(decision.destination.is_dir());
         let undo = engine.undo().expect("the decision can be taken back");
         assert_eq!(undo.subject, "Christmas Morning");
         assert!(undo.restored.is_none());
         assert!(!undo.receipt.line().contains('\n'));
         assert!(!decision.destination.exists());
-        assert!(engine.plan_for("Christmas Morning").is_none());
+        assert!(engine.plan_for("Christmas Morning").unwrap().is_none());
         assert!(engine.decisions().is_empty());
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), 0);
         fs::remove_dir_all(&dir).ok();
@@ -1936,11 +2038,11 @@ mod tests {
     fn an_undo_puts_the_previous_plan_back() {
         let dir = scratch("undo-plan");
         let mut engine = Engine::new(dir.join("library"));
-        engine.decide(&tape());
-        let second = engine.decide(&tape());
+        engine.decide(&tape()).unwrap();
+        let second = engine.decide(&tape()).unwrap();
         assert!(second.previous.is_some());
         engine.undo().expect("the decision can be taken back");
-        assert!(engine.plan_for("Christmas Morning").is_some());
+        assert!(engine.plan_for("Christmas Morning").unwrap().is_some());
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1958,7 +2060,10 @@ mod tests {
         assert!(verified.fallback.is_none());
         assert_eq!(verified.proposal.tier, Tier::Faithful);
         assert_eq!(verified.proposal.target, Target::Frame1080);
-        assert_ne!(verified.proposal, AutopilotAdvisor::propose_deterministic(&obs));
+        assert_ne!(
+            verified.proposal,
+            AutopilotAdvisor::propose_deterministic(&obs)
+        );
     }
 
     #[test]
@@ -2014,7 +2119,11 @@ mod tests {
         AutopilotAdvisor::refine_with_ai(&obs, baseline, &ai);
         let asked = seen.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
-        assert!(!asked[0].contains(&dir.display().to_string()), "{}", asked[0]);
+        assert!(
+            !asked[0].contains(&dir.display().to_string()),
+            "{}",
+            asked[0]
+        );
         assert!(!asked[0].contains("Holiday Movie.mp4"), "{}", asked[0]);
         assert!(asked[0].contains("Holiday Movie"), "{}", asked[0]);
         fs::remove_dir_all(&dir).ok();
@@ -2064,18 +2173,19 @@ mod tests {
                 .chain(rest.iter().map(|s| (*s).to_owned()))
                 .collect()
         };
-        let out = cli(&args(&["--autopilot", &media.to_string_lossy()]))
-            .expect("the autopilot answers");
-        let value: Value = serde_json::from_str(&out).unwrap();
+        let value =
+            cli(&args(&["--autopilot", &media.to_string_lossy()])).expect("the autopilot answers");
         assert_eq!(value["source"].as_str().unwrap(), "deterministic");
         let receipt = value["receipt"].as_str().unwrap();
-        assert!(receipt.contains("save to Unsorted/Holiday Movie"), "{receipt}");
+        assert!(
+            receipt.contains("save to Unsorted/Holiday Movie"),
+            "{receipt}"
+        );
         let destination = data.path.join("Library/Unsorted/Holiday Movie");
         assert!(destination.is_dir());
         let journal = data.path.join("autopilot-receipts.log");
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), 1);
-        let out = cli(&args(&["--autopilot", "--undo"])).expect("the autopilot answers");
-        let value: Value = serde_json::from_str(&out).unwrap();
+        let value = cli(&args(&["--autopilot", "--undo"])).expect("the autopilot answers");
         assert_eq!(value["undone"].as_str().unwrap(), "Holiday Movie");
         assert!(!destination.exists());
         assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), 0);
@@ -2091,8 +2201,7 @@ mod tests {
             data.path.join("nothing-here.mp4").display().to_string(),
         ])
         .expect("the autopilot answers");
-        let value: Value = serde_json::from_str(&out).unwrap();
-        assert!(value["error"].as_str().is_some(), "{out}");
+        assert!(out["error"].as_str().is_some(), "{out}");
         assert!(!data.path.join("Library").exists());
     }
 
@@ -2170,8 +2279,7 @@ mod tests {
         let (peer, _seen) = Peer::new(&chat("{}"));
         let ai = AiRouter::new(&registry, &peer);
 
-        let task = ai_providers::Task::new("name the chapter")
-            .with_tool("name_chapter", json!({}));
+        let task = ai_providers::Task::new("name the chapter").with_tool("name_chapter", json!({}));
         assert_eq!(ids(&ai.route(&task)), vec!["tools"]);
 
         let plain = ai_providers::Task::new("answer this");
@@ -2208,11 +2316,19 @@ mod tests {
         // quick one first.
         let slow = Provider {
             priority: 0,
-            ..peer_named("slow", ProviderKind::Chat, &[Capability::Plan, Capability::Text])
+            ..peer_named(
+                "slow",
+                ProviderKind::Chat,
+                &[Capability::Plan, Capability::Text],
+            )
         };
         let quick = Provider {
             priority: 1,
-            ..peer_named("quick", ProviderKind::Chat, &[Capability::Plan, Capability::Text])
+            ..peer_named(
+                "quick",
+                ProviderKind::Chat,
+                &[Capability::Plan, Capability::Text],
+            )
         };
         let slow_key = peer_key(&slow);
         let quick_key = peer_key(&quick);
@@ -2336,10 +2452,7 @@ mod tests {
         assert_eq!(verified.source, DecisionSource::Deterministic);
         {
             let book = ledger();
-            let entry = book
-                .entries
-                .get(&remembered_key)
-                .expect("the miss is kept");
+            let entry = book.entries.get(&remembered_key).expect("the miss is kept");
             assert_eq!(entry.streak, 2);
             assert!(entry.resting(Instant::now()));
         }
