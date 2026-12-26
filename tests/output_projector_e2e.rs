@@ -92,6 +92,16 @@ fn write_ppm(dir: &Path, name: &str, width: u32, height: u32, rgb: [u8; 3]) -> P
     path
 }
 
+#[cfg(unix)]
+fn create_file_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("the link creates");
+}
+
+#[cfg(windows)]
+fn create_file_link(target: &Path, link: &Path) {
+    std::os::windows::fs::symlink_file(target, link).expect("the file link creates");
+}
+
 // ---------------------------------------------------------------------------
 // A 24-bit bottom-up BMP reader, so the tests can assert real pixels
 // ---------------------------------------------------------------------------
@@ -1247,7 +1257,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    create_file_link(&link_target, &link_path);
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1272,7 +1282,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    create_file_link(&data.join("nowhere.bmp"), &dangling);
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1323,6 +1333,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
@@ -1339,11 +1350,6 @@ fn the_server_owns_a_native_projector_window() {
                 return;
             }
         },
-    };
-    #[cfg(not(target_os = "linux"))]
-    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
-        eprintln!("this host reports no display; the native window check needs one");
-        return;
     };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
@@ -1382,9 +1388,11 @@ fn the_server_owns_a_native_projector_window() {
     );
 
     // The window system lists the window the projector owns.
+    #[cfg(target_os = "linux")]
     let listed = std::process::Command::new("xwininfo")
         .args(["-root", "-tree", "-display", &display])
         .output();
+    #[cfg(target_os = "linux")]
     if let Ok(listed) = listed {
         let tree = String::from_utf8_lossy(&listed.stdout);
         assert!(
@@ -1408,7 +1416,10 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
+    #[cfg(target_os = "linux")]
     let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+    #[cfg(windows)]
+    let region = read_windows_window_rgb(window, 128, 88, 64, 64);
     let sum: u64 = region
         .iter()
         .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
@@ -1418,6 +1429,35 @@ fn the_server_owns_a_native_projector_window() {
         mean > 0.9,
         "the projector window does not show the frame: mean {mean}"
     );
+}
+
+#[cfg(windows)]
+fn read_windows_window_rgb(
+    window_id: u64,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> Vec<[u8; 3]> {
+    use disc_os_ffi::capture_win::capture_window_bgra;
+    let capture_width = x + width;
+    let capture_height = y + height;
+    let mut bgra = vec![0; capture_width * capture_height * 4];
+    capture_window_bgra(
+        window_id as isize,
+        capture_width as i32,
+        capture_height as i32,
+        &mut bgra,
+    )
+    .expect("the projector window pixels read");
+    let mut region = Vec::with_capacity(width * height);
+    for row in y..capture_height {
+        for column in x..capture_width {
+            let offset = (row * capture_width + column) * 4;
+            region.push([bgra[offset + 2], bgra[offset + 1], bgra[offset]]);
+        }
+    }
+    region
 }
 
 #[cfg(target_os = "linux")]

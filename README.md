@@ -16,6 +16,34 @@ Pure-Rust, zero-third-party-binary optical disc intake (DVD-Video & Blu-ray AACS
   - **Broadcast Protocols & Direct Stream Ingest (`--stream-ingest` + Desktop GUI + Studio Network Source)**: OS-native TLS 1.2/1.3 (`TlsStream`), Adobe RTMP 1.0 / RTMPS / **Enhanced RTMP v2 (`hvc1` / `av01`)** + AAC-LC, SRT, pure-Rust **WHIP (RFC 9725)** WebRTC sub-second ingest with **H.264 / HEVC (RFC 7798) / AV1 OBU RTP**, full-band 48 kHz stereo **Opus (RFC 6716 CELT)** + PCMU fallback, **RFC 3711 SRTCP** + **RTCP NACK/PLI/FIR/REMB/TWCC** live congestion control, simultaneous multi-destination simulcast, and pure-Rust **Direct Stream Capture Engine** (**HLS** AES-128-CBC + discontinuity episode auto-split, **MPEG-DASH**, **RTSP/RTP**, **MPEG-TS** HTTP/UDP + DRM Black-Frame Guard + Movies/TV organizer) wired into the `[Stream URL]` GUI and Studio `SourceKind::NetworkStream`.
   - **Hardware Verification & Packaging**: Built-in pure-Rust **`--hw-verify`** live hardware matrix & micro-benchmark harness, turnkey **QNAP QTS/QuTS hero QPKG** (`packaging/qnap/`), and modernized **Linux x86_64 & aarch64 (DGX Spark / dual-RTX)** systemd packaging (`packaging/linux/`, `Install Linux.sh`).
 
+## Media metadata
+
+In **Operations → Metadata tags**, choose a source file or a list of files.
+For a write, **Default** uses saved settings, **Keep** leaves a field alone,
+**Set** uses the entered value and **Remove** clears the field. Turn on
+**Preview** to stage and validate the proposed changes without publishing them.
+The same operation is available as `metadata_tag_editor` and through the CLI.
+
+```sh
+disc-library --metadata-tag-editor '{"action":"write","sources":["one.flac","two.flac"],"album":"Live","preview":true}'
+disc-library --metadata-tag-editor '{"action":"write","source":"recording.mp4","output":"copy.mp4","title":"Concert"}'
+disc-library --metadata-tag-editor '{"action":"export_sidecar","source":"one.flac","sidecar":"one.json","extended":true}'
+```
+
+Omitting `output` edits the source in place. Another destination must be
+absent unless `overwrite` is explicitly enabled. Exclusive publication requires
+hard-link support on the output volume. The editor stages the full batch first.
+If publication stops partway through, check the reported committed, failed
+and unstarted paths before retrying.
+
+The editor handles WAV, FLAC, MP3, AIFF/AIFC, WavPack, single-stream Ogg Opus,
+MP4, M4A, MOV, Matroska and WebM. NFO sidecars use movie, episode or album
+records. For repeated fields, use an extended JSON sidecar. Its `fields`
+object holds ordered FLAC comments and embedded pictures, or Matroska/WebM
+tag trees with their original target identities. Edit that object and use
+`import_sidecar` with `preview` first. Import replaces the extended inventory.
+The scalar `tags` summary is for display when `fields` is present.
+
 ## Quick Build & Verification
 
 See **[Build.md](Build.md)** for full Windows ARM64/x64 and Linux x86_64/ARM64 build, cross-check, and test instructions.

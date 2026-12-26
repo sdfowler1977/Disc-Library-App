@@ -998,10 +998,19 @@ pub fn validate_declaration(
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
+    let document = binding(text, widget, commands)?;
+    check_digest(&document)?;
+    Ok(document)
+}
+
+fn binding(
+    text: &str,
+    widget: &str,
+    commands: &[&str],
+) -> Result<Value, BindingError> {
     let document: Value =
         serde_json::from_str(text).map_err(|error| BindingError::Parse(error.to_string()))?;
     validate_format_and_identity(&document, widget)?;
-    check_digest(&document)?;
     validate_slots(&document)?;
     validate_nodes(&document, commands)?;
     check_mode_state(&document)?;
@@ -1127,8 +1136,8 @@ fn load_shipped(
 }
 
 /// Validates both shipped declarations on disk (or embedded fallback when no
-/// on-disk widget directory is shipped beside a relocated binary), the proof
-/// the product runs before CLI, `--serve`, or GUI startup proceeds.
+/// on-disk widget directory is shipped beside a relocated binary) for design
+/// and packaging diagnostics.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,
@@ -3122,7 +3131,12 @@ fn run_operation(
     extra_playbooks: &[String],
     allow_live: bool,
 ) -> Result<Value, String> {
-    validate_shipped_declarations().map_err(|e| e.to_string())?;
+    // Validate the binding used by this operation. External design documents
+    // are editable development material and do not authorize runtime work.
+    binding(CAPTURE_STUDIO_SOURCE, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS)
+        .map_err(|e| e.to_string())?;
+    binding(STREAM_DECK_PAD_SOURCE, STREAM_DECK_PAD_WIDGET, &STREAM_DECK_PAD_COMMANDS)
+        .map_err(|e| e.to_string())?;
     let (mut studio, mut pad) = states_from_document(input)?;
     studio.sync_live_state(
         live.recording,

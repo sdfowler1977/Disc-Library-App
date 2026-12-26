@@ -3628,6 +3628,13 @@ mod legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+#[path = "../src/camera_ring.rs"]
+mod camera_ring;
+#[cfg(windows)]
+mod streaming_backend {
+    pub(crate) use crate::camera_ring::publish_live_recorder_vcam_frame;
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

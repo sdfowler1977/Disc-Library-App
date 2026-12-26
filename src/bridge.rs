@@ -4849,21 +4849,6 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        // The serve bridge answers widget commands against the shipped widget
-        // documents, so the declarations are proven to match the binding before
-        // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
-            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -5509,8 +5494,19 @@ impl Desktop {
                     "copyright",
                     "language",
                 ] {
-                    properties.insert(tag.to_owned(), json!({"type": ["string", "null"]}));
-                    tag_properties.insert(tag.to_owned(), json!({"type": ["string", "null"]}));
+                    let types = if matches!(tag, "track" | "season" | "episode") {
+                        json!({"type": ["string", "integer", "null"]})
+                    } else {
+                        json!({"type": ["string", "null"]})
+                    };
+                    properties.insert(tag.to_owned(), types.clone());
+                    let mut nested_types = types;
+                    nested_types["type"] = if matches!(tag, "track" | "season" | "episode") {
+                        json!(["string", "integer", "null", "object"])
+                    } else {
+                        json!(["string", "null", "object"])
+                    };
+                    tag_properties.insert(tag.to_owned(), nested_types);
                 }
                 properties.insert(
                     "tags".into(),
@@ -5527,6 +5523,18 @@ impl Desktop {
                 properties.insert("preserve_timestamps".into(), json!({"type": "boolean"}));
                 properties.insert("auto_export_nfo".into(), json!({"type": "boolean"}));
                 properties.insert("overwrite".into(), json!({"type": "boolean"}));
+                properties.insert("extended".into(), json!({
+                    "type": "boolean",
+                    "description": "Include full field inventory for inspect or JSON sidecar export"
+                }));
+                properties.insert("preview".into(), json!({
+                    "type": "boolean",
+                    "description": "Validate write, strip or sidecar import without publishing files; return before and after tags"
+                }));
+                properties.insert("fields".into(), json!({
+                    "type": "object",
+                    "description": "Structured field edits from an extended inventory for write"
+                }));
                 entry["inputSchema"]["properties"] = V::Object(properties);
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -6368,6 +6376,12 @@ impl App for Desktop {
         Ok(p)
     }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
+        self.dispatch_with_cancel(k, x, None)
+    }
+    fn dispatch_with_cancel(&self, k: &str, x: &V, cancel: Option<&Arc<AtomicBool>>) -> R<V> {
+        if cancel.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("Cancelled".into());
+        }
         if k == "hotkey_macros" {
             self.studio.refresh_settings()?;
             let parsed = match x.get("input") {
@@ -6556,7 +6570,7 @@ impl App for Desktop {
                 }
                 return Ok(result);
             }
-            let out = crate::engine_cli::operation(k, &input)?;
+            let out = crate::engine_cli::execute_operation(k, &input, false, cancel)?;
             if k == "memory_budget" {
                 if let Ok(req) = serde_json::from_str::<V>(&input) {
                     if req.get("action").and_then(V::as_str) == Some("configure")

@@ -5682,11 +5682,11 @@ fn remote_recording_pause(
 }
 
 pub fn operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, false)
+    execute_operation(name, input, false, None)
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, true)
+    execute_operation(name, input, true, None)
 }
 
 pub fn gui_disc_mastering(
@@ -6340,7 +6340,12 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+pub(crate) fn execute_operation(
+    name: &str,
+    input: &str,
+    gui: bool,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> R<Value> {
     use crate::*;
     let (x, saved_defaults) = operation_input_with_saved(name, input, gui)?;
     sync_memory_budget_settings()?;
@@ -6363,7 +6368,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "metadata_tag_editor" => {
             let explicit = serde_json::from_str::<serde_json::Map<String, Value>>(input)
                 .map_err(|e| e.to_string())?;
-            metadata_tag_editor::operation_with_defaults(&x, &explicit, &saved_defaults)
+            metadata_tag_editor::operation_with_cancellation(&x, &explicit, &saved_defaults, cancel.cloned())
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"

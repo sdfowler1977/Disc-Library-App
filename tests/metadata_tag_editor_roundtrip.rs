@@ -1,6 +1,6 @@
 //! Round-trip coverage for files the common tools really write.
 //!
-//! ffmpeg builds the fixtures and ffprobe reads them back, so the editor is
+//! An independent encoder builds fixtures and a separate probe reads them back, so the editor is
 //! measured against the bytes a media tool produces rather than against a
 //! fixture this repository wrote. The tools are development oracles here: the
 //! product code never starts a program of its own.
@@ -17,7 +17,7 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 fn scratch(label: &str) -> PathBuf {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
     let path = std::env::temp_dir()
-        .join("metadata-tag-editor-ffmpeg-scratch")
+        .join("metadata-tag-editor-roundtrip-scratch")
         .join(format!("{label}-{}-{seq}", std::process::id()));
     fs::create_dir_all(&path).expect("the scratch folder is created");
     path
@@ -34,7 +34,7 @@ fn op_err(input: V) -> String {
     }
 }
 
-fn ffmpeg(args: &[&str]) {
+fn encode_fixture(args: &[&str]) {
     let output = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error"])
         .args(args)
@@ -48,7 +48,7 @@ fn ffmpeg(args: &[&str]) {
     );
 }
 
-fn ffprobe(path: &Path) -> V {
+fn probe_fixture(path: &Path) -> V {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -109,7 +109,7 @@ fn probe_tag(path: &Path, tag: &str) -> Option<String> {
 
 fn tone(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -239,10 +239,10 @@ fn read_uint(bytes: &[u8]) -> u64 {
 }
 
 #[test]
-fn ffmpeg_mkv_round_trip_keeps_the_stream_playable() {
+fn encoded_mkv_round_trip_keeps_the_stream_playable() {
     let dir = scratch("mkv");
     let source = dir.join("clip.mkv");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -278,7 +278,7 @@ fn ffmpeg_mkv_round_trip_keeps_the_stream_playable() {
         "ffprobe reads the title back"
     );
 
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(probed["format"]["format_name"], "matroska,webm");
     assert_eq!(
         probed["streams"][0]["codec_name"], "vorbis",
@@ -293,7 +293,7 @@ fn ffmpeg_mkv_round_trip_keeps_the_stream_playable() {
     }));
     let after = op_ok(json!({"action": "inspect", "source": stripped.display().to_string()}));
     assert_eq!(after["tag_count"], 0, "the tags are gone after the strip");
-    let probed = ffprobe(&stripped);
+    let probed = probe_fixture(&stripped);
     assert_eq!(probed["streams"][0]["codec_name"], "vorbis");
 }
 
@@ -301,7 +301,7 @@ fn ffmpeg_mkv_round_trip_keeps_the_stream_playable() {
 fn a_matroska_rewrite_keeps_every_position_true() {
     let dir = scratch("mkv-positions");
     let source = dir.join("clip.mkv");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -419,7 +419,7 @@ fn a_matroska_rewrite_keeps_every_position_true() {
 fn a_matroska_with_an_unknown_segment_size_round_trips() {
     let dir = scratch("mkv-stream");
     let source = dir.join("stream.mkv");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -457,7 +457,7 @@ fn a_matroska_with_an_unknown_segment_size_round_trips() {
     }));
     let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
     assert_eq!(reread["tags"]["title"], "Stream Retitled");
-    ffprobe(&target);
+    probe_fixture(&target);
     assert_eq!(
         probe_tag(&target, "title").as_deref(),
         Some("Stream Retitled")
@@ -469,14 +469,14 @@ fn a_matroska_with_an_unknown_segment_size_round_trips() {
         "source": target.display().to_string(),
         "output": stripped.display().to_string()
     }));
-    ffprobe(&stripped);
+    probe_fixture(&stripped);
 }
 
 #[test]
-fn ffmpeg_webm_round_trip_keeps_the_stream_playable() {
+fn encoded_webm_round_trip_keeps_the_stream_playable() {
     let dir = scratch("webm");
     let source = dir.join("clip.webm");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -502,16 +502,16 @@ fn ffmpeg_webm_round_trip_keeps_the_stream_playable() {
     let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
     assert_eq!(reread["tags"]["title"], "Written Title");
 
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(probed["format"]["format_name"], "matroska,webm");
     assert_eq!(probed["streams"][0]["codec_name"], "opus");
 }
 
 #[test]
-fn ffmpeg_mp3_round_trip_writes_utf8_text_frames() {
+fn encoded_mp3_round_trip_writes_utf8_text_frames() {
     let dir = scratch("mp3");
     let source = dir.join("song.mp3");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -552,7 +552,7 @@ fn ffmpeg_mp3_round_trip_writes_utf8_text_frames() {
         Some("Névé Titlé"),
         "ffprobe reads the UTF-8 frame back"
     );
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(
         probed["streams"][0]["codec_name"], "mp3",
         "the audio stream survives the write"
@@ -560,10 +560,10 @@ fn ffmpeg_mp3_round_trip_writes_utf8_text_frames() {
 }
 
 #[test]
-fn ffmpeg_mp4_round_trip_writes_the_track_total_and_the_season() {
+fn encoded_mp4_round_trip_writes_the_track_total_and_the_season() {
     let dir = scratch("mp4");
     let source = dir.join("truth.m4a");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -602,16 +602,16 @@ fn ffmpeg_mp4_round_trip_writes_the_track_total_and_the_season() {
     assert_eq!(reread["tags"]["episode"], "7");
     assert_eq!(reread["tags"]["title"], "Truth Title");
 
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(probed["streams"][0]["codec_name"], "aac");
     assert_eq!(probe_tag(&target, "title").as_deref(), Some("Truth Title"));
 }
 
 #[test]
-fn ffmpeg_mov_quicktime_tags_read_and_strip() {
+fn encoded_mov_quicktime_tags_read_and_strip() {
     let dir = scratch("mov");
     let source = dir.join("clip.mov");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -661,15 +661,15 @@ fn ffmpeg_mov_quicktime_tags_read_and_strip() {
     );
     let after = op_ok(json!({"action": "inspect", "source": stripped.display().to_string()}));
     assert_eq!(after["tag_count"], 0, "no tag is left after the strip");
-    let probed = ffprobe(&stripped);
+    let probed = probe_fixture(&stripped);
     assert_eq!(probed["streams"][0]["codec_name"], "aac");
 }
 
 #[test]
-fn ffmpeg_wav_round_trip_keeps_the_info_subchunks() {
+fn encoded_wav_round_trip_keeps_the_info_subchunks() {
     let dir = scratch("wav");
     let source = dir.join("clip.wav");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -704,7 +704,7 @@ fn ffmpeg_wav_round_trip_keeps_the_info_subchunks() {
         reread["tags"]["comment"], "Truth Comment",
         "the untouched sub-chunk survives the write"
     );
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(probed["streams"][0]["codec_name"], "pcm_s16le");
     assert_eq!(
         probe_tag(&target, "title").as_deref(),
@@ -713,10 +713,10 @@ fn ffmpeg_wav_round_trip_keeps_the_info_subchunks() {
 }
 
 #[test]
-fn ffmpeg_flac_description_reads_as_the_comment() {
+fn encoded_flac_description_reads_as_the_comment() {
     let dir = scratch("flac");
     let source = dir.join("song.flac");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -748,12 +748,12 @@ fn ffmpeg_flac_description_reads_as_the_comment() {
     let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
     assert_eq!(reread["tags"]["comment"], "Written Comment");
     assert_eq!(reread["tags"]["title"], "Truth Title");
-    let probed = ffprobe(&target);
+    let probed = probe_fixture(&target);
     assert_eq!(probed["streams"][0]["codec_name"], "flac");
 }
 
 #[test]
-fn ffmpeg_files_that_claim_to_be_audio_are_refused() {
+fn encoded_files_that_claim_to_be_audio_are_refused() {
     let dir = scratch("spoof");
     let source = dir.join("random.mp3");
     let mut bytes = vec![0u8; 4096];
@@ -778,7 +778,7 @@ fn ffmpeg_files_that_claim_to_be_audio_are_refused() {
 }
 
 #[test]
-fn ffmpeg_mp3_txxx_comment_round_trip_v24_and_v23() {
+fn encoded_mp3_txxx_comment_round_trip_v24_and_v23() {
     let dir = scratch("mp3-txxx-comment");
     for (label, id3_ver, orig_comment) in [
         ("v24", "4", "Orig Comment"),
@@ -786,7 +786,7 @@ fn ffmpeg_mp3_txxx_comment_round_trip_v24_and_v23() {
         ("v23-utf16", "3", "Orig C\u{00f6}mment \u{2713}"),
     ] {
         let source = dir.join(format!("sample-{label}.mp3"));
-        ffmpeg(&[
+        encode_fixture(&[
             "-f",
             "lavfi",
             "-i",
@@ -882,10 +882,10 @@ fn ffmpeg_mp3_txxx_comment_round_trip_v24_and_v23() {
 }
 
 #[test]
-fn ffmpeg_flac_streaminfo_only_and_nopad_strip_write_roundtrip() {
+fn encoded_flac_streaminfo_only_and_nopad_strip_write_roundtrip() {
     let dir = scratch("flac-streaminfo-roundtrip");
     let source = dir.join("sample.flac");
-    ffmpeg(&[
+    encode_fixture(&[
         "-f",
         "lavfi",
         "-i",
@@ -1025,4 +1025,51 @@ fn ffmpeg_flac_streaminfo_only_and_nopad_strip_write_roundtrip() {
     assert_eq!(probe_tag(&nopad_retagged, "TITLE").as_deref(), Some("Back"));
     assert_eq!(probe_tag(&nopad_retagged, "ARTIST").as_deref(), Some("Returned"));
     verify_ffmpeg_decode(&nopad_retagged, "nopad retagged");
+}
+
+fn decoded_audio(path: &Path, seek: bool) -> Vec<u8> {
+    let mut process = Command::new("ffmpeg");
+    process.args(["-nostdin", "-v", "error", "-xerror", "-threads", "1"]);
+    if seek {
+        process.args(["-ss", "0.25"]);
+    }
+    let output = process.arg("-i").arg(path)
+        .args(["-map", "0:a:0", "-f", "s16le", "-"]).output().unwrap();
+    assert!(output.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
+    assert!(!output.stdout.is_empty());
+    output.stdout
+}
+
+#[test]
+fn fragmented_audio_remains_sample_exact_after_growth_shrinkage_and_import() {
+    let dir = scratch("fragment-addresses");
+    for (layout, flags) in [
+        ("absolute", "+frag_keyframe+empty_moov"),
+        ("relative", "+frag_keyframe+empty_moov+default_base_moof+dash"),
+    ] {
+        let source = dir.join(format!("{layout}.mp4"));
+        encode_fixture(&[
+            "-nostdin", "-filter_threads", "1", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=0.5", "-threads", "1", "-metadata", "title=Old",
+            "-c:a", "aac", "-movflags", flags, "-frag_duration", "100000", source.to_str().unwrap(),
+        ]);
+        let pcm = decoded_audio(&source, false);
+        let seek_pcm = decoded_audio(&source, true);
+        let sidecar = source.with_extension("json");
+        op_ok(json!({"action":"export_sidecar","source":source,"sidecar":sidecar}));
+        let title = "A much longer title for an indexed recording ".repeat(5);
+        let copy = dir.join(format!("{layout}-copy.mp4"));
+        for request in [
+            json!({"action":"write","source":source,"title":title,"output":copy}),
+            json!({"action":"write","source":copy,"title":"S"}),
+            json!({"action":"strip","source":copy}),
+            json!({"action":"import_sidecar","source":copy,"sidecar":sidecar}),
+        ] {
+            op_ok(request);
+            assert_eq!(decoded_audio(&copy, false), pcm);
+            assert_eq!(decoded_audio(&copy, true), seek_pcm);
+            assert_eq!(probe_tag(&copy, "encoder"), None);
+        }
+        assert_eq!(probe_tag(&copy, "title").as_deref(), Some("Old"));
+    }
 }

@@ -110,13 +110,13 @@ fn mp3_fixture(audio: &[u8]) -> Vec<u8> {
     };
     let size = payload.len() as u32;
     tag.extend_from_slice(b"TIT2");
-    tag.extend_from_slice(&[0, 0, 0, 0]);
     tag.extend_from_slice(&[
         (size >> 21) as u8,
         (size >> 14) as u8,
         (size >> 7) as u8,
         size as u8,
     ]);
+    tag.extend_from_slice(&[0, 0]);
     tag.extend_from_slice(&payload);
     let total = (tag.len() - 10) as u32;
     tag[6..10].copy_from_slice(&[
@@ -440,6 +440,7 @@ fn a_flac_description_is_read_as_the_comment() {
         out.push(size as u8);
         out.extend_from_slice(&payload);
     }
+    out.extend_from_slice(&[0xff, 0xf8, 0x69, 0x08, 0x00, 0x00, 0x00, 0x00]);
     fs::write(&source, &out).expect("the source is written");
 
     let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
@@ -487,7 +488,8 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
         let dangling_out = dir.join("dangnfo.wav");
         let dangling_missing = dir.join("nfo_missing.nfo");
         let dangling_nfo = dir.join("dangnfo.nfo");
-        std::os::unix::fs::symlink(&dangling_missing, &dangling_nfo).expect("the dangling link is made");
+        std::os::unix::fs::symlink(&dangling_missing, &dangling_nfo)
+            .expect("the dangling link is made");
         for overwrite in [false, true] {
             let error = op_err(json!({
                 "action": "write",
@@ -505,13 +507,11 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
                 !dangling_missing.exists(),
                 "the dangling NFO target is never created"
             );
-            assert!(
-                dangling_nfo
-                    .symlink_metadata()
-                    .expect("the dangling link survives")
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(dangling_nfo
+                .symlink_metadata()
+                .expect("the dangling link survives")
+                .file_type()
+                .is_symlink());
             assert!(
                 !dangling_out.exists(),
                 "refusing a dangling NFO leaves no media output behind"
@@ -539,13 +539,11 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
             fs::read(&live_real).expect("the real NFO target is untouched"),
             b"REAL-NFO"
         );
-        assert!(
-            live_nfo
-                .symlink_metadata()
-                .expect("the live link survives")
-                .file_type()
-                .is_symlink()
-        );
+        assert!(live_nfo
+            .symlink_metadata()
+            .expect("the live link survives")
+            .file_type()
+            .is_symlink());
         assert!(
             !live_out.exists(),
             "refusing a live symlink NFO leaves no media output behind"
@@ -573,11 +571,9 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
                 .is_symlink(),
             "atomic rename replaced the symlink entry with a regular NFO file"
         );
-        assert!(
-            fs::read_to_string(&live_nfo)
-                .expect("the new NFO is readable")
-                .contains("<title>Replaced Link</title>")
-        );
+        assert!(fs::read_to_string(&live_nfo)
+            .expect("the new NFO is readable")
+            .contains("<title>Replaced Link</title>"));
     }
 
     // 4. Writing a fresh NFO writes atomically and leaves no temp file behind.
@@ -594,11 +590,9 @@ fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
         "auto_export_nfo": true
     }));
     assert_eq!(written["nfo"], fresh_nfo.display().to_string());
-    assert!(
-        fs::read_to_string(&fresh_nfo)
-            .expect("the fresh NFO is readable")
-            .contains("<title>Fresh Title</title>")
-    );
+    assert!(fs::read_to_string(&fresh_nfo)
+        .expect("the fresh NFO is readable")
+        .contains("<title>Fresh Title</title>"));
     assert_eq!(
         names_in(&fresh_dir),
         vec![
@@ -685,12 +679,13 @@ fn mp3_txxx_comment_reads_replaces_and_removes_across_v23_and_v24() {
         "output": v24_written.display().to_string(),
         "comment": "C\u{00f6}mment \u{2713}"
     }));
-    let reread24 =
-        op_ok(json!({"action": "inspect", "source": v24_written.display().to_string()}));
+    let reread24 = op_ok(json!({"action": "inspect", "source": v24_written.display().to_string()}));
     assert_eq!(reread24["tags"]["comment"], "C\u{00f6}mment \u{2713}");
     let out_bytes = fs::read(&v24_written).expect("the written mp3 is readable");
     assert!(
-        !out_bytes.windows(b"Orig Comment".len()).any(|w| w == b"Orig Comment"),
+        !out_bytes
+            .windows(b"Orig Comment".len())
+            .any(|w| w == b"Orig Comment"),
         "the stale TXXX comment payload is gone"
     );
     assert!(
@@ -784,4 +779,128 @@ fn mp3_txxx_comment_reads_replaces_and_removes_across_v23_and_v24() {
     }));
     let reread23 = op_ok(json!({"action": "inspect", "source": v23_out.display().to_string()}));
     assert_eq!(reread23["tags"]["comment"], "Replaced v23");
+}
+
+#[test]
+fn source_and_batch_are_exclusive_and_failed_staging_publishes_nothing() {
+    let dir = scratch("staging");
+    let source = dir.join("first.wav");
+    let second = dir.join("second.wav");
+    let original = wave_fixture(&[(b"INAM", "Original")]);
+    fs::write(&source, &original).unwrap();
+    fs::write(&second, &original).unwrap();
+    let both = op_err(json!({"action":"write","source":source,"sources":[second],"title":"Wrong"}));
+    assert!(both.contains("either source or sources"));
+    assert_eq!(fs::read(&second).unwrap(), original);
+    let missing = op_err(json!({
+        "action":"write","sources":[source,dir.join("missing.wav")],"title":"Uncommitted"
+    }));
+    assert!(
+        missing.contains("Source 2") && missing.contains("No outputs committed"),
+        "{missing}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    fs::create_dir(source.with_extension("nfo")).unwrap();
+    op_err(
+        json!({"action":"write","source":source,"title":"Uncommitted",
+        "auto_export_nfo":true,"overwrite":true}),
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(names_in(&dir), ["first.nfo", "first.wav", "second.wav"]);
+}
+
+#[test]
+fn cancellation_and_explicit_keep_are_local_to_one_request() {
+    use disc_library::metadata_tag_editor::{operation_cancellable, operation_with_defaults};
+    use std::sync::{atomic::AtomicBool, Arc};
+    let dir = scratch("cancel");
+    let source = dir.join("source.wav");
+    let original = wave_fixture(&[(b"INAM", "Original"), (b"IART", "Artist")]);
+    fs::write(&source, &original).unwrap();
+    let input = json!({"action":"write","source":source,"title":"Should not persist"});
+    let error = operation_cancellable(&input, Arc::new(AtomicBool::new(true))).unwrap_err();
+    assert!(error.contains("cancelled"));
+    assert_eq!(fs::read(&source).unwrap(), original);
+    let mut explicit = json!({"action":"write","source":source,
+        "tags":{"title":{"mode":"keep"},"artist":null}});
+    let request = explicit.as_object().unwrap().clone();
+    let defaults = json!({"title":"Saved title","artist":"Saved artist"});
+    explicit
+        .as_object_mut()
+        .unwrap()
+        .extend(defaults.as_object().unwrap().clone());
+    operation_with_defaults(&explicit, &request, defaults.as_object().unwrap()).unwrap();
+    let tags = op_ok(json!({"source":source}));
+    assert_eq!(tags["tags"]["title"], "Original");
+    assert!(tags["tags"].get("artist").is_none());
+}
+
+#[test]
+fn competing_publishers_cannot_replace_the_winning_media_or_sidecar() {
+    let dir = scratch("competition");
+    let sources = [dir.join("a.wav"), dir.join("b.wav")];
+    for (idx, path) in sources.iter().enumerate() {
+        fs::write(path, wave_fixture(&[(b"INAM", &format!("Title {idx}"))])).unwrap();
+    }
+    for action in ["write", "export_sidecar"] {
+        let start = std::sync::Barrier::new(2);
+        let output = dir.join("exclusive.wav");
+        let sidecar = dir.join("exclusive.json");
+        let outcomes = std::thread::scope(|scope| {
+            let handles = sources.each_ref().map(|source| {
+                let request = if action == "write" {
+                    json!({"source":source,"action":action,"output":output})
+                } else {
+                    json!({"source":source,"action":action,"sidecar":sidecar})
+                };
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    operation(&request)
+                })
+            });
+            handles.map(|handle| handle.join().unwrap())
+        });
+        assert_eq!(
+            outcomes.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{outcomes:?}"
+        );
+        let winner = outcomes.iter().position(Result::is_ok).unwrap();
+        let tags: V = if action == "write" {
+            op_ok(json!({"source":output}))
+        } else {
+            serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap()
+        };
+        assert_eq!(tags["tags"]["title"], format!("Title {winner}"));
+    }
+}
+
+#[test]
+fn preview_verifies_per_item_changes_without_publishing_media_or_sidecars() {
+    let dir = scratch("preview");
+    let first = dir.join("first.wav");
+    let second = dir.join("second.wav");
+    fs::write(&first, wave_fixture(&[(b"INAM", "Original")])).unwrap();
+    fs::write(&second, wave_fixture(&[(b"INAM", "Other")])).unwrap();
+    let result = op_ok(
+        json!({"action":"write","preview":true,"sources":[first,second],
+        "title":"Proposed","auto_export_nfo":true}),
+    );
+    assert_eq!(result["preview"], true);
+    for (index, old) in ["Original", "Other"].iter().enumerate() {
+        let entry = &result["results"][index];
+        assert_eq!(entry["before"]["title"], *old);
+        assert_eq!(entry["after"]["title"], "Proposed");
+        assert_eq!(entry["preview"], true);
+        assert!(entry.get("applied").is_none());
+        assert_eq!(
+            op_ok(json!({"source":entry["source"]}))["tags"]["title"],
+            *old
+        );
+    }
+    let export = dir.join("projected.wav");
+    let strip = op_ok(json!({"action":"strip","source":first,"output":export,"preview":true}));
+    assert!(strip["after"].as_object().unwrap().is_empty());
+    assert_eq!(names_in(&dir), ["first.wav", "second.wav"]);
 }

@@ -907,6 +907,15 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
 
 /// Validate one declaration document against the product contract.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    binding(source, true)
+}
+
+/// Bind the compiled controls without depending on design-time checksums.
+pub fn embedded_binding() -> Result<Declaration, BindingError> {
+    binding(DECLARATION, false)
+}
+
+fn binding(source: &str, compare_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -980,17 +989,19 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
             )));
         }
     }
-    let declared = object
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
+    if compare_digest {
+        let declared = object
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
     let nodes = walk
         .nodes
         .into_iter()

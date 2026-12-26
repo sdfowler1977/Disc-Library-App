@@ -488,6 +488,7 @@ fn mp4_fixture(major: &[u8; 4]) -> Vec<u8> {
         items.extend_from_slice(&mp4_text_item(b"\xa9nam", "Old Song"));
         items.extend_from_slice(&mp4_trkn_item(3, 12));
         items.extend_from_slice(&mp4_text_item(b"\xa9too", "Test Tool"));
+        items.extend_from_slice(&mp4_text_item(b"xtra", "Custom Value"));
         items
     });
     let meta = mp4_full_box(b"meta", 0, 0, &{
@@ -1182,7 +1183,7 @@ fn mp3_round_trip_keeps_trailer_and_unknown_frames() {
 }
 
 #[test]
-fn mp3_track_with_disc_total_normalises() {
+fn mp3_track_retains_total() {
     let dir = scratch("mp3-track");
     let source = dir.join("song.mp3");
     write_file(&source, &mp3_fixture());
@@ -1194,7 +1195,7 @@ fn mp3_track_with_disc_total_normalises() {
         "track": "3/12"
     }));
     let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
-    assert_eq!(reread["tags"]["track"], "3");
+    assert_eq!(reread["tags"]["track"], "3/12");
 }
 
 #[test]
@@ -1254,6 +1255,7 @@ fn mp4_round_trip_and_stco_delta_fixup() {
     );
 
     let items = mp4_ilst_items(&out);
+    assert!(!items.iter().any(|(id, _)| id == b"\xa9too"), "the encoder identity is scrubbed");
     let item_text = |ty: &[u8; 4]| {
         items
             .iter()
@@ -1262,8 +1264,8 @@ fn mp4_round_trip_and_stco_delta_fixup() {
     };
     assert_eq!(item_text(b"\xa9nam").as_deref(), Some("New Song Title"));
     assert_eq!(
-        item_text(b"\xa9too").as_deref(),
-        Some("Test Tool"),
+        item_text(b"xtra").as_deref(),
+        Some("Custom Value"),
         "the unknown item survives"
     );
     assert_eq!(item_text(b"cprt").as_deref(), Some("\u{a9} 2026 The Lane"));
@@ -1635,12 +1637,12 @@ fn sidecar_nfo_export_import_round_trip_with_escaping() {
     }));
     assert_eq!(exported["format"], "nfo");
     let text = fs::read_to_string(&sidecar).unwrap();
-    assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n"));
+    assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<album>\n"));
     assert!(
         text.contains("<title>A &amp; B &lt;C&gt; D</title>"),
         "{text}"
     );
-    assert!(text.ends_with("</metadata>\n"));
+    assert!(text.ends_with("</album>\n"));
 
     let target = dir.join("song-imported.wav");
     write_file(&target, &wav_fixture());
@@ -1815,14 +1817,14 @@ fn spoofing_rejections_write_zero_output_bytes() {
     let err = op_err(json!({"action": "inspect", "source": odd.display().to_string()}));
     assert_eq!(
         err,
-        "The extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+        "The extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm, opus, ogg (Opus), aif, aiff, aifc, wv"
     );
     let bare = dir.join("song");
     write_file(&bare, &wav_fixture());
     let err = op_err(json!({"action": "inspect", "source": bare.display().to_string()}));
     assert_eq!(
         err,
-        "The file song has no extension; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+        "The file song has no extension; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm, opus, ogg (Opus), aif, aiff, aifc, wv"
     );
 }
 
@@ -1974,7 +1976,7 @@ fn input_validation_errors() {
     }));
     assert_eq!(
         err,
-        "The output extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+        "The output extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm, opus, ogg (Opus), aif, aiff, aifc, wv"
     );
     let err = op_err(json!({
         "action": "write",
@@ -2585,6 +2587,36 @@ fn served_rpc_serves_metadata_tag_editor() {
         result["content"][0]["text"]
     );
     assert_eq!(result["structuredContent"]["tags"]["title"], "RPC Title");
+
+    // Numeric fields and intentional clearing have one wire contract, both
+    // directly and under the operation envelope.
+    let music = dir.join("numeric.mp3");
+    write_file(&music, &mp3_fixture());
+    for wrapped in [false, true] {
+        let request = json!({"action":"write","source":music,"track":3,"artist":null});
+        let arguments = if wrapped { json!({"input":request}) } else { request };
+        let reply = post(&json!({
+            "jsonrpc":"2.0", "id":10, "method":"tools/call",
+            "params":{"name":"metadata_tag_editor","arguments":arguments}
+        }));
+        assert_eq!(reply["result"]["structuredContent"]["applied"]["track"], "3", "{reply}");
+    }
+    let conflict = post(&json!({
+        "jsonrpc":"2.0", "id":11, "method":"tools/call",
+        "params":{"name":"metadata_tag_editor","arguments":{
+            "action":"write","source":source,"sources":[music],"title":"Wrong target"
+        }}
+    }));
+    assert!(conflict["error"].is_object() || conflict["result"]["isError"] == true);
+    assert_eq!(op_ok(json!({"source":music}))["tags"]["track"], "3");
+    let preview = post(&json!({
+        "jsonrpc":"2.0","id":12,"method":"tools/call",
+        "params":{"name":"metadata_tag_editor","arguments":{
+            "action":"write","source":music,"tags":{"track":4},"preview":true
+        }}
+    }));
+    assert_eq!(preview["result"]["structuredContent"]["after"]["track"], "4", "{preview}");
+    assert_eq!(op_ok(json!({"source":music}))["tags"]["track"], "3");
 
     // The error path reports isError.
     let call = post(&json!({
@@ -3505,7 +3537,7 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
     }
     let _restore = Restore(saved);
 
-    // Build a 1.5 MiB WAV, 1.5 MiB MP4 (mdat), and 1.5 MiB MKV (Cluster) —
+    // Build a 1.5 MiB WAV, and 1.5 MiB MKV (Cluster) —
     // each > 12x larger than the 128 KiB Standard ceiling we configure below!
     let payload_len = 1536 * 1024;
     let payload = vec![0x5Au8; payload_len];
@@ -3585,6 +3617,15 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
         err.contains("memory budget ceiling"),
         "Standard mode must truthfully refuse metadata exceeding ceiling: {err}"
     );
+    let sidecar = dir.join("padded.json");
+    let mut padded = String::from(r#"{"format":"media-metadata-sidecar","tags":{"title":"Small"}}"#);
+    padded.extend(std::iter::repeat_n(' ', 2 * 1024 * 1024));
+    fs::write(&sidecar, padded).unwrap();
+    let import = json!({"action":"import_sidecar","source":wav_src,"sidecar":sidecar});
+    assert!(op_err(import.clone()).contains("memory budget ceiling"));
+    assert_eq!(fs::read(&wav_src).unwrap(), big_wav);
+    let oversized = json!({"action":"write","source":wav_src,"title":"Z".repeat(32768)});
+    assert!(op_err(oversized).contains("memory budget ceiling"));
 
     memory_budget::apply_shared_config(BudgetConfig {
         mode: ResourceMode::Yolo,
@@ -3596,6 +3637,7 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
         "source": big_meta_flac.display().to_string()
     }));
     assert_eq!(yolo_ok["tags"]["comment"], big_comment);
+    assert_eq!(op_ok(import)["applied"]["title"], "Small");
 }
 
 #[test]
@@ -4304,4 +4346,28 @@ fn cli_invalid_numeric_tag_defaults_rejected_and_readonly_actions_ignore_tag_fie
         "track": "not-a-number"
     }));
     assert!(err.contains("whole number"), "{err}");
+}
+
+#[test]
+fn destination_suffix_must_accept_the_actual_media() {
+    let dir = scratch("output-container");
+    for (name, destination, bytes) in [
+        ("movie.mp4", "bad.mov", mp4_fixture(b"isom")),
+        ("song.m4a", "bad.mp4", mp4_fixture(b"M4A ")),
+        ("movie.mkv", "bad.webm", mkv_fixture("matroska", "Old")),
+        ("clip.webm", "bad.mkv", mkv_fixture("webm", "Old")),
+    ] {
+        let source = dir.join(name);
+        let output = dir.join(destination);
+        write_file(&source, &bytes);
+        for action in ["strip", "write"] {
+            op_err(json!({"action":action, "source":source, "output":output, "title":"Edit"}));
+            assert!(!output.exists());
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+        }
+    }
+    let valid = dir.join("audio.m4a");
+    let result = op_ok(json!({"action":"write","source":dir.join("movie.mp4"),"output":valid,"title":"Valid"}));
+    assert_eq!(result["container"], "m4a");
+    assert_eq!(op_ok(json!({"source":valid}))["tags"]["title"], "Valid");
 }

@@ -154,6 +154,12 @@ pub trait App: Send + Sync + 'static {
         self.tools()
     }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
+    fn dispatch_with_cancel(&self, method: &str, args: &V, cancel: Option<&Arc<AtomicBool>>) -> R<V> {
+        if cancel.is_some_and(|token| token.load(Relaxed)) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(method, args)
+    }
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
     /// order. The listener checks this per request, so an endpoint that is
@@ -740,10 +746,10 @@ pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
 }
 
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
-    command_checked(a, k, x).map_err(|(_, message)| message)
+    command_checked(a, k, x, None).map_err(|(_, message)| message)
 }
 
-fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
+fn command_checked(a: &dyn App, k: &str, x: &V, cancel: Option<&Arc<AtomicBool>>) -> Result<V, (i64, String)> {
     let schema_name = match k {
         "settings.get" => "settings_get",
         "settings.set" => "settings_set",
@@ -889,7 +895,7 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                 .cloned()
                 .ok_or((-32602, "Unknown job".to_owned()));
         }
-        _ => a.dispatch(k, x),
+        _ => a.dispatch_with_cancel(k, x, cancel),
     };
     exec.map_err(|message| (-32603, message))
 }
@@ -2089,7 +2095,7 @@ fn interop_run(
     text: &str,
     context: &str,
     image: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, (i64, String)> {
     if cancel.load(Relaxed) {
         return Err((-32603, "Cancelled".into()));
@@ -2129,7 +2135,7 @@ fn interop_run(
                         "The arguments of an operation command must be a JSON object".into(),
                     ));
                 }
-                return command_checked(a, operation, &arguments)
+                return command_checked(a, operation, &arguments, Some(cancel))
                     .map(|result| result.to_string());
             }
             if goal.starts_with('{') {

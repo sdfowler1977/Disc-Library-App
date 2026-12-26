@@ -2134,6 +2134,25 @@ fn push_metadata_tag_editor_result(
     if let Some(format) = result["format"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(lines, format!("Sidecar format: {format}"));
     }
+    if result["preview"].as_bool() == Some(true) {
+        push_wrapped(lines, "Preview only — no files written".to_owned());
+        for (label, key) in [("Before", "before"), ("After", "after")] {
+            if let Some(tags) = result[key].as_object() {
+                push_wrapped(lines, format!("{label}: {} tag(s)", tags.len()));
+                for (tag, value) in tags {
+                    push_wrapped(lines, format!("  {tag}: {}", tag_value_text(value)));
+                }
+            }
+        }
+    }
+    if let Some(fields) = result["fields"].as_object() {
+        push_wrapped(lines, "Extended field inventory available in JSON export".to_owned());
+        for (name, value) in fields {
+            if let Some(items) = value.as_array() {
+                push_wrapped(lines, format!("  {name}: {} item(s)", items.len()));
+            }
+        }
+    }
     if let Some(nfo) = result["nfo"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(lines, format!("NFO: {nfo}"));
     }
@@ -4288,6 +4307,14 @@ fn operation_names() -> Vec<&'static str> {
         .collect()
 }
 
+const METADATA_TAG_FIELDS: &[&str] = &[
+    "title", "artist", "album", "date", "genre", "comment", "track", "show",
+    "season", "episode", "copyright", "language",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MetadataTagMode { Keep, Set, Remove }
+
 struct OperationPanel {
     kind: &'static str,
     action: &'static str,
@@ -4303,6 +4330,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    metadata_tag_modes: BTreeMap<String, MetadataTagMode>,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -4348,6 +4376,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
+            metadata_tag_modes: BTreeMap::new(),
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -4391,6 +4420,18 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory" | "digest"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     _ => key == "directory",
+                }
+            });
+        } else if self.kind == "metadata_tag_editor" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "inspect" => matches!(key, "source" | "sources" | "extended"),
+                    "strip" => matches!(key, "source" | "sources" | "output" | "preserve_timestamps" | "auto_export_nfo" | "overwrite" | "preview"),
+                    "write" => !matches!(key, "sidecar" | "sidecar_format" | "extended"),
+                    "export_sidecar" => matches!(key, "source" | "sidecar" | "sidecar_format" | "overwrite" | "extended"),
+                    "import_sidecar" => matches!(key, "source" | "sidecar" | "output" | "preserve_timestamps" | "auto_export_nfo" | "overwrite" | "preview"),
+                    _ => false,
                 }
             });
         } else if self.kind == "output_projector" {
@@ -4700,6 +4741,9 @@ impl OperationPanel {
                 }
             }
         }
+        if self.kind == "metadata_tag_editor" && METADATA_TAG_FIELDS.contains(&editing.as_str()) {
+            self.metadata_tag_modes.insert(editing, MetadataTagMode::Set);
+        }
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
@@ -4753,6 +4797,16 @@ impl OperationPanel {
                 }
             }
             let raw = self.field(key);
+            if self.kind == "metadata_tag_editor" && METADATA_TAG_FIELDS.contains(&key) {
+                // The mode controls whether saved defaults are inherited. Empty
+                // text alone never implies a destructive tag removal.
+                if self.metadata_tag_modes.get(key) != Some(&MetadataTagMode::Set) {
+                    continue;
+                }
+                if raw.trim().is_empty() {
+                    return Err(format!("Enter {key} for Set, or choose Remove"));
+                }
+            }
             if raw.is_empty() {
                 continue;
             }
@@ -4993,6 +5047,8 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
+            if self.kind == "metadata_tag_editor" && key == "sources"
+                && !matches!(self.action, "inspect" | "write" | "strip") { continue; }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
@@ -5041,6 +5097,30 @@ impl OperationPanel {
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "metadata_tag_editor" {
+            if values.contains_key("source") && values.contains_key("sources") {
+                return Err("Choose one target: source or sources".into());
+            }
+            if self.action == "export_sidecar" && self.effective_bool("extended") {
+                if values.get("sidecar_format").and_then(OperationValue::as_str) == Some("nfo") {
+                    return Err("Extended fields need JSON sidecar format".into());
+                }
+                values.insert("sidecar_format".into(), OperationValue::String("json".into()));
+            }
+            if self.action == "write" {
+                let mut tags = serde_json::Map::new();
+                for &key in METADATA_TAG_FIELDS {
+                    match self.metadata_tag_modes.get(key) {
+                        Some(MetadataTagMode::Keep) => {
+                            tags.insert(key.into(), serde_json::json!({"mode":"keep"}));
+                        }
+                        Some(MetadataTagMode::Remove) => { tags.insert(key.into(), OperationValue::Null); }
+                        _ => {}
+                    }
+                }
+                if !tags.is_empty() { values.insert("tags".into(), OperationValue::Object(tags)); }
             }
         }
         if self.kind == "interchange_atoms" {
@@ -5459,6 +5539,7 @@ impl App {
                 "render"
             };
             self.operation.fields.clear();
+            self.operation.metadata_tag_modes.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
             if value == "disc_mastering" {
@@ -5917,6 +5998,23 @@ impl App {
                     return Err("Unknown field".into());
                 }
             };
+            return Ok(());
+        }
+        if let Some(tag) = key.strip_prefix("op:metadata-tag-mode:") {
+            if self.operation.kind != "metadata_tag_editor" || self.operation.action != "write"
+                || !METADATA_TAG_FIELDS.contains(&tag) {
+                return Err("Unknown metadata tag mode".into());
+            }
+            let next = match self.operation.metadata_tag_modes.get(tag) {
+                None => MetadataTagMode::Keep,
+                Some(MetadataTagMode::Keep) => MetadataTagMode::Set,
+                Some(MetadataTagMode::Set) => MetadataTagMode::Remove,
+                Some(MetadataTagMode::Remove) => {
+                    self.operation.metadata_tag_modes.remove(tag);
+                    return Ok(());
+                }
+            };
+            self.operation.metadata_tag_modes.insert(tag.into(), next);
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:pick:") {
@@ -6737,7 +6835,20 @@ impl App {
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
                 } else { key.replace('_', " ") };
-                self.operation_field(c, fx, fy, col, key, &label);
+                if self.operation.kind == "metadata_tag_editor" && self.operation.action == "write"
+                    && METADATA_TAG_FIELDS.contains(&key) {
+                    let mode = self.operation.metadata_tag_modes.get(key).copied();
+                    self.operation_field(c, fx, fy, col - 82, key, &label);
+                    let mode_label = match mode {
+                        None => "Default", Some(MetadataTagMode::Keep) => "Keep",
+                        Some(MetadataTagMode::Set) => "Set", Some(MetadataTagMode::Remove) => "Remove",
+                    };
+                    self.btn(c, fx + col - 78, fy + 22, 78, 35,
+                        &format!("op:metadata-tag-mode:{key}"), mode_label,
+                        if mode.is_some() { 2 } else { 0 });
+                } else {
+                    self.operation_field(c, fx, fy, col, key, &label);
+                }
             }
         }
         if fields.len() > 9 {
@@ -9323,6 +9434,68 @@ mod operation_tests {
         assert!(joined.contains("Result 2: inspect"), "{joined}");
         assert!(joined.contains("Container: wav"), "{joined}");
         assert!(joined.contains("Container: mp3"), "{joined}");
+    }
+
+    #[test]
+    fn metadata_tag_editor_modes_and_target_selection() {
+        let mut panel = OperationPanel::default();
+        panel.kind = "metadata_tag_editor";
+        panel.action = "write";
+        panel.source = "first.wav".into();
+        panel.metadata_tag_modes.insert("title".into(), MetadataTagMode::Keep);
+        panel.metadata_tag_modes.insert("artist".into(), MetadataTagMode::Remove);
+        panel.fields.insert("comment".into(), "New note".into());
+        panel.metadata_tag_modes.insert("comment".into(), MetadataTagMode::Set);
+        let payload: OperationValue = serde_json::from_str(&panel.payload().unwrap()).unwrap();
+        assert_eq!(payload["tags"]["title"], serde_json::json!({"mode":"keep"}));
+        assert!(payload["tags"]["artist"].is_null());
+        assert_eq!(payload["comment"], "New note");
+        assert!(payload.get("output").is_none());
+
+        panel.fields.insert("comment".into(), String::new());
+        assert!(panel.payload().unwrap_err().contains("Enter comment"));
+        panel.metadata_tag_modes.remove("comment");
+        panel.rows.insert("sources".into(), vec![serde_json::json!({"source":"second.wav"})]);
+        assert!(panel.payload().unwrap_err().contains("source or sources"));
+        panel.source.clear();
+        assert!(panel.payload().is_ok());
+
+        panel.action = "inspect";
+        assert_eq!(panel.visible_fields(), vec!["source:path", "sources:list:source.path", "extended:bool"]);
+        let inspect: OperationValue = serde_json::from_str(&panel.payload().unwrap()).unwrap();
+        assert!(inspect.get("tags").is_none());
+        assert!(inspect.get("comment").is_none());
+        assert!(inspect.get("sources").is_some());
+        panel.action = "export_sidecar";
+        assert!(!panel.visible_fields().iter().any(|field| field.starts_with("title:")));
+        assert!(!panel.visible_fields().iter().any(|field| field.starts_with("output:")));
+        panel.fields.insert("extended".into(), "true".into());
+        panel.fields.insert("sidecar".into(), "inventory.json".into());
+        let export: OperationValue = serde_json::from_str(&panel.payload().unwrap()).unwrap();
+        assert_eq!(export["sidecar_format"], "json");
+        assert_eq!(export["extended"], true);
+        panel.fields.insert("sidecar_format".into(), "nfo".into());
+        assert!(panel.payload().unwrap_err().contains("JSON sidecar"));
+        panel.action = "strip";
+        panel.fields.insert("preview".into(), "true".into());
+        let preview: OperationValue = serde_json::from_str(&panel.payload().unwrap()).unwrap();
+        assert_eq!(preview["preview"], true);
+        assert!(preview.get("extended").is_none());
+    }
+
+    #[test]
+    fn metadata_tag_editor_preview_result_is_explicit() {
+        let response = serde_json::json!({
+            "action":"write", "source":"song.flac", "preview":true,
+            "before":{"title":"Old"}, "after":{"title":"New"},
+            "fields":{"container":"flac", "comments":[{"key":"TITLE","value":"New"}]}
+        });
+        let lines = format_metadata_tag_editor_lines(&response).join("\n");
+        assert!(lines.contains("Preview only — no files written"));
+        assert!(lines.contains("Before: 1 tag(s)"));
+        assert!(lines.contains("After: 1 tag(s)"));
+        assert!(lines.contains("Extended field inventory available in JSON export"));
+        assert!(!lines.contains("{\"key\""));
     }
 
     #[test]
