@@ -4775,6 +4775,7 @@ mod tests {
             cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
             target: None,
             neural: None,
+            reframe: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -4896,6 +4897,9 @@ pub fn help() -> String {
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
+--auto-reframe '{"source":"movie.mp4","output":"square.mp4","aspect":"1:1"}'
+--auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 --disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
@@ -5443,6 +5447,9 @@ fn operation_defaults_inner(
     }
     if name == "vhs_restore" {
         crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "auto_reframe" {
+        crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
@@ -6318,6 +6325,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
+        "auto_reframe" => crate::auto_reframe::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "captions" => crate::captions_operation::operation(&x),

@@ -143,6 +143,7 @@ pub(crate) fn encode_using(
         } else {
             None
         },
+        reframe: None,
         deinterlace: None,
         resampler: if q.grain() {
             crate::media_pipeline::scale::Resampler::Bicubic

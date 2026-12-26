@@ -381,6 +381,7 @@ pub fn convert_file(
             audio_stream: None,
             audio_out: None,
             neural: None,
+            reframe: None,
             progress: &mut progress,
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {

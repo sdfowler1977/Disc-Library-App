@@ -3601,6 +3601,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
+    (
+        "auto_reframe",
+        "Reframe a picture to another shape while keeping the subject in view (source, output, aspect, fill, tracking speed, smoothing, safe margin, output width, output height, keyframes)",
+        r#"{}"#,
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

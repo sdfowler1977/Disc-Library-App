@@ -5892,6 +5892,35 @@ impl Desktop {
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "auto_reframe" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "aspect": {"type": "string", "enum": crate::auto_reframe::ASPECT_CHOICES},
+                    "fill": {"type": "string", "enum": crate::auto_reframe::FILL_CHOICES},
+                    "tracking_speed": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "smoothing": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "safe_margin": {"type": "number", "minimum": 0.0, "maximum": 0.45},
+                    "output_width": {"type": "integer", "minimum": 0, "maximum": 8192},
+                    "output_height": {"type": "integer", "minimum": 0, "maximum": 4320},
+                    "keyframes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["time_ms", "center_x", "center_y", "width", "height"],
+                            "properties": {
+                                "time_ms": {"type": "integer", "minimum": 0},
+                                "center_x": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "center_y": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                                "width": {"type": "number", "minimum": 0.01, "maximum": 1.0},
+                                "height": {"type": "number", "minimum": 0.01, "maximum": 1.0}
+                            }
+                        }
+                    }
+                });
             } else if name == "recording_pause" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

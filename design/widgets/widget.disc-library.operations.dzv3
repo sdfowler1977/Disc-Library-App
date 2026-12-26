@@ -4,10 +4,11 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:53cbaedc43dde9535dd2bf0e4b5779b9946cc9425f5a4ee513d8158852433e3c",
+  "content_digest": "sha256:63fbc94094390b23516b5691cbac2fd0a7d456e21276d45844671bc9b78cb659",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
+    "auto_reframe": {"label":"Automatic reframe","fields":["source:path","output:path","aspect:choice:9:16|1:1|4:5|16:9|3:4|4:3|21:9|2:3","fill:choice:crop|blur","tracking_speed:float","smoothing:float","safe_margin:float","output_width:uint","output_height:uint","keyframes:list:time_ms.uint|center_x.float|center_y.float|width.float|height.float"]},
     "capture_playbooks": {"label":"Capture playbook","fields":["source:path","output:path","text_file:path"]},
     "multicam_sync": {"label":"Multicam sync","fields":["source:path","second:path","output:path","sync_method:choice:timecode|audio","audio_mode:choice:master|follow","angles:list:source.path|timecode_seconds.float|offset_seconds.float","cuts:list:at_seconds.float|angle.uint","max_lag:uint","window:uint","min_overlap:uint"]},
     "studio_audio_mixer": {"label":"Audio mixer","fields":["source:path","output:path","gain_db:float","pan:float","mute:bool","solo:bool","eq_bands:list:kind.text|frequency_hz.float|gain_db.float|q.float","tracks:list:source.path|gain_db.float|pan.float|mute.bool|solo.bool|offset_seconds.float"]},

@@ -2499,6 +2499,36 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let shape = response["shape"].as_str().unwrap_or("Vertical");
+    let aspect = response["aspect"].as_str().unwrap_or("9:16");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "Reframed to {shape} ({aspect})  ·  {width}x{height}  ·  {frames} pictures"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines.push(format!(
+        "Scene changes: {}  ·  Cut tightness: {:.2}",
+        response["cuts"].as_u64().unwrap_or(0),
+        response["average_tightness"].as_f64().unwrap_or(0.0),
+    ));
+    let sound = response["audio_tracks"].as_u64();
+    let markers = response["chapters"].as_u64();
+    if sound.is_some() || markers.is_some() {
+        lines.push(format!(
+            "Sound tracks kept: {}  ·  Chapters kept: {}",
+            sound.unwrap_or(0),
+            markers.unwrap_or(0),
+        ));
+    }
+    lines
+}
+
 fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let count = response["sources"].as_u64().unwrap_or(0);
@@ -3996,6 +4026,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "auto_reframe" {
+            let lines = format_auto_reframe_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "legacy_intake" {
             let lines = format_legacy_intake_lines(resp);
             if !lines.is_empty() {
@@ -4095,6 +4131,7 @@ fn operation_result_lines(
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
+                | "auto_reframe"
                 | "legacy_intake"
                 | "restore_presets"
                 | "streaming_outputs"
@@ -5517,6 +5554,40 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "auto_reframe" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in [
+                    "aspect",
+                    "fill",
+                    "tracking_speed",
+                    "smoothing",
+                    "safe_margin",
+                    "output_width",
+                    "output_height",
+                ] {
+                    let text = match configured.get(key) {
+                        Some(OperationValue::String(raw)) => Some(raw.clone()),
+                        Some(OperationValue::Number(raw)) => Some(raw.to_string()),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        self.operation.fields.insert(key.into(), text);
+                    }
+                }
+                // The one-click choices carry their own defaults, so the
+                // panel is ready to run without a single choice being made.
+                self.operation
+                    .fields
+                    .entry("aspect".into())
+                    .or_insert_with(|| "9:16".into());
+                self.operation
+                    .fields
+                    .entry("fill".into())
+                    .or_insert_with(|| "crop".into());
             }
             if value == "restore_presets" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -6953,6 +7024,7 @@ impl App {
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
+                                    | "auto_reframe"
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "streaming_outputs"

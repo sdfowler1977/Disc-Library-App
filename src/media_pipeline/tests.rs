@@ -100,6 +100,7 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         cleanup: Cleanup::default(),
         target: None,
         neural: None,
+        reframe: None,
         deinterlace: None,
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,
@@ -288,7 +289,7 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 34] = [
+    let sources: [(&str, &str); 35] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
@@ -317,6 +318,7 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("prores.rs", include_str!("prores.rs")),
         ("ps.rs", include_str!("ps.rs")),
         ("quality.rs", include_str!("quality.rs")),
+        ("reframe.rs", include_str!("reframe.rs")),
         ("scale.rs", include_str!("scale.rs")),
         ("source.rs", include_str!("source.rs")),
         ("transport.rs", include_str!("transport.rs")),
