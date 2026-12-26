@@ -10,36 +10,9 @@
 //! it to H.264 and writes the result into an MP4 with playback-only metadata.
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
-pub mod aac;
-pub mod aac_lc;
-pub mod ac3;
-pub mod analysis;
-pub mod audio_sync;
-pub mod cleanup;
-pub mod color;
-pub mod compute;
-pub mod containers;
-pub mod deinterlace;
-pub mod h264;
-pub mod hardware_decode;
-mod h264_cabac;
-mod h264_deblock;
-pub mod legacy;
-pub mod metadata;
-pub mod mkv;
-pub mod mp2;
-pub mod mp4;
-pub mod mpeg2;
-pub mod mux;
-pub mod opus_celt;
-pub mod picture_clock;
-pub mod profile;
-pub mod ps;
-pub mod quality;
-pub mod scale;
-pub mod source;
-pub mod transport;
-pub mod types;
+// The codec, container and scaler modules live in the library crate so the
+// library and the three binaries in this package share one implementation.
+pub use disc_library::media_pipeline::*;
 
 #[cfg(test)]
 mod tests;
@@ -85,9 +58,22 @@ pub fn active_memory_policy() -> MemoryPolicy {
     }
 }
 
-/// Discover the host compute topology under the active R16 resource mode.
+/// Discover the host compute topology under the active R16 resource mode,
+/// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
+    let shared = crate::memory_budget::shared_policy();
+    let policy = active_memory_policy();
+    let ceiling_override = if policy == MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(shared.system_ceiling())
+    };
+    ComputeTopology::discover_with_memory(
+        shared.capacity.system_total,
+        ceiling_override,
+        policy,
+        accelerators_enabled,
+    )
 }
 
 type R<T> = Result<T, String>;
@@ -215,11 +201,12 @@ fn padded_size(
 }
 
 /// The state the picture clean-up carries between pictures.
-struct PictureState<'a> {
+pub struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
+    preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
@@ -228,18 +215,27 @@ struct PictureState<'a> {
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
             grain,
+            preserve_source_color: false,
             neural,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Preserve source colour matrix unchanged (for sources already tagged
+    /// BT.709 or BT.2020 even when below 720 lines) instead of running the
+    /// SD BT.601 -> BT.709 matrix transform.
+    pub fn with_preserve_source_color(mut self, preserve: bool) -> Self {
+        self.preserve_source_color = preserve;
+        self
     }
 }
 
@@ -384,7 +380,7 @@ fn apply_mixed_ntsc_field_clock(
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare<'s>(
+pub fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
@@ -483,12 +479,12 @@ fn prepare<'s>(
         return Ok((&state.out_y, &state.out_u, &state.out_v));
     }
     // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
-    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
-    if source_height < 720 && final_h >= 720 {
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI,
+    // unless the source already carries explicit BT.709/BT.2020 colourimetry.
+    if !state.preserve_source_color && source_height < 720 && final_h >= 720 {
         color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
     }
-    let grain_settings = state.grain.take();
-    if let Some(settings) = grain_settings {
+    if let Some(settings) = state.grain.clone() {
         // The precision-domain band breaker runs on the delivered picture
         // before it is fitted into its frame. This is not the path a film
         // without the setting takes, so it keeps the straightforward

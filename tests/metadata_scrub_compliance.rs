@@ -48,6 +48,12 @@ mod h264_cabac;
 mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 mod h264;
+// The hardware decoder travels with the analysis module it serves; this
+// harness exercises the analysis path, so the dead-code lint is scoped off
+// for this compilation of it.
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/hardware_decode.rs"]
+mod hardware_decode;
 #[path = "../src/media_pipeline/mp4.rs"]
 mod mp4;
 #[path = "../src/media_pipeline/mp2.rs"]
@@ -92,6 +98,7 @@ mod media_pipeline {
     pub(crate) use crate::analysis;
     pub(crate) use crate::containers;
     pub(crate) use crate::ps;
+    pub(crate) use crate::transport;
 
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {

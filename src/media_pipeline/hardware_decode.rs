@@ -120,20 +120,28 @@ impl VideoDecoder {
 /// The answer comes from the driver: the decoder is opened for a small test
 /// stream and the driver either accepts the stream or refuses it.
 pub fn open_probe() -> Result<String, String> {
-    let record = configuration_record();
-    let units = configuration_parameter_sets(&record).ok_or("The record carries no parameter sets")?;
-    let borrowed: Vec<&[u8]> = units.iter().map(|unit| unit.as_slice()).collect();
-    let sets = disc_os_ffi::vulkan_video::h264::parse_parameter_sets(&borrowed)?;
-    let (width, height) = sets
-        .coded_size()
-        .ok_or("The stream carries no sequence parameter set")?;
-    disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
-        disc_os_ffi::media_linux::VideoCodec::H264,
-        width,
-        height,
-        &sets,
-    )?;
-    Ok("Vulkan Video H.264".to_owned())
+    #[cfg(target_os = "linux")]
+    {
+        let record = configuration_record();
+        let units =
+            configuration_parameter_sets(&record).ok_or("The record carries no parameter sets")?;
+        let borrowed: Vec<&[u8]> = units.iter().map(|unit| unit.as_slice()).collect();
+        let sets = disc_os_ffi::vulkan_video::h264::parse_parameter_sets(&borrowed)?;
+        let (width, height) = sets
+            .coded_size()
+            .ok_or("The stream carries no sequence parameter set")?;
+        disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
+            disc_os_ffi::media_linux::VideoCodec::H264,
+            width,
+            height,
+            &sets,
+        )?;
+        Ok("Vulkan Video H.264".to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("this platform carries no hardware video decoder".to_owned())
+    }
 }
 
 /// The parameter sets an AVC configuration record carries.
