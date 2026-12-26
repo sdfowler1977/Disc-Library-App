@@ -111,7 +111,7 @@ pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
     if rows <= 1 || pixels < PARALLEL_PIXEL_THRESHOLD {
         return 1;
     }
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let cores = policy.runtime_limits().cpu_cores.max(1);
     if cores <= 1 {
         return 1;

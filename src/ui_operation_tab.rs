@@ -787,12 +787,21 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
             let kind = accel["kind"].as_str().unwrap_or("accelerator");
             let name = accel["name"].as_str().unwrap_or("device");
             let mem = format_bytes_compact(accel["device_bytes"].as_u64().unwrap_or(0));
-            let unified = if accel["unified"].as_bool().unwrap_or(false) {
-                "unified"
-            } else {
-                "dedicated"
+            let backing = match accel["backing"].as_str() {
+                Some("system") => "unified",
+                Some("device") => "dedicated",
+                Some(_) => "unknown backing",
+                None if accel["unified"] == true => "unified",
+                None if accel["device_bytes"].as_u64().unwrap_or(0) > 0 => "dedicated",
+                None => "unknown backing",
             };
-            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {unified})"));
+            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {backing})"));
+            if let Some(id) = accel["device_id"].as_str() {
+                let headroom = accel["headroom_bytes"].as_u64()
+                    .map(format_bytes_compact).unwrap_or_else(|| "unknown".into());
+                let source = accel["headroom_source"].as_str().unwrap_or("unmeasured");
+                push_wrapped(&mut lines, format!("{id}  ·  Headroom {headroom} ({source})"));
+            }
         }
     }
     lines
@@ -898,9 +907,21 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
         let mode = budget["mode"].as_str().unwrap_or("standard");
         let ceiling = format_ceiling_human(budget["system_ceiling_bytes"].as_u64().unwrap_or(0));
         let total = format_bytes_compact(budget["system_total_bytes"].as_u64().unwrap_or(0));
+        let acc_ceiling =
+            format_ceiling_human(budget["accelerator_ceiling_bytes"].as_u64().unwrap_or(0));
+        let acc_total =
+            format_bytes_compact(budget["accelerator_total_bytes"].as_u64().unwrap_or(0));
+        let unified = budget["unified"].as_bool().unwrap_or(false);
+        let acc_summary = if unified {
+            "unified with system RAM".to_owned()
+        } else {
+            format!("accel ceiling {acc_ceiling} / {acc_total}")
+        };
         push_wrapped(
             &mut lines,
-            format!("Memory budget ({mode}): ceiling {ceiling}  ·  total {total}"),
+            format!(
+                "Memory budget ({mode}): system ceiling {ceiling} / {total}  ·  {acc_summary}"
+            ),
         );
     }
 
@@ -921,7 +942,9 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             ),
         );
         let receipt = &response["receipt"];
-        let count = receipt["dispatches"].as_array().map_or(0, Vec::len);
+        let count = receipt["total_dispatches"].as_u64().unwrap_or_else(|| {
+            receipt["dispatches"].as_array().map_or(0, Vec::len) as u64
+        });
         let out_bytes = format_bytes_compact(receipt["output"]["bytes"].as_u64().unwrap_or(0));
         let planes = receipt["output"]["planes"].as_u64().unwrap_or(0);
         let det = if receipt["deterministic"].as_bool().unwrap_or(false) {
@@ -935,6 +958,34 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
                 "Receipt: {count} tile dispatch(es)  ·  Output: {out_bytes} ({planes} plane(s))  ·  Deterministic: {det}"
             ),
         );
+        if let Some(exec) = response.get("execution").filter(|v| v.is_object()) {
+            let eng = exec["engine"].as_str().unwrap_or("CPU");
+            let backend = exec["backend"].as_str().unwrap_or(eng);
+            if exec["executed"].as_bool().unwrap_or(false) {
+                let tiles = exec["tiles_executed"].as_u64().unwrap_or(0);
+                let samples = exec["device_samples"].as_u64().unwrap_or(0);
+                let max_err = exec["max_abs_diff"].as_u64().unwrap_or(0);
+                let dev_budget =
+                    format_ceiling_human(exec["device_budget_bytes"].as_u64().unwrap_or(0));
+                let verified = if exec["verified"].as_bool().unwrap_or(false) {
+                    "verified"
+                } else {
+                    "unverified"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Device execution: {backend} ({eng})  ·  {tiles} tile(s), {samples} samples  ·  {verified} (max err {max_err})  ·  Budget {dev_budget}"
+                    ),
+                );
+            } else {
+                let reason = exec["error"].as_str().unwrap_or("CPU reference fallback");
+                push_wrapped(
+                    &mut lines,
+                    format!("Device execution: {backend} ({eng})  ·  Fallback: {reason}"),
+                );
+            }
+        }
     }
 
     if action == "bind" {
@@ -985,6 +1036,13 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             "not present"
         };
         let vec_bytes = eng["vector_bytes"].as_u64().unwrap_or(0);
+        let vector = if vec_bytes == 0 { "unknown".to_owned() } else { format!("{vec_bytes} B") };
+        let device_bytes = eng["device_bytes"].as_u64().unwrap_or(0);
+        let mem_label = if device_bytes > 0 {
+            format_bytes_compact(device_bytes)
+        } else {
+            "unmeasured".to_owned()
+        };
         let wg = eng["workgroup"]
             .as_array()
             .map(|arr| {
@@ -996,7 +1054,9 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             .unwrap_or_else(|| "1x1x1".to_owned());
         push_wrapped(
             &mut lines,
-            format!("Engine {name}: {status}  ·  Vector width: {vec_bytes} B  ·  Workgroup: {wg}"),
+            format!(
+                "Engine {name}: {status}  ·  VRAM: {mem_label}  ·  Vector width: {vector}  ·  Workgroup: {wg}"
+            ),
         );
     }
     lines
@@ -8657,6 +8717,98 @@ mod operation_tests {
             "{kernel_lines:?}"
         );
         assert!(kernel_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{kernel_lines:?}");
+    }
+
+    #[test]
+    fn format_accel_kernels_lines_renders_execution_vram_and_accelerator_budget() {
+        let executed_payload = serde_json::json!({
+            "operation": "accel_kernels",
+            "action": "dispatch",
+            "platform": "linux",
+            "kernel": "Lanczos3",
+            "budget": {
+                "mode": "standard",
+                "system_total_bytes": 64u64 << 30,
+                "system_ceiling_bytes": 32u64 << 30,
+                "accelerator_total_bytes": 24u64 << 30,
+                "accelerator_available_bytes": 20u64 << 30,
+                "accelerator_ceiling_bytes": 12u64 << 30,
+                "unified": false
+            },
+            "devices": [{ "kind": "GPU", "name": "nvidia", "path": "/dev/dri/renderD128" }],
+            "engines": [
+                {
+                    "engine": "Vulkan",
+                    "present": true,
+                    "enabled": true,
+                    "eligible": true,
+                    "vector_bytes": 0,
+                    "workgroup": [1024, 1024, 64],
+                    "device_bytes": 24u64 << 30
+                }
+            ],
+            "source": { "format": "Gray8", "width": 320, "height": 240 },
+            "target": { "format": "Gray8", "width": 640, "height": 480 },
+            "tile": { "width": 256, "height": 256 },
+            "receipt": {
+                "dispatches": [{}],
+                "output": { "planes": 1, "bytes": 307200 },
+                "deterministic": true
+            },
+            "execution": {
+                "engine": "Vulkan",
+                "backend": "CUDA (NVIDIA GeForce RTX 3090)",
+                "kernel": "Lanczos3",
+                "bound": "Vulkan binding for graph 0: 1 node(s), 1 descriptor set(s)",
+                "executed": true,
+                "verified": true,
+                "tiles_executed": 6,
+                "device_samples": 307200,
+                "device_budget_bytes": 12u64 << 30,
+                "max_abs_diff": 0
+            }
+        });
+        let lines = format_accel_kernels_lines(&executed_payload);
+        let joined = lines.join(" ");
+        assert!(joined.contains("accel ceiling 12.00 GiB / 24.00 GiB"), "{joined}");
+        assert!(joined.contains("CUDA (NVIDIA GeForce RTX 3090)"), "{joined}");
+        assert!(joined.contains("verified (max err 0)"), "{joined}");
+        assert!(joined.contains("VRAM: 24.00 GiB"), "{joined}");
+
+        let fallback_payload = serde_json::json!({
+            "operation": "accel_kernels",
+            "action": "dispatch",
+            "platform": "linux",
+            "kernel": "Bicubic",
+            "budget": {
+                "mode": "standard",
+                "system_total_bytes": 64u64 << 30,
+                "system_ceiling_bytes": 32u64 << 30,
+                "accelerator_total_bytes": 0,
+                "accelerator_available_bytes": 0,
+                "accelerator_ceiling_bytes": 0,
+                "unified": true
+            },
+            "devices": [],
+            "engines": [],
+            "source": { "format": "Gray8", "width": 64, "height": 64 },
+            "target": { "format": "Gray8", "width": 128, "height": 128 },
+            "tile": { "width": 64, "height": 64 },
+            "receipt": {
+                "dispatches": [{}],
+                "output": { "planes": 1, "bytes": 16384 },
+                "deterministic": true
+            },
+            "execution": {
+                "engine": "CPU",
+                "backend": "CPU reference",
+                "executed": false,
+                "error": "no eligible accelerator engine is exposed"
+            }
+        });
+        let fb_lines = format_accel_kernels_lines(&fallback_payload).join("\n");
+        assert!(fb_lines.contains("unified with system RAM"), "{fb_lines}");
+        assert!(fb_lines.contains("Fallback: no eligible accelerator"), "{fb_lines}");
     }
 
     #[test]
