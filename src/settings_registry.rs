@@ -3617,7 +3617,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "time_remap",
-        "Time mapping (speed, curve, refinements)",
+        "Time remap (source or source_path, output, speed as a duration ratio, speed_points with at_seconds and speed, interpolation motion or blend, refinements, search_radius, window_radius, bitrate_kbps, format, media)",
         r#"{"speed":1}"#,
     ),
     (
@@ -3865,8 +3865,25 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    entries.push(descriptor(
+        "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.interpolation", "Frame interpolation", ValueType::Text, Unit::Choice,
+        SettingValue::Text("motion".into()), Rule::Choice(&["motion", "blend"]), BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("time_remap.search_radius", "Motion search radius (automatic by default)"),
+        ("time_remap.window_radius", "Motion window radius (automatic by default)"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Pixels,
+            SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
     for (key, label, value, rule) in [
-        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegativeU32),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
             "render.workers",
@@ -5119,6 +5136,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
+        || key.starts_with("time_remap.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
     {

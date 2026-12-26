@@ -1283,16 +1283,20 @@ mod tests {
         let tracks = mp4::read_tracks(&path).unwrap();
         let sound: Vec<_> = tracks.iter().filter(|track| &track.handler == b"soun").collect();
         assert_eq!(sound.len(), 4);
-        assert_eq!(sound[0].language, *b"eng");
-        assert_eq!(sound[0].name, "English");
+        // The first declared track is the selected main track on disk.
+        // Language preference applies when reopening for editing.
+        assert_eq!(sound[0].language, *b"fra");
+        assert_eq!(sound[0].name, "French");
         assert!(sound[0].enabled);
         assert!(!sound[1].enabled);
         assert_eq!(sound.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
-            ["English", "English commentary", "French", "Spanish"]);
+            ["French", "English commentary", "Spanish", "English"]);
         assert!(sound.iter().all(|track| track.alternate_group == 1));
         assert!(sound.iter().skip(1).all(|track| !track.enabled));
         let reopened = read(&path).unwrap();
         assert_eq!(reopened.audio.len(), 4);
+        assert_eq!(reopened.audio.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
+            ["English commentary", "English", "French", "Spanish"]);
         assert_eq!(reopened.audio[2].language, *b"fra");
         assert_eq!(reopened.audio[2].name, "French");
         std::fs::remove_file(path).unwrap();

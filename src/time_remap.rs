@@ -70,7 +70,6 @@
 //! curve and the same pictures always produce the same result.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt;
 
 // ---------------------------------------------------------------------------
@@ -633,7 +632,10 @@ pub fn sample_frames(
         ((raw - slack).ceil().max(0.0)) as u64
     };
     let last_source = source_frames - 1;
-    let mut samples = Vec::with_capacity(count as usize);
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(usize::try_from(count).map_err(|_| invalid("frame count overflow"))?)
+        .map_err(|_| invalid("cannot allocate the frame timeline"))?;
     for index in 0..count {
         let output_time = index as f64 / output_rate;
         let moment = match layout.source_at(output_time) {
@@ -1191,34 +1193,30 @@ fn match_block(
 ) -> (f64, f64) {
     let base_x = guess.0.round() as i64;
     let base_y = guess.1.round() as i64;
-    let mut candidates: Vec<(i64, i64)> = Vec::new();
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            candidates.push((dx, dy));
-        }
-    }
-    candidates.sort_by(|left, right| {
-        let left_distance = left.0 * left.0 + left.1 * left.1;
-        let right_distance = right.0 * right.0 + right.1 * right.1;
-        left_distance
-            .cmp(&right_distance)
-            .then_with(|| (left.0.abs() + left.1.abs()).cmp(&(right.0.abs() + right.1.abs())))
-    });
+    // Only whole blocks within the second picture can have finite cost.
+    // Intersect with that rectangle before iterating, even for a very large
+    // requested radius. Keep the original nearest-first tie break in place.
+    let range = |centre: i64, base: i64, size: u32| {
+        (-radius).max(window - centre - base)
+            ..=radius.min(i64::from(size) - 1 - window - centre - base)
+    };
     let mut best = (base_x as f64, base_y as f64);
     let mut best_cost = f64::INFINITY;
-    for (dx, dy) in candidates {
-        let cost = block_cost(
-            first,
-            second,
-            centre_x,
-            centre_y,
-            base_x + dx,
-            base_y + dy,
-            window,
-        );
-        if cost < best_cost {
-            best_cost = cost;
-            best = ((base_x + dx) as f64, (base_y + dy) as f64);
+    let mut best_distance = (i128::MAX, i64::MAX);
+    for dy in range(centre_y, base_y, second.height) {
+        for dx in range(centre_x, base_x, second.width) {
+            let cost = block_cost(
+                first, second, centre_x, centre_y, base_x + dx, base_y + dy, window,
+            );
+            let distance = (
+                i128::from(dx).pow(2) + i128::from(dy).pow(2),
+                dx.abs() + dy.abs(),
+            );
+            if cost < best_cost || (cost == best_cost && distance < best_distance) {
+                best_cost = cost;
+                best_distance = distance;
+                best = ((base_x + dx) as f64, (base_y + dy) as f64);
+            }
         }
     }
     best
@@ -1631,11 +1629,29 @@ pub fn render_frames_with_settings(
         }
     }
     let samples = sample_frames(layout, pictures.len() as u64, source_rate, output_rate)?;
-    let mut measured: HashMap<(u64, u64), MotionPair> = HashMap::new();
-    let mut rendered = Vec::with_capacity(samples.len());
+    render_samples(pictures, &samples, method, settings)
+}
+
+/// Render an ordered section of a timeline, retaining only its current
+/// motion field. Independent sections can be assigned to separate workers.
+pub fn render_samples(
+    pictures: &[Picture],
+    samples: &[FrameSample],
+    method: Interpolation,
+    settings: MotionSettings,
+) -> Result<Vec<Picture>, TimeRemapError> {
+    let mut measured = None;
+    let mut rendered = Vec::new();
+    rendered
+        .try_reserve_exact(samples.len())
+        .map_err(|_| invalid("cannot allocate output pictures"))?;
     for sample in samples {
-        let first = &pictures[sample.source_frame as usize];
-        let second = &pictures[sample.next_source_frame as usize];
+        let picture = |index: u64| {
+            usize::try_from(index).ok().and_then(|i| pictures.get(i))
+                .ok_or_else(|| invalid("source frame is out of range"))
+        };
+        let first = picture(sample.source_frame)?;
+        let second = picture(sample.next_source_frame)?;
         if sample.source_frame == sample.next_source_frame || sample.fraction == 0.0 {
             rendered.push(first.clone());
             continue;
@@ -1644,11 +1660,10 @@ pub fn render_frames_with_settings(
             Interpolation::Blend => rendered.push(blend(first, second, sample.fraction)?),
             Interpolation::Motion => {
                 let pair = (sample.source_frame, sample.next_source_frame);
-                if !measured.contains_key(&pair) {
-                    let motion = estimate_motion_pair(first, second, settings)?;
-                    measured.insert(pair, motion);
+                if measured.as_ref().is_none_or(|(key, _)| *key != pair) {
+                    measured = Some((pair, estimate_motion_pair(first, second, settings)?));
                 }
-                let motion = measured.get(&pair).expect("the motion was measured");
+                let (_, motion) = measured.as_ref().expect("the motion was measured");
                 rendered.push(synthesize(first, second, sample.fraction, motion)?);
             }
         }

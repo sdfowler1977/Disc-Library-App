@@ -4882,6 +4882,9 @@ pub fn help() -> String {
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
+--time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
+Time remap settings include time_remap.speed, time_remap.interpolation, time_remap.search_radius and time_remap.window_radius.
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
@@ -5358,6 +5361,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "time_remap" {
+        crate::sound::validate_remap_options(&values)?;
+    }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
             crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
@@ -5628,12 +5634,20 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "time_remap"
     ) {
         reject_duplicate_json_keys(input)?;
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    if name == "time_remap" {
+        if let Some(path) = explicit.remove("source_path") {
+            if explicit.get("source").is_some_and(|source| *source != path) {
+                return Err("Conflicting source and source_path".into());
+            }
+            explicit.insert("source".into(), path);
+        }
+    }
     if matches!(
         name,
         "network_delivery"
@@ -5705,7 +5719,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "time_remap") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5883,6 +5897,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
+                        || (name == "time_remap" && matches!(field, "search_radius" | "window_radius"))
                         || saved.to_json() == ""
                         || name == "output_projector"
                         || (name == "network_delivery" && field == "chunk_bytes")
@@ -5944,6 +5959,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             fields.insert(field.into(), value);
         }
+    }
+    // A constant in the request replaces a saved curve. A curve supplied in
+    // the same request is applied with the other explicit fields below.
+    if name == "time_remap" && explicit.contains_key("speed") {
+        fields.remove("speed_points");
     }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);

@@ -1924,6 +1924,10 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
             return Err(format!("The pipeline supplies the paths for {name}"));
         }
+        if name == "time_remap" {
+            crate::sound::validate_remap_options(&options)
+                .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
+        }
         plan.push((name, options));
     }
     Ok(plan)

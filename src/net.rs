@@ -317,6 +317,20 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
             "multicam_sync" | "scene_transitions" | "time_remap" => {
+                if name == "time_remap" {
+                    props["speed"] = json!({"type":"number","exclusiveMinimum":0,
+                        "description":"Output duration divided by source duration. A speed curve takes precedence."});
+                    props["speed_points"] = json!({"type":"array","minItems":1,
+                        "description":"Source times start at zero and increase strictly.",
+                        "items":{"type":"object","additionalProperties":false,
+                            "required":["at_seconds","speed"],"properties":{
+                                "at_seconds":{"type":"number","minimum":0},
+                                "speed":{"type":"number","exclusiveMinimum":0}
+                            }}});
+                    for field in ["refinements", "search_radius", "window_radius"] {
+                        props[field] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                    }
+                }
                 props["source_path"] = json!({"type":"string"});
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});

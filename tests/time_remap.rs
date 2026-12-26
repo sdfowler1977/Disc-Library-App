@@ -114,6 +114,25 @@ fn hidden_places(first: &time_remap::MotionPair) -> usize {
 }
 
 #[test]
+fn motion_search_only_visits_blocks_inside_the_picture() {
+    let a = sprite_picture(8);
+    let b = sprite_picture(11);
+    let mut settings = MotionSettings::for_picture(WIDTH, HEIGHT);
+    settings.search_radius = WIDTH + HEIGHT;
+    let expected = estimate_motion(&a, &b, settings).unwrap();
+    settings.search_radius = u32::MAX;
+    assert_eq!(estimate_motion(&a, &b, settings).unwrap(), expected);
+}
+
+#[test]
+fn impossible_timeline_allocation_is_a_local_error() {
+    let huge = SpeedRamp::constant(1.0, 1e30).unwrap().layout();
+    assert!(sample_frames(&huge, 10, 30.0, 30.0).is_err());
+    let small = SpeedRamp::constant(1.0, 1.0).unwrap().layout();
+    assert_eq!(sample_frames(&small, 10, 10.0, 10.0).unwrap().len(), 10);
+}
+
+#[test]
 fn a_constant_speed_integrates_exactly() {
     let ramp = SpeedRamp::constant(1.5, 2.0).expect("the curve fits");
     let layout = ramp.layout();

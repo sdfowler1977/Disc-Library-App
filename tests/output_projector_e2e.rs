@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as file_link;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as file_link;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1247,47 +1251,47 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
+    let link_request = |output: &Path, overwrite: bool| {
         json!({
             "action": "render_frame",
             "projector": "projector-0",
             "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
+            "output": output.to_string_lossy(),
+            "overwrite": overwrite,
             "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+        })
+    };
+    match file_link(&link_target, &link_path) {
+        Ok(()) => {
+            let dangling = data.join("dangling.bmp");
+            file_link(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+            for output in [&link_path, &dangling] {
+                let refusal = run_cli_failure(
+                    &data, "--output-projector", link_request(output, true),
+                );
+                assert!(refusal.contains("symbolic link"), "{refusal}");
+            }
+            assert!(!data.join("nowhere.bmp").exists());
+        }
+        // ERROR_PRIVILEGE_NOT_HELD. A Windows account without symlink
+        // privileges can still verify that replacing a hard link atomically
+        // leaves the other name's bytes intact.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            fs::hard_link(&link_target, &link_path).expect("the hard link creates");
+            let refusal = run_cli_failure(
+                &data, "--output-projector", link_request(&link_path, false),
+            );
+            assert!(refusal.contains("already exists"), "{refusal}");
+            run_cli(&data, "--output-projector", link_request(&link_path, true));
+            assert_eq!(fs::read(&link_path).unwrap(), written);
+        }
+        Err(error) => panic!("cannot create the test link: {error}"),
+    }
     assert_eq!(
         fs::read(&link_target).expect("the target reads"),
         b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
-
-    // A link that names nothing is refused as well.
-    let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
+        "the write reached through the link"
     );
 
     // A path that walks out of its folder is refused.
@@ -1323,13 +1327,12 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
     // frame the projector draws reaches the screen with accurate RGB colors.
-    #[cfg(target_os = "linux")]
     let _xvfb = XvfbGuard::start(false);
-    #[cfg(target_os = "linux")]
     let display = match _xvfb.as_ref() {
         Some(guard) => guard.display.clone(),
         None => match std::env::var("DISPLAY").ok().filter(|v| !v.is_empty()) {
@@ -1340,17 +1343,9 @@ fn the_server_owns_a_native_projector_window() {
             }
         },
     };
-    #[cfg(not(target_os = "linux"))]
-    let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
-        eprintln!("this host reports no display; the native window check needs one");
-        return;
-    };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
-    #[cfg(target_os = "linux")]
     let (_server, port, key) = start_serve_on_display(&data, &display);
-    #[cfg(not(target_os = "linux"))]
-    let (_server, port, key) = start_serve(&data);
     let opened = tool_call(
         port,
         &key,

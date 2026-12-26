@@ -1,16 +1,5 @@
-//! End-to-end vertical ownership of Native Time Remapping, Speed Ramping &
-//! Optical-Flow Frame Retiming.
-//!
-//! Everything below runs the shipped product: fixtures are written by the
-//! product's own footage and container writers, the operation itself runs
-//! through the installed binary's CLI and the served MCP bridge, and every
-//! result is checked against the shipped `time_remap` math, the real
-//! container bytes, and a decode through the product's own readers.
-//!
-//! The product modules under test are compiled into this harness by path -
-//! the white-box pattern the house uses for media end-to-end tests. The lib
-//! target already exposes `time_remap`, so the expected-count mirror builds
-//! the very ramp the product builds and reads the counts it computes.
+//! Time remapping through CLI, MCP, ACP and A2A. Check the resulting files
+//! with the product's readers, including picture timing and audio samples.
 
 #![allow(dead_code)]
 
@@ -28,106 +17,53 @@ use serde_json::{json, Value};
 // The product modules, compiled into this harness by path.
 // ---------------------------------------------------------------------------
 
-#[path = "../src/overrides.rs"]
-mod overrides;
+use disc_library::{hevc_av1, memory_budget, overrides};
 
+// Use the library's actual codecs, including nested HEVC decoder modules.
+// Only the fixture encoder needs a topology here. The child process resolves
+// its own saved resource policy when it executes the operation.
 mod media_pipeline {
-    //! The shipped media pipeline: every submodule the product's pipeline
-    //! root declares, compiled in by path the way the house white-box
-    //! pattern does. The time-remap product path reaches source detection,
-    //! picture decoding, the H.264 encoder and the MP4 writer, and the
-    //! submodules name one another freely, so the whole declared set comes
-    //! in rather than a subset that drifts from the next edit.
+    pub use disc_library::media_pipeline::*;
 
-    #[path = "../../src/media_pipeline/aac.rs"]
-    pub mod aac;
-    #[path = "../../src/media_pipeline/aac_lc.rs"]
-    pub mod aac_lc;
-    #[path = "../../src/media_pipeline/ac3.rs"]
-    pub mod ac3;
-    #[path = "../../src/media_pipeline/analysis.rs"]
-    pub mod analysis;
-    #[path = "../../src/media_pipeline/cleanup.rs"]
-    pub mod cleanup;
-    #[path = "../../src/media_pipeline/color.rs"]
-    pub mod color;
-    #[path = "../../src/media_pipeline/compute.rs"]
-    pub mod compute;
-    #[path = "../../src/media_pipeline/containers.rs"]
-    pub mod containers;
-    #[path = "../../src/media_pipeline/deinterlace.rs"]
-    pub mod deinterlace;
-    #[path = "../../src/media_pipeline/h264.rs"]
-    pub mod h264;
-    #[path = "../../src/media_pipeline/h264_cabac.rs"]
-    mod h264_cabac;
-    #[path = "../../src/media_pipeline/h264_deblock.rs"]
-    mod h264_deblock;
-    #[path = "../../src/media_pipeline/legacy.rs"]
-    pub mod legacy;
-    #[path = "../../src/media_pipeline/metadata.rs"]
-    pub mod metadata;
-    #[path = "../../src/media_pipeline/mp2.rs"]
-    pub mod mp2;
-    #[path = "../../src/media_pipeline/mp4.rs"]
-    pub mod mp4;
-    #[path = "../../src/media_pipeline/mpeg2.rs"]
-    pub mod mpeg2;
-    #[path = "../../src/media_pipeline/mux.rs"]
-    pub mod mux;
-    #[path = "../../src/media_pipeline/picture_clock.rs"]
-    pub mod picture_clock;
-    #[path = "../../src/media_pipeline/profile.rs"]
-    pub mod profile;
-    #[path = "../../src/media_pipeline/ps.rs"]
-    pub mod ps;
-    #[path = "../../src/media_pipeline/quality.rs"]
-    pub mod quality;
-    #[path = "../../src/media_pipeline/scale.rs"]
-    pub mod scale;
-    #[path = "../../src/media_pipeline/source.rs"]
-    pub mod source;
-    #[path = "../../src/media_pipeline/transport.rs"]
-    pub mod transport;
-    #[path = "../../src/media_pipeline/types.rs"]
-    pub mod types;
+    pub fn active_topology(accelerators: bool) -> compute::ComputeTopology {
+        compute::ComputeTopology::discover(types::MemoryPolicy::Standard, accelerators)
+    }
 
-    /// The shipped scratch-dir helper, verbatim from `src/media_pipeline.rs`;
-    /// every call site of it inside these submodules sits under `cfg(test)`.
-    #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}-{tag}",
+            std::process::id(),
+            stamp.as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 }
 
+#[path = "../src/aacs.rs"]
+mod aacs;
+
+#[path = "../src/audio_mastering.rs"]
+mod audio_mastering;
+#[path = "support/bdmv_shim.rs"]
+mod bdmv_reader;
+#[path = "../src/css.rs"]
+mod css;
+#[path = "../src/disc.rs"]
+mod disc;
 #[path = "../src/disc_optical/mod.rs"]
 mod disc_optical;
 #[path = "../src/dvd_reader.rs"]
 mod dvd_reader;
-#[path = "../src/css.rs"]
-mod css;
-// The Blu-ray structure reader and the legacy footage decoder load through
-// shim copies of their source files: a bare child declaration inside a
-// path-loaded module resolves one directory up, landing on the crate-level
-// files instead of the module's own directory, so each copy names its
-// children with explicit paths instead.
-#[path = "support/bdmv_shim.rs"]
-mod bdmv_reader;
-#[path = "../src/disc.rs"]
-mod disc;
-#[path = "../src/audio_mastering.rs"]
-mod audio_mastering;
-#[path = "../src/hevc_av1.rs"]
-mod hevc_av1;
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+// Resolve children relative to the production module directory.
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+use readers::legacy_footage;
 #[path = "../src/footage.rs"]
 mod footage;
 
@@ -239,9 +175,7 @@ fn m2v_source(work: &Work) -> PathBuf {
 /// ramp the product builds from the very clip the product reads, and read the
 /// counts the product's layout computes. Same code, same floating point.
 fn expected_counts(source: &Clip, points: Option<&[(f64, f64)]>, speed: f64) -> (usize, usize) {
-    use disc_library::time_remap::{
-        Direction, RampSegment, RampShape, SpeedProfile, SpeedRamp,
-    };
+    use disc_library::time_remap::{Direction, RampSegment, RampShape, SpeedProfile, SpeedRamp};
     let media_rate = source.fps.0 as f64 / source.fps.1 as f64;
     let duration = (source.frames.len() as f64) / media_rate;
     let ramp = match points {
@@ -249,14 +183,8 @@ fn expected_counts(source: &Clip, points: Option<&[(f64, f64)]>, speed: f64) -> 
         Some(points) => {
             let mut ramp = SpeedRamp::new();
             for (index, point) in points.iter().enumerate() {
-                let end = points
-                    .get(index + 1)
-                    .map(|next| next.0)
-                    .unwrap_or(duration);
-                let to = points
-                    .get(index + 1)
-                    .map(|next| next.1)
-                    .unwrap_or(point.1);
+                let end = points.get(index + 1).map(|next| next.0).unwrap_or(duration);
+                let to = points.get(index + 1).map(|next| next.1).unwrap_or(point.1);
                 ramp.push(RampSegment::Play {
                     start: point.0,
                     end,
@@ -293,16 +221,21 @@ impl Work {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
-            .join(format!(
-                "time-remap-e2e-{}-{stamp}-{label}",
-                std::process::id()
-            ));
+        let path = std::env::temp_dir().join(format!(
+            "time-remap-e2e-{}-{stamp}-{label}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).unwrap();
-        let mut settings = [""; 11];
+        let mut settings = [""; 16];
         settings[9] = "true";
-        fs::write(path.join("settings"), settings.join("\n")).unwrap();
+        fs::write(
+            path.join("settings"),
+            format!(
+                "{}\nadv.serve_acp=true\nadv.serve_a2a=true",
+                settings.join("\n")
+            ),
+        )
+        .unwrap();
         Self(path)
     }
     fn file(&self, name: &str) -> PathBuf {
@@ -310,7 +243,9 @@ impl Work {
     }
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-        command.env("DISC_LIBRARY_DATA", &self.0);
+        command
+            .current_dir(&self.0)
+            .env("DISC_LIBRARY_DATA", &self.0);
         command
     }
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -356,6 +291,12 @@ impl Work {
     }
 }
 
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Server {
     child: Child,
     addr: String,
@@ -374,33 +315,48 @@ impl Server {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
         let addr = format!("127.0.0.1:{port}");
-        assert_eq!(line.trim(), format!("http://{addr}/mcp"));
-        let key = fs::read_to_string(work.file("harness-v2.key")).unwrap();
-        Self { child, addr, key }
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut server = Self {
+            child,
+            addr,
+            key: String::new(),
+        };
+        for path in ["mcp", "acp", "a2a"] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), format!("http://{}/{path}", server.addr));
+        }
+        server.key = fs::read_to_string(work.file("server.key")).unwrap();
+        server
     }
     /// One tools/call over HTTP; returns the result envelope unchecked.
     fn call_raw(&self, name: &str, arguments: Value) -> Value {
-        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+        let envelope = self.rpc(
+            "mcp",
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        );
+        assert!(envelope.get("error").is_none(), "{envelope}");
+        envelope["result"].clone()
+    }
+    fn rpc(&self, path: &str, method: &str, params: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}", self.addr, self.key.trim(), body.len()).unwrap();
+        write!(stream, "POST /{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.addr, self.key.trim(), body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
-        let envelope: Value =
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert!(envelope.get("error").is_none(), "{envelope}");
-        envelope["result"].clone()
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
     /// The JSON-text input spelling.
     fn tool(&self, name: &str, input: Value) -> Value {
-        self.checked(name, self.call_raw(name, json!({"input": input.to_string()})))
+        self.checked(
+            name,
+            self.call_raw(name, json!({"input": input.to_string()})),
+        )
     }
     /// The nested-object input spelling.
     fn tool_object(&self, name: &str, input: Value) -> Value {
@@ -460,7 +416,12 @@ fn box_count(bytes: &[u8], kind: &[u8; 4]) -> usize {
 fn movie(path: &Path) -> Vec<u8> {
     let bytes = fs::read(path).unwrap();
     assert!(bytes.len() > 100, "{} is empty", path.display());
-    assert_eq!(&bytes[4..8], b"ftyp", "{} is not a real MP4", path.display());
+    assert_eq!(
+        &bytes[4..8],
+        b"ftyp",
+        "{} is not a real MP4",
+        path.display()
+    );
     for kind in [b"ftyp", b"moov", b"mdat", b"stsz"] {
         assert!(
             box_count(&bytes, kind) > 0,
@@ -514,9 +475,16 @@ fn assert_receipt_shape(receipt: &Value) {
         .collect();
     assert_eq!(
         keys,
-        ["output", "video_frames", "audio_frames", "audio_tracks", "width", "height"]
-            .into_iter()
-            .collect(),
+        [
+            "output",
+            "video_frames",
+            "audio_frames",
+            "audio_tracks",
+            "width",
+            "height"
+        ]
+        .into_iter()
+        .collect(),
         "the receipt leaked or dropped a field: {receipt}"
     );
 }
@@ -525,7 +493,12 @@ fn assert_receipt_shape(receipt: &Value) {
 /// and audio the receipt promised.
 fn assert_decodes(path: &Path, source: &Clip, video: usize, audio: usize) {
     let decoded = footage::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(decoded.frames.len(), video, "{} frame count", path.display());
+    assert_eq!(
+        decoded.frames.len(),
+        video,
+        "{} frame count",
+        path.display()
+    );
     assert_eq!(decoded.width, source.width);
     assert_eq!(decoded.height, source.height);
     for frame in &decoded.frames {
@@ -537,7 +510,11 @@ fn assert_decodes(path: &Path, source: &Clip, video: usize, audio: usize) {
         path.display()
     );
     if audio == 0 {
-        assert!(decoded.audio.is_empty(), "{} grew an audio track", path.display());
+        assert!(
+            decoded.audio.is_empty(),
+            "{} grew an audio track",
+            path.display()
+        );
     } else {
         assert_eq!(decoded.audio.len(), 1);
         // The MP4 sound track is AAC: the encoder emits whole 1024-sample
@@ -592,8 +569,8 @@ fn constant_speed_retimes_video_and_audio_through_the_cli() {
     assert_decodes(&output, &src, video, audio);
 
     // The audio really was retimed: the first frame survives the AAC round
-    // trip within the codec's noise floor, and the length follows the speed,
-    // not the source. The nearest-neighbor retiming map hands the output its
+    // trip within the codec's noise floor, and the length follows the speed.
+    // The retiming map hands the output its
     // first frame from the source's first frame, so a zeroed or shifted head
     // would stand far outside this tolerance.
     let decoded = footage::read(&output).unwrap();
@@ -673,7 +650,7 @@ fn the_served_bridge_retimes_media_under_every_input_spelling() {
         "time_remap",
         json!({"source": source, "output": refused, "speed": 0.0}),
     );
-    assert!(error.contains("some time"), "{error}");
+    assert!(error.contains("speed must be positive"), "{error}");
     assert!(!refused.exists(), "the refused call wrote a file");
 }
 
@@ -682,9 +659,7 @@ fn speed_ramp_curves_follow_the_shipped_profile_math() {
     let work = Work::new("ramp");
     let source = synth_movie(&work, "source.mp4");
     let src = footage::read(&source).unwrap();
-    // The curve as the product reads it: one object per point, each naming
-    // its own start and speed. A bare array would fall back to the default
-    // point on every entry and collapse the curve.
+    // Each point names a source time and a duration ratio.
     let curve = [(0.0_f64, 4.0_f64), (0.48, 1.0)];
     let points = json!([
         {"at_seconds": curve[0].0, "speed": curve[0].1},
@@ -851,19 +826,264 @@ fn non_mp4_containers_are_not_refused() {
 }
 
 #[test]
+fn agent_requests_share_defaults_and_isolate_failed_renders() {
+    let work = Work::new("agents");
+    let source = m2v_source(&work);
+    let clip = footage::read(&source).unwrap();
+    let server = Server::start(&work);
+    let catalog = server.rpc("mcp", "tools/list", json!({}));
+    let schema = &catalog["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "time_remap")
+        .unwrap()["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    let props = &schema["properties"];
+    assert_eq!(
+        props["speed_points"]["items"]["required"],
+        json!(["at_seconds", "speed"])
+    );
+    assert_eq!(
+        props["speed_points"]["items"]["additionalProperties"],
+        false
+    );
+    assert_eq!(props["interpolation"]["enum"], json!(["motion", "blend"]));
+    assert_eq!(props["source_path"]["type"], "string");
+    let session = server.rpc("acp", "session/new", json!({}));
+    let id = session["result"]["sessionId"].as_str().unwrap();
+    let prompt = |operation: &str, arguments: Value| {
+        let text = json!({"operation":operation, "arguments":arguments}).to_string();
+        server.rpc(
+            "acp",
+            "session/prompt",
+            json!({
+                "sessionId":id, "prompt":[{"type":"text","text":text}]
+            }),
+        )
+    };
+    let send = |message: &str, arguments: Value| {
+        let text = json!({"operation":"time_remap","arguments":arguments}).to_string();
+        server.rpc(
+            "a2a",
+            "message/send",
+            json!({"message":{
+                "kind":"message","role":"user","messageId":message,
+                "parts":[{"kind":"text","text":text}]
+            }}),
+        )
+    };
+    for (key, value) in [
+        ("speed", "0.5"),
+        ("interpolation", "blend"),
+        ("search_radius", "6"),
+        ("window_radius", "2"),
+    ] {
+        let setting = format!("time_remap.{key}");
+        let reply = prompt("settings_set", json!({"key":setting,"value":value}));
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        let stored = server.tool_direct("settings_get", json!({"key":setting}));
+        assert_eq!(
+            stored["value"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| stored["value"].to_string()),
+            value
+        );
+    }
+    let refused = work.file("refused.mp4");
+    let invalid =
+        json!({"source":source,"output":refused,"speed_points":[{"at_seconds":0,"speed":0}]});
+    for result in [
+        prompt("time_remap", invalid.clone()),
+        send("invalid", invalid),
+    ] {
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+        assert_eq!(
+            result["error"]["message"], "Invalid speed_points",
+            "{result}"
+        );
+        assert!(!refused.exists());
+    }
+    let acp = work.file("acp.mp4");
+    let reply = prompt("time_remap", json!({"source_path":source, "output":acp}));
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let receipt: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["video_frames"], 12);
+    assert_decodes(&acp, &clip, 12, 0);
+
+    let a2a = work.file("task.mp4");
+    let task = send(
+        "valid",
+        json!({"input":{"source":source, "output":a2a, "speed":1.5}}),
+    );
+    assert_eq!(task["result"]["status"]["state"], "completed", "{task}");
+    let retrieved = server.rpc("a2a", "tasks/get", json!({"id":task["result"]["id"]}));
+    let result = &retrieved["result"]["artifacts"][0]["parts"][0]["text"];
+    let receipt: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
+    assert_eq!(receipt["video_frames"], 36);
+    assert_eq!(receipt["output"], json!(a2a));
+    assert_decodes(&a2a, &clip, 36, 0);
+    let cli = work.file("cli.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source":source, "output":cli, "speed":1.5, "interpolation":"blend"}),
+    );
+    assert_eq!(
+        footage::read(&a2a).unwrap().frames,
+        footage::read(&cli).unwrap().frames
+    );
+    assert_eq!(server.rpc("mcp", "ping", json!({}))["result"], json!({}));
+    let caps = server.tool_direct("get_capabilities", json!({}));
+    assert!(caps["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == "time_remap"));
+}
+
+#[test]
+fn render_queue_retimes_all_soundtracks_with_the_saved_step() {
+    let work = Work::new("queue");
+    let source = work.file("two-tracks.mp4");
+    let mut clip = synth_clip(64, 32, 8, (25, 1), 48_000, 2, 15_360, 0);
+    clip.audio[0].name = "Main".into();
+    clip.audio[0].language = *b"eng";
+    let mut alternate = clip.audio[0].clone();
+    alternate.name = "Alternate".into();
+    alternate.language = *b"fra";
+    alternate.samples.iter_mut().for_each(|s| *s *= -1.0);
+    clip.audio.push(alternate);
+    footage::write(&source, &clip, 600).unwrap();
+    let step = json!([{"operation":"time_remap","speed":1.5,"interpolation":"blend"}]);
+    work.settings_json(&["--settings-set", &format!("pipeline.steps={step}")]);
+    let stored = work.settings_json(&["--settings-get", "pipeline.steps"]);
+    let steps: Value = serde_json::from_str(stored["value"].as_str().unwrap()).unwrap();
+    assert_eq!(steps, step);
+    let output = work.file("delivery.mp4");
+    let result = work.cli(
+        "render_queue",
+        json!({"action":"render","source":source,
+        "output":output,"steps":steps,"workers":1,"height":0,"bitrate_kbps":600}),
+    );
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["frames"], 12);
+    let decoded = footage::read(&output).unwrap();
+    assert_eq!(decoded.frames.len(), 12);
+    assert_eq!(decoded.audio.len(), 2);
+    assert_eq!(decoded.audio[0].name, "Main");
+    assert_eq!(decoded.audio[1].name, "Alternate");
+    assert_eq!(decoded.audio[1].language, *b"fra");
+    assert_ne!(decoded.audio[0].samples, decoded.audio[1].samples);
+    for track in decoded.audio {
+        assert_eq!(track.frames(), 23 * 1024);
+    }
+}
+
+#[test]
+fn audio_settings_follow_environment_and_request_precedence_across_resource_modes() {
+    let work = Work::new("resource-modes");
+    let source = work.file("source.wav");
+    wave(&source, 16);
+    work.settings_json(&["--settings-set", "time_remap.speed=2"]);
+    let run = |file: &str, speed: Option<f64>| {
+        let output = work.file(file);
+        let mut request = json!({"source":source,"output":output});
+        if let Some(value) = speed {
+            request["speed"] = json!(value);
+        }
+        let process = work
+            .command()
+            .env("DISC_LIBRARY_TIME_REMAP_SPEED", "0.5")
+            .args(["--time-remap", &request.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            process.status.success(),
+            "{}",
+            String::from_utf8_lossy(&process.stderr)
+        );
+        let result: Value = serde_json::from_slice(&process.stdout).unwrap();
+        let decoded = audio_mastering::read_wave(&output).unwrap();
+        assert_eq!(result["frames"], decoded.frames());
+        decoded
+    };
+    let standard = run("standard.wav", None);
+    assert_eq!(standard.frames(), 4096);
+    for mode in ["performance", "yolo"] {
+        work.settings_json(&["--settings-set", &format!("memory_budget.mode={mode}")]);
+        let track = run(&format!("{mode}.wav"), None);
+        assert_eq!(track.samples, standard.samples);
+    }
+    assert_eq!(run("explicit.wav", Some(1.5)).frames(), 12_288);
+}
+
+#[test]
+fn audio_curve_retimes_real_samples_without_a_video_track() {
+    let work = Work::new("audio-curve");
+    let source = work.file("original.wav");
+    wave(&source, 11);
+    let output = work.file("stretched.wav");
+    let points = json!([{"at_seconds":0,"speed":1},{"at_seconds":0.0625,"speed":2}]);
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source_path":source, "output":output,
+        "speed_points":points,"format":"wav"}),
+    );
+    // 3,000 input samples at a mean ratio of 1.5, then 5,192 at 2.
+    assert_eq!(receipt["frames"], 14_884);
+    assert_eq!(receipt["detail"]["speed_points"], points);
+    let decoded = audio_mastering::read_wave(&output).unwrap();
+    let original = audio_mastering::read_wave(&source).unwrap();
+    assert_eq!(
+        (decoded.frames(), decoded.channels, decoded.sample_rate),
+        (14_884, 2, 48_000)
+    );
+    for (out_frame, in_frame) in [(0, 0), (4500, 3000), (8500, 5000)] {
+        for channel in 0..2 {
+            assert!(
+                (decoded.samples[out_frame * 2 + channel]
+                    - original.samples[in_frame * 2 + channel])
+                    .abs()
+                    < 0.0001
+            );
+        }
+    }
+    let failed = work.file("invalid.wav");
+    let server = Server::start(&work);
+    let error = server.tool_fail(
+        "time_remap",
+        json!({"source":source,"output":failed,"speed_points":[null]}),
+    );
+    assert!(error.contains("Invalid speed point"), "{error}");
+    assert!(!failed.exists());
+    let second = work.file("second.wav");
+    server.tool_direct(
+        "time_remap",
+        json!({"source":source,"output":second,"speed_points":points}),
+    );
+    assert_eq!(fs::read(second).unwrap(), fs::read(output).unwrap());
+}
+
+#[test]
 fn strict_validation_refuses_before_writing_any_file() {
     let work = Work::new("validation");
     let source = synth_movie(&work, "source.mp4");
     let wav = work.file("audio.wav");
     wave(&wav, 0);
     let existing = work.file("existing.mp4");
-    footage::write(&existing, &synth_clip(64, 32, 4, (25, 1), 48_000, 2, 1024, 1), 600)
-        .unwrap();
+    footage::write(
+        &existing,
+        &synth_clip(64, 32, 4, (25, 1), 48_000, 2, 1024, 1),
+        600,
+    )
+    .unwrap();
 
     let mut refused = 0usize;
     let mut case = |input: Value, expected: &str| {
         refused += 1;
-        let target = work.file(&format!("refused-{refused}.out"));
+        let target = work.file(&format!("refused-{refused}.mp4"));
         let mut input = input;
         let output = {
             let object = input.as_object_mut().unwrap();
@@ -891,9 +1111,32 @@ fn strict_validation_refuses_before_writing_any_file() {
     };
 
     // Speed and curve validation, on the media path and the WAV path.
-    case(json!({"speed": 0.0}), "some time");
-    case(json!({"speed": -1.0}), "some time");
+    case(json!({"speed": 0.0}), "speed must be positive");
+    case(json!({"speed": -1.0}), "speed must be positive");
     case(json!({"speed": "fast"}), "Invalid speed");
+    case(json!({"speed": 1e30}), "Output duration overflow");
+    case(json!({"speed_points": [[0, 1]]}), "Invalid speed point");
+    case(
+        json!({"speed_points": [{"at_seconds": 0}]}),
+        "Invalid speed point",
+    );
+    case(
+        json!({"speed_points": [{"at_seconds": 0, "speed": 1, "extra": true}]}),
+        "Invalid speed point",
+    );
+    case(
+        json!({"speed_points": [{"at_seconds": 0, "speed": 1}, {"at_seconds": 9, "speed": 1}]}),
+        "Invalid speed point",
+    );
+    case(json!({"interpolation": 1}), "Unknown interpolation method");
+    case(
+        json!({"source_path": wav, "output": work.file("conflict.mp4")}),
+        "Conflicting source",
+    );
+    case(json!({"unknown": 1}), "Unknown time_remap field");
+    case(json!({"media": "yes"}), "Invalid media");
+    case(json!({"bitrate_kbps": -1}), "Invalid bitrate_kbps");
+    case(json!({"format": "wav"}), "requires MP4");
     case(
         json!({"speed_points": []}),
         "speed_points must not be empty",
@@ -920,7 +1163,10 @@ fn strict_validation_refuses_before_writing_any_file() {
     case(json!({"refinements": "4"}), "Invalid refinements");
     case(json!({"search_radius": true}), "Invalid search_radius");
     case(json!({"window_radius": 1.5}), "Invalid window_radius");
-    case(json!({"interpolation": "warp"}), "Unknown interpolation method");
+    case(
+        json!({"interpolation": "warp"}),
+        "Unknown interpolation method",
+    );
 
     // A fresh output path with an unsupported suffix is refused.
     case(
@@ -930,13 +1176,16 @@ fn strict_validation_refuses_before_writing_any_file() {
 
     // Missing and conflicting paths. The two collision cases name paths that
     // already exist for their own reasons, so only the refusal is the proof.
-    let bare = work.cli_fail("time_remap", &json!({"output": work.file("no-source.mp4")}).to_string());
-    refused += 1;
-    assert!(bare.contains("Missing source"), "{bare} (refusal #{refused})");
-    let no_output = work.cli_fail(
+    let bare = work.cli_fail(
         "time_remap",
-        &json!({"source": source}).to_string(),
+        &json!({"output": work.file("no-source.mp4")}).to_string(),
     );
+    refused += 1;
+    assert!(
+        bare.contains("Missing source"),
+        "{bare} (refusal #{refused})"
+    );
+    let no_output = work.cli_fail("time_remap", &json!({"source": source}).to_string());
     refused += 1;
     assert!(
         no_output.contains("Missing output"),
@@ -972,7 +1221,10 @@ fn strict_validation_refuses_before_writing_any_file() {
         wav_error.contains("speed must be positive"),
         "{wav_error} (refusal #{refused})"
     );
-    assert!(!wav_target.exists(), "the WAV path wrote a file before refusing");
+    assert!(
+        !wav_target.exists(),
+        "the WAV path wrote a file before refusing"
+    );
 
     // A malformed argument never reaches the operation at all.
     refused += 1;
@@ -981,7 +1233,12 @@ fn strict_validation_refuses_before_writing_any_file() {
         malformed.contains("Expected a JSON object"),
         "{malformed} (refusal #{refused})"
     );
-    assert_eq!(refused, 20, "every refusal case ran");
+    assert_eq!(refused, 31, "every refusal case ran");
+    let duplicate = work.cli_fail("time_remap", r#"{"speed":1,"speed":2}"#);
+    assert!(
+        duplicate.to_lowercase().contains("duplicate"),
+        "{duplicate}"
+    );
 
     // The same refusals over the served bridge.
     let server = Server::start(&work);
@@ -991,7 +1248,10 @@ fn strict_validation_refuses_before_writing_any_file() {
         json!({"source": source, "output": bridge_out, "interpolation": "warp"}),
     );
     assert!(error.contains("Unknown interpolation method"), "{error}");
-    assert!(!bridge_out.exists(), "the bridge wrote a file before refusing");
+    assert!(
+        !bridge_out.exists(),
+        "the bridge wrote a file before refusing"
+    );
     let error = server.tool_fail(
         "time_remap",
         json!({"source": source, "output": work.file("bridge-refused-2.mp4"), "speed": "fast"}),
@@ -1012,7 +1272,11 @@ fn settings_registry_configures_time_remap_at_runtime() {
     assert_eq!(set["value"], json!(8));
     let got = work.settings_json(&["--settings-get", "time_remap.refinements"]);
     assert_eq!(got["value"], json!(8));
-    assert_ne!(got["origin"], json!("BuiltInDefault"), "the save did not stick");
+    assert_ne!(
+        got["origin"],
+        json!("BuiltInDefault"),
+        "the save did not stick"
+    );
 
     // The descriptor's rule and type refuse the rest: the range refuses a
     // negative value by name, the integer type refuses non-numeric text.
@@ -1029,10 +1293,7 @@ fn settings_registry_configures_time_remap_at_runtime() {
     );
     let (video, audio) = expected_counts(&src, None, 2.0);
     let implicit = work.file("saved-default.mp4");
-    let receipt = work.cli(
-        "time_remap",
-        json!({"source": source, "output": implicit}),
-    );
+    let receipt = work.cli("time_remap", json!({"source": source, "output": implicit}));
     assert_eq!(
         receipt["video_frames"],
         json!(video),
@@ -1062,26 +1323,17 @@ fn settings_registry_configures_time_remap_at_runtime() {
     );
     assert_eq!(set["key"], json!("time_remap.refinements"));
     assert_eq!(set["value"], json!(6));
-    let got = server.tool_direct(
-        "settings_get",
-        json!({"key": "time_remap.refinements"}),
-    );
+    let got = server.tool_direct("settings_get", json!({"key": "time_remap.refinements"}));
     assert_eq!(got["key"], json!("time_remap.refinements"));
     assert_eq!(got["value"], json!(6));
 
     // Over the CLI a saved default that smuggles a request field is refused
     // at set time, before anything persists; the good default survives.
     let error = work.settings_fail(&["--settings-set", "time_remap={\"source\":\"somewhere\"}"]);
-    assert!(
-        error.contains("not as a saved default"),
-        "{error}"
-    );
+    assert!(error.contains("not as a saved default"), "{error}");
     let (video, audio) = expected_counts(&src, None, 2.0);
     let after = work.file("after-refused-default.mp4");
-    let receipt = work.cli(
-        "time_remap",
-        json!({"source": source, "output": after}),
-    );
+    let receipt = work.cli("time_remap", json!({"source": source, "output": after}));
     assert_eq!(
         receipt["video_frames"],
         json!(video),
@@ -1089,20 +1341,45 @@ fn settings_registry_configures_time_remap_at_runtime() {
     );
     assert_eq!(receipt["audio_frames"], json!(audio));
 
-    // Over the served bridge the same set persists without the operation
-    // check, so the refusal moves to the next operation.
-    let set = server.tool_direct(
-        "settings_set",
-        json!({"key": "time_remap", "value": "{\"source\":\"somewhere\"}"}),
-    );
-    assert_eq!(set["key"], json!("time_remap"));
-    let smuggled = work.file("smuggled.mp4");
-    let error = work.cli_fail(
+    // All entry points must refuse invalid defaults before persistence.
+    let before = fs::read(work.file("studio.json")).unwrap();
+    for (key, value) in [
+        ("time_remap", r#"{"source":"somewhere"}"#),
+        ("time_remap", r#"{"speed_points":[null]}"#),
+        ("time_remap", r#"{"speed":0}"#),
+        ("time_remap", r#"{"interpolation":"warp"}"#),
+        ("time_remap", r#"{"refinements":4294967296}"#),
+        ("time_remap", r#"{"speed":1,"speed":2}"#),
+        ("time_remap.speed", "0"),
+        ("time_remap.interpolation", "warp"),
+        ("time_remap.window_radius", "-1"),
+        ("time_remap.search_radius", "4294967296"),
+        ("time_remap.refinements", "4294967296"),
+        (
+            "pipeline.steps",
+            r#"[{"operation":"time_remap","speed_points":[]}]"#,
+        ),
+    ] {
+        work.settings_fail(&["--settings-set", &format!("{key}={value}")]);
+        let refused = server.call_raw("settings_set", json!({"key": key, "value": value}));
+        assert_eq!(refused["isError"], true, "{key}={value}: {refused}");
+        assert_eq!(fs::read(work.file("studio.json")).unwrap(), before);
+    }
+    let after = work.file("after-rejection.mp4");
+    let result = server.tool_direct("time_remap", json!({"source_path":source, "output":after}));
+    assert_eq!(result["video_frames"], video);
+    assert_decodes(&after, &src, video, audio);
+    work.settings_json(&[
+        "--settings-set",
+        r#"time_remap={"speed_points":[{"at_seconds":0,"speed":2}]}"#,
+    ]);
+    let output = work.file("constant-over-curve.mp4");
+    let result = work.cli(
         "time_remap",
-        &json!({"source": source, "output": smuggled}).to_string(),
+        json!({"source":source, "output":output, "speed":0.5}),
     );
-    assert!(error.contains("not as a saved default"), "{error}");
-    assert!(!smuggled.exists(), "the refused default wrote a file");
+    assert_eq!(result["video_frames"], 12);
+    assert_eq!(footage::read(&output).unwrap().frames.len(), 12);
 }
 
 // ---------------------------------------------------------------------------

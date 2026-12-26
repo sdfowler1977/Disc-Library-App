@@ -3691,6 +3691,9 @@ mod engine_cli {
     }
 }
 
+#[path = "../src/virtual_camera.rs"]
+mod streaming_backend;
+
 /// The capture leaf modules the multi-monitor geometry lives in.
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]

@@ -3891,6 +3891,24 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "time_remap" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64().or_else(|| resp["frames"].as_u64()) {
+                let tracks = resp["audio_tracks"].as_u64().unwrap_or_default();
+                let unit = if tracks == 1 { "track" } else { "tracks" };
+                lines.push(format!("{frames} audio frames   ·   {tracks} {unit}"));
+            }
+            if let Some(rate) = resp["sample_rate"].as_u64() {
+                lines.push(format!("{rate} Hz   ·   {} channels", resp["channels"]));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4212,6 +4230,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    remap_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -4257,6 +4276,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
+            remap_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -5305,6 +5325,13 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
+                if self.operation.kind == "time_remap" && field == "speed_points" {
+                    let mut points = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    points.push(OperationValue::Object(row.clone()));
+                    let mut options = serde_json::Map::new();
+                    options.insert(field.clone(), OperationValue::Array(points));
+                    crate::sound::validate_remap_options(&options)?;
+                }
                 self.operation
                     .rows
                     .entry(field)
@@ -5365,6 +5392,13 @@ impl App {
                 "render"
             };
             self.operation.fields.clear();
+            // Defaults are hints only. Leaving a field untouched lets the
+            // engine resolve current settings again at execution time.
+            self.operation.remap_defaults = if value == "time_remap" {
+                crate::engine_cli::operation_input(value, "{}", true)?
+            } else {
+                OperationValue::Null
+            };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
             if value == "disc_mastering" {
@@ -5907,6 +5941,17 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
+        let hint = if self.operation.kind == "time_remap" {
+            let defaults = &self.operation.remap_defaults;
+            match key {
+                "speed" if defaults["speed_points"].is_array() => "Saved curve".to_owned(),
+                _ if defaults[key].is_number() => format!("Default   {}", defaults[key]),
+                "search_radius" | "window_radius" | "bitrate_kbps" => "Automatic".to_owned(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else {
+            "Click to enter".to_owned()
+        };
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -5923,7 +5968,7 @@ impl App {
             35,
             &format!("op:field:{key}"),
             if value.is_empty() {
-                "Click to enter"
+                &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -6447,6 +6492,11 @@ impl App {
             }
         }
         let action_rows = actions.len().div_ceil(action_cols) as i32;
+        if self.operation.kind == "time_remap" {
+            c.txt(x + 24, 233, width - 48,
+                "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
+                14, false, SOFT);
+        }
         let top = if self.operation.kind == "transport_srt" {
             316
         } else if action_rows > 1 {
@@ -6501,7 +6551,12 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let label = if self.operation.kind == "time_remap" {
+                    "Speed points".to_owned()
+                } else {
+                    key.replace('_', " ")
+                };
+                c.txt(fx, fy, col, &label, 14, true, SOFT);
                 self.btn(
                     c,
                     fx,
@@ -6533,7 +6588,12 @@ impl App {
                     },
                 );
             } else if kind == "choice" {
-                c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let label = if self.operation.kind == "time_remap" {
+                    "Interpolation".to_owned()
+                } else {
+                    key.replace('_', " ")
+                };
+                c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
                 if key == "output_format" {
                     // The format cycle presents the codec layer's canonical
@@ -6617,7 +6677,11 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if self.operation.field(key) == *choice {
+                        if self.operation.field(key) == *choice
+                            || (self.operation.kind == "time_remap"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.remap_defaults[key] == *choice)
+                        {
                             2
                         } else {
                             0
@@ -6625,7 +6689,18 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "speed" => "Duration ratio",
+                        "refinements" => "Motion refinements",
+                        "bitrate_kbps" => "Bitrate (kbps)",
+                        "search_radius" => "Search radius (px)",
+                        "window_radius" => "Window radius (px)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -8147,6 +8222,98 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn time_remap_panel_uses_live_defaults_and_explicit_edits() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remap-panel");
+        let source = data.path.join("original.m2v");
+        let output = data.path.join("retimed.mp4");
+        fs::write(&source, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 8,
+            telecined: false, letterboxed: false, luma_level: 100,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("cfg:open_nle").unwrap();
+        let items = app.settings_category_keys(3);
+        for field in ["speed", "interpolation", "refinements", "search_radius", "window_radius"] {
+            assert!(items.iter().any(|row| row.key == format!("time_remap.{field}")));
+        }
+        for action in [
+            r#"cfg:set:time_remap:{"speed":2,"interpolation":"motion","refinements":6}"#,
+            "cfg:set:time_remap.refinements:8", "cfg:set:time_remap.search_radius:7",
+        ] {
+            app.action(action).unwrap();
+        }
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for action in [
+            r#"cfg:set:time_remap:{"source":"redirect.mp4"}"#,
+            "cfg:set:time_remap.speed:0", "cfg:set:time_remap.interpolation:invalid",
+            "cfg:set:time_remap.refinements:4294967296",
+        ] {
+            assert!(app.action(action).is_err());
+            assert_eq!(fs::read(&settings).unwrap(), saved);
+        }
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:field:speed", "op:list:speed_points", "op:field:refinements",
+            "op:field:search_radius", "op:field:window_radius", "op:field:bitrate_kbps",
+            "op:choice:interpolation:motion", "op:choice:interpolation:blend", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert_eq!(app.operation.remap_defaults["refinements"], 8);
+        assert_eq!(app.operation.remap_defaults["search_radius"], 7);
+        assert!(app.operation.remap_defaults.get("window_radius").is_none());
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("speed", "1.5"), ("refinements", "2"), ("bitrate_kbps", "600"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:interpolation:blend").unwrap();
+        let request = app.operation.payload().unwrap();
+        let resolved = crate::engine_cli::operation_input("time_remap", &request, true).unwrap();
+        assert_eq!(resolved["speed"], 1.5);
+        assert_eq!(resolved["refinements"], 2);
+        assert_eq!(resolved["interpolation"], "blend");
+        assert_eq!(resolved["bitrate_kbps"], 600);
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["video_frames"], 12);
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 12);
+        let lines = operation_result_lines("time_remap", Some(result), "").unwrap().0;
+        assert!(lines.iter().any(|line| line.contains("12 video frames")));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        if let Some(path) = std::env::var_os("DISC_REMAP_PANEL_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+
+        let before = fs::read(&output).unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("new path"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.preview.is_none());
+        assert_eq!(fs::read(&output).unwrap(), before);
+        app.action("op:list:speed_points").unwrap();
+        app.action("op:cell:at_seconds").unwrap();
+        app.input("0");
+        assert!(app.action("op:row").is_err());
+        app.action("op:cell:speed").unwrap();
+        app.input("0.5");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.operation.output = data.path.join("curve.mp4").to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["video_frames"], 4);
+        let steps = serde_json::json!([{"operation":"time_remap","speed":0.5}]);
+        let delivered = crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps).unwrap();
+        assert_eq!(delivered["steps"][0]["frames"], 4);
+        assert_eq!(delivered["frames"], 4);
     }
 
     #[test]
