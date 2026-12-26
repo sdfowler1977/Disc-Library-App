@@ -550,6 +550,7 @@ const TEMPORAL_STRENGTH: f32 = 0.25;
 /// baseline; `describe` says what happened truthfully.
 pub struct Engine {
     enlargement_backend: Option<String>,
+    model_used: bool,
     plan: Plan,
     backend: Option<AiBackend>,
     model: Option<sr_engine::SrModel>,
@@ -626,6 +627,7 @@ impl Engine {
             route,
             note: String::new(),
             enlargement_backend: None,
+            model_used: false,
             os_accel: disc_os_ffi::accel::summary(),
             temporal: sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH),
             execution,
@@ -644,6 +646,18 @@ impl Engine {
 
     pub fn route(&self) -> Route {
         self.route
+    }
+
+    /// Path that produced the last successful frame, including a reused
+    /// frame. The configured backend alone is not evidence of execution.
+    pub(crate) fn frame_route(&self) -> &'static str {
+        if self.model_used {
+            "model"
+        } else if self.enlargement_backend.is_some() {
+            "hardware"
+        } else {
+            "software"
+        }
     }
 
     /// The plan the engine was built for.
@@ -695,6 +709,7 @@ impl Engine {
     fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
         self.note.clear();
         self.enlargement_backend = None;
+        self.model_used = false;
         let mut model_failed = false;
         if let Some(model) = &self.model {
             let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
@@ -716,6 +731,7 @@ impl Engine {
                 });
             match scaled {
                 Ok(out) => {
+                    self.model_used = true;
                     return Ok(out);
                 }
                 Err(e) => {
@@ -1623,6 +1639,7 @@ mod tests {
             Engine::open(liar.to_str().unwrap(), None, plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
+        assert_eq!(engine.frame_route(), "software");
         assert_eq!(out, frame);
         let text = engine.describe();
         assert!(text.contains("AI backend"), "{text}");
@@ -1648,6 +1665,7 @@ mod tests {
             Engine::open("missing-backend", Some(&path), plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
+        assert_eq!(engine.frame_route(), "model");
         assert_eq!(out.len(), 4 * 4 * 3);
         // The top-left 2x2 block must match pixel (0,0) = (10,20,30).
         assert_eq!(&out[0..3], &[10, 20, 30]);

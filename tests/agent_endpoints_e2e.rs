@@ -193,6 +193,149 @@ fn call(port: u16, key: &str, path: &str, method: &str, params: Value) -> Value 
 }
 
 #[test]
+fn relocated_upscaler_shares_profiles_across_cli_mcp_acp_and_a2a() {
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    const OP: &str = "hevc_av1_upscale_sr";
+    let (reloc, _serve, port, key, _) =
+        start_relocated_serve_with_setup("upscale", [true; 3], |data| {
+            let settings = data.join("settings");
+            let mut text = std::fs::read_to_string(&settings).unwrap();
+            text.push_str("\nadv.accelerator=cpu\n");
+            std::fs::write(settings, text).unwrap();
+        });
+    let dir = &reloc.0;
+    let cli = |flag: &str, input: &str| {
+        Command::new(dir.join(Path::new(BIN).file_name().unwrap()))
+            .current_dir(dir)
+            .env("DISC_LIBRARY_DATA", dir.join("data"))
+            .args([flag, input])
+            .output()
+            .unwrap()
+    };
+    let source = dir.join("clip.m2v");
+    std::fs::write(
+        &source,
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 32,
+            height: 16,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 2,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 112,
+        }),
+    )
+    .unwrap();
+    let defaults = json!({"codec":"av1","width":96,"height":48,"qp":21,"denoise":false});
+    let save = cli("--settings-set", &format!("{OP}={defaults}"));
+    assert!(
+        save.status.success(),
+        "{}",
+        String::from_utf8_lossy(&save.stderr)
+    );
+    let first = dir.join("first.mp4");
+    let input = json!({"source":source,"output":first,"scale":2});
+    let output = cli("--hevc-av1-upscale-sr", &input.to_string());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["codec"], "av1");
+    assert_eq!(result["width"], 64);
+    assert_eq!(result["height"], 32);
+    assert_eq!(result["qp"], 21);
+    assert_eq!(result["denoise"], false);
+    let original = std::fs::read(&first).unwrap();
+    let duplicate = format!(
+        r#"{{"source":{},"output":{},"overwrite":false,"overwrite":true}}"#,
+        input["source"], input["output"]
+    );
+    let rejected = cli("--hevc-av1-upscale-sr", &duplicate);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Duplicate JSON key"));
+
+    let mcp = |args: Value| {
+        call(
+            port,
+            &key,
+            "/mcp",
+            "tools/call",
+            json!({"name": OP, "arguments": args}),
+        )["result"]
+            .clone()
+    };
+    assert_eq!(mcp(input)["isError"], true);
+    assert_eq!(mcp(json!({"input":duplicate}))["isError"], true);
+    assert_eq!(std::fs::read(&first).unwrap(), original);
+    assert_eq!(
+        call(port, &key, "/mcp", "ping", json!({}))["result"],
+        json!({})
+    );
+    let second = dir.join("second.mkv");
+    let reply = mcp(
+        json!({"input":{"source":first,"output":second,"codec":"hevc",
+        "width":80,"qp":17,"denoise":true}}),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let body = &reply["structuredContent"];
+    assert_eq!(body["height"], 40);
+    assert_eq!(body["codec"], "hevc");
+    assert_eq!(body["denoise"], true);
+    assert_eq!(body["qp"], 17);
+
+    let session = call(port, &key, "/acp", "session/new", json!({"cwd":dir}));
+    let third = dir.join("third.mkv");
+    let command = json!({"operation":OP,"arguments":{"source":second,"output":third}});
+    let acp = call(
+        port,
+        &key,
+        "/acp",
+        "session/prompt",
+        json!({
+            "sessionId":session["result"]["sessionId"],
+            "prompt":[{"type":"text","text":command.to_string()}]
+        }),
+    );
+    let body: Value = serde_json::from_str(
+        acp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{acp}")),
+    )
+    .unwrap();
+    assert_eq!(body["codec"], "av1");
+    assert_eq!(body["width"], 96);
+    assert_eq!(body["height"], 48);
+
+    let last = dir.join("last.mp4");
+    let command = json!({"operation":OP,"arguments":{
+        "source":third,"output":last,"codec":"hevc","scale":1
+    }});
+    let task = call(
+        port,
+        &key,
+        "/a2a",
+        "message/send",
+        json!({"message":{
+            "kind":"message","role":"user","messageId":"movie",
+            "parts":[{"kind":"text","text":command.to_string()}]
+        }}),
+    );
+    let body: Value = serde_json::from_str(
+        task["result"]["artifacts"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{task}")),
+    )
+    .unwrap();
+    assert_eq!(body["codec"], "hevc");
+    assert_eq!(body["frames"], 2);
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&last).unwrap();
+    assert_eq!(tracks[0].codec, "hvc1");
+    assert_eq!((tracks[0].width, tracks[0].height), (96, 48));
+}
+
+#[test]
 fn relocated_binary_serves_mcp_acp_and_a2a_together() {
     let (reloc, _serve, port, key, advertised) =
         start_relocated_serve("all-three", [true, true, true]);

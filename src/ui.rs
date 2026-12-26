@@ -946,17 +946,21 @@ impl App {
         self.page = Page::Preview;
         let stats = std::sync::Arc::new(media::PreviewAudio::default());
         self.preview_audio = stats.clone();
-        let audio_path = path.clone();
-        thread::spawn(move || {
-            if let Err(e) = media::preview_audio(&audio_path, &stats) {
-                eprintln!("Preview audio: {e}");
-            }
-        });
+        let upscaled = self.operation.previewing && self.operation.kind == "hevc_av1_upscale_sr";
+        if !upscaled {
+            let audio_path = path.clone();
+            let audio_stats = stats.clone();
+            thread::spawn(move || {
+                if let Err(e) = media::preview_audio(&audio_path, &audio_stats) {
+                    eprintln!("Preview audio: {e}");
+                }
+            });
+        }
         thread::spawn(move || {
             let mut prev = 0;
             let mut last = Instant::now();
             let mut asked = false;
-            let result = media::preview(&path, |p, size, ms| {
+            let present = |p: Vec<u32>, size: (u32, u32), ms: i64| {
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
@@ -980,7 +984,12 @@ impl App {
                 let ok = tx.send(Ok((p, size, ms))).is_ok();
                 last = Instant::now();
                 ok
-            });
+            };
+            let result = if upscaled {
+                crate::hevc_av1_upscale_sr::preview(&path, &stats, present)
+            } else {
+                media::preview(&path, present)
+            };
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
             }

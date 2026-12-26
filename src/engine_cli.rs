@@ -4898,6 +4898,7 @@ pub fn help() -> String {
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--hevc-av1-upscale-sr   '{"source":"source.m2v","output":"movie.mkv","scale":2,"codec":"av1","qp":16}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 --disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
@@ -5634,7 +5635,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "hevc_av1_upscale_sr"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5712,7 +5713,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "hevc_av1_upscale_sr") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5787,6 +5788,17 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if name == "hevc_av1_upscale_sr" {
+            // Scale and dimensions are alternate descriptions of one target.
+            // A one-axis request derives its companion from the source, never
+            // from an unrelated saved geometry.
+            let geometry = ["width", "height", "scale"];
+            let has_target = geometry.iter().any(|key| explicit.contains_key(*key));
+            for (key, value) in saved_map {
+                if !has_target || !geometry.contains(&key.as_str()) {
+                    fields.insert(key, value);
+                }
+            }
         } else if gui && name == "restore_presets" {
             for (k, v) in saved_map {
                 if !named_request_keys.iter().any(|named| named == &k) {

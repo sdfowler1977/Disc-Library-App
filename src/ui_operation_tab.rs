@@ -3887,9 +3887,9 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
 
 fn format_hevc_av1_upscale_sr_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
-    let codec = response["codec"].as_str().unwrap_or("hevc").to_ascii_uppercase();
-    let container = response["container"].as_str().unwrap_or("mp4");
-    let route = response["route"].as_str().unwrap_or("software");
+    let codec = response["codec"].as_str().unwrap_or("unknown").to_ascii_uppercase();
+    let container = response["container"].as_str().unwrap_or("unknown");
+    let route = response["route"].as_str().unwrap_or("unknown");
     let sw = response["source_width"].as_u64().unwrap_or(0);
     let sh = response["source_height"].as_u64().unwrap_or(0);
     let w = response["width"].as_u64().unwrap_or(0);
@@ -3912,6 +3912,12 @@ fn format_hevc_av1_upscale_sr_lines(response: &OperationValue) -> Vec<String> {
         ),
     );
     let video_bytes = response["video_bytes"].as_u64().unwrap_or(0);
+    if let Some(qp) = response["qp"].as_i64() {
+        push_wrapped(
+            &mut lines,
+            format!("QP {qp}  ·  Denoise {}  ·  Sharpen {}", response["denoise"], response["sharpen"]),
+        );
+    }
     let audio_bytes = response["audio_bytes"].as_u64().unwrap_or(0);
     push_wrapped(
         &mut lines,
@@ -4262,6 +4268,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    field_hints: BTreeMap<String, String>,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -4307,6 +4314,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
+            field_hints: BTreeMap::new(),
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -4616,6 +4624,18 @@ impl OperationPanel {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
     }
+    fn field_hint(&self, key: &str) -> &str {
+        // Entering any target replaces the whole saved geometry, including
+        // a saved second dimension. Hints never become explicit inputs.
+        let target = ["scale", "width", "height"];
+        if self.kind == "hevc_av1_upscale_sr"
+            && target.contains(&key)
+            && target.iter().any(|name| !self.field(name).is_empty())
+        {
+            return "Click to enter";
+        }
+        self.field_hints.get(key).map(String::as_str).unwrap_or("Click to enter")
+    }
     fn field(&self, key: &str) -> &str {
         match key {
             "source" => &self.source,
@@ -4662,6 +4682,13 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
+        if self.kind == "hevc_av1_upscale_sr" {
+            // A settings change after opening the panel must never silently
+            // enable overwrite or change the filter switches for this run.
+            for key in ["denoise", "sharpen", "overwrite"] {
+                values.insert(key.into(), self.effective_bool(key).into());
+            }
+        }
         let restore_presets_tape_mode = self.kind == "restore_presets"
             && !self.action_explicit
             && ["preset", "width", "height", "target", "ask"]
@@ -5415,6 +5442,7 @@ impl App {
                 "render"
             };
             self.operation.fields.clear();
+            self.operation.field_hints.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
             if value == "disc_mastering" {
@@ -5501,21 +5529,27 @@ impl App {
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
             }
-            // The upscaler codes with denoise and sharpen on unless the saved
-            // operation turns them off, and it never replaces an existing
-            // output unless the saved operation turns overwrite on; seed the
-            // toggles so the panel does not show a state the engine never
-            // runs in.
+            // Seed the panel from the same validated defaults as headless
+            // requests. Every switch remains editable for this run.
             if value == "hevc_av1_upscale_sr" {
-                let settings = crate::engine_cli::runtime_settings()?;
-                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for (key, default_on) in [("denoise", true), ("sharpen", true), ("overwrite", false)] {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
-                        self.operation.configured_bools.insert(key.into());
+                let configured = crate::engine_cli::operation_input(value, "{}", true)?;
+                for key in ["scale", "width", "height", "qp", "bitrate_kbps"] {
+                    if key == "scale" && (configured["width"].is_number() || configured["height"].is_number()) {
+                        continue;
                     }
-                    self.operation.bool_defaults.insert(key.into(), configured.get(key).and_then(|value| value.as_bool()).unwrap_or(default_on));
+                    if let Some(number) = configured.get(key).filter(|v| v.is_number()) {
+                        self.operation.field_hints.insert(key.into(), format!("Default {number}"));
+                    }
+                }
+                self.operation.fields.insert(
+                    "codec".into(),
+                    configured["codec"].as_str().unwrap_or("hevc").into(),
+                );
+                for (key, default_on) in [("denoise", true), ("sharpen", true), ("overwrite", false)] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "audio_track_splitter" {
@@ -5974,6 +6008,7 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
+        let hint = self.operation.field_hint(key).to_owned();
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -5990,7 +6025,7 @@ impl App {
             35,
             &format!("op:field:{key}"),
             if value.is_empty() {
-                "Click to enter"
+                &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -6051,7 +6086,11 @@ impl App {
                                 })
                                 .map(PathBuf::from)
                                 .filter(|p| {
-                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                                    p.extension().is_some_and(|e| {
+                                        e.eq_ignore_ascii_case("mp4")
+                                            || (self.operation.kind == "hevc_av1_upscale_sr"
+                                                && e.eq_ignore_ascii_case("mkv"))
+                                    })
                                 });
                         }
                         if let Some(id) = job["id"].as_u64() {
@@ -11109,6 +11148,90 @@ mod operation_tests {
             "op:row invalid numeric input must clear last_response"
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
+    }
+
+    #[test]
+    fn hevc_av1_panel_keeps_explicit_choices_and_previews_the_encoded_file() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("upscale-panel");
+        crate::overrides::save_accelerator_options("cpu", 256, 16, 16.667).unwrap();
+        let defaults =
+            r#"{"width":128,"height":72,"codec":"av1","qp":23,"denoise":false,"overwrite":true}"#;
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            format!("hevc_av1_upscale_sr={defaults}"),
+        ])
+        .unwrap();
+        let source = data.path.join("clip.m2v");
+        let output = data.path.join("movie.mkv");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 32,
+                height: 16,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 2,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 110,
+            }),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:hevc_av1_upscale_sr").unwrap();
+        assert_eq!(app.operation.field("codec"), "av1");
+        assert_eq!(app.operation.field_hint("width"), "Default 128");
+        assert_eq!(app.operation.field_hint("height"), "Default 72");
+        assert_eq!(app.operation.field_hint("qp"), "Default 23");
+        assert!(app.operation.effective_bool("overwrite"));
+        assert!(!app.operation.effective_bool("denoise"));
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:toggle:denoise").unwrap();
+        app.action("op:choice:codec:hevc").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("scale", "2"),
+            ("qp", "18"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        assert_eq!(app.operation.field_hint("width"), "Click to enter");
+        assert_eq!(app.operation.field_hint("height"), "Click to enter");
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect("encoded movie");
+        assert_eq!(result["codec"], "hevc");
+        assert_eq!(result["qp"], 18);
+        assert_eq!(result["denoise"], true);
+        assert_eq!(result["width"], 64);
+        assert_eq!(result["height"], 32);
+        assert_eq!(result["frames_by_route"]["software"], 2);
+        assert!(app.hits.iter().any(|h| h.action == "op:preview"));
+        app.action("op:preview").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.viewport.stats().published == 0 {
+            app.poll();
+            assert!(
+                app.prev_error.is_empty() && Instant::now() < deadline,
+                "{}",
+                app.prev_error
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.action("close").unwrap();
+        let original = fs::read(&output).unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("Refusing to overwrite"),
+            "{}",
+            app.operation.result
+        );
+        assert!(app.operation.preview.is_none());
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(&output).unwrap(), original);
     }
 
     #[test]

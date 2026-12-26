@@ -16,6 +16,19 @@ Pure-Rust, zero-third-party-binary optical disc intake (DVD-Video & Blu-ray AACS
   - **Broadcast Protocols & Direct Stream Ingest (`--stream-ingest` + Desktop GUI + Studio Network Source)**: OS-native TLS 1.2/1.3 (`TlsStream`), Adobe RTMP 1.0 / RTMPS / **Enhanced RTMP v2 (`hvc1` / `av01`)** + AAC-LC, SRT, pure-Rust **WHIP (RFC 9725)** WebRTC sub-second ingest with **H.264 / HEVC (RFC 7798) / AV1 OBU RTP**, full-band 48 kHz stereo **Opus (RFC 6716 CELT)** + PCMU fallback, **RFC 3711 SRTCP** + **RTCP NACK/PLI/FIR/REMB/TWCC** live congestion control, simultaneous multi-destination simulcast, and pure-Rust **Direct Stream Capture Engine** (**HLS** AES-128-CBC + discontinuity episode auto-split, **MPEG-DASH**, **RTSP/RTP**, **MPEG-TS** HTTP/UDP + DRM Black-Frame Guard + Movies/TV organizer) wired into the `[Stream URL]` GUI and Studio `SourceKind::NetworkStream`.
   - **Hardware Verification & Packaging**: Built-in pure-Rust **`--hw-verify`** live hardware matrix & micro-benchmark harness, turnkey **QNAP QTS/QuTS hero QPKG** (`packaging/qnap/`), and modernized **Linux x86_64 & aarch64 (DGX Spark / dual-RTX)** systemd packaging (`packaging/linux/`, `Install Linux.sh`).
 
+## HEVC and AV1 upscaling
+
+Open **Operations → HEVC/AV1 upscaler**, select a source, and enter an output ending in `.mp4` or `.mkv`. Select the codec and scale, then choose **Run operation**. **Preview output** shows the encoded movie.
+
+```sh
+disc-library --settings-set 'hevc_av1_upscale_sr={"codec":"av1","denoise":true,"qp":16}'
+disc-library --hevc-av1-upscale-sr '{"source":"capture.mkv","output":"movie.mp4","scale":2}'
+```
+
+The MCP tool and the ACP and A2A operation use the name `hevc_av1_upscale_sr` and the same request fields. An explicit `width`, `height`, or `scale` replaces the saved geometry for that run. A single dimension preserves the source aspect ratio. Both output dimensions must be even and at least as large as the source. The encoder keeps the soundtracks as AAC. Use `qp` for picture quantization and `bitrate_kbps` for audio.
+
+Provide `source`, `output`, and optional model `weights` with each request. The default profile is HEVC at twice the source size. Existing files are protected unless `overwrite` is enabled. The result reports the profile, dimensions, track count, and the processing route used for each frame group.
+
 ## Quick Build & Verification
 
 See **[Build.md](Build.md)** for full Windows ARM64/x64 and Linux x86_64/ARM64 build, cross-check, and test instructions.

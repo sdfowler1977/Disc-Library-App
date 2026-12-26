@@ -12,9 +12,9 @@ use crate::hevc_av1::{self, Av1IntraKnobs, DecodedPicture, HevcIntraKnobs};
 use crate::media_pipeline::{aac, color, mp4};
 use crate::upscale_rust::{Engine, Plan, Route, MAX_DIM};
 use serde_json::{json, Map, Value};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The sample rates the AAC encoder names in its AudioSpecificConfig. A
 /// soundtrack at any other rate is resampled to 48 kHz rather than coded
@@ -112,7 +112,7 @@ fn output_container_for_path(path: &Path) -> Result<OutputContainer, String> {
 /// Validate an output path when the request explicitly asks to overwrite: no
 /// `..` traversal, no control characters, no `source == output` aliasing, a
 /// directory is refused, and the parent must be a real non-symlink directory.
-/// An existing regular file, hardlink, or symbolic link target is allowed to
+/// An existing regular file, hardlink, or symbolic link entry is allowed to
 /// be replaced, which is the only difference from
 /// `crate::tape_media::validate_new_output_path`.
 fn validate_overwrite_target(output: &Path, source: &Path) -> Result<(), String> {
@@ -129,9 +129,7 @@ fn validate_overwrite_target(output: &Path, source: &Path) -> Result<(), String>
             output.display()
         ));
     }
-    if let (Ok(abs_src), Ok(abs_out)) =
-        (std::path::absolute(source), std::path::absolute(output))
-    {
+    if let (Ok(abs_src), Ok(abs_out)) = (std::path::absolute(source), std::path::absolute(output)) {
         if abs_src == abs_out {
             return Err(format!(
                 "Refusing to overwrite source path with output: {}",
@@ -146,6 +144,17 @@ fn validate_overwrite_target(output: &Path, source: &Path) -> Result<(), String>
                     "Output path must not be a directory: {}",
                     output.display()
                 ));
+            }
+            if !meta.is_file() && !meta.is_symlink() {
+                return Err("Output must be a regular file or a replaceable link".into());
+            }
+            // An ancestor alias can name the original source directory.
+            // Replacing the final link itself is safe, following it is not.
+            if !meta.is_symlink()
+                && source.canonicalize().map_err(|e| e.to_string())?
+                    == output.canonicalize().map_err(|e| e.to_string())?
+            {
+                return Err("Refusing to overwrite source path with output".into());
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -179,6 +188,45 @@ fn validate_overwrite_target(output: &Path, source: &Path) -> Result<(), String>
         ));
     }
     Ok(())
+}
+
+/// Keep the recorder and its recovery sibling off the destination path until
+/// both the mux and the codec configuration have succeeded. The directory is
+/// private and on the same filesystem as the final name.
+struct StagedMovie(PathBuf);
+
+impl StagedMovie {
+    fn new(output: &Path) -> Result<Self, String> {
+        let directory = output.with_file_name(format!(".movie-{}", crate::queue::id()));
+        let builder = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&directory)
+            .map_err(|e| format!("Movie staging: {e}"))?;
+        Ok(Self(directory.join("movie")))
+    }
+
+    fn publish(self, output: &Path, source: &Path, overwrite: bool) -> Result<(), String> {
+        if overwrite {
+            validate_overwrite_target(output, source)?;
+            fs::rename(&self.0, output).map_err(|e| format!("{}: {e}", output.display()))
+        } else {
+            crate::queue::publish(&self.0, output)
+        }
+    }
+}
+
+impl Drop for StagedMovie {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 fn parse_non_empty_path(value: &Value, field: &str, missing: &str) -> Result<String, String> {
@@ -257,8 +305,7 @@ fn parse_qp(value: &Value) -> Result<i32, String> {
 fn parse_bitrate_kbps(value: &Value) -> Result<u32, String> {
     let Some(bits) = value.as_i64() else {
         if let Some(u) = value.as_u64() {
-            return u32::try_from(u)
-                .map_err(|_| "bitrate_kbps is beyond the encoder".to_owned());
+            return u32::try_from(u).map_err(|_| "bitrate_kbps is beyond the encoder".to_owned());
         }
         return Err("bitrate_kbps must be a positive integer".to_owned());
     };
@@ -309,26 +356,16 @@ pub(crate) fn validate_request_map(values: &Map<String, Value>) -> Result<(), St
         }
         match key.as_str() {
             "source" => {
-                let _ = parse_non_empty_path(
-                    value,
-                    "source",
-                    "The operation needs a source picture",
-                )?;
+                let _ =
+                    parse_non_empty_path(value, "source", "The operation needs a source picture")?;
             }
             "output" => {
-                let out = parse_non_empty_path(
-                    value,
-                    "output",
-                    "The operation needs an output path",
-                )?;
+                let out =
+                    parse_non_empty_path(value, "output", "The operation needs an output path")?;
                 let _ = output_container_for_path(Path::new(&out))?;
             }
             "weights" => {
-                let _ = parse_non_empty_path(
-                    value,
-                    "weights",
-                    "weights must be a non-empty path",
-                )?;
+                let _ = parse_non_empty_path(value, "weights", "weights must be a non-empty path")?;
             }
             _ => validate_option_field(key, value)?,
         }
@@ -384,19 +421,13 @@ fn parse_request(x: &Value) -> Result<ParsedRequest, String> {
     }
     let source = match map.get("source") {
         None => return Err("The operation needs a source picture".to_owned()),
-        Some(value) => parse_non_empty_path(
-            value,
-            "source",
-            "The operation needs a source picture",
-        )?,
+        Some(value) => {
+            parse_non_empty_path(value, "source", "The operation needs a source picture")?
+        }
     };
     let output = match map.get("output") {
         None => return Err("The operation needs an output path".to_owned()),
-        Some(value) => parse_non_empty_path(
-            value,
-            "output",
-            "The operation needs an output path",
-        )?,
+        Some(value) => parse_non_empty_path(value, "output", "The operation needs an output path")?,
     };
     let container = output_container_for_path(Path::new(&output))?;
     let scale = match map.get("scale") {
@@ -549,8 +580,17 @@ pub fn operation(x: &Value) -> Result<Value, String> {
     }
 
     let (cw, ch) = resolve_target_dimensions(sw, sh, req.width, req.height, req.scale)?;
+    if cw < sw || ch < sh {
+        return Err(format!(
+            "Upscale target {cw}x{ch} is below the source resolution {sw}x{sh}"
+        ));
+    }
     let plan = Plan::validate(sw as u64, sh as u64, cw as u64, ch as u64)?;
 
+    if let Some(weights) = &req.weights {
+        crate::tape_media::validate_regular_source_path(Path::new(weights))
+            .map_err(|e| format!("weights: {e}"))?;
+    }
     let mut engine = Engine::open(
         &req.backend,
         req.weights.as_deref().map(Path::new),
@@ -565,6 +605,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
 
     let mut video_samples: Vec<Vec<u8>> = Vec::with_capacity(clip.frames.len());
     let mut video_bytes = 0u64;
+    let mut routes = std::collections::BTreeMap::new();
     let mut config: Option<Vec<u8>> = None;
     for (index, frame) in clip.frames.iter().enumerate() {
         if frame.len() != plan.frame_bytes() {
@@ -575,15 +616,24 @@ pub fn operation(x: &Value) -> Result<Value, String> {
             ));
         }
         let scaled = engine.upscale_frame(frame)?;
+        *routes.entry(engine.frame_route()).or_insert(0usize) += 1;
         if scaled.len() != plan.out_bytes() {
             return Err("The picture engine returned a picture of the wrong size".to_owned());
         }
         let (y, u, v) = color::rgb24_to_yuv420p(&scaled, cw, ch)?;
-        let picture = DecodedPicture { width: cw, height: ch, y, u, v };
+        let picture = DecodedPicture {
+            width: cw,
+            height: ch,
+            y,
+            u,
+            v,
+        };
         let sample = if req.av1 {
             let encode = hevc_av1::encode_av1_intra(&picture, &av1_knobs)?;
             if index == 0 {
-                config = Some(hevc_av1::build_av1c_from_sequence_header(&encode.sequence_header)?);
+                config = Some(hevc_av1::build_av1c_from_sequence_header(
+                    &encode.sequence_header,
+                )?);
             }
             // AV1-in-ISOBMFF / Matroska samples carry raw OBUs with
             // `obu_has_size_field = 1` and no four-byte length prefix.
@@ -612,11 +662,18 @@ pub fn operation(x: &Value) -> Result<Value, String> {
     // none is replaced by silence.
     let mut encoded_audio: Vec<EncodedAudioTrack> = Vec::with_capacity(clip.audio.len());
     let mut audio_bytes = 0u64;
-    for (index, soundtrack) in clip.audio.iter().enumerate() {
+    for (index, soundtrack) in footage::ordered_soundtracks(&clip.audio)
+        .into_iter()
+        .enumerate()
+    {
         let pcm: Vec<i16> = soundtrack
             .samples
             .iter()
-            .map(|value| (f64::from(*value) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+            .map(|value| {
+                (f64::from(*value) * 32767.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16
+            })
             .collect();
         let sample_rate = if AAC_SAMPLE_RATES.contains(&soundtrack.sample_rate) {
             soundtrack.sample_rate
@@ -626,7 +683,12 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         let pcm = if soundtrack.sample_rate == sample_rate {
             pcm
         } else {
-            aac::resample_pcm_i16(&pcm, soundtrack.channels, soundtrack.sample_rate, sample_rate)
+            aac::resample_pcm_i16(
+                &pcm,
+                soundtrack.channels,
+                soundtrack.sample_rate,
+                sample_rate,
+            )
         };
         let channels = u16::try_from(soundtrack.channels)
             .map_err(|_| "The soundtrack has too many channels".to_owned())?;
@@ -658,9 +720,10 @@ pub fn operation(x: &Value) -> Result<Value, String> {
     }
 
     let fps = (clip.fps.0.max(1), clip.fps.1.max(1));
+    let staged = StagedMovie::new(out_path)?;
     let duration_ms = match req.container {
         OutputContainer::Mp4 => write_mp4(
-            out_path,
+            &staged.0,
             req.av1,
             cw as u32,
             ch as u32,
@@ -670,7 +733,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
             &encoded_audio,
         )?,
         OutputContainer::Matroska => write_matroska(
-            out_path,
+            &staged.0,
             req.av1,
             cw as u32,
             ch as u32,
@@ -681,14 +744,17 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         )?,
     };
 
-    let route = match engine.route() {
+    let configured_route = match engine.route() {
         Route::AiBackend => "ai_backend",
         Route::Model => "model",
         Route::Software => "software",
     };
     let (profile, level) = if req.av1 {
         let record = hevc_av1::parse_av1c(&config)?;
-        (format!("av1 profile {}", record.profile), record.level_index as i64)
+        (
+            format!("av1 profile {}", record.profile),
+            record.level_index as i64,
+        )
     } else {
         let record = hevc_av1::parse_hvcc(&config)?;
         (
@@ -696,6 +762,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
             record.profile_tier_level.level_idc as i64,
         )
     };
+    staged.publish(out_path, src_path, req.overwrite)?;
     Ok(json!({
         "operation": "hevc_av1_upscale_sr",
         "source": req.source,
@@ -704,7 +771,12 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         "codec": if req.av1 { "av1" } else { "hevc" },
         "profile": profile,
         "level": level,
-        "route": route,
+        "qp": req.qp,
+        "denoise": req.denoise,
+        "sharpen": req.sharpen,
+        "route": if routes.len() == 1 { engine.frame_route() } else { "mixed" },
+        "configured_route": configured_route,
+        "frames_by_route": routes,
         "source_width": sw,
         "source_height": sh,
         "width": cw,
@@ -715,6 +787,147 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         "audio_bytes": audio_bytes,
         "duration_ms": duration_ms,
     }))
+}
+
+/// Preview the independently coded pictures written by this operation on
+/// both hosts. Only one decoded picture is retained by the producer.
+pub(crate) fn preview(
+    path: &Path,
+    stats: &crate::media::PreviewAudio,
+    mut present: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
+) -> Result<(), String> {
+    use crate::media_pipeline::{self, aac_lc, mkv, scale};
+    use std::sync::atomic::Ordering::Relaxed;
+    const END_MS: u64 = 30_000;
+    let topology = media_pipeline::active_topology(false);
+    let mut frames = 0;
+    let mut picture = |codec: &str, config: &[u8], sample: Vec<u8>, ms: u64, levels: &[u32]| {
+        let decoded = match codec {
+            "av01" | "V_AV1" => {
+                let record = hevc_av1::parse_av1c(config)?;
+                hevc_av1::decode_av1_sample(&record.config_obus, &sample)?
+            }
+            "hvc1" | "hev1" | "V_MPEGH/ISO/HEVC" => {
+                let (_, _, mut pictures) = hevc_av1::decode_hevc_hvcc_samples(config, &[sample])?;
+                pictures.pop().ok_or("Missing HEVC picture")?
+            }
+            _ => return Err(format!("Unexpected preview codec {codec}")),
+        };
+        let DecodedPicture {
+            width,
+            height,
+            y,
+            u,
+            v,
+        } = decoded;
+        let (w, h) = media_pipeline::fit(width, height);
+        let (y, u, v) = if (w, h) == (width, height) {
+            (y, u, v)
+        } else {
+            scale::upscale_yuv420p(&topology, &y, &u, &v, width, height, w, h)
+        };
+        frames += 1;
+        stats.recent_peak.store(
+            levels.get((ms / 10) as usize).copied().unwrap_or(0),
+            Relaxed,
+        );
+        let pixels = media_pipeline::to_rgba(&y, &u, &v, w, h);
+        Ok::<_, String>(present(pixels, (w as u32, h as u32), ms as i64))
+    };
+    let mut levels = Vec::new();
+    let mut meter = |samples: Vec<Vec<u8>>, channels: u16, rate: u32| {
+        let pcm = aac_lc::decode_audio_with_rate(&samples, usize::from(channels), rate)?;
+        let window = (rate as usize * usize::from(channels) / 100).max(1);
+        levels.extend(pcm.chunks(window).map(|samples| {
+            let peak = samples.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            (peak * 32768.0).round() as u32
+        }));
+        stats.samples.store(pcm.len() as u64, Relaxed);
+        stats
+            .peak
+            .store(levels.iter().copied().max().unwrap_or(0), Relaxed);
+        Ok::<_, String>(())
+    };
+    let sound = match output_container_for_path(path)? {
+        OutputContainer::Mp4 => {
+            let tracks = mp4::read_tracks(path)?;
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .ok_or("No preview video")?;
+            if video.timescale == 0 || video.sizes.len() != video.sample_durations.len() {
+                return Err("Invalid preview video clock".into());
+            }
+            let mut file = File::open(path).map_err(|e| e.to_string())?;
+            let sound = tracks.iter().find(|t| t.is_audio()).map(|track| {
+                let count = (track.sample_rate as usize * 30).div_ceil(1024);
+                let samples = (0..track.sizes.len().min(count))
+                    .map(|i| mp4::read_sample(&mut file, track, i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                meter(samples, track.channels, track.sample_rate)
+            });
+            let mut ticks = 0u64;
+            for (i, &delta) in video.sample_durations.iter().enumerate() {
+                let ms = ticks * 1000 / u64::from(video.timescale);
+                if ms >= END_MS {
+                    break;
+                }
+                let sample = mp4::read_sample(&mut file, video, i)?;
+                if !picture(&video.codec, &video.avcc_record, sample, ms, &levels)? {
+                    break;
+                }
+                ticks += u64::from(delta);
+            }
+            sound
+        }
+        OutputContainer::Matroska => {
+            let movie = mkv::read_mkv_media(path)?;
+            let video = movie
+                .tracks
+                .iter()
+                .find(|t| t.track_type == 1)
+                .ok_or("No preview video")?;
+            let sound = movie
+                .tracks
+                .iter()
+                .find(|t| t.track_type == 2)
+                .map(|track| {
+                    let samples = movie
+                        .blocks
+                        .iter()
+                        .filter(|b| b.track_number == track.track_number && b.pts_ms < END_MS)
+                        .map(|b| b.data.clone())
+                        .collect();
+                    meter(samples, track.channels, track.sample_rate)
+                });
+            for block in movie
+                .blocks
+                .into_iter()
+                .filter(|b| b.track_number == video.track_number)
+            {
+                if block.pts_ms >= END_MS
+                    || !picture(
+                        &video.codec_id,
+                        &video.codec_private,
+                        block.data,
+                        block.pts_ms,
+                        &levels,
+                    )?
+                {
+                    break;
+                }
+            }
+            sound
+        }
+    };
+    if let Some(Err(reason)) = sound {
+        eprintln!("Preview audio: {reason}");
+    }
+    stats.done.store(true, Relaxed);
+    if frames == 0 {
+        return Err("No preview pictures".into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,7 +942,11 @@ fn write_mp4(
     audio_tracks: &[EncodedAudioTrack],
 ) -> Result<u64, String> {
     let (clock, picture_ticks) = mp4::delayed_rate(fps.0, fps.1, 0)?;
-    let (video_codec, config_box) = if av1 { (*b"av01", *b"av1C") } else { (*b"hvc1", *b"hvcC") };
+    let (video_codec, config_box) = if av1 {
+        (*b"av01", *b"av1C")
+    } else {
+        (*b"hvc1", *b"hvcC")
+    };
     let mut tracks = Vec::with_capacity(1 + audio_tracks.len());
     tracks.push(Track::picture_with_codec(
         width,
@@ -753,7 +970,8 @@ fn write_mp4(
         tracks.push(track);
     }
 
-    let mut recorder = Recorder::create(path, &tracks)?;
+    let file = File::create_new(path).map_err(|e| e.to_string())?;
+    let mut recorder = Recorder::create_with_file(path, file, &tracks)?;
     for sample in video_samples {
         recorder.add_sample(
             0,
@@ -847,10 +1065,9 @@ fn write_matroska(
     ebml.extend(ebml_uint(&[0x42, 0x87], 4)?); // DocTypeVersion
     ebml.extend(ebml_uint(&[0x42, 0x85], 2)?); // DocTypeReadVersion
 
-    let video_duration_ms = (video_samples.len() as u128 * 1_000 * u128::from(fps.1)
-        / u128::from(fps.0)) as u64;
-    let duration_f64 =
-        video_samples.len() as f64 * 1_000.0 * f64::from(fps.1) / f64::from(fps.0);
+    let video_duration_ms =
+        (video_samples.len() as u128 * 1_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+    let duration_f64 = video_samples.len() as f64 * 1_000.0 * f64::from(fps.1) / f64::from(fps.0);
     let default_duration_ns =
         (1_000_000_000u128 * u128::from(fps.1) / u128::from(fps.0)).max(1) as u64;
 
@@ -923,8 +1140,8 @@ fn write_matroska(
         is_key: bool,
         data: &'a [u8],
     }
-    let total_packets = video_samples.len()
-        + audio_tracks.iter().map(|t| t.frames.len()).sum::<usize>();
+    let total_packets =
+        video_samples.len() + audio_tracks.iter().map(|t| t.frames.len()).sum::<usize>();
     let mut packets: Vec<MkvPacket<'_>> = Vec::with_capacity(total_packets);
     for (index, sample) in video_samples.iter().enumerate() {
         let pts_ms = (index as u128 * 1_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
@@ -951,7 +1168,7 @@ fn write_matroska(
     }
     packets.sort_by_key(|packet| (packet.pts_ms, packet.track_number));
 
-    let mut file = File::create(path).map_err(|e| e.to_string())?;
+    let mut file = File::create_new(path).map_err(|e| e.to_string())?;
     file.write_all(&ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml)?)
         .map_err(|e| e.to_string())?;
     let segment_size_at = file.stream_position().map_err(|e| e.to_string())? + 4;
@@ -1008,7 +1225,7 @@ fn write_matroska(
     file.seek(SeekFrom::Start(segment_size_at))
         .map_err(|e| e.to_string())?;
     file.write_all(&size_bytes).map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     Ok(video_duration_ms)
 }
 
@@ -1061,14 +1278,16 @@ mod tests {
     use crate::media_pipeline::types::MediaTags;
     use std::path::PathBuf;
 
-    /// A scratch directory inside the work tree, unique to this process.
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
-            .join(format!("upscale-sr-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("the scratch directory is created");
-        dir
+    fn scratch_dir(
+        tag: &str,
+    ) -> (
+        std::sync::RwLockWriteGuard<'static, ()>,
+        crate::overrides::TestDataDir,
+    ) {
+        let lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new(tag);
+        crate::overrides::save_accelerator_options("cpu", 256, 16, 16.667).unwrap();
+        (lock, data)
     }
 
     /// A real three-picture clip carrying two soundtracks, the shape every
@@ -1112,13 +1331,8 @@ mod tests {
     /// Write the source container the operation reads.
     fn write_source(dir: &Path, tag: &str) -> PathBuf {
         let path = dir.join(format!("source-{tag}.mkv"));
-        crate::container_input::write(
-            &path,
-            &source_clip(64, 48),
-            400,
-            &MediaTags::default(),
-        )
-        .expect("the source container is written");
+        crate::container_input::write(&path, &source_clip(64, 48), 400, &MediaTags::default())
+            .expect("the source container is written");
         path
     }
 
@@ -1145,12 +1359,72 @@ mod tests {
         );
     }
 
+    fn assert_preview(output: &Path) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let audio = crate::media::PreviewAudio::default();
+        let mut times = Vec::new();
+        preview(output, &audio, |pixels, shape, ms| {
+            assert_eq!(shape, (128, 96));
+            assert_eq!(pixels.len(), 128 * 96);
+            assert!(pixels.iter().any(|&pixel| pixel != pixels[0]));
+            times.push(ms);
+            times.len() < 2
+        })
+        .unwrap();
+        assert_eq!(
+            times,
+            [0, 40],
+            "preview must follow the movie clock and stop on cancellation"
+        );
+        assert!(audio.done.load(Relaxed));
+        assert!(audio.samples.load(Relaxed) > 0);
+        assert!(audio.peak.load(Relaxed) > 0);
+        assert!(audio.recent_peak.load(Relaxed) > 0);
+    }
+
+    #[test]
+    fn preferred_main_audio_keeps_its_own_pcm_and_never_defaults_to_commentary() {
+        let (_lock, data) = scratch_dir("soundtrack-selection");
+        let mut clip = source_clip(64, 48);
+        clip.audio[0].language = *b"eng";
+        clip.audio[0].name = "English commentary".into();
+        clip.audio[1].language = *b"fra";
+        clip.audio[1].name = "French".into();
+        let source = data.path.join("source.mkv");
+        crate::container_input::write(&source, &clip, 400, &MediaTags::default()).unwrap();
+        let output = data.path.join("output.mp4");
+        run(&source, &output, json!({"codec":"av1"}));
+        let tracks = read_tracks(&output).unwrap();
+        let audio: Vec<_> = tracks.iter().filter(|track| track.is_audio()).collect();
+        assert_eq!(audio.len(), 2);
+        assert_eq!(
+            (audio[0].name.as_str(), audio[0].language),
+            ("French", *b"fra")
+        );
+        assert_eq!((audio[0].channels, audio[0].sample_rate), (1, 44_100));
+        assert!(audio[0].enabled);
+        assert_eq!(audio[1].name, "English commentary");
+        assert_eq!((audio[1].channels, audio[1].sample_rate), (2, 48_000));
+        assert!(!audio[1].enabled);
+
+        clip.audio[0].name = "English".into();
+        assert_eq!(footage::ordered_soundtracks(&clip.audio)[0].name, "English");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "disc.preferred_languages=fra".into(),
+        ])
+        .unwrap();
+        assert_eq!(footage::ordered_soundtracks(&clip.audio)[0].name, "French");
+    }
+
     #[test]
     fn the_hevc_profile_upscales_and_keeps_every_soundtrack() {
-        let dir = scratch_dir("hevc");
-        let source = write_source(&dir, "hevc");
+        let (_lock, data) = scratch_dir("hevc");
+        let dir = &data.path;
+        let source = write_source(dir, "hevc");
         let output = dir.join("out-hevc.mp4");
         let result = run(&source, &output, json!({"codec": "hevc", "scale": 2}));
+        assert_preview(&output);
 
         assert_eq!(result["operation"], "hevc_av1_upscale_sr");
         assert_eq!(result["container"], "mp4");
@@ -1168,7 +1442,10 @@ mod tests {
         // The file reads back as a real MP4: one HEVC picture track at the
         // upscaled geometry and both soundtracks as AAC with their samples.
         let tracks = read_tracks(&output).expect("the output reads as an MP4");
-        let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .expect("a picture track");
         assert_eq!(video.codec, "hvc1");
         assert_eq!((video.width, video.height), (128, 96));
         assert_eq!(video.sizes.len(), 3);
@@ -1199,20 +1476,28 @@ mod tests {
 
     #[test]
     fn the_av1_profile_upscales_and_keeps_every_soundtrack() {
-        let dir = scratch_dir("av1");
-        let source = write_source(&dir, "av1");
+        let (_lock, data) = scratch_dir("av1");
+        let dir = &data.path;
+        let source = write_source(dir, "av1");
         let output = dir.join("out-av1.mp4");
         let result = run(&source, &output, json!({"codec": "av1", "scale": 2}));
+        assert_preview(&output);
 
         assert_eq!(result["container"], "mp4");
         assert_eq!(result["codec"], "av1");
         assert_eq!(result["profile"], "av1 profile 0");
         assert_eq!(result["level"], 8);
-        assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(128), Some(96)));
+        assert_eq!(
+            (result["width"].as_u64(), result["height"].as_u64()),
+            (Some(128), Some(96))
+        );
         assert_eq!(result["audio_tracks"], 2);
 
         let tracks = read_tracks(&output).expect("the output reads as an MP4");
-        let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .expect("a picture track");
         assert_eq!(video.codec, "av01");
         assert_eq!((video.width, video.height), (128, 96));
         assert_eq!(video.sizes.len(), 3);
@@ -1229,12 +1514,14 @@ mod tests {
 
     #[test]
     fn mkv_outputs_write_real_matroska_for_hevc_and_av1() {
-        let dir = scratch_dir("mkv");
-        let source = write_source(&dir, "mkv");
+        let (_lock, data) = scratch_dir("mkv");
+        let dir = &data.path;
+        let source = write_source(dir, "mkv");
 
         for (codec, name) in [("hevc", "out-hevc.mkv"), ("av1", "out-av1.mkv")] {
             let output = dir.join(name);
             let result = run(&source, &output, json!({"codec": codec, "scale": 2}));
+            assert_preview(&output);
             assert_eq!(result["container"], "mkv");
             assert_eq!(result["codec"], codec);
             assert_eq!(
@@ -1244,7 +1531,11 @@ mod tests {
 
             // Must begin with the EBML magic header, never ISO-BMFF `ftyp`.
             let bytes = std::fs::read(&output).expect("mkv exists");
-            assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{name} must be EBML Matroska");
+            assert_eq!(
+                &bytes[..4],
+                &[0x1A, 0x45, 0xDF, 0xA3],
+                "{name} must be EBML Matroska"
+            );
             assert!(
                 !bytes.windows(4).take(64).any(|w| w == b"ftyp"),
                 "{name} must never carry MP4 ftyp header"
@@ -1268,8 +1559,9 @@ mod tests {
 
     #[test]
     fn unsupported_output_containers_are_refused_without_writing_a_file() {
-        let dir = scratch_dir("bad-container");
-        let source = write_source(&dir, "bad-container");
+        let (_lock, data) = scratch_dir("bad-container");
+        let dir = &data.path;
+        let source = write_source(dir, "bad-container");
         for bad_name in ["out.webm", "out.avi", "out.mov", "out.wav", "out_no_ext"] {
             let output = dir.join(bad_name);
             let error = crate::engine_cli::operation(
@@ -1286,14 +1578,18 @@ mod tests {
                 error.contains(".mp4") && error.contains(".mkv"),
                 "unexpected error for {bad_name}: {error}"
             );
-            assert!(!output.exists(), "refused output {bad_name} must not be created");
+            assert!(
+                !output.exists(),
+                "refused output {bad_name} must not be created"
+            );
         }
     }
 
     #[test]
     fn strict_validation_refuses_unknown_null_wrong_type_and_odd_dimensions() {
-        let dir = scratch_dir("strict-val");
-        let source = write_source(&dir, "strict-val");
+        let (_lock, data) = scratch_dir("strict-val");
+        let dir = &data.path;
+        let source = write_source(dir, "strict-val");
         let output = dir.join("out.mp4");
         let base = |extra: Value| -> Result<Value, String> {
             let mut req = json!({
@@ -1322,6 +1618,15 @@ mod tests {
         assert!(base(json!({"width": 68})).is_err());
         assert!(base(json!({"scale": 0})).is_err());
         assert!(base(json!({"scale": -2.0})).is_err());
+        assert!(base(json!({"scale": 0.5}))
+            .unwrap_err()
+            .contains("source resolution"));
+        assert!(base(json!({"width": 64, "height": 32}))
+            .unwrap_err()
+            .contains("source resolution"));
+        assert!(base(json!({"weights": dir.join("missing")}))
+            .unwrap_err()
+            .contains("weights"));
         assert!(base(json!({"scale": "2"})).is_err());
         assert!(base(json!({"codec": ""})).is_err());
         assert!(base(json!({"codec": null})).is_err());
@@ -1340,26 +1645,34 @@ mod tests {
         assert!(base(json!({"backend": "prog \"unclosed"})).is_err());
         assert!(base(json!({"weights": ""})).is_err());
         assert!(base(json!({"weights": null})).is_err());
-        assert!(!output.exists(), "no output file may be created on validation failure");
+        assert!(
+            !output.exists(),
+            "no output file may be created on validation failure"
+        );
     }
 
     #[test]
     fn an_explicit_width_keeps_the_source_aspect() {
-        let dir = scratch_dir("width");
-        let source = write_source(&dir, "width");
+        let (_lock, data) = scratch_dir("width");
+        let dir = &data.path;
+        let source = write_source(dir, "width");
         let output = dir.join("out-width.mp4");
         let result = run(&source, &output, json!({"width": 96, "codec": "av1"}));
         assert_eq!(result["width"], 96);
         assert_eq!(result["height"], 72);
         let tracks = read_tracks(&output).expect("the output reads as an MP4");
-        let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .expect("a picture track");
         assert_eq!((video.width, video.height), (96, 72));
     }
 
     #[test]
     fn the_operation_refuses_a_profile_it_does_not_carry() {
-        let dir = scratch_dir("refusal");
-        let source = write_source(&dir, "refusal");
+        let (_lock, data) = scratch_dir("refusal");
+        let dir = &data.path;
+        let source = write_source(dir, "refusal");
         let output = dir.join("out.mp4");
         let error = crate::engine_cli::operation(
             "hevc_av1_upscale_sr",
@@ -1377,7 +1690,8 @@ mod tests {
 
     #[test]
     fn the_operation_refuses_a_source_that_carries_no_pictures() {
-        let dir = scratch_dir("silent");
+        let (_lock, data) = scratch_dir("silent");
+        let dir = &data.path;
         let sound_only = dir.join("sound-only.wav");
         let track = Soundtrack::new(
             48_000,
@@ -1408,8 +1722,9 @@ mod tests {
 
     #[test]
     fn an_existing_output_is_refused_unless_overwrite_is_explicit() {
-        let dir = scratch_dir("overwrite");
-        let source = write_source(&dir, "overwrite");
+        let (_lock, data) = scratch_dir("overwrite");
+        let dir = &data.path;
+        let source = write_source(dir, "overwrite");
         let output = dir.join("out-overwrite.mp4");
         run(&source, &output, json!({"codec": "hevc", "scale": 2}));
         assert!(output.exists());
@@ -1437,14 +1752,18 @@ mod tests {
         );
         assert_eq!(result["codec"], "hevc");
         let tracks = read_tracks(&output).expect("the replaced output reads as an MP4");
-        let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .expect("a picture track");
         assert_eq!((video.width, video.height), (128, 96));
     }
 
     #[test]
     fn parent_directory_traversal_is_refused_with_and_without_overwrite() {
-        let dir = scratch_dir("traversal");
-        let source = write_source(&dir, "traversal");
+        let (_lock, data) = scratch_dir("traversal");
+        let dir = &data.path;
+        let source = write_source(dir, "traversal");
         let output = dir.join("..").join("out-traversal.mp4");
         for extra in [json!({}), json!({"overwrite": true})] {
             let mut req = json!({
@@ -1457,10 +1776,7 @@ mod tests {
             }
             let error = crate::engine_cli::operation("hevc_av1_upscale_sr", &req.to_string())
                 .expect_err("the '..' output must be refused");
-            assert!(
-                error.contains("parent directory traversal"),
-                "{error}"
-            );
+            assert!(error.contains("parent directory traversal"), "{error}");
         }
         assert!(!output.exists(), "the traversed output must not be created");
 
@@ -1475,18 +1791,16 @@ mod tests {
             .to_string(),
         )
         .expect_err("the '..' source must be refused");
-        assert!(
-            error.contains("parent directory traversal"),
-            "{error}"
-        );
+        assert!(error.contains("parent directory traversal"), "{error}");
     }
 
     #[test]
     #[cfg(unix)]
     fn a_symlink_output_is_refused_unless_overwrite_is_explicit() {
         use std::os::unix::fs::symlink;
-        let dir = scratch_dir("sym-out");
-        let source = write_source(&dir, "sym-out");
+        let (_lock, data) = scratch_dir("sym-out");
+        let dir = &data.path;
+        let source = write_source(dir, "sym-out");
         let victim = dir.join("victim.mp4");
         std::fs::write(&victim, b"sentinel").expect("the victim file is written");
         let output = dir.join("out-sym.mp4");
@@ -1513,30 +1827,59 @@ mod tests {
             "the symlink target must not be written through"
         );
 
-        // With overwrite explicit the path is written through: the crash-safe
-        // MP4 recorder replaces the link entry with the finished file, so the
-        // contract is that the output path carries the upscaled picture.
+        // Overwrite replaces only the link entry, preserving the target.
         let result = run(
             &source,
             &output,
             json!({"codec": "hevc", "scale": 2, "overwrite": true}),
         );
         assert_eq!(result["codec"], "hevc");
-        std::fs::symlink_metadata(&output).expect("the output path exists");
+        assert!(fs::symlink_metadata(&output).unwrap().is_file());
+        assert_eq!(fs::read(&victim).unwrap(), b"sentinel");
         let tracks = read_tracks(&output).expect("the output now carries the MP4");
         let video = tracks
             .iter()
             .find(|track| track.is_video())
             .expect("a picture track");
         assert_eq!((video.width, video.height), (128, 96));
+        let mkv = dir.join("out-sym.mkv");
+        symlink(&source, &mkv).unwrap();
+        let before = fs::read(&source).unwrap();
+        run(&source, &mkv, json!({"codec":"av1", "overwrite":true}));
+        assert!(fs::symlink_metadata(&mkv).unwrap().is_file());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(footage::read(&mkv).unwrap().width, 128);
+    }
+
+    #[test]
+    fn staged_publication_does_not_clobber_a_late_arrival_or_linked_source() {
+        let (_lock, data) = scratch_dir("publish");
+        let dir = &data.path;
+        let source = write_source(dir, "publish");
+        let before = fs::read(&source).unwrap();
+        let output = dir.join("out.mp4");
+        let staged = StagedMovie::new(&output).unwrap();
+        let path = staged.0.clone();
+        fs::write(&path, b"unfinished").unwrap();
+        fs::hard_link(&source, &output).unwrap();
+        assert!(staged.publish(&output, &source, false).is_err());
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(fs::read(&output).unwrap(), before);
+        let recovery = dir.join("out.mp4.recovering");
+        fs::write(&recovery, b"unrelated").unwrap();
+        run(&source, &output, json!({"overwrite":true}));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&recovery).unwrap(), b"unrelated");
+        assert_eq!(footage::read(&output).unwrap().width, 128);
     }
 
     #[test]
     #[cfg(unix)]
     fn a_symlink_source_is_refused() {
         use std::os::unix::fs::symlink;
-        let dir = scratch_dir("sym-src");
-        let source = write_source(&dir, "sym-src");
+        let (_lock, data) = scratch_dir("sym-src");
+        let dir = &data.path;
+        let source = write_source(dir, "sym-src");
         let linked = dir.join("linked.mkv");
         symlink(&source, &linked).expect("the source symlink is created");
         let output = dir.join("out-sym-src.mp4");
@@ -1559,8 +1902,9 @@ mod tests {
 
     #[test]
     fn source_and_output_aliasing_is_refused_with_and_without_overwrite() {
-        let dir = scratch_dir("alias");
-        let source = write_source(&dir, "alias");
+        let (_lock, data) = scratch_dir("alias");
+        let dir = &data.path;
+        let source = write_source(dir, "alias");
         for extra in [json!({}), json!({"overwrite": true})] {
             let mut req = json!({
                 "source": source.display().to_string(),
@@ -1580,10 +1924,34 @@ mod tests {
         assert!(source.exists(), "the aliased source must survive");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_protects_ancestor_aliases_and_special_files() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let (_lock, data) = scratch_dir("movie-alias");
+        let dir = data.path.join("real/footage");
+        fs::create_dir_all(&dir).unwrap();
+        let source = write_source(&dir, "alias");
+        let alias = data.path.join("alias");
+        symlink(data.path.join("real"), &alias).unwrap();
+        let original = fs::read(&source).unwrap();
+        let output = alias.join("footage").join(source.file_name().unwrap());
+        let socket = data.path.join("socket.mkv");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        for path in [&output, &socket] {
+            assert!(
+                operation(&json!({"source": source, "output": path, "overwrite": true})).is_err()
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    }
+
     #[test]
     fn a_directory_output_is_refused_even_with_overwrite() {
-        let dir = scratch_dir("dir-out");
-        let source = write_source(&dir, "dir-out");
+        let (_lock, data) = scratch_dir("dir-out");
+        let dir = &data.path;
+        let source = write_source(dir, "dir-out");
         let output = dir.join("out-dir.mp4");
         std::fs::create_dir(&output).expect("the directory output is created");
         for (extra, expected) in [

@@ -195,9 +195,8 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                     }
                     pictures
                 }
-                // The PCM subset decoder refuses anything but PCM pictures;
-                // the pictures this product writes are coded by its own
-                // intra coder, which decodes the samples instead.
+                // Retain the general HEVC reader and handle the intra
+                // encoder's own sample syntax when that reader declines it.
                 Err(_) => decode_intra_hevc_samples(video, &samples)?,
             }
         } else if video.codec == "av01" {
@@ -916,6 +915,38 @@ fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Select the primary soundtrack before declaring the tracks to a muxer.
+/// Keep the selected samples and their descriptors together. Encoded streams
+/// passed through by the caller already have an explicit order.
+pub(crate) fn ordered_soundtracks(audio: &[Soundtrack]) -> Vec<&Soundtrack> {
+    let mut tracks: Vec<_> = audio.iter().collect();
+    if tracks.len() < 2 {
+        return tracks;
+    }
+    let languages: Vec<_> = crate::playback::preferred_languages()
+        .iter()
+        .map(|lang| disc_library::audio_codecs::normalize_language_code(lang))
+        .filter(|code| code != b"und")
+        .collect();
+    let secondary = |track: &&Soundtrack| {
+        let name = track.name.to_ascii_lowercase();
+        name.contains("commentary")
+            || name.contains("audio description")
+            || name.contains("descriptive audio")
+    };
+    tracks.sort_by_cached_key(|track| {
+        let rank = languages
+            .iter()
+            .position(|code| track.language.eq_ignore_ascii_case(code))
+            .unwrap_or(languages.len());
+        (rank, secondary(track))
+    });
+    if let Some(main) = tracks.iter().position(|track| !secondary(track)) {
+        tracks[..=main].rotate_right(1);
+    }
+    tracks
+}
+
 pub fn write(path: &Path, clip: &Clip, bitrate_kbps: u32) -> Result<(), String> {
     write_with_tags(path, clip, bitrate_kbps, &MediaTags::default())
 }
@@ -978,7 +1009,8 @@ pub(crate) fn write_with_audio(
     {
         return Err("Video output must be MP4".into());
     }
-    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    let sounds = if compressed.is_some() { Vec::new() } else { ordered_soundtracks(&clip.audio) };
+    for sound in &sounds {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -998,7 +1030,7 @@ pub(crate) fn write_with_audio(
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
-    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    for track in &sounds {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -1033,7 +1065,7 @@ pub(crate) fn write_with_audio(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+    for ((track, enc), sound) in audio_encoders.iter().zip(sounds) {
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()
@@ -1311,10 +1343,9 @@ mod tests {
 
     #[test]
     fn movie_preserves_all_audio_tracks_and_order() {
-        let dir = Path::new("bloat/tmp");
-        std::fs::create_dir_all(dir).unwrap();
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = dir.join(format!("multitrack-{stamp}.mp4"));
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("track-order");
+        let path = data.path.join("multitrack.mp4");
         let mut french = Soundtrack::new(48_000, 2, vec![0.1; 4096 * 2]);
         french.language = *b"fra";
         french.name = "French".into();

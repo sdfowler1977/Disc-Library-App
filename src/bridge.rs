@@ -5889,6 +5889,10 @@ impl Desktop {
                 });
             } else if name == "hevc_av1_upscale_sr" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["oneOf"] = json!([
+                    {"required": ["input"], "maxProperties": 1},
+                    {"required": ["source", "output"], "not": {"required": ["input"]}}
+                ]);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
                     "source": {"type": "string", "minLength": 1},
@@ -6406,9 +6410,6 @@ impl App for Desktop {
                         if is_envelope && obj.len() != 1 {
                             return Err("Use either input or direct operation arguments".into());
                         }
-                    }
-                    if matches!(obj.get("input"), Some(V::Null)) {
-                        return Err("Operation input must be a JSON object or JSON text".into());
                     }
                 }
             } else if let Some(obj) = x.as_object() {
@@ -8531,6 +8532,9 @@ audio_mute track=1 mute=false
         let data = crate::overrides::TestDataDir::new("upscale-sr-mcp-settings");
 
         let desktop = Arc::new(Desktop::default());
+        let mut config = Config::load();
+        config.mcp = true;
+        *desktop.cfg.lock().unwrap() = Some(config);
         let key = net::random();
         let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
         let client_peer = data.path.join("self.peer");
@@ -8548,6 +8552,8 @@ audio_mute track=1 mute=false
             .expect("hevc_av1_upscale_sr must be listed in MCP tools/list");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false, "{schema}");
+        assert_eq!(schema["oneOf"][0]["maxProperties"], 1);
+        assert_eq!(schema["oneOf"][1]["required"], json!(["source", "output"]));
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["codec"]["enum"], json!(["hevc", "av1"]));
         assert_eq!(props["width"]["type"], "integer");

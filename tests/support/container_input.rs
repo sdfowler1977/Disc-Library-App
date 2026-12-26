@@ -133,6 +133,10 @@ pub fn write(
         track.extend(uint(&[0xD7], number as u64)?);
         track.extend(uint(&[0x73, 0xC5], number as u64)?);
         track.extend(uint(&[0x83], 2)?);
+        child(&mut track, &[0x22, 0xB5, 0x9C], &sound.language)?;
+        if !sound.name.is_empty() {
+            child(&mut track, &[0x53, 0x6E], sound.name.as_bytes())?;
+        }
         child(&mut track, &[0x86], b"A_PCM/FLOAT/IEEE")?;
         child(&mut track, &[0xE1], &audio)?;
         tracks.extend(element(&[0xAE], &track)?);

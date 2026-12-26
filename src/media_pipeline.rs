@@ -3354,14 +3354,14 @@ fn read_video(source: &Path) -> R<Vec<u8>> {
 }
 
 /// The size a picture is scaled to inside a 640 by 360 frame.
-fn fit(width: usize, height: usize) -> (usize, usize) {
+pub(crate) fn fit(width: usize, height: usize) -> (usize, usize) {
     let scale = (640.0 / width as f64).min(360.0 / height as f64).min(1.0);
     let even = |x: f64| ((x * 0.5).round() as usize * 2).max(2);
     (even(width as f64 * scale), even(height as f64 * scale))
 }
 
 /// Convert a YUV420p picture to packed RGBA pixels.
-fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32> {
+pub(crate) fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32> {
     let mut out = Vec::with_capacity(width * height);
     for row in 0..height {
         let luma_row = &y[row * width..(row + 1) * width];
