@@ -141,9 +141,9 @@ port=$(shuf -i 20000-50000 -n 1)
 printf '\n\n\n\n\n\n\n\n\ntrue\n' > "$DISC_LIBRARY_DATA/settings"
 CUDA_VISIBLE_DEVICES="" nice -n 19 "$bin" --serve "$port" > "$run/server.log" 2>&1 & server=$!
 trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
-for i in $(seq 1 100); do [[ -f "$DISC_LIBRARY_DATA/harness.key" ]] && break; sleep .1; done
-[[ -f "$DISC_LIBRARY_DATA/harness.key" ]] || fail 'RPC server did not create key'
-key=$(cat "$DISC_LIBRARY_DATA/harness.key")
+for i in $(seq 1 100); do [[ -f "$DISC_LIBRARY_DATA/server.key" ]] && break; sleep .1; done
+[[ -f "$DISC_LIBRARY_DATA/server.key" ]] || fail 'RPC server did not create key'
+key=$(cat "$DISC_LIBRARY_DATA/server.key")
 body=$(jq -nc --arg s "$run/disc" --arg o "$run/rpc.png" '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"dvd_nav",arguments:{action:"menu_picture",source:$s,output:$o,state:"selected",button:0,millis:0,menu_title:0,menu_number:1}}}')
 cmd curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$body" "http://127.0.0.1:$port/mcp" > "$run/rpc.json"
 jq -e '.error == null and .result != null and .result.isError != true' "$run/rpc.json" > /dev/null || fail 'RPC returned error'

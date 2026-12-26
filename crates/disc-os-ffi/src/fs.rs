@@ -475,6 +475,69 @@ pub fn kill_process_group(root_pid: u32) {
     }
 }
 
+static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the process has received a termination signal (SIGINT/SIGTERM or Windows console ctrl event).
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_unix_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Install a process-wide async-signal-safe termination handler for SIGINT and SIGTERM
+/// so long-running modes (`--serve`, GUI) can run clean exit hooks (such as saving
+/// projector layouts) before terminating.
+#[cfg(unix)]
+pub fn install_shutdown_handler() {
+    use std::sync::Once;
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe atomic store.
+        unsafe {
+            signal(SIGINT, handle_unix_shutdown_signal);
+            signal(SIGTERM, handle_unix_shutdown_signal);
+        }
+    });
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_win_ctrl_event(_ctrl_type: u32) -> i32 {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// Install a Windows console control handler for CTRL_C / CTRL_CLOSE / CTRL_SHUTDOWN.
+#[cfg(windows)]
+pub fn install_shutdown_handler() {
+    use std::sync::Once;
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: unsafe extern "system" fn(u32) -> i32,
+                add: i32,
+            ) -> i32;
+        }
+        // SAFETY: handle_win_ctrl_event only sets an atomic boolean and returns TRUE (1).
+        unsafe {
+            SetConsoleCtrlHandler(handle_win_ctrl_event, 1);
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn install_shutdown_handler() {}
+
 /// Return `(total_physical_bytes, available_physical_bytes)` on Windows via GlobalMemoryStatusEx.
 #[cfg(windows)]
 pub fn system_memory_bytes() -> Option<(u64, u64)> {

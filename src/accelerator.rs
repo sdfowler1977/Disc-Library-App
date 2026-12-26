@@ -265,6 +265,7 @@ fn configure_inner(
     let resolved = read_options(&next)?;
     if persistent {
         crate::overrides::save_accelerator_options(accelerator, tile, halo, budget_ms)?;
+        crate::overrides::remove_cli_override("accelerator");
     }
     guard.options = resolved;
     guard.configuration_error = None;

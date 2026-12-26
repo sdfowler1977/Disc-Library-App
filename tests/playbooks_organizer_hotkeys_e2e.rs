@@ -96,7 +96,7 @@ impl LiveServer {
             .read_line(&mut line)
             .expect("read server URL");
         assert!(line.contains("/mcp"), "unexpected serve banner: {line:?}");
-        let key = fs::read_to_string(data.join("harness.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .unwrap()
             .trim()
             .to_owned();

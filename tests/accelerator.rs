@@ -368,7 +368,7 @@ impl Server {
             panic!("--serve failed to print loopback address: {line:?} stderr={err:?}");
         };
         let stdout_drain = Some(drain_pipe(stdout_reader));
-        let key = fs::read_to_string(data.join("harness.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .unwrap()
             .trim()
             .to_string();

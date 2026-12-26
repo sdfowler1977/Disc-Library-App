@@ -118,7 +118,7 @@ fn rpc_writes_png() {
         .read_line(&mut endpoint)
         .unwrap();
     assert_eq!(endpoint.trim(), format!("http://127.0.0.1:{port}/mcp"));
-    let key = fs::read_to_string(dir.join("harness.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let body = json!({"jsonrpc":"2.0","id":1,"method":"dvd_nav","params":{"packet":spu,"palette":clut,"output":out}}).to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream

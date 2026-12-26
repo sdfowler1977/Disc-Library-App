@@ -38,9 +38,9 @@ impl Resampler {
             Self::Bicubic => {
                 let (x2, x3) = (x * x, x * x * x);
                 if x < 1.0 {
-                    -0.5 * x3 + x2 - 0.5 * x
-                } else if x < 2.0 {
                     1.5 * x3 - 2.5 * x2 + 1.0
+                } else if x < 2.0 {
+                    -0.5 * x3 + 2.5 * x2 - 4.0 * x + 2.0
                 } else {
                     0.0
                 }
@@ -113,6 +113,17 @@ fn build_taps(resampler: Resampler, src_len: usize, dst_len: usize) -> Taps {
             for value in scratch.iter_mut() {
                 *value /= total;
             }
+        } else {
+            // The kernel weights degenerated at this position, so the output
+            // falls back to one nearest sample with full weight.
+            let nearest = center.round().clamp(0.0, max_i as f32) as u32;
+            for slot in 0..count {
+                idx[d * count + slot] = nearest;
+            }
+            for value in scratch.iter_mut() {
+                *value = 0.0;
+            }
+            scratch[0] = 1.0;
         }
         w[d * count..(d + 1) * count].copy_from_slice(&scratch);
     }
@@ -609,6 +620,16 @@ pub fn rescale_plane_with(
     rescale_plane(topo, resampler, src, src_w, src_h, dst_w, dst_h)
 }
 
+fn chroma_dims(plane_len: usize, luma_w: usize, luma_h: usize) -> (usize, usize) {
+    let ceil_w = luma_w.div_ceil(2).max(1);
+    let ceil_h = luma_h.div_ceil(2).max(1);
+    if plane_len == ceil_w * ceil_h {
+        (ceil_w, ceil_h)
+    } else {
+        ((luma_w / 2).max(1), (luma_h / 2).max(1))
+    }
+}
+
 /// Upscale a full YUV420p frame from (src_w, src_h) to (dst_w, dst_h) using Catmull-Rom bicubic.
 pub fn upscale_yuv420p(
     topo: &ComputeTopology,
@@ -620,9 +641,13 @@ pub fn upscale_yuv420p(
     dst_w: usize,
     dst_h: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (scw_u, sch_u) = chroma_dims(u.len(), src_w, src_h);
+    let (scw_v, sch_v) = chroma_dims(v.len(), src_w, src_h);
+    let dcw = (dst_w / 2).max(1);
+    let dch = (dst_h / 2).max(1);
     let dy = upscale_plane_bicubic(topo, y, src_w, src_h, dst_w, dst_h);
-    let du = upscale_plane_bicubic(topo, u, src_w / 2, src_h / 2, dst_w / 2, dst_h / 2);
-    let dv = upscale_plane_bicubic(topo, v, src_w / 2, src_h / 2, dst_w / 2, dst_h / 2);
+    let du = upscale_plane_bicubic(topo, u, scw_u, sch_u, dcw, dch);
+    let dv = upscale_plane_bicubic(topo, v, scw_v, sch_v, dcw, dch);
     (dy, du, dv)
 }
 
@@ -638,25 +663,13 @@ pub fn rescale_yuv420p(
     dst_w: usize,
     dst_h: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (scw_u, sch_u) = chroma_dims(u.len(), src_w, src_h);
+    let (scw_v, sch_v) = chroma_dims(v.len(), src_w, src_h);
+    let dcw = (dst_w / 2).max(1);
+    let dch = (dst_h / 2).max(1);
     let dy = rescale_plane_with(topo, resampler, y, src_w, src_h, dst_w, dst_h);
-    let du = rescale_plane_with(
-        topo,
-        resampler,
-        u,
-        src_w / 2,
-        src_h / 2,
-        dst_w / 2,
-        dst_h / 2,
-    );
-    let dv = rescale_plane_with(
-        topo,
-        resampler,
-        v,
-        src_w / 2,
-        src_h / 2,
-        dst_w / 2,
-        dst_h / 2,
-    );
+    let du = rescale_plane_with(topo, resampler, u, scw_u, sch_u, dcw, dch);
+    let dv = rescale_plane_with(topo, resampler, v, scw_v, sch_v, dcw, dch);
     (dy, du, dv)
 }
 
@@ -720,5 +733,36 @@ mod tests {
         assert_ne!(outputs[0], outputs[1], "the spline matched the bicubic");
         assert_ne!(outputs[0], outputs[2], "the lanczos matched the bicubic");
         assert_ne!(outputs[1], outputs[2], "the lanczos matched the spline");
+    }
+
+    #[test]
+    fn bicubic_single_axis_rescale_preserves_luma_and_chroma_energy() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        for (sw, sh, dw, dh) in [
+            (640, 480, 720, 480),
+            (854, 480, 720, 480),
+            (480, 480, 720, 480),
+            (720, 400, 720, 480),
+            (1440, 480, 480, 480),
+        ] {
+            let mut y = vec![0u8; sw * sh];
+            for r in 0..sh {
+                for c in 0..sw {
+                    y[r * sw + c] = (32 + ((c * 180) / sw.max(1)) + ((r * 20) / sh.max(1))).min(235) as u8;
+                }
+            }
+            let u = vec![96u8; (sw / 2) * (sh / 2)];
+            let v = vec![164u8; (sw / 2) * (sh / 2)];
+            let (oy, ou, ov) = rescale_yuv420p(&topo, Resampler::Bicubic, &y, &u, &v, sw, sh, dw, dh);
+            assert_eq!(oy.len(), dw * dh);
+            let min_y = *oy.iter().min().unwrap();
+            let max_y = *oy.iter().max().unwrap();
+            assert!(
+                max_y > 200 && min_y >= 24 && max_y - min_y > 140,
+                "single-axis bicubic {sw}x{sh} -> {dw}x{dh} corrupted luma: min={min_y}, max={max_y}"
+            );
+            assert!(ou.iter().all(|&c| c == 96), "chroma U corrupted on {sw}x{sh}");
+            assert!(ov.iter().all(|&c| c == 164), "chroma V corrupted on {sw}x{sh}");
+        }
     }
 }
