@@ -1374,6 +1374,359 @@ fn preview_readers_enforce_standard_memory_ceiling_and_stream_large_y4m_within_b
 }
 
 #[test]
+fn preview_mkv_streams_within_standard_ceiling_and_mezzanine_enforces_standard_vs_yolo_budget() {
+    use disc_library::media_pipeline::{
+        mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+        profile::Colour,
+    };
+    use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
+
+    let root = workspace("r16-mkv-mezzanine-budget");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // Configure a tight 128 KiB Standard mode ceiling via CLI settings.
+    let _ = run_cli(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    let _ = run_cli(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=131072"],
+    );
+
+    // 1. Multi-frame MKV container carrying 32 valid 64x32 ProRes frames padded to >180 KiB
+    //    total file size (> 128 KiB Standard ceiling), where each individual frame decodes
+    //    well inside 128 KiB (~50 KiB working+output planes).
+    let (sw, sh) = (64usize, 32usize);
+    let mut small_rgba = vec![0u16; sw * sh * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = (y * sw + x) * 4;
+            small_rgba[i] = ((x * 900) as u16).min(65_535);
+            small_rgba[i + 1] = ((y * 1800) as u16).min(65_535);
+            small_rgba[i + 2] = 32_768;
+            small_rgba[i + 3] = 65_535;
+        }
+    }
+    let small_prores =
+        encode_prores_rgba16(&small_rgba, sw, sh, false, ProResProfile::Standard, 1, 1, 1)
+            .expect("encode 64x32 ProRes");
+    let big_mkv = root.join("streamed_prores.mkv");
+    {
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_PRORES".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "ProRes".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: sw as u32,
+                height: sh as u32,
+                default_duration_ns: 41_666_667,
+                colour: Colour::default(),
+                bits_per_channel: 10,
+            },
+        };
+        let mut w = MkvWriter::create(&big_mkv, "Streamed ProRes MKV", &[track])
+            .expect("create MKV");
+        // Write enough frames so container size exceeds 160 KiB (> 128 KiB Standard ceiling).
+        let needed_frames = (165 * 1024 / small_prores.len().max(1)).max(24);
+        for idx in 0..needed_frames {
+            w.write_block(1, (idx as u64) * 42, true, &small_prores)
+                .expect("write ProRes frame");
+        }
+        w.finish(Some((needed_frames as u64) * 42)).expect("finish MKV");
+    }
+    let mkv_len = fs::metadata(&big_mkv).unwrap().len();
+    assert!(
+        mkv_len > 150 * 1024,
+        "MKV fixture must exceed 128 KiB ceiling (got {mkv_len} bytes)"
+    );
+    let inspected = operation(
+        &data,
+        json!({"action": "inspect", "source": big_mkv, "frame": 12}),
+    );
+    assert_eq!(inspected["media"]["container"], "mkv");
+    assert_eq!(inspected["media"]["frame_index"], 12);
+    assert_eq!(inspected["picture"]["width"], sw);
+    assert_eq!(inspected["picture"]["height"], sh);
+
+    // 2. Compact MKV carrying a single 128x96 ProRes 4444 + alpha frame: compressed file is
+    //    tiny (well under 128 KiB), but decoded float Y/U/V + alpha + RGBA16 planes require
+    //    ~417 KiB (> 128 KiB Standard ceiling). Must be refused in Standard mode BEFORE
+    //    allocating decoded planes, and MUST succeed when YOLO mode lifts software caps!
+    let (mw, mh) = (128usize, 96usize);
+    let mut med_rgba = vec![0u16; mw * mh * 4];
+    for y in 0..mh {
+        for x in 0..mw {
+            let i = (y * mw + x) * 4;
+            med_rgba[i] = 48_000;
+            med_rgba[i + 1] = 24_000;
+            med_rgba[i + 2] = 52_000;
+            med_rgba[i + 3] = if x < mw / 2 { 32_768 } else { 65_535 };
+        }
+    }
+    let prores_4444 =
+        encode_prores_rgba16(&med_rgba, mw, mh, true, ProResProfile::Yuv4444, 1, 1, 1)
+            .expect("encode 128x96 ProRes 4444");
+    let mezz_mkv = root.join("prores_4444_decoded_over_budget.mkv");
+    {
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_PRORES".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "ProRes 4444".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: mw as u32,
+                height: mh as u32,
+                default_duration_ns: 41_666_667,
+                colour: Colour::default(),
+                bits_per_channel: 10,
+            },
+        };
+        let mut w = MkvWriter::create(&mezz_mkv, "ProRes 4444 Decoded Budget Check", &[track])
+            .expect("create mezzanine MKV");
+        w.write_block(1, 0, true, &prores_4444)
+            .expect("write 4444 frame");
+        w.finish(Some(42)).expect("finish mezzanine MKV");
+    }
+    assert!(
+        fs::metadata(&mezz_mkv).unwrap().len() < 128 * 1024,
+        "compressed MKV must be smaller than 128 KiB so refusal proves decoded-plane budgeting"
+    );
+
+    let refused = run_cli(
+        &data,
+        &[
+            "--preview-viewport",
+            &json!({"action": "inspect", "source": mezz_mkv}).to_string(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "decoded 128x96 ProRes 4444 footprint must be refused under 128 KiB Standard ceiling"
+    );
+    let refused_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        refused_text.contains("memory budget"),
+        "ProRes 4444 refusal must report R16 memory budget, got: {refused_text}"
+    );
+
+    // Switch to YOLO mode: the exact same file must decode cleanly without software cap refusal.
+    let _ = run_cli(&data, &["--settings-set", "memory_budget.mode=yolo"]);
+    let yolo_ok = operation(&data, json!({"action": "inspect", "source": mezz_mkv}));
+    assert_eq!(yolo_ok["media"]["container"], "mkv");
+    assert_eq!(yolo_ok["picture"]["width"], mw);
+    assert_eq!(yolo_ok["picture"]["height"], mh);
+    assert_eq!(yolo_ok["media"]["has_alpha"], true);
+}
+
+#[test]
+fn preview_av1_decodes_segmented_and_film_grain_streams_end_to_end() {
+    use disc_library::media_pipeline::av1::{
+        self, Av1EncodeTools, Av1FilmGrainParams, Av1SegmentationParams, SEG_LVL_ALT_Q,
+        SEG_LVL_SKIP,
+    };
+
+    let root = workspace("av1-seg-grain-e2e");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    let write_ivf = |path: &Path, w: usize, h: usize, packets: &[Vec<u8>]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DKIF");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"AV01");
+        out.extend_from_slice(&(w as u16).to_le_bytes());
+        out.extend_from_slice(&(h as u16).to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for (pts, pkt) in packets.iter().enumerate() {
+            out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(pts as u64).to_le_bytes());
+            out.extend_from_slice(pkt);
+        }
+        fs::write(path, out).expect("write AV1 IVF");
+    };
+
+    // 1. Segmented AV1 keyframe (ALT_Q) + inter P-frame (SEG_LVL_SKIP)
+    let (w, h) = (32usize, 16usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let y0 = vec![64u8; w * h];
+    let mut y1 = y0.clone();
+    for r in 0..h {
+        for c in (w / 2)..w {
+            y1[r * w + c] = 204;
+        }
+    }
+    let u = vec![128u8; cw * ch];
+    let v = vec![128u8; cw * ch];
+
+    let mut seg0 = Av1SegmentationParams {
+        enabled: true,
+        update_map: true,
+        update_data: true,
+        ..Default::default()
+    };
+    seg0.feature_enabled[0][SEG_LVL_ALT_Q] = true;
+    seg0.feature_data[0][SEG_LVL_ALT_Q] = -24; // lossless left
+    seg0.feature_enabled[1][SEG_LVL_ALT_Q] = true;
+    seg0.feature_data[1][SEG_LVL_ALT_Q] = 12;
+    seg0.recompute_derived();
+    let mi_cols = w / 4;
+    let mi_rows = h / 4;
+    let mut seg_map0 = vec![0u8; mi_cols * mi_rows];
+    for r in 0..mi_rows {
+        for c in (mi_cols / 2)..mi_cols {
+            seg_map0[r * mi_cols + c] = 1;
+        }
+    }
+    let pkt_seg_0 = av1::encode_av1_frame_packet_with_tools(
+        w,
+        h,
+        &y0,
+        &u,
+        &v,
+        24,
+        None,
+        true,
+        &Av1EncodeTools {
+            segmentation: Some((seg0, seg_map0)),
+            film_grain: None,
+        },
+    )
+    .expect("encode segmented AV1 keyframe");
+
+    let mut dec = av1::Av1Decoder::new();
+    let ref0 = dec.decode_packet(&pkt_seg_0).expect("decode ref0");
+
+    let mut seg1 = Av1SegmentationParams {
+        enabled: true,
+        update_map: true,
+        update_data: true,
+        ..Default::default()
+    };
+    seg1.feature_enabled[1][SEG_LVL_SKIP] = true;
+    seg1.recompute_derived();
+    let mut seg_map1 = vec![0u8; mi_cols * mi_rows];
+    for r in 0..mi_rows {
+        for c in 0..(mi_cols / 2) {
+            seg_map1[r * mi_cols + c] = 1; // SKIP left half
+        }
+    }
+    let pkt_seg_1 = av1::encode_av1_frame_packet_with_tools(
+        w,
+        h,
+        &y1,
+        &u,
+        &v,
+        16,
+        Some(&ref0),
+        false,
+        &Av1EncodeTools {
+            segmentation: Some((seg1, seg_map1)),
+            film_grain: None,
+        },
+    )
+    .expect("encode segmented AV1 inter frame");
+
+    let seg_ivf = root.join("segmented_av1.ivf");
+    write_ivf(&seg_ivf, w, h, &[pkt_seg_0, pkt_seg_1]);
+
+    let seg_f0 = operation(
+        &data,
+        json!({"action": "inspect", "source": seg_ivf, "frame": 0, "include_scopes": true}),
+    );
+    let seg_f1 = operation(
+        &data,
+        json!({"action": "inspect", "source": seg_ivf, "frame": 1, "include_scopes": true}),
+    );
+    assert_eq!(seg_f0["media"]["codec"], "av1");
+    assert_eq!(seg_f1["media"]["codec"], "av1");
+    assert_eq!(seg_f1["media"]["frame_count"], 2);
+    let ire0 = seg_f0["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    let ire1 = seg_f1["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        ire1 > ire0 + 20.0,
+        "segmented AV1 inter frame must brighten right half (f0={ire0:.1}, f1={ire1:.1})"
+    );
+
+    // 2. AV1 Film Grain stream (keyframe + inherited-grain inter P-frame)
+    let (gw, gh) = (64usize, 32usize);
+    let gy = vec![128u8; gw * gh];
+    let gu = vec![128u8; (gw / 2) * (gh / 2)];
+    let gv = vec![128u8; (gw / 2) * (gh / 2)];
+    let mut fg = Av1FilmGrainParams {
+        apply_grain: true,
+        grain_seed: 0x3377,
+        update_grain: true,
+        num_y_points: 2,
+        chroma_scaling_from_luma: true,
+        grain_scaling_minus_8: 1,
+        ar_coeff_lag: 1,
+        ar_coeff_shift_minus_6: 1,
+        grain_scale_shift: 1,
+        overlap_flag: true,
+        clip_to_restricted_range: true,
+        ..Default::default()
+    };
+    fg.point_y_value[0] = 16;
+    fg.point_y_scaling[0] = 88;
+    fg.point_y_value[1] = 235;
+    fg.point_y_scaling[1] = 88;
+    fg.ar_coeffs_y[0] = 12;
+    fg.ar_coeffs_y[3] = 20;
+
+    let pkt_fg_0 = av1::encode_av1_frame_packet_with_tools(
+        gw,
+        gh,
+        &gy,
+        &gu,
+        &gv,
+        0,
+        None,
+        true,
+        &Av1EncodeTools {
+            segmentation: None,
+            film_grain: Some(fg),
+        },
+    )
+    .expect("encode AV1 film grain keyframe");
+    let fg_ivf = root.join("film_grain_av1.ivf");
+    write_ivf(&fg_ivf, gw, gh, &[pkt_fg_0]);
+
+    let fg_out = operation(
+        &data,
+        json!({"action": "inspect", "source": fg_ivf, "frame": 0, "include_scopes": true}),
+    );
+    assert_eq!(fg_out["media"]["codec"], "av1");
+    assert_eq!(fg_out["picture"]["width"], gw);
+    assert_eq!(fg_out["picture"]["height"], gh);
+    let high_ire = fg_out["scopes"]["waveform"]["statistics"]["high_ire"]
+        .as_f64()
+        .unwrap();
+    let low_ire = fg_out["scopes"]["waveform"]["statistics"]["low_ire"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        high_ire > low_ire + 1.0,
+        "AV1 film grain preview must synthesize visible luminance texture (low={low_ire:.2}, high={high_ire:.2})"
+    );
+}
+
+#[test]
 fn temp_workspace_cleans_up_on_drop() {
     let dir_path = {
         let ws = workspace("cleanup-check");

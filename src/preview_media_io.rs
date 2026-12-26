@@ -561,6 +561,55 @@ pub fn parse_smpte_timecode(text: &str, fps: (u32, u32)) -> Result<u64, String> 
     Ok(frames)
 }
 
+/// Return the active R16 headroom remaining after subtracting `resident_bytes`,
+/// or `None` when R16 YOLO mode lifts software memory budget ceilings.
+pub fn active_preview_headroom(resident_bytes: usize) -> Result<Option<u64>, String> {
+    let budget = crate::memory_budget::shared_status();
+    if budget.mode.is_yolo() {
+        return Ok(None);
+    }
+    let res = resident_bytes as u64;
+    if res > budget.headroom_system {
+        return Err(format!(
+            "Preview needs {resident_bytes} bytes, exceeding the available memory budget ({} bytes in {} mode)",
+            budget.headroom_system,
+            budget.mode.label()
+        ));
+    }
+    Ok(Some(budget.headroom_system - res))
+}
+
+/// Check that `bytes` plus `resident` fits inside the active R16 headroom without allocating.
+pub fn check_preview_allocation(bytes: usize, resident: usize) -> Result<(), String> {
+    let needed = (bytes as u64)
+        .checked_add(resident as u64)
+        .ok_or("Picture size overflow")?;
+    let budget = crate::memory_budget::shared_status();
+    if !budget.mode.is_yolo() && needed > budget.headroom_system {
+        return Err(format!(
+            "Preview needs {needed} bytes, exceeding the available memory budget ({} bytes in {} mode)",
+            budget.headroom_system,
+            budget.mode.label()
+        ));
+    }
+    Ok(())
+}
+
+fn read_mp4_sample_budgeted(
+    file: &mut std::fs::File,
+    track: &mp4::Mp4Track,
+    sample_idx: usize,
+    resident_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let sample_len = track
+        .sizes
+        .get(sample_idx)
+        .copied()
+        .ok_or("MP4 sample index out of range")? as usize;
+    check_preview_allocation(sample_len, resident_bytes)?;
+    mp4::read_sample(file, track, sample_idx)
+}
+
 /// Check R16 memory budget before allocating a byte buffer.
 pub fn checked_byte_buffer(len: usize, resident: usize) -> Result<Vec<u8>, String> {
     let needed = len.checked_add(resident).ok_or("Picture size overflow")?;
@@ -1145,7 +1194,7 @@ fn read_mp4_frame(
                 .unwrap_or(0);
             let mut decoded = None;
             for idx in start_idx..=target_decode_idx {
-                let sample = mp4::read_sample(&mut file, video, idx)?;
+                let sample = read_mp4_sample_budgeted(&mut file, video, idx, resident_bytes)?;
                 let pic = decoder.decode_avcc_sample(&sample)?;
                 if idx == target_decode_idx {
                     decoded = Some(pic);
@@ -1165,19 +1214,25 @@ fn read_mp4_frame(
         }
         "hvc1" | "hev1" => {
             let mut samples = Vec::with_capacity(target_decode_idx + 1);
+            let mut gop_bytes = resident_bytes;
             for idx in 0..=target_decode_idx {
-                samples.push(mp4::read_sample(&mut file, video, idx)?);
+                let s = read_mp4_sample_budgeted(&mut file, video, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(s.len());
+                samples.push(s);
             }
             let (w, h, pictures) = hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
             let rgb = pictures
                 .get(target_decode_idx)
                 .ok_or("HEVC decoder produced no frame")?;
-            let rgba16 = rgb24_to_rgba16(rgb, resident_bytes)?;
+            let rgba16 = rgb24_to_rgba16(rgb, gop_bytes)?;
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
         "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_prores_frame(&sample)?;
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
+                &sample,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1189,8 +1244,11 @@ fn read_mp4_frame(
             );
         }
         "AVdn" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_dnx_frame(&sample)?;
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
+                &sample,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1201,9 +1259,46 @@ fn read_mp4_frame(
                 duration_ms,
             );
         }
+        "FFV1" => {
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let w = video.width as usize;
+            let h = video.height as usize;
+            let yuv_bytes = w
+                .checked_mul(h)
+                .and_then(|p| p.checked_mul(3))
+                .map(|b| b / 2)
+                .ok_or("FFV1 dimensions overflow")?;
+            let rgba_bytes = w
+                .checked_mul(h)
+                .and_then(|p| p.checked_mul(8))
+                .ok_or("FFV1 dimensions overflow")?;
+            let work_bytes = yuv_bytes
+                .checked_add(rgba_bytes)
+                .ok_or("FFV1 dimensions overflow")?;
+            check_preview_allocation(work_bytes, resident_bytes.saturating_add(sample.len()))?;
+            let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
+                &video.avcc_record,
+                &sample,
+                w,
+                h,
+            )?;
+            let rgba16 = yuv420p_to_rgba16(
+                &y,
+                &u,
+                &v,
+                w,
+                h,
+                &color,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
+            (w as u32, h as u32, rgba16, "ffv1".to_owned())
+        }
         "jpeg" | "mjpa" | "mjpg" | "AVDJ" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let mut f = crate::preview_stills::decode_jpeg_bytes(&sample, resident_bytes)?;
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let mut f = crate::preview_stills::decode_jpeg_bytes(
+                &sample,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
             f.media.kind = "video".to_owned();
             f.media.container = "mov".to_owned();
             f.media.codec = "mjpeg".to_owned();
@@ -1217,12 +1312,13 @@ fn read_mp4_frame(
             return Ok(f);
         }
         "v210" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_v210(
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_v210_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 1,
+                resident_bytes.saturating_add(sample.len()),
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1235,13 +1331,14 @@ fn read_mp4_frame(
             );
         }
         "2vuy" | "yuvs" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_packed_422_8bit(
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_packed_422_8bit_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 video.codec == "2vuy",
                 1,
+                resident_bytes.saturating_add(sample.len()),
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1254,12 +1351,13 @@ fn read_mp4_frame(
             );
         }
         "r210" | "b64a" | "raw " => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 &video.codec,
+                resident_bytes.saturating_add(sample.len()),
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1272,9 +1370,17 @@ fn read_mp4_frame(
             );
         }
         "vp08" => {
-            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let (w, h, y, u, v) = crate::preview_av_codecs::decode_vp8_keyframe(&sample)?;
-            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, resident_bytes)?;
+            let rgba16 = yuv420p_to_rgba16(
+                &y,
+                &u,
+                &v,
+                w,
+                h,
+                &color,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "vp09" => {
@@ -1286,10 +1392,13 @@ fn read_mp4_frame(
                 .max()
                 .unwrap_or(0);
             let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
             for idx in start_idx..=target_decode_idx {
-                gop.push(mp4::read_sample(&mut file, video, idx)?);
+                let s = read_mp4_sample_budgeted(&mut file, video, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(s.len());
+                gop.push(s);
             }
-            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, resident_bytes) {
+            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1309,6 +1418,7 @@ fn read_mp4_frame(
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
                 }
+                Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
                     return crate::preview_av_codecs::decode_via_os_media_reader(
                         path,
@@ -1330,13 +1440,16 @@ fn read_mp4_frame(
                 .max()
                 .unwrap_or(0);
             let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
             for idx in start_idx..=target_decode_idx {
-                gop.push(mp4::read_sample(&mut file, video, idx)?);
+                let s = read_mp4_sample_budgeted(&mut file, video, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(s.len());
+                gop.push(s);
             }
             match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
                 &gop,
                 &video.avcc_record,
-                resident_bytes,
+                gop_bytes,
             ) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
@@ -1357,6 +1470,7 @@ fn read_mp4_frame(
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
                 }
+                Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
                     return crate::preview_av_codecs::decode_via_os_media_reader(
                         path,
@@ -1409,7 +1523,10 @@ fn read_mkv_frame(
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
-    let track = mkv::extract_mkv_video_any(path)?
+    // Stream-index the Matroska/WebM container via seek-based EBML reads without ever
+    // loading the entire container file into RAM, enforcing the active R16 headroom.
+    let headroom = active_preview_headroom(resident_bytes)?;
+    let track = mkv::index_mkv_video_streaming(path, headroom)?
         .ok_or_else(|| format!("{}: Matroska file contains no decodable video track", path.display()))?;
     if track.packets.is_empty() {
         return Err(format!("{}: Matroska video track has no packets", path.display()));
@@ -1427,6 +1544,12 @@ fn read_mkv_frame(
         .unwrap_or(0);
     let target_idx = resolve_frame_index(selector, fps, track.packets.len(), Some(&timestamps_ms))?;
     let time_ms = timestamps_ms[target_idx];
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let read_pkt = |f: &mut std::fs::File, idx: usize, res: usize| -> Result<Vec<u8>, String> {
+        let lim = active_preview_headroom(res)?;
+        mkv::read_mkv_video_packet_budgeted(f, &track, idx, lim)
+    };
 
     let (width, height, rgba16, codec_label) = match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => {
@@ -1437,7 +1560,8 @@ fn read_mkv_frame(
                 .unwrap_or(0);
             let mut decoded = None;
             for idx in start_idx..=target_idx {
-                let pic = decoder.decode_avcc_sample(&track.packets[idx].data)?;
+                let pkt = read_pkt(&mut file, idx, resident_bytes)?;
+                let pic = decoder.decode_avcc_sample(&pkt)?;
                 if idx == target_idx {
                     decoded = Some(pic);
                 }
@@ -1455,21 +1579,36 @@ fn read_mkv_frame(
             (pic.width as u32, pic.height as u32, rgba16, "h264".to_owned())
         }
         "V_MPEGH/ISO/HEVC" => {
-            let samples: Vec<Vec<u8>> = track.packets[..=target_idx]
+            let start_idx = track.packets[..=target_idx]
                 .iter()
-                .map(|p| p.data.clone())
-                .collect();
+                .rposition(|p| p.keyframe)
+                .unwrap_or(0);
+            let mut samples = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
+            for idx in start_idx..=target_idx {
+                let pkt = read_pkt(&mut file, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(pkt.len());
+                samples.push(pkt);
+            }
             let (w, h, pictures) = hevc::decode_hvcc_samples(&track.codec_private, &samples)?;
             let rgb = pictures
-                .get(target_idx)
+                .last()
                 .ok_or("MKV HEVC decoder produced no frame")?;
-            let rgba16 = rgb24_to_rgba16(rgb, resident_bytes)?;
+            let rgba16 = rgb24_to_rgba16(rgb, gop_bytes)?;
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
         "V_VP8" => {
-            let (w, h, y, u, v) =
-                crate::preview_av_codecs::decode_vp8_keyframe(&track.packets[target_idx].data)?;
-            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let (w, h, y, u, v) = crate::preview_av_codecs::decode_vp8_keyframe(&pkt)?;
+            let rgba16 = yuv420p_to_rgba16(
+                &y,
+                &u,
+                &v,
+                w,
+                h,
+                &color,
+                resident_bytes.saturating_add(pkt.len()),
+            )?;
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "V_VP9" => {
@@ -1477,11 +1616,14 @@ fn read_mkv_frame(
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let gop: Vec<Vec<u8>> = track.packets[start_idx..=target_idx]
-                .iter()
-                .map(|p| p.data.clone())
-                .collect();
-            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, resident_bytes) {
+            let mut gop = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
+            for idx in start_idx..=target_idx {
+                let pkt = read_pkt(&mut file, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(pkt.len());
+                gop.push(pkt);
+            }
+            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1501,6 +1643,7 @@ fn read_mkv_frame(
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
                 }
+                Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
                     return crate::preview_av_codecs::decode_via_os_media_reader(
                         path,
@@ -1518,14 +1661,17 @@ fn read_mkv_frame(
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let gop: Vec<Vec<u8>> = track.packets[start_idx..=target_idx]
-                .iter()
-                .map(|p| p.data.clone())
-                .collect();
+            let mut gop = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
+            for idx in start_idx..=target_idx {
+                let pkt = read_pkt(&mut file, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(pkt.len());
+                gop.push(pkt);
+            }
             match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
                 &gop,
                 &track.codec_private,
-                resident_bytes,
+                gop_bytes,
             ) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
@@ -1546,6 +1692,7 @@ fn read_mkv_frame(
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
                 }
+                Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
                     return crate::preview_av_codecs::decode_via_os_media_reader(
                         path,
@@ -1559,7 +1706,11 @@ fn read_mkv_frame(
             }
         }
         "V_PRORES" => {
-            let dec = crate::mezzanine_codecs::decode_prores_frame(&track.packets[target_idx].data)?;
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
+                &pkt,
+                resident_bytes.saturating_add(pkt.len()),
+            )?;
             return mezzanine_to_frame(
                 dec,
                 "mkv",
@@ -1570,10 +1721,45 @@ fn read_mkv_frame(
                 duration_ms,
             );
         }
+        "V_FFV1" => {
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let w = track.width as usize;
+            let h = track.height as usize;
+            let yuv_bytes = w
+                .checked_mul(h)
+                .and_then(|p| p.checked_mul(3))
+                .map(|b| b / 2)
+                .ok_or("FFV1 dimensions overflow")?;
+            let rgba_bytes = w
+                .checked_mul(h)
+                .and_then(|p| p.checked_mul(8))
+                .ok_or("FFV1 dimensions overflow")?;
+            let work_bytes = yuv_bytes
+                .checked_add(rgba_bytes)
+                .ok_or("FFV1 dimensions overflow")?;
+            check_preview_allocation(work_bytes, resident_bytes.saturating_add(pkt.len()))?;
+            let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
+                &track.codec_private,
+                &pkt,
+                w,
+                h,
+            )?;
+            let rgba16 = yuv420p_to_rgba16(
+                &y,
+                &u,
+                &v,
+                w,
+                h,
+                &color,
+                resident_bytes.saturating_add(pkt.len()),
+            )?;
+            (w as u32, h as u32, rgba16, "ffv1".to_owned())
+        }
         "V_MJPEG" => {
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
             let mut f = crate::preview_stills::decode_jpeg_bytes(
-                &track.packets[target_idx].data,
-                resident_bytes,
+                &pkt,
+                resident_bytes.saturating_add(pkt.len()),
             )?;
             f.media.kind = "video".to_owned();
             f.media.container = "mkv".to_owned();
@@ -1588,22 +1774,45 @@ fn read_mkv_frame(
             return Ok(f);
         }
         "V_MPEG2" => {
-            let pkts: Vec<Vec<u8>> = track.packets.iter().map(|p| p.data.clone()).collect();
-            return crate::preview_av_codecs::decode_mpeg2_packets_frame(
+            let start_idx = track.packets[..=target_idx]
+                .iter()
+                .rposition(|p| p.keyframe)
+                .unwrap_or(0);
+            let mut pkts = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop_bytes = resident_bytes;
+            for idx in start_idx..=target_idx {
+                let pkt = read_pkt(&mut file, idx, gop_bytes)?;
+                gop_bytes = gop_bytes.saturating_add(pkt.len());
+                pkts.push(pkt);
+            }
+            let local_sel = FrameSelector {
+                frame: Some((target_idx - start_idx) as u64),
+                ..Default::default()
+            };
+            let mut f = crate::preview_av_codecs::decode_mpeg2_packets_frame(
                 &pkts,
                 fps,
                 color,
                 bit_depth,
                 par,
                 interlaced,
-                selector,
-                resident_bytes,
-            );
+                &local_sel,
+                gop_bytes,
+            )?;
+            f.media.container = "mkv".to_owned();
+            f.media.frame_index = target_idx as u64;
+            f.media.frame_count = track.packets.len() as u64;
+            f.media.duration_ms = duration_ms;
+            f.media.time_ms = time_ms;
+            f.media.timecode = format_smpte_timecode(target_idx as u64, fps);
+            return Ok(f);
         }
         "V_MS/VFW/FOURCC" => {
-            let pkt = &track.packets[target_idx].data;
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let res_with_pkt = resident_bytes.saturating_add(pkt.len());
             if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-                let dec = crate::mezzanine_codecs::decode_dnx_frame(pkt)?;
+                let dec =
+                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1615,7 +1824,8 @@ fn read_mkv_frame(
                 );
             }
             if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
-                let dec = crate::mezzanine_codecs::decode_prores_frame(pkt)?;
+                let dec =
+                    crate::mezzanine_codecs::decode_prores_frame_within_budget(&pkt, res_with_pkt)?;
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1636,11 +1846,13 @@ fn read_mkv_frame(
             );
         }
         "V_UNCOMPRESSED" => {
-            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
-                &track.packets[target_idx].data,
+            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
+                &pkt,
                 track.width as usize,
                 track.height as usize,
                 "raw ",
+                resident_bytes.saturating_add(pkt.len()),
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1704,6 +1916,11 @@ fn read_mpeg2_frame(
         let mut bytes = Vec::new();
         while let Some(chunk) = demux.next_chunk()? {
             if chunk.kind == EsKind::Video {
+                let next_len = bytes
+                    .len()
+                    .checked_add(chunk.data.len())
+                    .ok_or("MPEG-2 PS stream size overflow")?;
+                check_preview_allocation(next_len, resident_bytes)?;
                 bytes.extend_from_slice(&chunk.data);
             }
         }

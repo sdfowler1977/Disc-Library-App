@@ -20,7 +20,7 @@
 //!   `mdat` + `moov` sample tables and optional NCLX/`pasp` atoms)
 //! - `ts`: ISO/IEC 13818-1 188-byte MPEG-2 Transport Stream (`0x47` sync,
 //!   CRC-checked PAT/PMT, 27 MHz PCR, 90 kHz PES with Annex-B video + ADTS/AC-3 audio)
-//! - `flv`: Adobe Flash Video v1 (`FLV\x01`, `onMetaData`, AVC + AAC/PCM tags)
+//! - `flv`: Flash Video v1 (`FLV\x01`, `onMetaData`, AVC + AAC/PCM tags)
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -6326,7 +6326,7 @@ fn mpeg2_crc32(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Adobe Flash Video v1 Writer (`.flv`)
+// Flash Video v1 Writer (`.flv`)
 // ---------------------------------------------------------------------------
 
 struct FlvWriter {

@@ -51,7 +51,7 @@ pub enum PacketKind {
     Audio,
     /// Isolated auxiliary audio track block (`1..=5`, e.g. Track 1 = Microphone,
     /// Track 2 = VOD Clean, Track 3 = Desktop Audio) carried alongside Track 0
-    /// for OBS-grade multi-track instant replay clips.
+    /// for broadcast multi-track instant replay clips.
     AudioAux(u8),
 }
 

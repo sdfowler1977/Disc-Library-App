@@ -92,7 +92,7 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec edited natively by non-linear editors without transcode.
     H264,
     /// The high efficiency codec.
     Hevc,

@@ -769,7 +769,7 @@ fn run(
     let settings = &*settings;
 
     // The recording file: the platform encoder writes the composited
-    // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
+    // picture into a real media file, optionally gated by commercial ad auto-skip.
     let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
@@ -1173,7 +1173,7 @@ fn run(
             }
         }
         let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
-        // Audials-grade debounced commercial ad auto-skip & chapter boundary detection.
+        // Debounced commercial ad auto-skip & chapter boundary detection.
         if analysis.visual == VisualKind::CommercialAd {
             ad_streak = ad_streak.saturating_add(1);
             content_streak = 0;
@@ -3310,7 +3310,7 @@ impl ResilientSink {
     }
 }
 
-/// Recording sink wrapper implementing Audials-grade commercial ad auto-skip:
+/// Recording sink wrapper implementing commercial ad auto-skip:
 /// drops video/audio recording packets while `paused` is true while always letting
 /// Config and `finish()` pass cleanly so the output container stays 100% valid.
 struct AdGateSink {

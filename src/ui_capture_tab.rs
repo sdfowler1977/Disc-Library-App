@@ -3093,7 +3093,7 @@ impl App {
                 self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;
                 self.hk_rule_param = match self.hk_rule_kind_idx {
                     0 => "VLC".into(),
-                    1 => "obs".into(),
+                    1 => "media_player".into(),
                     2 => "40,10".into(),
                     3 => "5000".into(),
                     _ => "1320,360".into(),

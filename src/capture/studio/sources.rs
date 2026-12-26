@@ -25,7 +25,7 @@ use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use std::time::Duration;
 
-/// The kinds of input a Studio scene layer can name (full OBS Studio source parity
+/// The kinds of input a Studio scene layer can name (full Studio source set
 /// without browser views, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
@@ -53,7 +53,7 @@ pub enum SourceKind {
     ImageSlideshow,
     /// A native vector/bitmap text overlay source.
     Text,
-    /// A nested scene rendered as a source layer (OBS Scene-as-Source).
+    /// A nested scene rendered as a source layer (Scene-as-Source).
     NestedScene,
     /// A logical group of child sources sharing transform, visibility, and filters.
     Group,
@@ -504,7 +504,7 @@ impl SourceRegistry {
     }
 }
 
-/// Pure-Rust static image frame source (wraps an owned BGRA frame for OBS Image sources).
+/// Pure-Rust static image frame source (wraps an owned BGRA frame for Studio Image sources).
 pub struct ImageFrameSource {
     frame: Frame,
 }

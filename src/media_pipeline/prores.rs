@@ -1,6 +1,6 @@
 //! SMPTE RDD 36 ProRes 422 intraframe mezzanine codec (encoder + decoder) in pure Rust.
 //!
-//! Produces Premiere-ingest-ready 10-bit 4:2:2 intraframe streams for all four
+//! Produces NLE-ingest-ready 10-bit 4:2:2 intraframe streams for all four
 //! ProRes 422 profiles (`apco` Proxy, `apcs` LT, `apcn` Standard, `apch` HQ),
 //! with standard `icpf` frame headers, neutral encoder identifier (`dl00`),
 //! slice index tables, 8x8 DCT quantization, and SMPTE RDD 36 hybrid

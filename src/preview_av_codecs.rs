@@ -14,8 +14,9 @@ use crate::media_pipeline::{
     vp9::{self, Vp9Decoder},
 };
 use crate::preview_media_io::{
-    checked_byte_buffer, checked_u16_buffer, format_smpte_timecode, parse_smpte_timecode,
-    yuv420p_to_rgba16_public, ColorMetadata, FrameData, FrameSelector, MediaMetadata,
+    check_preview_allocation, checked_byte_buffer, checked_u16_buffer, format_smpte_timecode,
+    parse_smpte_timecode, yuv420p_to_rgba16_public, ColorMetadata, FrameData, FrameSelector,
+    MediaMetadata,
 };
 use crate::preview_viewport::Cadence;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -333,11 +334,37 @@ fn vp9_frame_color(frame: &vp9::Vp9Frame) -> ColorMetadata {
     color
 }
 
+fn check_decoded_yuv16_budget(width: usize, height: usize, resident: usize) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("Decoded video dimensions overflow")?;
+    // Account for decoded 16-bit planar YUV (worst-case 4:4:4 = 3 * u16) + RGBA16 output (4 * u16).
+    let yuv_bytes = pixels
+        .checked_mul(3)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or("Decoded video plane size overflow")?;
+    let rgba_bytes = pixels
+        .checked_mul(8)
+        .ok_or("Decoded video RGBA16 size overflow")?;
+    let total = yuv_bytes
+        .checked_add(rgba_bytes)
+        .ok_or("Decoded video footprint overflow")?;
+    check_preview_allocation(total, resident)
+}
+
 /// Pure-Rust VP9 single-packet decoder (real VP9 bitstream entropy/partition/transform decode).
 pub fn decode_vp9_packet_pure_rust(
     packet: &[u8],
     resident: usize,
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
+    for sub in vp9_unpack_superframe(packet) {
+        if let Ok(info) = parse_vp9_header(sub) {
+            check_decoded_yuv16_budget(info.width, info.height, resident)?;
+        }
+    }
     let mut dec = Vp9Decoder::new();
     let frame = dec.decode_packet(packet)?;
     let color = vp9_frame_color(&frame);
@@ -364,6 +391,13 @@ pub fn decode_vp9_sequence_pure_rust(
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
     if packets.is_empty() {
         return Err("Empty VP9 packet sequence".into());
+    }
+    for pkt in packets {
+        for sub in vp9_unpack_superframe(pkt) {
+            if let Ok(info) = parse_vp9_header(sub) {
+                check_decoded_yuv16_budget(info.width, info.height, resident)?;
+            }
+        }
     }
     let mut dec = Vp9Decoder::new();
     let mut last = None;
@@ -536,6 +570,14 @@ pub fn decode_av1_packet_pure_rust(
     config_record: &[u8],
     resident: usize,
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
+    if config_record.len() > 4 {
+        if let Ok((Some(meta), _)) = parse_av1_obus(&config_record[4..]) {
+            check_decoded_yuv16_budget(meta.width, meta.height, resident)?;
+        }
+    }
+    if let Ok((Some(meta), _)) = parse_av1_obus(packet) {
+        check_decoded_yuv16_budget(meta.width, meta.height, resident)?;
+    }
     let mut dec = Av1Decoder::new();
     dec.load_config_record(config_record);
     let frame = dec.decode_packet(packet)?;
@@ -564,6 +606,16 @@ pub fn decode_av1_sequence_pure_rust(
 ) -> Result<(usize, usize, u8, ColorMetadata, Vec<u16>), String> {
     if packets.is_empty() {
         return Err("Empty AV1 packet sequence".into());
+    }
+    if config_record.len() > 4 {
+        if let Ok((Some(meta), _)) = parse_av1_obus(&config_record[4..]) {
+            check_decoded_yuv16_budget(meta.width, meta.height, resident)?;
+        }
+    }
+    for pkt in packets {
+        if let Ok((Some(meta), _)) = parse_av1_obus(pkt) {
+            check_decoded_yuv16_budget(meta.width, meta.height, resident)?;
+        }
     }
     let mut dec = Av1Decoder::new();
     dec.load_config_record(config_record);
@@ -763,6 +815,7 @@ pub fn read_ivf_frame(
             (dw as u32, dh as u32, 8u8, color, rgba16, "vp8")
         }
         b"VP90" => {
+            check_decoded_yuv16_budget(width as usize, height as usize, resident)?;
             // Stream GOP packets up to `idx` through pure-Rust stateful Vp9Decoder
             // so inter-coded P-frames decode cleanly on Linux & Windows with bounded memory.
             let mut dec = Vp9Decoder::new();
@@ -770,8 +823,18 @@ pub fn read_ivf_frame(
             let mut ok = true;
             for &(off, sz, _) in &index[..=idx] {
                 let pkt = read_packet(&mut file, off, sz, resident)?;
+                for sub in vp9_unpack_superframe(&pkt) {
+                    if let Ok(info) = parse_vp9_header(sub) {
+                        check_decoded_yuv16_budget(
+                            info.width,
+                            info.height,
+                            resident.saturating_add(pkt.len()),
+                        )?;
+                    }
+                }
                 match dec.decode_packet(&pkt) {
                     Ok(f) => decoded_frame = Some(f),
+                    Err(e) if e.contains("memory budget") => return Err(e),
                     Err(_) => {
                         ok = false;
                         break;
@@ -799,13 +862,22 @@ pub fn read_ivf_frame(
             }
         }
         b"AV01" => {
+            check_decoded_yuv16_budget(width as usize, height as usize, resident)?;
             let mut dec = Av1Decoder::new();
             let mut decoded_frame = None;
             let mut ok = true;
             for &(off, sz, _) in &index[..=idx] {
                 let pkt = read_packet(&mut file, off, sz, resident)?;
+                if let Ok((Some(meta), _)) = parse_av1_obus(&pkt) {
+                    check_decoded_yuv16_budget(
+                        meta.width,
+                        meta.height,
+                        resident.saturating_add(pkt.len()),
+                    )?;
+                }
                 match dec.decode_packet(&pkt) {
                     Ok(f) => decoded_frame = Some(f),
+                    Err(e) if e.contains("memory budget") => return Err(e),
                     Err(_) => {
                         ok = false;
                         break;
@@ -1086,15 +1158,19 @@ pub fn read_disctape_frame(
     }
     let fps = if height >= 576 { (25, 1) } else { (30_000, 1_001) };
     let idx = resolve_idx(selector, fps, count)?;
-    let y_len = width * height;
-    let c_len = (width / 2) * (height / 2);
-    let frame_bytes = y_len + 2 * c_len;
+    let y_len = width.checked_mul(height).ok_or("Tape frame dimensions overflow")?;
+    let c_len = (width / 2)
+        .checked_mul(height / 2)
+        .ok_or("Tape chroma dimensions overflow")?;
+    let frame_bytes = y_len
+        .checked_add(c_len.checked_mul(2).ok_or("Tape frame size overflow")?)
+        .ok_or("Tape frame size overflow")?;
     let seek_pos = 49u64
         .checked_add((idx as u64).checked_mul(frame_bytes as u64).ok_or("Tape offset overflow")?)
         .ok_or("Tape offset overflow")?;
     f.seek(SeekFrom::Start(seek_pos))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut buf = vec![0u8; frame_bytes];
+    let mut buf = checked_byte_buffer(frame_bytes, resident)?;
     f.read_exact(&mut buf)
         .map_err(|e| format!("{}: truncated tape frame ({e})", path.display()))?;
     let color = ColorMetadata {
@@ -1112,7 +1188,7 @@ pub fn read_disctape_frame(
         width,
         height,
         &color,
-        resident,
+        resident.saturating_add(frame_bytes),
     )?;
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let media = MediaMetadata {
@@ -1358,12 +1434,13 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"UYVY" || &upper == b"2VUY" || &upper == b"YUY2" || &upper == b"YUYV" {
-        let dec = mezzanine_codecs::decode_packed_422_8bit(
+        let dec = mezzanine_codecs::decode_packed_422_8bit_within_budget(
             pkt,
             width,
             height,
             matches!(&upper, b"UYVY" | b"2VUY"),
             6,
+            res_with_pkt,
         )?;
         FrameData::from_rgba16(
             dec.width,
@@ -1378,7 +1455,7 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"V210" {
-        let dec = mezzanine_codecs::decode_v210(pkt, width, height, 1)?;
+        let dec = mezzanine_codecs::decode_v210_within_budget(pkt, width, height, 1, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,
@@ -1397,7 +1474,7 @@ pub fn read_avi_frame(
         || &upper == b"APCO"
         || &upper == b"AP4H"
     {
-        let dec = mezzanine_codecs::decode_prores_frame(pkt)?;
+        let dec = mezzanine_codecs::decode_prores_frame_within_budget(pkt, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,
@@ -1411,7 +1488,7 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"AVDN" {
-        let dec = mezzanine_codecs::decode_dnx_frame(pkt)?;
+        let dec = mezzanine_codecs::decode_dnx_frame_within_budget(pkt, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,

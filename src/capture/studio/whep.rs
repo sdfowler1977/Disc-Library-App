@@ -614,7 +614,7 @@ pub fn build_whep_sdp_answer(
 }
 
 /// Build a `draft-ietf-wish-whep` client `a=recvonly` SDP offer for subscribing
-/// to a remote WHEP server (LiveKit, MediaMTX, Janus, OBS WHEP, or local egress).
+/// to a remote WHEP server (LiveKit, MediaMTX, Janus, standard WHEP endpoints, or local egress).
 pub fn build_whep_client_offer(
     local_ufrag: &str,
     local_pwd: &str,
