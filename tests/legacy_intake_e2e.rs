@@ -3562,3 +3562,204 @@ fn audit_p1_06_studio_browser_game_image_text_sources_mcp_e2e() {
         "studio_status should reflect all 4 added source layers: {status}"
     );
 }
+
+#[test]
+fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
+    use disc_library::media_pipeline::{
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::read_tracks,
+    };
+    let scratch = Scratch::new("repair-e2e");
+    let data = scratch.data();
+    let (dv, _, _) = write_fixtures(&scratch);
+
+    // 1. Matroska (.mkv) full round-trip via shipping CLI: DV -> H.264 MKV -> demux + remux MP4.
+    let mkv_path = scratch.path().join("clip.mkv");
+    let mkv_enc = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": dv.display().to_string(),
+            "output": mkv_path.display().to_string(),
+            "video_codec": "h264",
+        }),
+    );
+    assert_eq!(mkv_enc["container"], json!("mkv"));
+    assert_eq!(mkv_enc["video_packets"], json!(2));
+
+    let mkv_demux_dir = scratch.path().join("mkv-demux");
+    let mkv_demux = intake_cli(
+        &data,
+        json!({
+            "action": "demux",
+            "source": mkv_path.display().to_string(),
+            "output_dir": mkv_demux_dir.display().to_string(),
+        }),
+    );
+    assert_eq!(mkv_demux["family"], json!("mkv"));
+    assert_eq!(mkv_demux["video_packets"], json!(2));
+
+    let mkv_remux_mp4 = scratch.path().join("from-mkv.mp4");
+    let mkv_remux = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": mkv_path.display().to_string(),
+            "output": mkv_remux_mp4.display().to_string(),
+        }),
+    );
+    assert_eq!(mkv_remux["video_packets"], json!(2));
+    let remux_tracks = read_tracks(&mkv_remux_mp4).expect("read MKV->MP4 tracks");
+    assert!(remux_tracks
+        .iter()
+        .any(|t| t.is_video() && t.codec == "avc1" && !t.avcc_record.is_empty() && t.sizes.len() == 2));
+
+    // 2. Standard AMF0 0x02+0x03 FLV with 48 kHz mono AAC AudioSpecificConfig and B-frame CTO -> MP4.
+    let avcc = RealH264Encoder::new(160, 96, 25, 1000).avcc_record();
+    let mut amf = vec![0x02];
+    amf.extend_from_slice(&10u16.to_be_bytes());
+    amf.extend_from_slice(b"onMetaData");
+    amf.push(0x03);
+    for (k, v) in [("duration", 0.16f64), ("framerate", 25.0)] {
+        amf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        amf.extend_from_slice(k.as_bytes());
+        amf.push(0x00);
+        amf.extend_from_slice(&v.to_be_bytes());
+    }
+    amf.extend_from_slice(&[0x00, 0x00, 0x09]);
+    let mut seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq.extend_from_slice(&avcc);
+    let mk_nalu = |key: bool, cto_ms: i32| -> Vec<u8> {
+        let c = (cto_ms as u32) & 0x00FF_FFFF;
+        vec![
+            if key { 0x17 } else { 0x27 },
+            0x01,
+            ((c >> 16) & 0xFF) as u8,
+            ((c >> 8) & 0xFF) as u8,
+            (c & 0xFF) as u8,
+            0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+        ]
+    };
+    let mut flv_bytes = flv_header();
+    flv_bytes.extend_from_slice(&flv_tag(18, 0, &amf));
+    flv_bytes.extend_from_slice(&flv_tag(9, 0, &seq));
+    flv_bytes.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x11, 0x88])); // 48 kHz mono AAC
+    flv_bytes.extend_from_slice(&flv_tag(9, 0, &mk_nalu(true, 0)));
+    flv_bytes.extend_from_slice(&flv_tag(9, 40, &mk_nalu(false, 80)));
+    flv_bytes.extend_from_slice(&flv_tag(9, 80, &mk_nalu(false, -40)));
+    flv_bytes.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
+    let flv_path = scratch.path().join("std_bframes.flv");
+    fs::write(&flv_path, &flv_bytes).unwrap();
+
+    let flv_probe = intake_cli(
+        &data,
+        json!({"action": "probe", "source": flv_path.display().to_string()}),
+    );
+    assert_eq!(flv_probe["video"]["width"], json!(160));
+    assert_eq!(flv_probe["video"]["height"], json!(96));
+    assert_eq!(flv_probe["audio"][0]["sample_rate"], json!(48_000));
+    assert_eq!(flv_probe["audio"][0]["channels"], json!(1));
+
+    let flv_mp4 = scratch.path().join("std_bframes.mp4");
+    let _flv_remux = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": flv_path.display().to_string(),
+            "output": flv_mp4.display().to_string(),
+        }),
+    );
+    let flv_tracks = read_tracks(&flv_mp4).expect("read FLV->MP4 tracks");
+    let fv = flv_tracks.iter().find(|t| t.is_video()).expect("FLV video track");
+    assert_eq!(fv.sample_durations, vec![3600, 3600, 3600]);
+    assert_eq!(fv.composition_offsets, vec![0, 7200, -3600]);
+    let fa = flv_tracks.iter().find(|t| &t.handler == b"soun").expect("FLV audio track");
+    assert_eq!(fa.timescale, 48_000);
+
+    // 3. MPEG-TS containing a 3-frame H.264 Annex-B elementary stream -> convert MP4 decodes ALL 3 frames.
+    let (w, h) = (64usize, 48usize);
+    let mut cfg = H264EncoderConfig::new(w, h, 25, 1000);
+    cfg.rate_control = RateControlMode::Cqp { qp: 22 };
+    cfg.keyframe_interval = 1;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let topo = disc_library::media_pipeline::active_topology(false);
+    let mut annexb = Vec::new();
+    let avcc_rec = enc.avcc_record();
+    // Emit SPS and PPS from avcC as Annex-B NAL units.
+    let sps_len = u16::from_be_bytes([avcc_rec[6], avcc_rec[7]]) as usize;
+    annexb.extend_from_slice(&[0, 0, 0, 1]);
+    annexb.extend_from_slice(&avcc_rec[8..8 + sps_len]);
+    let pps_off = 8 + sps_len + 1;
+    let pps_len = u16::from_be_bytes([avcc_rec[pps_off], avcc_rec[pps_off + 1]]) as usize;
+    annexb.extend_from_slice(&[0, 0, 0, 1]);
+    annexb.extend_from_slice(&avcc_rec[pps_off + 2..pps_off + 2 + pps_len]);
+    for i in 0..3u8 {
+        let y = vec![40u8 + i * 40; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, u64::from(i) * 40_000, true);
+        let mut p = 0usize;
+        while p + 4 <= cf.avcc_sample.len() {
+            let nlen = u32::from_be_bytes([
+                cf.avcc_sample[p],
+                cf.avcc_sample[p + 1],
+                cf.avcc_sample[p + 2],
+                cf.avcc_sample[p + 3],
+            ]) as usize;
+            p += 4;
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(&cf.avcc_sample[p..p + nlen]);
+            p += nlen;
+        }
+    }
+    let mut ts_bytes = Vec::new();
+    let pat = [0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+    // Stream type 0x1B = H.264/AVC on PID 0x0101.
+    let pmt = [0u8, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0];
+    let push_ts = |out: &mut Vec<u8>, pid: u16, pusi: bool, cc: &mut u8, payload: &[u8]| {
+        let mut pkt = [0xFFu8; 188];
+        let adapt_len = 184 - payload.len();
+        pkt[0] = 0x47;
+        pkt[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = pid as u8;
+        if adapt_len == 0 {
+            pkt[3] = 0x10 | (*cc & 0x0F);
+            pkt[4..].copy_from_slice(payload);
+        } else {
+            pkt[3] = 0x30 | (*cc & 0x0F);
+            pkt[4] = (adapt_len - 1) as u8;
+            if adapt_len >= 2 {
+                pkt[5] = 0x00;
+            }
+            pkt[4 + adapt_len..].copy_from_slice(payload);
+        }
+        *cc = (*cc + 1) & 0x0F;
+        out.extend_from_slice(&pkt);
+    };
+    let (mut cc_pat, mut cc_pmt, mut cc_vid) = (0u8, 0u8, 0u8);
+    push_ts(&mut ts_bytes, 0, true, &mut cc_pat, &pat);
+    push_ts(&mut ts_bytes, 256, true, &mut cc_pmt, &pmt);
+    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
+    pes.extend_from_slice(&annexb);
+    for (idx, chunk) in pes.chunks(184).enumerate() {
+        push_ts(&mut ts_bytes, 257, idx == 0, &mut cc_vid, chunk);
+    }
+    let ts_path = scratch.path().join("h264_multi.ts");
+    fs::write(&ts_path, &ts_bytes).unwrap();
+    let ts_mp4 = scratch.path().join("h264_multi.mp4");
+    let ts_conv = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": ts_path.display().to_string(),
+            "output": ts_mp4.display().to_string(),
+            "video_codec": "h264",
+        }),
+    );
+    assert_eq!(ts_conv["transcoded"], json!(true));
+    assert_eq!(
+        ts_conv["video_packets"],
+        json!(3),
+        "TS H.264 Annex-B transcode must decode all 3 frames, not just frame 0: {ts_conv}"
+    );
+}

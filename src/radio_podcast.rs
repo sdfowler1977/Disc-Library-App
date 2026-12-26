@@ -73,7 +73,7 @@ pub struct RadioConcurrencyBudget {
 
 /// Compute bounded worker count and admission caps from active R4/R16 policy.
 pub fn radio_concurrency_budget() -> RadioConcurrencyBudget {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let cpu_cores = crate::memory_budget::host_cpu_cores().max(1);
     let ceiling = if policy.bounded() {
         let limit = policy.system_ceiling();

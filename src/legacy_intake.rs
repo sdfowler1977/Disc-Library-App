@@ -51,7 +51,7 @@ struct IntakeBudgetTracker {
 
 impl IntakeBudgetTracker {
     fn from_active_policy() -> Self {
-        let policy = crate::memory_budget::shared_policy();
+        let policy = crate::memory_budget::shared_system_policy();
         let ceiling = if policy.bounded() {
             let limit = policy.system_ceiling();
             if limit > 0 && limit != crate::memory_budget::UNBOUNDED_CEILING {
@@ -622,10 +622,7 @@ pub fn demux(path: &Path) -> R<LegacyDemux> {
         LegacyFamily::DvdIfo => demux_ifo(path)?,
         LegacyFamily::M2ts | LegacyFamily::TransportStream => demux_transport_file(path)?,
         LegacyFamily::IsoBaseMedia => demux_mp4_file(path)?,
-        LegacyFamily::Matroska => {
-            let _ = probe_matroska_file(path, size)?;
-            Vec::new()
-        }
+        LegacyFamily::Matroska => demux_matroska_file(path)?,
         LegacyFamily::Asf => {
             let _ = probe_asf_file(path, size)?;
             Vec::new()
@@ -1034,23 +1031,27 @@ impl FlvWalker {
         }))
     }
 
-    /// Read the first byte of a tag body, leaving the pass where it was.
-    fn read_first_byte(&mut self, tag: &FlvTag) -> R<u8> {
-        let mut byte = [0u8; 1];
+    /// Read the first `buf.len().min(tag.size)` bytes of a tag body, leaving
+    /// the pass where it was.
+    fn read_prefix(&mut self, tag: &FlvTag, buf: &mut [u8]) -> R<usize> {
+        let want = (tag.size as usize).min(buf.len());
+        if want == 0 {
+            return Ok(0);
+        }
         self.file
             .seek(SeekFrom::Start(tag.offset))
             .map_err(|e| format!("Cannot read the file: {e}"))?;
-        let filled = read_partial(&mut self.file, &mut byte)?;
-        if filled < byte.len() {
+        let filled = read_partial(&mut self.file, &mut buf[..want])?;
+        if filled < want {
             return Err("The Flash file ends inside a tag".into());
         }
         self.file
             .seek(SeekFrom::Start(self.position))
             .map_err(|e| format!("Cannot read the file: {e}"))?;
-        Ok(byte[0])
+        Ok(filled)
     }
 
-    /// Read the body of a tag into a buffer.
+    /// Read the body of a tag into a buffer, leaving the pass where it was.
     fn read_body(&mut self, tag: &FlvTag, buffer: &mut Vec<u8>) -> R<()> {
         self.file
             .seek(SeekFrom::Start(tag.offset))
@@ -1061,26 +1062,56 @@ impl FlvWalker {
         if filled < buffer.len() {
             return Err("The Flash file ends inside a tag".into());
         }
+        self.file
+            .seek(SeekFrom::Start(self.position))
+            .map_err(|e| format!("Cannot read the file: {e}"))?;
         Ok(())
     }
 }
 
 /// Read the metadata record of a script tag.
+///
+/// Accepts both standard AMF0 script tags starting with the `0x02` String
+/// type marker before `"onMetaData"` and bare string-prefixed script tags,
+/// and supports both `0x08` ECMA Array (including count=0 arrays terminated
+/// by `0x00 0x00 0x09`) and `0x03` AMF0 Object payloads.
 fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
     let mut reader = AmfReader::new(body);
+    if body.first() == Some(&0x02) {
+        let _ = reader.u8()?;
+    }
     let name = reader.string()?;
     if name != "onMetaData" {
         return None;
     }
-    // The value that follows an onMetaData name is an array of properties.
-    if reader.u8()? != 0x08 {
-        return None;
-    }
-    let count = reader.u32()?;
+    let kind = reader.u8()?;
+    let limit = match kind {
+        0x08 => {
+            let declared = reader.u32()?;
+            if declared == 0 {
+                1024
+            } else {
+                declared.min(1024)
+            }
+        }
+        0x03 => 1024,
+        _ => return None,
+    };
     let mut meta = FlvMetadata::default();
-    for _ in 0..count.min(1024) {
-        let key = reader.string()?;
-        match reader.value()? {
+    for _ in 0..limit {
+        if reader.at >= reader.data.len() {
+            break;
+        }
+        let Some(key) = reader.string() else {
+            break;
+        };
+        if key.is_empty() && reader.data.get(reader.at) == Some(&0x09) {
+            break;
+        }
+        let Some(val) = reader.value() else {
+            break;
+        };
+        match val {
             AmfScalar::Number(number) => match key.as_str() {
                 "duration" if number >= 0.0 => {
                     meta.duration_ms = Some((number * 1000.0).round() as u64)
@@ -1098,78 +1129,162 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
     Some(meta)
 }
 
+/// Decode sample rate and channel count from a 2-byte ISO 14496-3 AAC
+/// `AudioSpecificConfig`.
+fn aac_specific_config_info(asc: &[u8]) -> Option<(u32, u32)> {
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    if asc.len() < 2 {
+        return None;
+    }
+    let sr_idx = usize::from(((asc[0] & 0x07) << 1) | (asc[1] >> 7));
+    let sample_rate = *RATES.get(sr_idx)?;
+    let ch_cfg = (asc[1] >> 3) & 0x0F;
+    let channels = match ch_cfg {
+        1..=6 => u32::from(ch_cfg),
+        7 => 8,
+        _ => return None,
+    };
+    Some((sample_rate, channels))
+}
+
 /// The picture size an advanced video coding configuration record states.
 fn avc_config_size(body: &[u8]) -> Option<(u32, u32)> {
     // A configuration record follows the five byte tag header of the tag.
     let record = body.get(5..)?;
-    if record.len() < 11 || record[0] != 1 {
+    if record.len() < 10 || record[0] != 1 {
         return None;
     }
-    let sps_count = u32::from(record[6] & 0x1F);
-    if sps_count == 0 {
-        return None;
+    // Standard ISO/IEC 14496-15 AVCDecoderConfigurationRecord:
+    // byte 5 = reserved(3) | numOfSequenceParameterSets(5), bytes 6..8 = spsLength, 8.. = SPS.
+    let std_sps_count = u32::from(record[5] & 0x1F);
+    if std_sps_count > 0 {
+        let length = u16::from_be_bytes([record[6], record[7]]) as usize;
+        if let Some(sps) = record.get(8..8 + length) {
+            if let Some(size) = sps_size(sps) {
+                return Some(size);
+            }
+        }
     }
-    let length = u16::from_be_bytes([record[7], record[8]]) as usize;
-    let sps = record.get(9..9 + length)?;
-    sps_size(sps)
+    // Bounded compatibility fallback for legacy 7-byte synthetic records with an extra 0xFF byte.
+    if record.len() >= 11 && record[5] == 0xFF {
+        let sps_count = u32::from(record[6] & 0x1F);
+        if sps_count > 0 {
+            let length = u16::from_be_bytes([record[7], record[8]]) as usize;
+            if let Some(sps) = record.get(9..9 + length) {
+                return sps_size(sps);
+            }
+        }
+    }
+    None
 }
 
-/// The picture size a sequence parameter set states.
+/// Strip H.264 Annex-B/NAL emulation prevention bytes (`00 00 03` -> `00 00`).
+fn h264_ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0usize;
+    for &b in nal {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0x00 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// The picture size a sequence parameter set states (ITU-T H.264 §7.3.2.1.1).
 fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
-    // A sequence parameter set sits behind its nal header byte.
-    let start = if nal.first() == Some(&0x67) && nal.len() > 1 {
+    // A sequence parameter set sits behind its 1-byte NAL header (type 7).
+    let start = if nal.first().is_some_and(|&b| (b & 0x1F) == 7) && nal.len() > 1 {
         1
     } else {
         0
     };
-    let mut reader = BitReader::new(&nal[start..]);
+    let rbsp = h264_ebsp_to_rbsp(&nal[start..]);
+    let mut reader = BitReader::new(&rbsp);
     let profile = reader.bits(8)?;
     let _constraints = reader.bits(8)?;
     let _level = reader.bits(8)?;
     let _sps_id = reader.ue()?;
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane_flag = 0u32;
     if matches!(
         profile,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
-        let chroma = reader.ue()?;
-        if chroma == 3 {
-            if reader.bits(1)? == 1 {
-                let _ = reader.ue()?;
-            }
+        chroma_format_idc = reader.ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane_flag = reader.bits(1)?;
         }
-        let _ = reader.ue()?;
-        let _ = reader.ue()?;
-        let _ = reader.bits(1)?;
+        let _bit_depth_luma = reader.ue()?;
+        let _bit_depth_chroma = reader.ue()?;
+        let _qpprime_bypass = reader.bits(1)?;
         if reader.bits(1)? == 1 {
-            skip_scaling_lists(&mut reader)?;
+            skip_scaling_lists(&mut reader, if chroma_format_idc != 3 { 8 } else { 12 })?;
         }
     }
-    let _ = reader.ue()?;
+    let _log2_max_frame_num = reader.ue()?;
     let poc_type = reader.ue()?;
     if poc_type == 0 {
-        let _ = reader.ue()?;
+        let _log2_max_poc_lsb = reader.ue()?;
     } else if poc_type == 1 {
-        let _ = reader.bits(1)?;
-        let _ = reader.ue()?;
-        let _ = reader.ue()?;
-        let _ = reader.bits(1)?;
+        let _delta_pic_order_always_zero = reader.bits(1)?;
+        let _offset_for_non_ref_pic = reader.se()?;
+        let _offset_for_top_to_bottom_field = reader.se()?;
+        let cycle_len = reader.ue()?;
+        if cycle_len > 255 {
+            return None;
+        }
+        for _ in 0..cycle_len {
+            let _ = reader.se()?;
+        }
     }
-    let _ = reader.ue()?;
-    let _ = reader.bits(1)?;
+    let _max_num_ref_frames = reader.ue()?;
+    let _gaps_allowed = reader.bits(1)?;
     let width_mbs = reader.ue()?;
     let height_mus = reader.ue()?;
     let frame_mbs_only = reader.bits(1)?;
     if frame_mbs_only == 0 {
-        let _ = reader.bits(1)?;
+        let _mb_adaptive_frame_field = reader.bits(1)?;
     }
-    let _ = reader.bits(1)?;
-    let crop_left = reader.ue()?;
-    let crop_right = reader.ue()?;
-    let crop_top = reader.ue()?;
-    let crop_bottom = reader.ue()?;
-    let width = (width_mbs + 1) * 16 - crop_left - crop_right;
-    let field_multiplier = if frame_mbs_only == 1 { 1 } else { 2 };
-    let height = (height_mus + 1) * 16 * field_multiplier - crop_top - crop_bottom;
+    let _direct_8x8_inference = reader.bits(1)?;
+    let frame_cropping_flag = reader.bits(1)?;
+    let (crop_left, crop_right, crop_top, crop_bottom) = if frame_cropping_flag == 1 {
+        (reader.ue()?, reader.ue()?, reader.ue()?, reader.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let chroma_array_type = if separate_colour_plane_flag == 0 {
+        chroma_format_idc
+    } else {
+        0
+    };
+    let (sub_width_c, sub_height_c) = match chroma_array_type {
+        1 => (2u32, 2u32),
+        2 => (2u32, 1u32),
+        _ => (1u32, 1u32),
+    };
+    let crop_unit_x = if chroma_array_type == 0 { 1 } else { sub_width_c };
+    let field_multiplier = if frame_mbs_only == 1 { 1u32 } else { 2u32 };
+    let crop_unit_y = (if chroma_array_type == 0 { 1 } else { sub_height_c })
+        .checked_mul(field_multiplier)?;
+    let raw_w = width_mbs.checked_add(1)?.checked_mul(16)?;
+    let raw_h = height_mus
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(field_multiplier)?;
+    let crop_x = crop_left.checked_add(crop_right)?.checked_mul(crop_unit_x)?;
+    let crop_y = crop_top.checked_add(crop_bottom)?.checked_mul(crop_unit_y)?;
+    let width = raw_w.checked_sub(crop_x)?;
+    let height = raw_h.checked_sub(crop_y)?;
     if width == 0 || height == 0 {
         return None;
     }
@@ -1177,8 +1292,9 @@ fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Walk past the scaling lists of a high profile sequence parameter set.
-fn skip_scaling_lists(reader: &mut BitReader) -> Option<()> {
-    for count in [16u32, 16, 16, 16, 16, 16, 64, 64] {
+fn skip_scaling_lists(reader: &mut BitReader, list_count: usize) -> Option<()> {
+    for idx in 0..list_count {
+        let count = if idx < 6 { 16u32 } else { 64u32 };
         if reader.bits(1)? == 0 {
             continue;
         }
@@ -1366,6 +1482,7 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
         return Err("The Flash file states a header that is too short".into());
     }
     let mut walker = FlvWalker::new(path, data_offset, size)?;
+    let mut budget = IntakeBudgetTracker::from_active_policy();
     let mut video: Option<LegacyVideo> = None;
     let mut audio: Option<LegacyAudio> = None;
     let mut frames = 0u64;
@@ -1377,58 +1494,81 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
         if tag.size == 0 {
             continue;
         }
-        walker.read_body(&tag, &mut body)?;
         match tag.kind {
             9 => {
-                let codec_id = body[0] & 0x0F;
-                let is_sequence_header = codec_id == 7 && body.get(1) == Some(&0);
-                if video.is_none() {
-                    let mut track = LegacyVideo {
-                        codec: match codec_id {
-                            2 => LegacyCodec::H263,
-                            4 | 5 => LegacyCodec::Vp6,
-                            7 => LegacyCodec::H264,
-                            12 => LegacyCodec::Hevc,
-                            _ => LegacyCodec::Other,
-                        },
-                        label: format!("flv{codec_id}"),
-                        ..LegacyVideo::default()
-                    };
-                    if is_sequence_header {
-                        if let Some((width, height)) = avc_config_size(&body) {
-                            track.width = width;
-                            track.height = height;
-                        }
-                    }
-                    video = Some(track);
+                let mut prefix = [0u8; 5];
+                let got = walker.read_prefix(&tag, &mut prefix)?;
+                if got == 0 {
+                    continue;
                 }
-                if !is_sequence_header {
+                let codec_id = prefix[0] & 0x0F;
+                let is_sequence_header =
+                    matches!(codec_id, 7 | 12) && got >= 2 && prefix[1] == 0;
+                let is_end_of_seq = matches!(codec_id, 7 | 12) && got >= 2 && prefix[1] == 2;
+                let track = video.get_or_insert_with(|| LegacyVideo {
+                    codec: match codec_id {
+                        2 => LegacyCodec::H263,
+                        4 | 5 => LegacyCodec::Vp6,
+                        7 => LegacyCodec::H264,
+                        12 => LegacyCodec::Hevc,
+                        _ => LegacyCodec::Other,
+                    },
+                    label: format!("flv{codec_id}"),
+                    ..LegacyVideo::default()
+                });
+                if is_sequence_header && codec_id == 7 && track.width == 0 && tag.size <= 1_048_576
+                {
+                    budget.reserve(tag.size, "FLV AVC sequence header")?;
+                    let r = walker.read_body(&tag, &mut body);
+                    budget.release(tag.size);
+                    r?;
+                    if let Some((width, height)) = avc_config_size(&body) {
+                        track.width = width;
+                        track.height = height;
+                    }
+                }
+                if !is_sequence_header && !is_end_of_seq {
                     frames += 1;
                 }
             }
             8 => {
-                if audio.is_none() {
-                    let sound = body[0];
-                    audio = Some(LegacyAudio {
-                        codec: match sound >> 4 {
-                            0 | 1 | 7 => LegacyCodec::Pcm,
-                            2 => LegacyCodec::Mp3,
-                            10 => LegacyCodec::Aac,
-                            _ => LegacyCodec::Other,
-                        },
-                        label: format!("flv-audio{}", sound >> 4),
-                        sample_rate: Some(match (sound >> 2) & 0x03 {
-                            0 => 5500,
-                            1 => 11025,
-                            2 => 22050,
-                            _ => 44100,
-                        }),
-                        channels: Some(u32::from((sound & 0x01) + 1)),
-                        bits: Some(if (sound >> 1) & 0x01 == 1 { 16 } else { 8 }),
-                    });
+                let mut prefix = [0u8; 4];
+                let got = walker.read_prefix(&tag, &mut prefix)?;
+                if got == 0 {
+                    continue;
+                }
+                let sound = prefix[0];
+                let sound_format = sound >> 4;
+                let is_aac_seq = sound_format == 10 && got >= 2 && prefix[1] == 0;
+                let track = audio.get_or_insert_with(|| LegacyAudio {
+                    codec: match sound_format {
+                        0 | 1 | 3 | 7 => LegacyCodec::Pcm,
+                        2 => LegacyCodec::Mp3,
+                        10 => LegacyCodec::Aac,
+                        _ => LegacyCodec::Other,
+                    },
+                    label: format!("flv-audio{sound_format}"),
+                    sample_rate: Some(match (sound >> 2) & 0x03 {
+                        0 => 5500,
+                        1 => 11025,
+                        2 => 22050,
+                        _ => 44100,
+                    }),
+                    channels: Some(u32::from((sound & 0x01) + 1)),
+                    bits: Some(if (sound >> 1) & 0x01 == 1 { 16 } else { 8 }),
+                });
+                if is_aac_seq && got >= 4 {
+                    if let Some((sr, ch)) = aac_specific_config_info(&prefix[2..got]) {
+                        track.sample_rate = Some(sr);
+                        track.channels = Some(ch);
+                    }
                 }
             }
-            18 => {
+            18 if tag.size <= 4 * 1024 * 1024 => {
+                budget.reserve(tag.size, "FLV script metadata tag")?;
+                let r = walker.read_body(&tag, &mut body);
+                budget.release(tag.size);
+                r?;
                 if let Some(found) = read_flv_metadata(&body) {
                     if meta.duration_ms.is_none() {
                         meta.duration_ms = found.duration_ms;
@@ -1498,16 +1638,48 @@ fn demux_flv(path: &Path, size: u64) -> R<Vec<FramePacket>> {
         }
         match tag.kind {
             9 => {
-                let first = walker.read_first_byte(&tag)?;
-                packets.push(FramePacket::plain(
-                    video_frame,
-                    PacketKind::Video,
-                    None,
-                    tag.offset,
-                    tag.size,
-                    first >> 4 == 1,
-                    Some(tag.timestamp_ms),
-                ));
+                let mut prefix = [0u8; 5];
+                let got = walker.read_prefix(&tag, &mut prefix)?;
+                if got == 0 {
+                    continue;
+                }
+                let first = prefix[0];
+                let codec_id = first & 0x0F;
+                let (pts_ticks, dts_ticks, timescale, composition_offset) =
+                    if tag.size > 5 && got >= 5 && matches!(codec_id, 7 | 12) && prefix[1] == 1 {
+                        let raw_cto = (u32::from(prefix[2]) << 16)
+                            | (u32::from(prefix[3]) << 8)
+                            | u32::from(prefix[4]);
+                        let cto_ms = if raw_cto & 0x0080_0000 != 0 {
+                            (raw_cto | 0xFF00_0000) as i32
+                        } else {
+                            raw_cto as i32
+                        };
+                        let dts = i128::from(tag.timestamp_ms).saturating_mul(90);
+                        let cto_ticks = cto_ms.saturating_mul(90);
+                        let pts = dts.saturating_add(i128::from(cto_ticks));
+                        (
+                            Some(pts),
+                            Some(dts),
+                            Some(MOVIE_TIMESCALE),
+                            (cto_ticks != 0).then_some(cto_ticks),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
+                packets.push(FramePacket {
+                    frame: video_frame,
+                    kind: PacketKind::Video,
+                    track: None,
+                    offset: tag.offset,
+                    size: tag.size,
+                    keyframe: first >> 4 == 1,
+                    timestamp_ms: Some(tag.timestamp_ms),
+                    pts_ticks,
+                    dts_ticks,
+                    timescale,
+                    composition_offset,
+                });
                 video_frame += 1;
             }
             8 => {
@@ -1697,28 +1869,48 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
                 }
             }
         }
-        at = body + chunk_size + (chunk_size & 1);
+        let Some(next_at) = body
+            .checked_add(chunk_size)
+            .and_then(|pos| pos.checked_add(chunk_size & 1))
+        else {
+            break;
+        };
+        at = next_at;
     }
     Ok(())
 }
 
-/// Read the entries of an interleaved file index.
+/// Read the entries of an interleaved file index in bounded 64 KiB pages.
 fn read_avi_index(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> {
     if end < start {
         return Ok(());
     }
     let count = ((end - start) / 16).min(1 << 24);
-    let mut buffer = vec![0u8; (count * 16) as usize];
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let table_bytes = count.saturating_mul(std::mem::size_of::<AviIndexEntry>() as u64);
+    budget.reserve(table_bytes, "AVI frame index")?;
     file.seek(SeekFrom::Start(start))
         .map_err(|e| format!("Cannot read the file: {e}"))?;
-    let filled = read_partial(file, &mut buffer)?;
-    for entry in buffer[..filled - filled % 16].chunks(16) {
-        scan.index.push(AviIndexEntry {
-            ckid: String::from_utf8_lossy(&entry[..4]).trim_end().to_owned(),
-            keyframe: le32(entry, 4).unwrap_or(0) & 0x10 != 0,
-            offset: u64::from(le32(entry, 8).unwrap_or(0)),
-            size: u64::from(le32(entry, 12).unwrap_or(0)),
-        });
+    let mut remaining = count * 16;
+    let mut chunk_buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(chunk_buf.len());
+        let filled = read_partial(file, &mut chunk_buf[..want])?;
+        if filled < 16 {
+            break;
+        }
+        for entry in chunk_buf[..filled - filled % 16].chunks(16) {
+            scan.index.push(AviIndexEntry {
+                ckid: String::from_utf8_lossy(&entry[..4]).trim_end().to_owned(),
+                keyframe: le32(entry, 4).unwrap_or(0) & 0x10 != 0,
+                offset: u64::from(le32(entry, 8).unwrap_or(0)),
+                size: u64::from(le32(entry, 12).unwrap_or(0)),
+            });
+        }
+        if filled < want {
+            break;
+        }
+        remaining = remaining.saturating_sub(filled as u64);
     }
     Ok(())
 }
@@ -1779,6 +1971,10 @@ fn probe_avi(path: &Path, size: u64) -> R<LegacySurvey> {
         survey.duration_ms = Some(
             u64::from(scan.total_frames) * u64::from(scan.microseconds_per_frame) / 1000,
         );
+    } else if scan.total_frames > 0 {
+        if let Some((num, den)) = survey.video.as_ref().and_then(|v| v.fps) {
+            survey.duration_ms = Some(frame_millis(u64::from(scan.total_frames), num, den));
+        }
     }
     Ok(survey)
 }
@@ -2241,19 +2437,54 @@ fn demux_tape(head: &[u8], size: u64) -> R<Vec<FramePacket>> {
 
 fn probe_program_stream(path: &Path, size: u64) -> R<LegacySurvey> {
     use crate::media_pipeline::{ac3, mp2, mpeg2, ps::{EsKind, PsDemuxer}};
+    const VIDEO_PROBE_CAP: usize = 65_536;
+    const AUDIO_PROBE_CAP: usize = 8_192;
     let mut budget = IntakeBudgetTracker::from_active_policy();
     let mut demuxer = PsDemuxer::open(path)?.all_audio();
-    let mut video_bytes = Vec::new();
+    let mut video_head = Vec::new();
+    let mut video_frames = 0u64;
+    let mut pic_carry = [0xFFu8; 3];
+    let mut pic_carry_len = 0usize;
     let mut audio_map: std::collections::BTreeMap<(u8, Option<u8>), Vec<u8>> =
         std::collections::BTreeMap::new();
     while let Some(chunk) = demuxer.next_chunk()? {
-        budget.reserve(chunk.data.len() as u64, "Program stream probe buffer")?;
         match chunk.kind {
-            EsKind::Video => video_bytes.extend_from_slice(&chunk.data),
-            EsKind::Audio => audio_map
-                .entry((chunk.stream_id, chunk.substream_id))
-                .or_default()
-                .extend_from_slice(&chunk.data),
+            EsKind::Video => {
+                if video_head.len() < VIDEO_PROBE_CAP {
+                    let take = (VIDEO_PROBE_CAP - video_head.len()).min(chunk.data.len());
+                    budget.reserve(take as u64, "Program stream video probe header")?;
+                    video_head.extend_from_slice(&chunk.data[..take]);
+                }
+                // Count MPEG picture start codes (00 00 01 00) in O(1) memory across chunk boundaries.
+                for &b in &chunk.data {
+                    if pic_carry_len == 3
+                        && pic_carry[0] == 0x00
+                        && pic_carry[1] == 0x00
+                        && pic_carry[2] == 0x01
+                        && b == 0x00
+                    {
+                        video_frames += 1;
+                    }
+                    if pic_carry_len < 3 {
+                        pic_carry[pic_carry_len] = b;
+                        pic_carry_len += 1;
+                    } else {
+                        pic_carry[0] = pic_carry[1];
+                        pic_carry[1] = pic_carry[2];
+                        pic_carry[2] = b;
+                    }
+                }
+            }
+            EsKind::Audio => {
+                let buf = audio_map
+                    .entry((chunk.stream_id, chunk.substream_id))
+                    .or_default();
+                if buf.len() < AUDIO_PROBE_CAP {
+                    let take = (AUDIO_PROBE_CAP - buf.len()).min(chunk.data.len());
+                    budget.reserve(take as u64, "Program stream audio probe header")?;
+                    buf.extend_from_slice(&chunk.data[..take]);
+                }
+            }
         }
     }
     let mut survey = LegacySurvey {
@@ -2261,10 +2492,9 @@ fn probe_program_stream(path: &Path, size: u64) -> R<LegacySurvey> {
         size_bytes: size,
         ..LegacySurvey::default()
     };
-    if let Some(seq) = mpeg2::find_sequence_header(&video_bytes) {
-        let mpeg2_stream = crate::media_pipeline::legacy::has_sequence_extension(&video_bytes);
-        let pics = mpeg2::picture_starts(&video_bytes);
-        let frames = pics.len() as u64;
+    if let Some(seq) = mpeg2::find_sequence_header(&video_head) {
+        let mpeg2_stream = crate::media_pipeline::legacy::has_sequence_extension(&video_head);
+        let frames = video_frames;
         survey.video = Some(LegacyVideo {
             codec: if mpeg2_stream { LegacyCodec::Mpeg2 } else { LegacyCodec::Mpeg1 },
             label: if mpeg2_stream { "mpeg2video" } else { "mpeg1video" }.to_owned(),
@@ -2323,65 +2553,71 @@ fn probe_program_stream(path: &Path, size: u64) -> R<LegacySurvey> {
     Ok(survey)
 }
 
-fn demux_program_stream(path: &Path) -> R<Vec<FramePacket>> {
+fn demux_program_streams(paths: &[PathBuf]) -> R<Vec<FramePacket>> {
     use crate::media_pipeline::ps::{EsKind, PsDemuxer};
-    let mut demuxer = PsDemuxer::open(path)?.all_audio();
     let mut packets = Vec::new();
     let mut v_idx = 0u64;
     let mut a_indices: std::collections::BTreeMap<(u8, Option<u8>), (u32, u64)> =
         std::collections::BTreeMap::new();
     let mut next_track = 0u32;
-    while let Some(chunk) = demuxer.next_chunk()? {
-        let ts = chunk.pts.map(|p| p / 90);
-        let pts_ticks = chunk.pts.map(i128::from);
-        let ps_scale = chunk.pts.map(|_| MOVIE_TIMESCALE);
-        match chunk.kind {
-            EsKind::Video => {
-                let keyframe = chunk
-                    .data
-                    .windows(4)
-                    .any(|w| w == [0x00, 0x00, 0x01, 0xB3] || w == [0x00, 0x00, 0x01, 0xB8]);
-                packets.push(FramePacket {
-                    frame: v_idx,
-                    kind: PacketKind::Video,
-                    track: None,
-                    offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
-                    size: chunk.data.len() as u64,
-                    keyframe,
-                    timestamp_ms: ts,
-                    pts_ticks,
-                    dts_ticks: None,
-                    timescale: ps_scale,
-                    composition_offset: None,
-                });
-                v_idx += 1;
-            }
-            EsKind::Audio => {
-                let entry = a_indices
-                    .entry((chunk.stream_id, chunk.substream_id))
-                    .or_insert_with(|| {
-                        let id = next_track;
-                        next_track += 1;
-                        (id, 0)
+    for path in paths {
+        let mut demuxer = PsDemuxer::open(path)?.all_audio();
+        while let Some(chunk) = demuxer.next_chunk()? {
+            let ts = chunk.pts.map(|p| p / 90);
+            let pts_ticks = chunk.pts.map(i128::from);
+            let ps_scale = chunk.pts.map(|_| MOVIE_TIMESCALE);
+            match chunk.kind {
+                EsKind::Video => {
+                    let keyframe = chunk
+                        .data
+                        .windows(4)
+                        .any(|w| w == [0x00, 0x00, 0x01, 0xB3] || w == [0x00, 0x00, 0x01, 0xB8]);
+                    packets.push(FramePacket {
+                        frame: v_idx,
+                        kind: PacketKind::Video,
+                        track: None,
+                        offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
+                        size: chunk.data.len() as u64,
+                        keyframe,
+                        timestamp_ms: ts,
+                        pts_ticks,
+                        dts_ticks: None,
+                        timescale: ps_scale,
+                        composition_offset: None,
                     });
-                packets.push(FramePacket {
-                    frame: entry.1,
-                    kind: PacketKind::Audio,
-                    track: Some(entry.0),
-                    offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
-                    size: chunk.data.len() as u64,
-                    keyframe: true,
-                    timestamp_ms: ts,
-                    pts_ticks,
-                    dts_ticks: None,
-                    timescale: ps_scale,
-                    composition_offset: None,
-                });
-                entry.1 += 1;
+                    v_idx += 1;
+                }
+                EsKind::Audio => {
+                    let entry = a_indices
+                        .entry((chunk.stream_id, chunk.substream_id))
+                        .or_insert_with(|| {
+                            let id = next_track;
+                            next_track += 1;
+                            (id, 0)
+                        });
+                    packets.push(FramePacket {
+                        frame: entry.1,
+                        kind: PacketKind::Audio,
+                        track: Some(entry.0),
+                        offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
+                        size: chunk.data.len() as u64,
+                        keyframe: true,
+                        timestamp_ms: ts,
+                        pts_ticks,
+                        dts_ticks: None,
+                        timescale: ps_scale,
+                        composition_offset: None,
+                    });
+                    entry.1 += 1;
+                }
             }
         }
     }
     Ok(packets)
+}
+
+fn demux_program_stream(path: &Path) -> R<Vec<FramePacket>> {
+    demux_program_streams(&[path.to_path_buf()])
 }
 
 fn probe_ifo(path: &Path, size: u64) -> R<LegacySurvey> {
@@ -2438,13 +2674,10 @@ fn probe_ifo(path: &Path, size: u64) -> R<LegacySurvey> {
 
 fn demux_ifo(path: &Path) -> R<Vec<FramePacket>> {
     let vobs = crate::tape_media::resolve_ifo_vobs(path);
-    let mut packets = Vec::new();
-    for vob in vobs {
-        if let Ok(mut sub) = demux_program_stream(&vob) {
-            packets.append(&mut sub);
-        }
+    if vobs.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(packets)
+    demux_program_streams(&vobs)
 }
 
 fn probe_transport_file(path: &Path, family: LegacyFamily, size: u64) -> R<LegacySurvey> {
@@ -2854,56 +3087,195 @@ fn demux_mp4_file(path: &Path) -> R<Vec<FramePacket>> {
     Ok(packets)
 }
 
+fn mkv_video_codec_from_track(codec_id: &str, codec_private: &[u8]) -> (LegacyCodec, String) {
+    match codec_id {
+        "V_MPEG4/ISO/AVC" => (LegacyCodec::H264, "h264".to_owned()),
+        "V_MPEGH/ISO/HEVC" => (LegacyCodec::Hevc, "hevc".to_owned()),
+        "V_MPEG4/ISO/ASP" => (LegacyCodec::H263, "h263".to_owned()),
+        "V_VP8" => (LegacyCodec::Vp8, "vp8".to_owned()),
+        "V_VP9" => (LegacyCodec::Vp9, "vp9".to_owned()),
+        "V_AV1" => (LegacyCodec::Av1, "av1".to_owned()),
+        "V_MJPEG" => (LegacyCodec::Mjpeg, "mjpeg".to_owned()),
+        "V_MPEG2" => (LegacyCodec::Mpeg2, "mpeg2video".to_owned()),
+        "V_MPEG1" => (LegacyCodec::Mpeg1, "mpeg1video".to_owned()),
+        "V_UNCOMPRESSED" => (LegacyCodec::RawYuv, "raw_yuv420".to_owned()),
+        "V_MS/VFW/FOURCC" => {
+            if let Some(fcc) = codec_private.get(16..20) {
+                let label = String::from_utf8_lossy(fcc).trim_end().to_owned();
+                let codec = match fcc {
+                    b"dvsd" | b"DVSD" | b"dvc " | b"dvcp" | b"dv25" | b"DV25" => LegacyCodec::Dv,
+                    b"VP6F" | b"VP60" | b"VP61" | b"VP62" => LegacyCodec::Vp6,
+                    b"BIKi" | b"BIKf" | b"KB2 " => LegacyCodec::Bink,
+                    b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" => LegacyCodec::ProRes,
+                    b"AVdn" => LegacyCodec::DnxHr,
+                    b"MJPG" | b"mjpg" => LegacyCodec::Mjpeg,
+                    b"avc1" | b"AVC1" | b"H264" | b"h264" => LegacyCodec::H264,
+                    _ => LegacyCodec::Other,
+                };
+                (codec, label)
+            } else {
+                (LegacyCodec::Other, codec_id.to_owned())
+            }
+        }
+        other => (LegacyCodec::Other, other.to_owned()),
+    }
+}
+
+fn mkv_audio_codec_from_id(codec_id: &str) -> (LegacyCodec, String) {
+    match codec_id {
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+            (LegacyCodec::Pcm, "pcm".to_owned())
+        }
+        "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => (LegacyCodec::Aac, "aac".to_owned()),
+        "A_AC3" => (LegacyCodec::Ac3, "ac3".to_owned()),
+        "A_MPEG/L2" => (LegacyCodec::Mp2, "mp2".to_owned()),
+        "A_MPEG/L3" => (LegacyCodec::Mp3, "mp3".to_owned()),
+        "A_VORBIS" => (LegacyCodec::Vorbis, "vorbis".to_owned()),
+        "A_OPUS" => (LegacyCodec::Opus, "opus".to_owned()),
+        other => (LegacyCodec::Other, other.to_owned()),
+    }
+}
+
+fn read_mkv_media_budgeted(
+    path: &Path,
+    budget: &mut IntakeBudgetTracker,
+) -> R<(crate::media_pipeline::mkv::MkvDemuxResult, u64)> {
+    let len = metadata(path).map_err(|e| format!("Cannot read the file: {e}"))?.len();
+    let needed = len.saturating_mul(2);
+    budget.reserve(needed, "Matroska demux buffer")?;
+    match crate::media_pipeline::mkv::read_mkv_media(path) {
+        Ok(res) => {
+            let block_bytes: u64 = res.blocks.iter().map(|b| b.data.len() as u64).sum();
+            budget.release(needed);
+            budget.reserve(block_bytes, "Matroska demuxed blocks")?;
+            Ok((res, block_bytes))
+        }
+        Err(err) => {
+            budget.release(needed);
+            Err(err)
+        }
+    }
+}
+
 fn probe_matroska_file(path: &Path, size: u64) -> R<LegacySurvey> {
-    let info = crate::media_pipeline::containers::probe_matroska(path)?;
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let probe_info = crate::media_pipeline::containers::probe_matroska(path).ok();
+    let (demuxed, retained) = read_mkv_media_budgeted(path, &mut budget)?;
     let mut survey = LegacySurvey {
         family: LegacyFamily::Matroska,
         size_bytes: size,
-        duration_ms: (info.ticks > 0).then_some(info.ticks / 10_000),
+        duration_ms: if demuxed.duration_ms > 0 {
+            Some(demuxed.duration_ms)
+        } else {
+            probe_info
+                .as_ref()
+                .and_then(|i| (i.ticks > 0).then_some(i.ticks / 10_000))
+        },
         ..LegacySurvey::default()
     };
-    if info.size.0 > 0 && info.size.1 > 0 {
-        let cname = crate::media_pipeline::source::codec_name(info.video);
-        survey.video = Some(LegacyVideo {
-            codec: match cname {
-                "h264" => LegacyCodec::H264,
-                "hevc" => LegacyCodec::Hevc,
-                "vp8" => LegacyCodec::Vp8,
-                "vp9" => LegacyCodec::Vp9,
-                "av1" => LegacyCodec::Av1,
-                "mpeg2video" => LegacyCodec::Mpeg2,
-                "mpeg1video" => LegacyCodec::Mpeg1,
-                _ => LegacyCodec::Other,
-            },
-            label: cname.to_owned(),
-            width: info.size.0,
-            height: info.size.1,
-            fps: Some(info.fps),
-            interlaced: None,
-        });
+    let mut video_track_num = None;
+    for tr in &demuxed.tracks {
+        if tr.track_type == 1 && survey.video.is_none() {
+            let (codec, label) = mkv_video_codec_from_track(&tr.codec_id, &tr.codec_private);
+            let fps = if tr.default_duration_ns > 0 {
+                let ns = tr.default_duration_ns;
+                if ns.abs_diff(33_366_667) <= 50_000 {
+                    Some((30_000, 1001))
+                } else if ns.abs_diff(41_708_333) <= 50_000 {
+                    Some((24_000, 1001))
+                } else if ns.abs_diff(16_683_333) <= 50_000 {
+                    Some((60_000, 1001))
+                } else {
+                    let rounded = ((1_000_000_000u64 + ns / 2) / ns).clamp(1, 1000) as u32;
+                    Some((rounded, 1))
+                }
+            } else {
+                probe_info.as_ref().map(|i| i.fps)
+            };
+            video_track_num = Some(tr.track_number);
+            survey.video = Some(LegacyVideo {
+                codec,
+                label,
+                width: tr.width,
+                height: tr.height,
+                fps,
+                interlaced: None,
+            });
+        } else if tr.track_type == 2 {
+            let (codec, label) = mkv_audio_codec_from_id(&tr.codec_id);
+            survey.audio.push(LegacyAudio {
+                codec,
+                label,
+                sample_rate: (tr.sample_rate > 0).then_some(tr.sample_rate),
+                channels: (tr.channels > 0).then_some(u32::from(tr.channels)),
+                bits: (codec == LegacyCodec::Pcm).then_some(16),
+            });
+        }
     }
-    if info.audio != 0 {
-        let aname = crate::media_pipeline::source::codec_name(info.audio);
-        survey.audio.push(LegacyAudio {
-            codec: match aname {
-                "aac" => LegacyCodec::Aac,
-                "ac3" => LegacyCodec::Ac3,
-                "mp2" | "mp3" => LegacyCodec::Mp2,
-                "pcm" => LegacyCodec::Pcm,
-                "vorbis" => LegacyCodec::Vorbis,
-                "opus" => LegacyCodec::Opus,
-                _ => LegacyCodec::Other,
-            },
-            label: aname.to_owned(),
-            sample_rate: None,
-            channels: None,
-            bits: None,
-        });
+    if let Some(vt) = video_track_num {
+        let frames = demuxed
+            .blocks
+            .iter()
+            .filter(|b| b.track_number == vt)
+            .count() as u64;
+        if frames > 0 {
+            survey.frames = Some(frames);
+        }
     }
+    drop(demuxed);
+    budget.release(retained);
     if survey.video.is_none() && survey.audio.is_empty() {
         return Err("Matroska file carries no valid video or audio tracks".into());
     }
     Ok(survey)
+}
+
+fn demux_matroska_file(path: &Path) -> R<Vec<FramePacket>> {
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let (demuxed, retained) = read_mkv_media_budgeted(path, &mut budget)?;
+    let mut video_track = None;
+    let mut audio_tracks: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+    let mut next_audio = 0u32;
+    for tr in &demuxed.tracks {
+        if tr.track_type == 1 && video_track.is_none() {
+            video_track = Some(tr.track_number);
+        } else if tr.track_type == 2 {
+            audio_tracks.insert(tr.track_number, next_audio);
+            next_audio += 1;
+        }
+    }
+    let mut packets = Vec::with_capacity(demuxed.blocks.len());
+    let mut v_idx = 0u64;
+    let mut a_indices: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    for (blk_idx, blk) in demuxed.blocks.iter().enumerate() {
+        if Some(blk.track_number) == video_track {
+            packets.push(FramePacket::plain(
+                v_idx,
+                PacketKind::Video,
+                None,
+                blk_idx as u64,
+                blk.data.len() as u64,
+                blk.keyframe,
+                Some(blk.pts_ms),
+            ));
+            v_idx += 1;
+        } else if let Some(&a_ord) = audio_tracks.get(&blk.track_number) {
+            let seq = a_indices.entry(a_ord).or_insert(0);
+            packets.push(FramePacket::plain(
+                *seq,
+                PacketKind::Audio,
+                Some(a_ord),
+                blk_idx as u64,
+                blk.data.len() as u64,
+                blk.keyframe,
+                Some(blk.pts_ms),
+            ));
+            *seq += 1;
+        }
+    }
+    drop(demuxed);
+    budget.release(retained);
+    Ok(packets)
 }
 
 fn probe_asf_file(path: &Path, size: u64) -> R<LegacySurvey> {
@@ -3516,7 +3888,15 @@ fn single_operation(input: &Value, settings: &LegacyIntakeSettings, action: &str
     if index_only && !survey_only {
         return Err("The AVI index has no movie payload to extract".into());
     }
-    if !index_only && !matches!(survey.family, LegacyFamily::DvdIfo | LegacyFamily::TransportStream | LegacyFamily::M2ts) {
+    if !index_only
+        && !matches!(
+            survey.family,
+            LegacyFamily::DvdIfo
+                | LegacyFamily::TransportStream
+                | LegacyFamily::M2ts
+                | LegacyFamily::Matroska
+        )
+    {
         validate_packet_ranges(&located.packets, survey.size_bytes)?;
     }
     let tv_system = resolve_tv_system(&head, &survey, &settings);
@@ -3704,10 +4084,6 @@ fn validate_strict_structure(
                     if !matches!(tag.kind, 8 | 9 | 18) {
                         return Err("The Flash file carries a tag of unknown type".into());
                     }
-                    if tag.size > 0 {
-                        let mut body = Vec::new();
-                        walker.read_body(&tag, &mut body)?;
-                    }
                     tags += 1;
                 }
                 if walker.truncated {
@@ -3784,9 +4160,14 @@ fn validate_packet_ranges(packets: &[FramePacket], file_size: u64) -> R<()> {
 enum PacketReader {
     File(File, LegacyFamily),
     Transport(Vec<crate::media_pipeline::transport::Track>, u64),
+    Matroska(Vec<crate::media_pipeline::mkv::MkvBlock>, u64),
     Program {
         paths: std::vec::IntoIter<std::path::PathBuf>,
         current: Option<crate::media_pipeline::ps::PsDemuxer>,
+        stream_tracks: std::collections::BTreeMap<(u8, Option<u8>), u32>,
+        next_audio_track: u32,
+        video_seq: u64,
+        audio_seqs: std::collections::BTreeMap<u32, u64>,
     },
 }
 
@@ -3818,6 +4199,10 @@ impl PacketReader {
                     }
                 }
             }
+            LegacyFamily::Matroska => {
+                let (demuxed, block_bytes) = read_mkv_media_budgeted(path, budget)?;
+                Ok(Self::Matroska(demuxed.blocks, block_bytes))
+            }
             LegacyFamily::ProgramStream | LegacyFamily::DvdIfo => {
                 let paths = if family == LegacyFamily::DvdIfo {
                     crate::tape_media::resolve_ifo_vobs(path)
@@ -3827,6 +4212,10 @@ impl PacketReader {
                 Ok(Self::Program {
                     paths: paths.into_iter(),
                     current: None,
+                    stream_tracks: std::collections::BTreeMap::new(),
+                    next_audio_track: 0,
+                    video_seq: 0,
+                    audio_seqs: std::collections::BTreeMap::new(),
                 })
             }
             _ => Ok(Self::File(
@@ -3841,8 +4230,11 @@ impl PacketReader {
     }
 
     fn release_from(&self, budget: &mut IntakeBudgetTracker) {
-        if let Self::Transport(_, bytes) = self {
-            budget.release(*bytes);
+        match self {
+            Self::Transport(_, bytes) | Self::Matroska(_, bytes) => {
+                budget.release(*bytes);
+            }
+            _ => {}
         }
     }
 
@@ -3860,7 +4252,27 @@ impl PacketReader {
             Self::File(file, family) => {
                 read_packet_bytes_budgeted(file, packet, offset, *family, budget)
             }
-            Self::Program { paths, current } => loop {
+            Self::Matroska(blocks, _) => {
+                let blk = blocks
+                    .get(offset as usize)
+                    .ok_or("Missing Matroska block")?;
+                budget.reserve(blk.data.len() as u64, "Matroska packet slice")?;
+                let mut out = Vec::new();
+                if let Err(err) = out.try_reserve_exact(blk.data.len()) {
+                    budget.release(blk.data.len() as u64);
+                    return Err(format!("Cannot allocate Matroska packet: {err}"));
+                }
+                out.extend_from_slice(&blk.data);
+                Ok(out)
+            }
+            Self::Program {
+                paths,
+                current,
+                stream_tracks,
+                next_audio_track,
+                video_seq,
+                audio_seqs,
+            } => loop {
                 if current.is_none() {
                     let path = paths
                         .next()
@@ -3868,11 +4280,32 @@ impl PacketReader {
                     *current = Some(PsDemuxer::open(&path)?.all_audio());
                 }
                 if let Some(chunk) = current.as_mut().unwrap().next_chunk()? {
-                    let kind = match chunk.kind {
-                        EsKind::Video => PacketKind::Video,
-                        EsKind::Audio => PacketKind::Audio,
+                    let (kind, track, seq) = match chunk.kind {
+                        EsKind::Video => {
+                            let s = *video_seq;
+                            *video_seq += 1;
+                            (PacketKind::Video, None, s)
+                        }
+                        EsKind::Audio => {
+                            let tid = *stream_tracks
+                                .entry((chunk.stream_id, chunk.substream_id))
+                                .or_insert_with(|| {
+                                    let id = *next_audio_track;
+                                    *next_audio_track += 1;
+                                    id
+                                });
+                            let entry = audio_seqs.entry(tid).or_insert(0);
+                            let s = *entry;
+                            *entry += 1;
+                            (PacketKind::Audio, Some(tid), s)
+                        }
                     };
-                    if kind != packet.kind || chunk.data.len() as u64 != packet.size {
+                    // Skip chunks from other interleaved streams (e.g., audio while decoding
+                    // video, or video while extracting WAV/FLAC audio) in O(1) memory.
+                    if kind != packet.kind || track != packet.track || seq < packet.frame {
+                        continue;
+                    }
+                    if seq != packet.frame || chunk.data.len() as u64 != packet.size {
                         return Err("Program stream changed during intake".into());
                     }
                     budget.reserve(chunk.data.len() as u64, "Program stream packet")?;
@@ -4769,7 +5202,8 @@ fn build_streaming_plan(
     let mut audio_first_headers: std::collections::BTreeMap<u32, Vec<u8>> =
         std::collections::BTreeMap::new();
 
-    // Extract existing ISO-BMFF avcC / AudioSpecificConfig when source is MP4/MOV.
+    // Extract existing ISO-BMFF avcC / AudioSpecificConfig when source is MP4/MOV,
+    // or Matroska CodecPrivate / AC-3 first headers when source is MKV/WebM/TS/M2TS.
     if located.family == LegacyFamily::IsoBaseMedia {
         if let Ok(mp4_tracks) = crate::media_pipeline::mp4::read_tracks(path) {
             if let Some(vt) = mp4_tracks.iter().find(|t| t.is_video()) {
@@ -4783,6 +5217,64 @@ fn build_streaming_plan(
                     audio_configs.insert(aidx, at.audio_specific_config.to_vec());
                 }
                 aidx += 1;
+            }
+        }
+    } else if located.family == LegacyFamily::Matroska {
+        if let Ok((mkv, retained)) = read_mkv_media_budgeted(path, budget) {
+            let mut video_seen = false;
+            let mut aidx = 0u32;
+            let mut ac3_tracks: Vec<(u32, u64)> = Vec::new();
+            for tr in &mkv.tracks {
+                if tr.track_type == 1 && !video_seen {
+                    video_seen = true;
+                    if matches!(tr.codec_id.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC")
+                        && !tr.codec_private.is_empty()
+                    {
+                        video_config = tr.codec_private.clone();
+                    }
+                } else if tr.track_type == 2 {
+                    if !tr.codec_private.is_empty() {
+                        audio_configs.insert(aidx, tr.codec_private.clone());
+                    }
+                    if tr.codec_id == "A_AC3" {
+                        ac3_tracks.push((aidx, tr.track_number));
+                    }
+                    aidx += 1;
+                }
+            }
+            for (ord, tnum) in ac3_tracks {
+                if let Some(blk) = mkv.blocks.iter().find(|b| b.track_number == tnum && !b.data.is_empty()) {
+                    audio_first_headers.insert(ord, blk.data[..blk.data.len().min(8)].to_vec());
+                }
+            }
+            drop(mkv);
+            budget.release(retained);
+        }
+    } else if matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts)
+        && survey.audio.iter().any(|a| a.codec == LegacyCodec::Ac3)
+    {
+        if let Ok(bytes) = read_file_budgeted(path, 2, "Transport AC-3 header probe") {
+            if let Ok(tracks) = crate::media_pipeline::transport::demux(&bytes) {
+                let mut aidx = 0u32;
+                for tr in &tracks {
+                    match tr.codec {
+                        crate::media_pipeline::transport::Codec::Pgs
+                        | crate::media_pipeline::transport::Codec::Video
+                        | crate::media_pipeline::transport::Codec::H264
+                        | crate::media_pipeline::transport::Codec::Hevc
+                        | crate::media_pipeline::transport::Codec::Vc1 => {}
+                        crate::media_pipeline::transport::Codec::Ac3 => {
+                            let split = crate::media_pipeline::ac3::split_syncframes(&tr.bytes);
+                            if let Some(first) = split.frames.first() {
+                                audio_first_headers.insert(aidx, first[..first.len().min(8)].to_vec());
+                            }
+                            aidx += 1;
+                        }
+                        _ => {
+                            aidx += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4806,6 +5298,7 @@ fn build_streaming_plan(
                 | LegacyFamily::DvdIfo
                 | LegacyFamily::TransportStream
                 | LegacyFamily::M2ts
+                | LegacyFamily::Matroska
         ) {
         Some(File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?)
     } else {
@@ -4836,6 +5329,9 @@ fn build_streaming_plan(
                                 cfg.truncate(got);
                                 video_config = cfg;
                             }
+                            continue;
+                        }
+                        if prefix[1] == 2 {
                             continue;
                         }
                         strip_prefix = 5;
@@ -4973,7 +5469,8 @@ fn build_streaming_plan(
             located.family,
             LegacyFamily::Flv | LegacyFamily::ProgramStream | LegacyFamily::DvdIfo
         ) && video_samples.iter().any(|s| s.timestamp_ms.is_some()))
-            || (located.family == LegacyFamily::IsoBaseMedia && (is_vfr || has_mp4_ctts));
+            || (located.family == LegacyFamily::IsoBaseMedia && (is_vfr || has_mp4_ctts))
+            || (located.family == LegacyFamily::Matroska && is_vfr);
         let (timescale, default_delta, first_pts_ticks) =
             if let Some(src_ts) = mp4_exact_scale.filter(|_| is_vfr || has_mp4_ctts) {
                 let def = ((u64::from(src_ts) * u64::from(fps.1.max(1)))
@@ -5010,23 +5507,43 @@ fn build_streaming_plan(
                 let ts = MOVIE_TIMESCALE;
                 let def = ((u64::from(ts) * u64::from(fps.1.max(1))) / u64::from(fps.0.max(1)))
                     .max(1) as u32;
-                let first_ms = video_samples.first().and_then(|s| s.timestamp_ms).unwrap_or(0);
+                let first_pts_ticks = video_samples
+                    .iter()
+                    .filter_map(|s| s.pts_ticks)
+                    .min()
+                    .map(|p| p.max(0) as u64)
+                    .unwrap_or_else(|| {
+                        video_samples
+                            .first()
+                            .and_then(|s| s.timestamp_ms)
+                            .unwrap_or(0)
+                            .saturating_mul(90)
+                    });
                 for i in 0..video_samples.len() {
                     let d = if i + 1 < video_samples.len() {
                         match (
-                            video_samples[i].pts_ticks,
-                            video_samples[i + 1].pts_ticks,
+                            video_samples[i].dts_ticks,
+                            video_samples[i + 1].dts_ticks,
                             video_samples[i].timescale,
                         ) {
-                            (Some(p0), Some(p1), Some(s_ts)) if p1 > p0 && s_ts == ts => {
-                                (p1 - p0).clamp(1, i128::from(u32::MAX)) as u32
+                            (Some(d0), Some(d1), Some(s_ts)) if d1 > d0 && s_ts == ts => {
+                                (d1 - d0).clamp(1, i128::from(u32::MAX)) as u32
                             }
-                            _ => match (video_samples[i].timestamp_ms, video_samples[i + 1].timestamp_ms) {
-                                (Some(t0), Some(t1)) if t1 > t0 => {
-                                    let ticks = (t1 - t0).saturating_mul(90);
-                                    ticks.clamp(1, u64::from(u32::MAX)) as u32
+                            _ => match (
+                                video_samples[i].pts_ticks,
+                                video_samples[i + 1].pts_ticks,
+                                video_samples[i].timescale,
+                            ) {
+                                (Some(p0), Some(p1), Some(s_ts)) if p1 > p0 && s_ts == ts => {
+                                    (p1 - p0).clamp(1, i128::from(u32::MAX)) as u32
                                 }
-                                _ => def,
+                                _ => match (video_samples[i].timestamp_ms, video_samples[i + 1].timestamp_ms) {
+                                    (Some(t0), Some(t1)) if t1 > t0 => {
+                                        let ticks = (t1 - t0).saturating_mul(90);
+                                        ticks.clamp(1, u64::from(u32::MAX)) as u32
+                                    }
+                                    _ => def,
+                                },
                             },
                         }
                     } else {
@@ -5034,7 +5551,7 @@ fn build_streaming_plan(
                     };
                     video_samples[i].duration_ticks = d;
                 }
-                (ts, def, first_ms.saturating_mul(90))
+                (ts, def, first_pts_ticks)
             } else {
                 let (ts, delta) = rational_video_clock(fps);
                 for sample in &mut video_samples {
@@ -5345,6 +5862,7 @@ fn convert_operation(
         ),
         LegacyOutputContainer::Wav => stream_write_wav(
             output_guard.file_mut(),
+            path,
             survey,
             &audio_plans,
             located,
@@ -5353,6 +5871,7 @@ fn convert_operation(
         ),
         LegacyOutputContainer::Flac => stream_write_flac(
             output_guard.file_mut(),
+            path,
             &audio_plans,
             located,
             &mut reader,
@@ -5643,12 +6162,22 @@ fn decode_source_video_frames(
                         avcc = vt.avcc_record.clone();
                     }
                 }
+            } else if located.family == LegacyFamily::Matroska {
+                if let Ok((mkv, retained)) = read_mkv_media_budgeted(path, budget) {
+                    if let Some(vt) = mkv.tracks.iter().find(|t| t.track_type == 1) {
+                        avcc = vt.codec_private.clone();
+                    }
+                    drop(mkv);
+                    budget.release(retained);
+                }
             }
             let mut dec: Option<crate::media_pipeline::h264::BaselineH264Decoder> = if !avcc.is_empty() {
                 Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&avcc)?)
             } else {
                 None
             };
+            let is_annexb_elementary =
+                matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts);
             for pkt in located.packets.iter().filter(|p| p.kind == PacketKind::Video && p.size > 0) {
                 let raw = reader.read(pkt, pkt.offset, budget)?;
                 let raw_len = raw.len() as u64;
@@ -5657,6 +6186,11 @@ fn decode_source_video_frames(
                         if dec.is_none() && raw.len() > 5 {
                             dec = Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&raw[5..])?);
                         }
+                        drop(raw);
+                        budget.release(raw_len);
+                        continue;
+                    }
+                    if raw[1] == 2 {
                         drop(raw);
                         budget.release(raw_len);
                         continue;
@@ -5671,21 +6205,41 @@ fn decode_source_video_frames(
                     }
                 }
                 if let Some(ref mut decoder) = dec {
-                    let pic = decoder.decode_avcc_sample(payload)?;
-                    out_w = decoder.width();
-                    out_h = decoder.height();
-                    let fbytes = (pic.y.len() + pic.u.len() + pic.v.len()) as u64;
-                    drop(raw);
-                    budget.release(raw_len);
-                    budget.reserve(fbytes, "Decoded H.264 YUV420p frame")?;
-                    frames.push(DecodedVideoFrame {
-                        y: pic.y,
-                        u: pic.u,
-                        v: pic.v,
-                        pts_ms: pkt.timestamp_ms,
-                        pts_ticks: pkt.pts_ticks,
-                        timescale: pkt.timescale,
-                    });
+                    if is_annexb_elementary {
+                        let pics = decoder.decode_annexb_stream(payload)?;
+                        out_w = decoder.width();
+                        out_h = decoder.height();
+                        drop(raw);
+                        budget.release(raw_len);
+                        for pic in pics {
+                            let fbytes = (pic.y.len() + pic.u.len() + pic.v.len()) as u64;
+                            budget.reserve(fbytes, "Decoded H.264 Annex-B YUV420p frame")?;
+                            frames.push(DecodedVideoFrame {
+                                y: pic.y,
+                                u: pic.u,
+                                v: pic.v,
+                                pts_ms: None,
+                                pts_ticks: None,
+                                timescale: None,
+                            });
+                        }
+                    } else {
+                        let pic = decoder.decode_avcc_sample(payload)?;
+                        out_w = decoder.width();
+                        out_h = decoder.height();
+                        let fbytes = (pic.y.len() + pic.u.len() + pic.v.len()) as u64;
+                        drop(raw);
+                        budget.release(raw_len);
+                        budget.reserve(fbytes, "Decoded H.264 YUV420p frame")?;
+                        frames.push(DecodedVideoFrame {
+                            y: pic.y,
+                            u: pic.u,
+                            v: pic.v,
+                            pts_ms: pkt.timestamp_ms,
+                            pts_ticks: pkt.pts_ticks,
+                            timescale: pkt.timescale,
+                        });
+                    }
                 } else {
                     drop(raw);
                     budget.release(raw_len);
@@ -6310,11 +6864,7 @@ fn convert_transcode_operation(
         } else {
             // H.264 or H.264 All-Intra with full Premiere-ready rate control (CBR, VBR 1-pass,
             // VBR 2-pass with target + max bitrate, CRF perceptual, CQP, Lossless).
-            use crate::media_pipeline::{
-                compute::ComputeTopology,
-                h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
-                types::MemoryPolicy,
-            };
+            use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
             let bitrate = opts.bitrate_kbps.unwrap_or(6_000);
             let rc_mode = match effective_rc_label.as_str() {
                 "cbr" => {
@@ -6363,12 +6913,8 @@ fn convert_transcode_operation(
             } else {
                 (rounded_fps * 2).max(1)
             };
-            let policy = match crate::memory_budget::shared_policy().mode {
-                crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-                crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-                crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-            };
-            let topo = ComputeTopology::discover(policy, crate::overrides::accelerators_enabled());
+            let topo =
+                crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
             let mut samples = Vec::with_capacity(plan.indices.len());
             let mut acc_ticks = 0u64;
             let mut pts_us_list = Vec::with_capacity(plan.indices.len());
@@ -6747,18 +7293,53 @@ fn iso_ftyp(brand: CompatibilityBrand) -> Vec<u8> {
     mp4_box(b"ftyp", &payload)
 }
 
+fn push_mp4_descr_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x4000 {
+        out.push(0x80 | ((len >> 7) & 0x7F) as u8);
+        out.push((len & 0x7F) as u8);
+    } else if len < 0x20_0000 {
+        out.push(0x80 | ((len >> 14) & 0x7F) as u8);
+        out.push(0x80 | ((len >> 7) & 0x7F) as u8);
+        out.push((len & 0x7F) as u8);
+    } else {
+        out.push(0x80 | ((len >> 21) & 0x7F) as u8);
+        out.push(0x80 | ((len >> 14) & 0x7F) as u8);
+        out.push(0x80 | ((len >> 7) & 0x7F) as u8);
+        out.push((len & 0x7F) as u8);
+    }
+}
+
+fn mp4_descr_len_bytes(len: usize) -> usize {
+    if len < 0x80 {
+        1
+    } else if len < 0x4000 {
+        2
+    } else if len < 0x20_0000 {
+        3
+    } else {
+        4
+    }
+}
+
 fn iso_esds_box(object_type_indication: u8, config: &[u8], bitrate_bps: u32) -> Vec<u8> {
-    let dec_spec_len = if config.is_empty() { 0 } else { 2 + config.len() };
-    let dec_cfg_len = 13 + dec_spec_len;
-    let es_len = 3 + (2 + dec_cfg_len) + 3;
-    let mut body = Vec::with_capacity(2 + es_len);
+    let dec_spec_total = if config.is_empty() {
+        0
+    } else {
+        1 + mp4_descr_len_bytes(config.len()) + config.len()
+    };
+    let dec_cfg_len = 13 + dec_spec_total;
+    let dec_cfg_total = 1 + mp4_descr_len_bytes(dec_cfg_len) + dec_cfg_len;
+    let es_len = 3 + dec_cfg_total + 3;
+    let mut body = Vec::with_capacity(1 + mp4_descr_len_bytes(es_len) + es_len);
     body.push(0x03); // ES_DescrTag
-    body.push(es_len as u8);
+    push_mp4_descr_len(&mut body, es_len);
     body.extend_from_slice(&1u16.to_be_bytes());
     body.push(0x00);
 
     body.push(0x04); // DecoderConfigDescrTag
-    body.push(dec_cfg_len as u8);
+    push_mp4_descr_len(&mut body, dec_cfg_len);
     body.push(object_type_indication);
     body.push(0x15); // audio stream
     body.extend_from_slice(&[0x00, 0x06, 0x00]);
@@ -6767,7 +7348,7 @@ fn iso_esds_box(object_type_indication: u8, config: &[u8], bitrate_bps: u32) -> 
 
     if !config.is_empty() {
         body.push(0x05); // DecSpecificInfoTag
-        body.push(config.len() as u8);
+        push_mp4_descr_len(&mut body, config.len());
         body.extend_from_slice(config);
     }
 
@@ -8467,6 +9048,7 @@ fn write_encoded_matroska(
 
 fn stream_write_wav(
     out_file: &mut File,
+    path: &Path,
     survey: &LegacySurvey,
     audios: &[StreamingAudioPlan],
     located: &LegacyDemux,
@@ -8534,14 +9116,27 @@ fn stream_write_wav(
         if audios.iter().any(|a| a.samples.len() != pkt_count) {
             return Err("PCM tracks have different lengths".into());
         }
+        let mut seq_readers: Option<Vec<PacketReader>> = if reader.is_sequential() {
+            let mut v = Vec::with_capacity(audios.len());
+            for _ in 0..audios.len() {
+                v.push(PacketReader::open(path, located.family, budget)?);
+            }
+            Some(v)
+        } else {
+            None
+        };
         let mut interleave = Vec::new();
         for p in 0..pkt_count {
             let mut per_track: Vec<(Vec<u8>, usize, u64)> = Vec::with_capacity(audios.len());
             let mut frame_count = None;
-            for ap in audios {
+            for (t_idx, ap) in audios.iter().enumerate() {
                 let s = &ap.samples[p];
                 let pkt = &located.packets[s.packet_index];
-                let raw = reader.read(pkt, pkt.offset, budget)?;
+                let active_reader = match seq_readers.as_mut() {
+                    Some(rs) => &mut rs[t_idx],
+                    None => reader,
+                };
+                let raw = active_reader.read(pkt, pkt.offset, budget)?;
                 let raw_len = raw.len() as u64;
                 let stride =
                     usize::from(ap.channels.max(1)) * usize::from(bits.div_ceil(8).max(1));
@@ -8619,6 +9214,7 @@ fn stream_write_wav(
 
 fn stream_write_flac(
     out_file: &mut File,
+    path: &Path,
     audios: &[StreamingAudioPlan],
     located: &LegacyDemux,
     reader: &mut PacketReader,
@@ -8749,13 +9345,26 @@ fn stream_write_flac(
         if audios.iter().any(|a| a.samples.len() != pkt_count) {
             return Err("PCM tracks have different lengths".into());
         }
+        let mut seq_readers: Option<Vec<PacketReader>> = if reader.is_sequential() {
+            let mut v = Vec::with_capacity(audios.len());
+            for _ in 0..audios.len() {
+                v.push(PacketReader::open(path, located.family, budget)?);
+            }
+            Some(v)
+        } else {
+            None
+        };
         for p in 0..pkt_count {
             let mut per_track: Vec<(Vec<u8>, usize, u64)> = Vec::with_capacity(audios.len());
             let mut frame_count = None;
-            for ap in audios {
+            for (t_idx, ap) in audios.iter().enumerate() {
                 let s = &ap.samples[p];
                 let pkt = &located.packets[s.packet_index];
-                let raw = reader.read(pkt, pkt.offset, budget)?;
+                let active_reader = match seq_readers.as_mut() {
+                    Some(rs) => &mut rs[t_idx],
+                    None => reader,
+                };
+                let raw = active_reader.read(pkt, pkt.offset, budget)?;
                 let raw_len = raw.len() as u64;
                 let stride = usize::from(ap.channels.max(1)) * bytes_per_sample;
                 let slice_len = s.payload_len as usize;
@@ -8855,21 +9464,16 @@ fn stream_write_flac(
 #[cfg(test)]
 #[derive(Clone, Debug)]
 struct OutputSample {
-    timestamp_ms: u64,
-    duration_ms: u32,
-    keyframe: bool,
     data: Vec<u8>,
 }
 
 #[cfg(test)]
 #[derive(Clone, Debug)]
 struct AudioTrackInput {
-    fourcc: [u8; 4],
     codec: LegacyCodec,
     sample_rate: u32,
     channels: u16,
     bits: u16,
-    config: Vec<u8>,
     samples: Vec<OutputSample>,
 }
 
@@ -9202,7 +9806,8 @@ mod tests {
         }
     }
 
-    /// A baseline sequence parameter set stating a picture size in macroblocks.
+    /// A baseline sequence parameter set stating a picture size in macroblocks
+    /// (ITU-T H.264 §7.3.2.1.1).
     fn build_sps(width_mbs: u32, height_mus: u32) -> Vec<u8> {
         let mut writer = BitWriter::new();
         writer.bits(8, 66);
@@ -9216,12 +9821,10 @@ mod tests {
         writer.bits(1, 0);
         writer.ue(width_mbs - 1);
         writer.ue(height_mus - 1);
-        writer.bits(1, 1);
-        writer.bits(1, 0);
-        writer.ue(0);
-        writer.ue(0);
-        writer.ue(0);
-        writer.ue(0);
+        writer.bits(1, 1); // frame_mbs_only_flag = 1
+        writer.bits(1, 0); // direct_8x8_inference_flag = 0
+        writer.bits(1, 0); // frame_cropping_flag = 0
+        writer.bits(1, 0); // vui_parameters_present_flag = 0
         writer.align();
         let mut out = vec![0x67];
         out.extend_from_slice(&writer.bytes);
@@ -9998,16 +10601,11 @@ mod tests {
             ..Default::default()
         });
         let track = |pairs: [i16; 4]| AudioTrackInput {
-            fourcc: *b"sowt",
             codec: LegacyCodec::Pcm,
             sample_rate: 48_000,
             channels: 2,
             bits: 16,
-            config: Vec::new(),
             samples: vec![OutputSample {
-                duration_ms: 1,
-                timestamp_ms: 0,
-                keyframe: true,
                 data: pairs.into_iter().flat_map(i16::to_le_bytes).collect(),
             }],
         };
@@ -10159,5 +10757,334 @@ mod tests {
         assert_eq!(cfr.durations, vec![1001; 6]);
         assert_eq!(cfr.frames_duplicated, 2);
         assert_eq!(cfr.frames_dropped, 1);
+    }
+
+    #[test]
+    fn real_iso_avcc_cropped_1080p_sps_and_standard_amf0_flv_metadata() {
+        // 1. Cropped 1920x1080 H.264 Baseline SPS (120x68 MBs = 1920x1088, crop_bottom = 4 -> 1080)
+        //    plus emulation prevention bytes inside the SPS NAL.
+        let mut w = BitWriter::new();
+        w.bits(8, 66); // Baseline
+        w.bits(8, 0);
+        w.bits(8, 40);
+        w.ue(0); // sps_id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // poc_type = 0
+        w.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        w.ue(1); // max_num_ref_frames
+        w.bits(1, 0); // gaps_in_frame_num_value_allowed_flag
+        w.ue(119); // width_mbs - 1 => 120 * 16 = 1920
+        w.ue(67);  // height_mus - 1 => 68 * 16 = 1088
+        w.bits(1, 1); // frame_mbs_only_flag = 1
+        w.bits(1, 1); // direct_8x8_inference_flag = 1
+        w.bits(1, 1); // frame_cropping_flag = 1
+        w.ue(0); // crop_left
+        w.ue(0); // crop_right
+        w.ue(0); // crop_top
+        w.ue(4); // crop_bottom => 4 * CropUnitY(2) = 8 => 1088 - 8 = 1080
+        w.bits(1, 0); // vui_parameters_present_flag
+        w.align();
+        let mut sps_1080 = vec![0x67];
+        // Insert a compliant emulation prevention byte sequence where 00 00 occurs.
+        let mut zeros = 0usize;
+        for &b in &w.bytes {
+            if zeros >= 2 && b <= 3 {
+                sps_1080.push(0x03);
+                zeros = 0;
+            }
+            sps_1080.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        assert_eq!(sps_size(&sps_1080), Some((1920, 1080)));
+
+        // 2. High 4:4:4 Predictive SPS (profile=244, chroma_format_idc=3, separate_colour_plane_flag=1)
+        //    with poc_type=1 and frame cropping (CropUnitX=1, CropUnitY=1).
+        let mut w444 = BitWriter::new();
+        w444.bits(8, 244);
+        w444.bits(8, 0);
+        w444.bits(8, 40);
+        w444.ue(0); // sps_id
+        w444.ue(3); // chroma_format_idc = 3 (4:4:4)
+        w444.bits(1, 1); // separate_colour_plane_flag = 1 (NO ue() after this!)
+        w444.ue(0); // bit_depth_luma_minus8
+        w444.ue(0); // bit_depth_chroma_minus8
+        w444.bits(1, 0); // qpprime_y_zero_transform_bypass_flag
+        w444.bits(1, 0); // seq_scaling_matrix_present_flag = 0
+        w444.ue(0); // log2_max_frame_num_minus4
+        w444.ue(1); // poc_type = 1
+        w444.bits(1, 0); // delta_pic_order_always_zero_flag
+        w444.ue(0); // offset_for_non_ref_pic (se=0)
+        w444.ue(0); // offset_for_top_to_bottom_field (se=0)
+        w444.ue(1); // num_ref_frames_in_pic_order_cnt_cycle = 1
+        w444.ue(2); // offset_for_ref_frame[0] (se=-1)
+        w444.ue(2); // max_num_ref_frames
+        w444.bits(1, 0); // gaps_allowed
+        w444.ue(79); // 80 * 16 = 1280
+        w444.ue(44); // 45 * 16 = 720
+        w444.bits(1, 1); // frame_mbs_only_flag = 1
+        w444.bits(1, 1); // direct_8x8_inference_flag = 1
+        w444.bits(1, 1); // frame_cropping_flag = 1
+        w444.ue(0);
+        w444.ue(4); // CropUnitX=1 => 1280 - 4 = 1276
+        w444.ue(0);
+        w444.ue(2); // CropUnitY=1 => 720 - 2 = 718
+        w444.align();
+        let mut sps_444 = vec![0x67];
+        sps_444.extend_from_slice(&w444.bytes);
+        assert_eq!(sps_size(&sps_444), Some((1276, 718)));
+
+        // 3. Standard ISO/IEC 14496-15 avcC (byte 5 = 0xE1) in FLV WITHOUT onMetaData,
+        //    plus 48 kHz mono AAC AudioSpecificConfig (0x11 0x88) overriding FLV's dummy 44.1kHz/2ch byte.
+        let dir = scratch("flv-iso-avcc");
+        let mut avcc = vec![1u8, 66, 0, 40, 0xFF, 0xE1];
+        avcc.extend_from_slice(&(sps_1080.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&sps_1080);
+        avcc.push(1); // 1 PPS
+        avcc.extend_from_slice(&4u16.to_be_bytes());
+        avcc.extend_from_slice(&[0x68, 0xCE, 0x38, 0x80]);
+        let mut seq_body = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        seq_body.extend_from_slice(&avcc);
+
+        let mut flv = flv_header(9);
+        flv.extend_from_slice(&flv_tag(9, 0, &seq_body));
+        flv.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x11, 0x88])); // AAC-LC 48 kHz mono
+        flv.extend_from_slice(&flv_tag(9, 0, &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88]));
+        let path = put(&dir, "real_avcc.flv", &flv);
+        let survey = probe(&path).expect("probe real ISO avcC FLV");
+        let v = survey.video.expect("video track");
+        assert_eq!((v.width, v.height), (1920, 1080));
+        let a = survey.audio.first().expect("audio track");
+        assert_eq!(a.codec, LegacyCodec::Aac);
+        assert_eq!(a.sample_rate, Some(48_000));
+        assert_eq!(a.channels, Some(1));
+
+        // 4. Standard AMF0 0x02 String-prefixed onMetaData with 0x03 Object and 0x08 count=0 ECMA Array.
+        let mut amf_obj = vec![0x02];
+        amf_obj.extend_from_slice(&10u16.to_be_bytes());
+        amf_obj.extend_from_slice(b"onMetaData");
+        amf_obj.push(0x03); // AMF0 Object
+        for (k, val) in [("duration", 12.5f64), ("width", 1280.0), ("height", 720.0), ("framerate", 29.97)] {
+            amf_obj.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            amf_obj.extend_from_slice(k.as_bytes());
+            amf_obj.push(0x00);
+            amf_obj.extend_from_slice(&val.to_be_bytes());
+        }
+        amf_obj.extend_from_slice(&[0x00, 0x00, 0x09]);
+        let parsed = read_flv_metadata(&amf_obj).expect("standard AMF0 object metadata");
+        assert_eq!(parsed.duration_ms, Some(12_500));
+        assert_eq!(parsed.width, Some(1280));
+        assert_eq!(parsed.height, Some(720));
+        assert_eq!(parsed.fps, Some((29_970, 1000)));
+
+        let mut amf_zero_ecma = vec![0x02];
+        amf_zero_ecma.extend_from_slice(&10u16.to_be_bytes());
+        amf_zero_ecma.extend_from_slice(b"onMetaData");
+        amf_zero_ecma.push(0x08);
+        amf_zero_ecma.extend_from_slice(&0u32.to_be_bytes()); // count=0, terminated by 00 00 09
+        amf_zero_ecma.extend_from_slice(&5u16.to_be_bytes());
+        amf_zero_ecma.extend_from_slice(b"width");
+        amf_zero_ecma.push(0x00);
+        amf_zero_ecma.extend_from_slice(&854.0f64.to_be_bytes());
+        amf_zero_ecma.extend_from_slice(&[0x00, 0x00, 0x09]);
+        let parsed_zero = read_flv_metadata(&amf_zero_ecma).expect("ECMA array count=0 metadata");
+        assert_eq!(parsed_zero.width, Some(854));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flv_bframe_composition_time_offset_preserves_ctts_and_dts_stts() {
+        let dir = scratch("flv-bframe-ctts");
+        let avcc = crate::media_pipeline::h264::RealH264Encoder::new(320, 240, 25, 1000).avcc_record();
+        let mut seq_body = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        seq_body.extend_from_slice(&avcc);
+        let mk_nalu = |key: bool, cto_ms: i32| -> Vec<u8> {
+            let cto24 = (cto_ms as u32) & 0x00FF_FFFF;
+            vec![
+                if key { 0x17 } else { 0x27 },
+                0x01,
+                ((cto24 >> 16) & 0xFF) as u8,
+                ((cto24 >> 8) & 0xFF) as u8,
+                (cto24 & 0xFF) as u8,
+                0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+            ]
+        };
+        // DTS = 0, 40, 80, 120 ms; CTO = 0, +80, -40, +40 ms => PTS = 0, 120, 40, 160 ms.
+        let mut flv = flv_header(9);
+        flv.extend_from_slice(&flv_tag(9, 0, &seq_body));
+        flv.extend_from_slice(&flv_tag(9, 0, &mk_nalu(true, 0)));
+        flv.extend_from_slice(&flv_tag(9, 40, &mk_nalu(false, 80)));
+        flv.extend_from_slice(&flv_tag(9, 80, &mk_nalu(false, -40)));
+        flv.extend_from_slice(&flv_tag(9, 120, &mk_nalu(false, 40)));
+        let flv_path = put(&dir, "bframes.flv", &flv);
+        let mp4_path = dir.join("bframes.mp4");
+
+        let _res = operation(&json!({
+            "action": "remux",
+            "source": flv_path.display().to_string(),
+            "output": mp4_path.display().to_string(),
+        }))
+        .expect("FLV B-frame remux succeeds");
+
+        let tracks = crate::media_pipeline::mp4::read_tracks(&mp4_path).expect("read MP4 tracks");
+        let v = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(v.timescale, 90_000);
+        // stts MUST reflect uniform 40 ms DTS deltas (3600 ticks @ 90 kHz), NOT PTS deltas!
+        assert_eq!(v.sample_durations, vec![3600, 3600, 3600, 3600]);
+        // ctts MUST preserve exact signed composition offsets in 90 kHz ticks!
+        assert_eq!(v.composition_offsets, vec![0, 7200, -3600, 3600]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interleaved_program_stream_vob_transcodes_and_extracts_wav() {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+        let dir = scratch("vob-interleaved");
+        let mpeg2 = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        });
+        let mid = mpeg2.len() / 2;
+        let pcm_samples: Vec<u8> = (0i16..480)
+            .flat_map(|i| {
+                let s = i.wrapping_mul(32);
+                [s.to_le_bytes()[0], s.to_le_bytes()[1], s.to_le_bytes()[0], s.to_le_bytes()[1]]
+            })
+            .collect();
+        let pack = || -> Vec<u8> {
+            let mut p = vec![0x00, 0x00, 0x01, 0xBA];
+            p.extend_from_slice(&[0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x00, 0x00, 0x03, 0xF8]);
+            p
+        };
+        let pes = |id: u8, payload: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x00, 0x00, 0x01, id];
+            let len = (3 + payload.len()) as u16;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&[0x80, 0x00, 0x00]);
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut lpcm_body = vec![0xA0, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80];
+        lpcm_body.extend_from_slice(&pcm_samples);
+
+        // Interleave video -> LPCM audio -> video inside one VOB.
+        let mut vob = Vec::new();
+        vob.extend_from_slice(&pack());
+        vob.extend_from_slice(&pes(0xE0, &mpeg2[..mid]));
+        vob.extend_from_slice(&pack());
+        vob.extend_from_slice(&pes(0xBD, &lpcm_body));
+        vob.extend_from_slice(&pack());
+        vob.extend_from_slice(&pes(0xE0, &mpeg2[mid..]));
+        let vob_path = put(&dir, "title.vob", &vob);
+
+        let surveyed = probe(&vob_path).expect("O(1) probe interleaved VOB");
+        assert_eq!(surveyed.family, LegacyFamily::ProgramStream);
+        assert_eq!(surveyed.frames, Some(3));
+        assert_eq!(surveyed.audio.len(), 1);
+        assert_eq!(surveyed.audio[0].codec, LegacyCodec::Pcm);
+
+        // 1. WAV extraction on an interleaved VOB (skips video PES chunks cleanly).
+        let wav_path = dir.join("title.wav");
+        let wav_res = operation(&json!({
+            "action": "convert",
+            "source": vob_path.display().to_string(),
+            "output": wav_path.display().to_string(),
+        }))
+        .expect("WAV extraction from interleaved VOB");
+        assert_eq!(wav_res["container"], json!("wav"));
+        let wav_bytes = std::fs::read(&wav_path).unwrap();
+        assert_eq!(&wav_bytes[..4], b"RIFF");
+        assert_eq!(&wav_bytes[44..], pcm_samples.as_slice());
+
+        // 2. Video + audio transcode on an interleaved VOB (skips audio while decoding MPEG-2,
+        //    then skips video while encoding PCM/AAC).
+        let mp4_path = dir.join("title.mp4");
+        let mp4_res = operation(&json!({
+            "action": "convert",
+            "source": vob_path.display().to_string(),
+            "output": mp4_path.display().to_string(),
+            "video_codec": "h264",
+            "audio_codec": "aac",
+        }))
+        .expect("H.264+AAC transcode from interleaved VOB");
+        assert_eq!(mp4_res["transcoded"], json!(true));
+        assert_eq!(mp4_res["video_packets"], json!(3));
+        assert!(mp4_res["audio_packets"].as_u64().unwrap() >= 1);
+        let tracks = crate::media_pipeline::mp4::read_tracks(&mp4_path).unwrap();
+        assert!(tracks.iter().any(|t| t.is_video() && t.codec == "avc1" && t.sizes.len() == 3));
+        assert!(tracks.iter().any(|t| &t.handler == b"soun" && !t.sizes.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matroska_mkv_demux_remux_and_transcode_roundtrip() {
+        let dir = scratch("mkv-roundtrip");
+        let dv_path = put(&dir, "source.dv", &build_dv(false, 2, None));
+        let mkv_path = dir.join("encoded.mkv");
+        let _enc = operation(&json!({
+            "action": "convert",
+            "source": dv_path.display().to_string(),
+            "output": mkv_path.display().to_string(),
+            "video_codec": "h264",
+        }))
+        .expect("DV -> H.264 MKV");
+
+        // Probe & demux the MKV file (must produce real packets, never empty!).
+        let mkv_survey = probe(&mkv_path).expect("probe MKV");
+        assert_eq!(mkv_survey.family, LegacyFamily::Matroska);
+        assert_eq!(mkv_survey.frames, Some(2));
+        let mkv_demux = demux(&mkv_path).expect("demux MKV");
+        assert_eq!(mkv_demux.packets.len(), 2);
+
+        // Remux MKV -> MP4 preserving avcC.
+        let remux_mp4 = dir.join("remuxed.mp4");
+        let remux_res = operation(&json!({
+            "action": "remux",
+            "source": mkv_path.display().to_string(),
+            "output": remux_mp4.display().to_string(),
+        }))
+        .expect("MKV -> MP4 remux");
+        assert_eq!(remux_res["video_packets"], json!(2));
+        let tracks = crate::media_pipeline::mp4::read_tracks(&remux_mp4).unwrap();
+        let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(vt.codec, "avc1");
+        assert!(!vt.avcc_record.is_empty(), "MKV avcC must carry into remuxed MP4");
+
+        // Transcode MKV -> ProRes Proxy MOV.
+        let mov_path = dir.join("mezz.mov");
+        let conv_res = operation(&json!({
+            "action": "convert",
+            "source": mkv_path.display().to_string(),
+            "output": mov_path.display().to_string(),
+            "video_codec": "prores_proxy",
+        }))
+        .expect("MKV -> ProRes Proxy MOV");
+        assert_eq!(conv_res["transcoded"], json!(true));
+        assert_eq!(conv_res["video_packets"], json!(2));
+        let mov_tracks = crate::media_pipeline::mp4::read_tracks(&mov_path).unwrap();
+        assert!(mov_tracks.iter().any(|t| t.is_video() && t.codec == "apco" && t.sizes.len() == 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esds_vlq_encodes_multi_byte_descriptor_lengths() {
+        let large_cfg = vec![0xABu8; 140];
+        let esds = iso_esds_box(0x40, &large_cfg, 192_000);
+        // Box header (8) + version/flags (4) = payload starts at byte 12.
+        let body = &esds[12..];
+        assert_eq!(body[0], 0x03, "ES_DescrTag");
+        // DecSpecificInfoTag len = 140 => 2-byte VLQ [0x81, 0x0C] => total = 1 + 2 + 140 = 143
+        // DecConfigDescrTag len = 13 + 143 = 156 => 2-byte VLQ [0x81, 0x1C] => total = 1 + 2 + 156 = 159
+        // ES_DescrTag len = 3 + 159 + 3 = 165 => 2-byte VLQ [0x81, 0x25]
+        assert_eq!(&body[1..3], &[0x81, 0x25]);
+        assert_eq!(body[6], 0x04, "DecoderConfigDescrTag");
+        assert_eq!(&body[7..9], &[0x81, 0x1C]);
+        assert_eq!(body[22], 0x05, "DecSpecificInfoTag");
+        assert_eq!(&body[23..25], &[0x81, 0x0C]);
+        assert_eq!(&body[25..25 + 140], large_cfg.as_slice());
     }
 }

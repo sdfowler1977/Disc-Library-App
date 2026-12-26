@@ -4609,9 +4609,13 @@ impl OperationPanel {
         } else if self.kind == "legacy_intake" {
             fields.retain(|field| match field.split(':').next().unwrap_or("") {
                 "sources" => matches!(self.action, "probe" | "inspect"),
-                "container" => matches!(self.action, "convert" | "remux"),
+                "container" | "audio_resync_ms" => matches!(self.action, "convert" | "remux"),
                 "output" => matches!(self.action, "demux" | "convert" | "remux"),
                 "demux_extract_audio" => self.action == "demux",
+                "video_codec" | "audio_codec" | "rate_control" | "bitrate_kbps"
+                | "max_bitrate_kbps" | "vbr_passes" | "qp" | "crf" | "cfr" | "target_fps" => {
+                    self.action == "convert"
+                }
                 _ => true,
             });
         } else if self.kind == "library_catalog" {
@@ -11188,8 +11192,19 @@ mod operation_tests {
             if action != "demux" {
                 app.action("op:choice:container:mkv").unwrap();
             }
+            if action == "convert" {
+                // Populate a convert-only transcode option and verify switching to remux
+                // hides and omits it so lossless stream copy never fails on stale fields.
+                app.action("op:choice:video_codec:h264").unwrap();
+            }
             let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
             assert!(request.get("sources").is_none());
+            if action == "remux" {
+                assert!(
+                    request.get("video_codec").is_none(),
+                    "remux payload must omit convert-only transcode fields: {request}"
+                );
+            }
             assert_eq!(request["action"], action);
             execute(&mut app, &mut canvas);
             assert!(target.exists(), "{}", app.operation.result);
