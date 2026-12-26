@@ -539,7 +539,7 @@ fn decode_prores_plane_blocks(
     num_blocks: usize,
     scan: &[usize; 64],
 ) -> Result<Vec<[i32; 64]>, String> {
-    let mut blocks = vec![[0i32; 64]; num_blocks];
+    let mut blocks = try_alloc_vec(num_blocks, [0i32; 64], "mezzanine DCT block buffer")?;
     if num_blocks == 0 || data.is_empty() {
         return Ok(blocks);
     }
@@ -1109,15 +1109,12 @@ pub fn decode_prores_frame_within_budget(
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
-    let pixels = width * height;
-    let mut y10 = try_alloc_vec(pixels, 512.0f64, "ProRes luma plane")?;
-    let mut u10 = try_alloc_vec(chroma_w * height, 512.0f64, "ProRes Cb plane")?;
-    let mut v10 = try_alloc_vec(chroma_w * height, 512.0f64, "ProRes Cr plane")?;
-    let mut alpha16 = if has_alpha {
-        Some(try_alloc_vec(pixels, 65_535u16, "ProRes alpha plane")?)
-    } else {
-        None
-    };
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("ProRes chroma dimensions overflow")?;
 
     let mut slice_widths = Vec::new();
     let mut x_mb = 0usize;
@@ -1130,6 +1127,47 @@ pub fn decode_prores_frame_within_budget(
         slice_widths.push((x_mb, sw));
         x_mb += sw;
     }
+
+    // Validate ProRes slice grid and payload extents BEFORE allocating decoded planes
+    // so malformed small headers claiming huge dimensions are rejected cleanly even in YOLO mode.
+    let min_rows = if interlaced {
+        height.div_ceil(2).div_ceil(16)
+    } else {
+        mb_h
+    };
+    let expected_min_slices = min_rows
+        .checked_mul(slice_widths.len())
+        .ok_or("ProRes slice grid overflow")?;
+    if total_slices == 0 || total_slices < expected_min_slices {
+        return Err(format!(
+            "ProRes frame declares {total_slices} slices, fewer than the {expected_min_slices} required for {width}x{height}"
+        ));
+    }
+    let mut slice_payload_sum = 0usize;
+    for i in 0..total_slices {
+        let s_len = u16::from_be_bytes([
+            bytes[table_start + i * 2],
+            bytes[table_start + i * 2 + 1],
+        ]) as usize;
+        slice_payload_sum = slice_payload_sum
+            .checked_add(s_len)
+            .ok_or("ProRes slice payload size overflow")?;
+    }
+    if table_end
+        .checked_add(slice_payload_sum)
+        .is_none_or(|end| end > frame_size)
+    {
+        return Err("Truncated ProRes slice payload".into());
+    }
+
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "ProRes luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "ProRes Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "ProRes Cr plane")?;
+    let mut alpha16 = if has_alpha {
+        Some(try_alloc_vec(pixels, 65_535u16, "ProRes alpha plane")?)
+    } else {
+        None
+    };
 
     let scan = if interlaced {
         &PRORES_INTERLACED_SCAN
@@ -1553,14 +1591,36 @@ pub fn decode_dnx_frame_within_budget(
         let p = table_start + r * 4;
         offsets.push(u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize);
     }
+    let data_end = bytes.len().saturating_sub(4);
+    for my in 0..mb_h {
+        let row_start = data_start
+            .checked_add(offsets[my])
+            .ok_or("VC-3 macroblock row offset overflow")?;
+        let row_end = if my + 1 < mb_h {
+            data_start
+                .checked_add(offsets[my + 1])
+                .ok_or("VC-3 macroblock row offset overflow")?
+        } else {
+            data_end
+        };
+        if row_start.checked_add(13).is_none_or(|min_end| min_end > row_end) || row_end > bytes.len() {
+            return Err("Truncated VC-3 macroblock row".into());
+        }
+    }
 
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("VC-3 frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("VC-3 chroma dimensions overflow")?;
     let mid = if bit_depth == 10 { 512.0 } else { 128.0 };
     let maxv = if bit_depth == 10 { 1023.0 } else { 255.0 };
     let to10 = if bit_depth == 10 { 1.0 } else { 4.0 };
-    let mut y10 = try_alloc_vec(width * height, 512.0f64, "VC-3 luma plane")?;
-    let mut u10 = try_alloc_vec(chroma_w * height, 512.0f64, "VC-3 Cb plane")?;
-    let mut v10 = try_alloc_vec(chroma_w * height, 512.0f64, "VC-3 Cr plane")?;
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "VC-3 luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "VC-3 Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "VC-3 Cr plane")?;
 
     let dequant = |qblk: &[i32; 64], q_f: f64| -> [f64; 64] {
         let mut dct = [0.0f64; 64];

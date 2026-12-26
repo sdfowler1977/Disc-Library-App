@@ -1517,6 +1517,29 @@ fn preview_mkv_streams_within_standard_ceiling_and_mezzanine_enforces_standard_v
         "ProRes 4444 refusal must report R16 memory budget, got: {refused_text}"
     );
 
+    // Performance mode must also enforce the configured 128 KiB ceiling.
+    let _ = run_cli(&data, &["--settings-set", "memory_budget.mode=performance"]);
+    let perf_refused = run_cli(
+        &data,
+        &[
+            "--preview-viewport",
+            &json!({"action": "inspect", "source": mezz_mkv}).to_string(),
+        ],
+    );
+    assert!(
+        !perf_refused.status.success(),
+        "decoded 128x96 ProRes 4444 footprint must be refused under 128 KiB Performance ceiling"
+    );
+    let perf_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&perf_refused.stdout),
+        String::from_utf8_lossy(&perf_refused.stderr)
+    );
+    assert!(
+        perf_text.contains("memory budget"),
+        "Performance ProRes 4444 refusal must report R16 memory budget, got: {perf_text}"
+    );
+
     // Switch to YOLO mode: the exact same file must decode cleanly without software cap refusal.
     let _ = run_cli(&data, &["--settings-set", "memory_budget.mode=yolo"]);
     let yolo_ok = operation(&data, json!({"action": "inspect", "source": mezz_mkv}));
@@ -1724,6 +1747,125 @@ fn preview_av1_decodes_segmented_and_film_grain_streams_end_to_end() {
         high_ire > low_ire + 1.0,
         "AV1 film grain preview must synthesize visible luminance texture (low={low_ire:.2}, high={high_ire:.2})"
     );
+}
+
+#[test]
+fn mezzanine_preview_enforces_r16_decoded_working_memory_and_isolates_malformed_headers() {
+    use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
+
+    let root = workspace("r16-mezzanine-budget");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 1. Valid 256x128 ProRes 422 HQ frame: tiny compressed size (< 64 KiB),
+    //    but decoded working planes + RGBA16 require ~786 KiB (> 128 KiB ceiling).
+    let w = 256usize;
+    let h = 128usize;
+    let rgba16 = vec![32_768u16; w * h * 4];
+    let prores_bytes =
+        encode_prores_rgba16(&rgba16, w, h, false, ProResProfile::Hq, 1, 1, 1)
+            .expect("encode 256x128 ProRes");
+    assert!(
+        prores_bytes.len() < 65_536,
+        "compressed ProRes must stay well under 128 KiB so decoded budget is what triggers (got {})",
+        prores_bytes.len()
+    );
+    let valid_path = root.join("valid_256x128.prores");
+    fs::write(&valid_path, &prores_bytes).unwrap();
+
+    let valid_payload = json!({"action": "inspect", "source": valid_path}).to_string();
+    let run_budgeted = |mode: &str, ceiling: Option<&str>, payload: &str| {
+        let mut cmd = Command::new(binary());
+        cmd.current_dir(&data)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--memory-budget-mode",
+                mode,
+                "--preview-viewport",
+                payload,
+            ]);
+        if let Some(c) = ceiling {
+            cmd.env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", c);
+        }
+        cmd.output().expect("run preview CLI")
+    };
+
+    // Standard and Performance modes must refuse the ~786 KiB decoded allocation under 128 KiB ceiling.
+    for mode in ["standard", "performance"] {
+        let out = run_budgeted(mode, Some("131072"), &valid_payload);
+        assert!(
+            !out.status.success(),
+            "{mode} mode must refuse ProRes decoded working memory exceeding 128 KiB ceiling"
+        );
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            err.contains("memory budget"),
+            "{mode} mezzanine refusal must cite memory budget, got: {err}"
+        );
+    }
+
+    // YOLO mode lifts software caps and decodes the valid 256x128 ProRes frame cleanly.
+    let yolo_ok = run_budgeted("yolo", Some("131072"), &valid_payload);
+    assert!(
+        yolo_ok.status.success(),
+        "YOLO mode must decode valid ProRes frame: {}",
+        String::from_utf8_lossy(&yolo_ok.stderr)
+    );
+    let decoded: Value = serde_json::from_slice(&yolo_ok.stdout).expect("valid JSON");
+    assert_eq!(decoded["picture"]["width"], w as u64);
+    assert_eq!(decoded["picture"]["height"], h as u64);
+
+    // 2. Tiny 44-byte malformed ProRes header claiming 65535x65535 4:4:4 + alpha (~146 GB):
+    //    must be rejected locally in Standard, Performance, and YOLO without crashing or
+    //    disabling subsequent unrelated preview workflows.
+    let mut crafted = vec![0u8; 44];
+    crafted[0..4].copy_from_slice(&(44u32).to_be_bytes());
+    crafted[4..8].copy_from_slice(b"icpf");
+    crafted[8..10].copy_from_slice(&(20u16).to_be_bytes());
+    crafted[10..12].copy_from_slice(&(1u16).to_be_bytes());
+    crafted[12..16].copy_from_slice(b"disc");
+    crafted[16..18].copy_from_slice(&u16::MAX.to_be_bytes());
+    crafted[18..20].copy_from_slice(&u16::MAX.to_be_bytes());
+    crafted[20] = 3 << 6;
+    crafted[25] = 2;
+    crafted[28] = 8 << 3;
+    crafted[33..35].copy_from_slice(&(1u16).to_be_bytes());
+    crafted[35] = 3 << 4;
+    crafted[36..38].copy_from_slice(&(6u16).to_be_bytes());
+    crafted[38] = 6 << 3;
+    let malformed_path = root.join("malformed_65535.prores");
+    fs::write(&malformed_path, &crafted).unwrap();
+    let malformed_payload = json!({"action": "inspect", "source": malformed_path}).to_string();
+
+    for mode in ["standard", "performance", "yolo"] {
+        let out = run_budgeted(mode, None, &malformed_payload);
+        assert!(
+            !out.status.success(),
+            "{mode} mode must cleanly reject malformed 65535x65535 ProRes header"
+        );
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if mode != "yolo" {
+            assert!(
+                err.contains("memory budget"),
+                "{mode} malformed header refusal should cite memory budget, got: {err}"
+            );
+        }
+    }
+
+    // 3. Unrelated preview workflow in the same data directory continues unaffected.
+    let healthy_ppm = root.join("healthy.ppm");
+    ppm(&healthy_ppm, 32, 24, [40, 180, 90]);
+    let healthy = operation(&data, json!({"action": "inspect", "source": healthy_ppm}));
+    assert_eq!(healthy["picture"]["width"], 32);
+    assert_eq!(healthy["picture"]["height"], 24);
 }
 
 #[test]

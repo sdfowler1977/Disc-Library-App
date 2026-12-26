@@ -756,12 +756,14 @@ pub fn read_source_frame(
     // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
     if head_len >= 8 && &magic[4..8] == b"icpf" {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let dec = crate::mezzanine_codecs::decode_prores_frame(&bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, res)?;
         return mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let dec = crate::mezzanine_codecs::decode_dnx_frame(&bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&bytes, res)?;
         return mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0);
     }
 
