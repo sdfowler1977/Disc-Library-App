@@ -132,6 +132,65 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a folder on Linux via in-process `libgio-2.0` (`g_app_info_launch_default_for_uri`)
+/// using a `file://` URI, with zero external `xdg-open` subprocess.
+#[cfg(target_os = "linux")]
+pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    let mut uri = String::from("file://");
+    for &b in canonical.as_os_str().as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let uri_c = CString::new(uri).map_err(|e| e.to_string())?;
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type LaunchDefaultUri = unsafe extern "C" fn(
+        uri: *const c_char,
+        context: *mut c_void,
+        error: *mut *mut c_void,
+    ) -> c_int;
+    type ErrorFree = unsafe extern "C" fn(error: *mut c_void);
+
+    // SAFETY: `dlopen` loads the system GLib/GIO shared library if available on desktop Linux.
+    let lib = unsafe { dlopen(b"libgio-2.0.so.0\0".as_ptr().cast(), 1) };
+    if lib.is_null() {
+        return Err("Cannot open folder: desktop launcher interface (libgio-2.0) unavailable".into());
+    }
+    // SAFETY: `lib` is a live dlopen handle; symbol names are NUL-terminated.
+    let launch_sym =
+        unsafe { dlsym(lib, b"g_app_info_launch_default_for_uri\0".as_ptr().cast()) };
+    if launch_sym.is_null() {
+        return Err("Cannot open folder: g_app_info_launch_default_for_uri unavailable".into());
+    }
+    let free_sym = unsafe { dlsym(lib, b"g_error_free\0".as_ptr().cast()) };
+    // SAFETY: Signatures match GLib/GIO `g_app_info_launch_default_for_uri` and `g_error_free`.
+    let launch: LaunchDefaultUri = unsafe { std::mem::transmute(launch_sym) };
+    let mut gerr: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe { launch(uri_c.as_ptr(), std::ptr::null_mut(), &mut gerr) };
+    if !gerr.is_null() && !free_sym.is_null() {
+        let free_err: ErrorFree = unsafe { std::mem::transmute(free_sym) };
+        unsafe { free_err(gerr) };
+    }
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err("Cannot open folder".into())
+    }
+}
+
 /// Send SIGKILL to a Unix process group (-pgid).
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {

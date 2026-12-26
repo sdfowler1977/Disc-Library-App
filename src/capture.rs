@@ -1004,6 +1004,11 @@ pub fn start_capture_with_container(
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
     }
     let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+    let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
+        .extra_audio_tracks
+        .iter()
+        .map(|t| t.source.clone())
+        .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
     let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
@@ -1022,6 +1027,32 @@ pub fn start_capture_with_container(
         let linux_audio = (a_rate > 0 && a_ch > 0)
             .then(disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback)
             .flatten();
+        #[cfg(target_os = "linux")]
+        let linux_extra_audio: Vec<Option<disc_os_ffi::audio_linux::LinuxAudioCapture>> =
+            extra_audio_sources
+                .iter()
+                .map(|src| match src {
+                    crate::container_recording::AudioTrackSource::SystemLoopback => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback()
+                    }
+                    crate::container_recording::AudioTrackSource::Microphone => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone()
+                    }
+                    crate::container_recording::AudioTrackSource::ApplicationPid {
+                        pid,
+                        name,
+                        ..
+                    } => disc_os_ffi::audio_linux::LinuxAudioCapture::open_for_application(
+                        *pid, name,
+                    ),
+                    crate::container_recording::AudioTrackSource::InputDevice(dev) => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_device(dev, dev)
+                    }
+                    crate::container_recording::AudioTrackSource::MixBus(_) => None,
+                })
+                .collect();
+        #[cfg(not(target_os = "linux"))]
+        let _ = &extra_audio_sources;
         #[cfg(target_os = "linux")]
         let audio_backend_label = linux_audio
             .as_ref()
@@ -1083,6 +1114,15 @@ pub fn start_capture_with_container(
             linux_audio,
             grab_fitted,
         )?;
+        #[cfg(target_os = "linux")]
+        for (idx, extra) in linux_extra_audio.iter().enumerate() {
+            if let Some(cap) = extra {
+                let pcm = cap.read_stereo_48k_pcm();
+                if !pcm.is_empty() {
+                    let _ = sink.push_extra_audio_i16_le(idx, &pcm);
+                }
+            }
+        }
         sink.finish()?;
         Ok(CaptureSummary {
             output: out_worker,
@@ -1222,7 +1262,23 @@ pub fn start_capture_with_framing_and_container(
     };
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    if container != crate::container_recording::RecordingContainer::Mp4 {
+    let needs_owned_container_sink = container
+        != crate::container_recording::RecordingContainer::Mp4
+        || registry.is_some_and(|reg| {
+            reg.get_bool("audio.app_capture_enabled").unwrap_or(false)
+                || matches!(
+                    reg.get_text("output.multipass").unwrap_or_default().as_str(),
+                    "quarter_res" | "full_res"
+                )
+                || reg
+                    .get_text("output.video_encoder")
+                    .map(|c| {
+                        let lc = c.to_ascii_lowercase();
+                        lc.starts_with("prores") || lc.starts_with("dnx")
+                    })
+                    .unwrap_or(false)
+        });
+    if needs_owned_container_sink {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1241,6 +1297,11 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
+        let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
+            .extra_audio_tracks
+            .iter()
+            .map(|t| t.source.clone())
+            .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1251,7 +1312,50 @@ pub fn start_capture_with_framing_and_container(
         let pause_c = pause.clone();
         let out_c = out.clone();
         let worker = thread::spawn(move || -> R<CaptureSummary> {
+            enum WinExtraAudio {
+                Loopback(ffi::WasapiLoopback),
+                Mic(ffi::WasapiMicCapture),
+                App(ffi::WasapiProcessLoopback),
+            }
+            impl WinExtraAudio {
+                fn read_pcm(&self) -> Vec<u8> {
+                    match self {
+                        Self::Loopback(w) => w.read_stereo_48k_pcm(resample_stereo_i16),
+                        Self::Mic(m) => m.read_stereo_48k_pcm(resample_stereo_i16),
+                        Self::App(p) => p.read_stereo_48k_pcm(),
+                    }
+                }
+            }
             let wasapi = ffi::WasapiLoopback::open();
+            let extra_caps: Vec<Option<WinExtraAudio>> = extra_audio_sources
+                .iter()
+                .map(|src| match src {
+                    crate::container_recording::AudioTrackSource::SystemLoopback => {
+                        ffi::WasapiLoopback::open().map(WinExtraAudio::Loopback)
+                    }
+                    crate::container_recording::AudioTrackSource::Microphone => {
+                        ffi::WasapiMicCapture::open().map(WinExtraAudio::Mic)
+                    }
+                    crate::container_recording::AudioTrackSource::ApplicationPid {
+                        pid,
+                        include_tree,
+                        ..
+                    } => {
+                        if *pid > 0 {
+                            ffi::WasapiProcessLoopback::open_for_pid(*pid, *include_tree)
+                                .ok()
+                                .map(WinExtraAudio::App)
+                        } else if hwnd > 0 {
+                            ffi::WasapiProcessLoopback::open_for_hwnd(hwnd, *include_tree)
+                                .ok()
+                                .map(WinExtraAudio::App)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
             let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
             let mut bgra = vec![0u8; w * h * 4];
             let mut live_vsr = use_live_vsr.then(|| {
@@ -1344,6 +1448,14 @@ pub fn start_capture_with_framing_and_container(
                             sink.push_audio_i16_le(&pcm)?;
                         }
                     }
+                    for (idx, cap) in extra_caps.iter().enumerate() {
+                        if let Some(c) = cap {
+                            let pcm = c.read_pcm();
+                            if !pcm.is_empty() {
+                                sink.push_extra_audio_i16_le(idx, &pcm)?;
+                            }
+                        }
+                    }
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
@@ -1402,6 +1514,14 @@ pub fn start_capture_with_framing_and_container(
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
                             sink.push_audio_i16_le(&pcm)?;
+                        }
+                    }
+                    for (idx, cap) in extra_caps.iter().enumerate() {
+                        if let Some(c) = cap {
+                            let pcm = c.read_pcm();
+                            if !pcm.is_empty() {
+                                sink.push_extra_audio_i16_le(idx, &pcm)?;
+                            }
                         }
                     }
                     if let Some((prev_bgra, prev_pts_us)) =

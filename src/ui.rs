@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::dazzle_viewport::ViewportBridge,
+    viewport: crate::viewport_bridge::ViewportBridge,
     /// Interactive preview transport, scrub bar, frame stepping and before/after split view.
     preview_view: crate::preview_viewport::PreviewView,
     /// Bounded timeline frame cache `(ms, before_xrgb, after_xrgb)` feeding `preview_view`.
@@ -141,11 +141,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -198,7 +198,7 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
-    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
@@ -268,7 +268,7 @@ impl App {
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
-            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+            crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -294,7 +294,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            viewport: crate::viewport_bridge::ViewportBridge::new(),
             preview_view: crate::preview_viewport::PreviewView::new(
                 crate::preview_viewport::Rect::new(0, 0, 640, 360),
             ),
@@ -1024,7 +1024,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let luma = crate::viewport_bridge::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -1049,6 +1049,12 @@ impl App {
         });
     }
 
+    fn preview_checkerboard_alpha(&self) -> bool {
+        self.studio_settings
+            .get_bool("preview_viewport.checkerboard_alpha")
+            .unwrap_or(false)
+    }
+
     /// Look up the nearest decoded `(before, after)` XRGB frames for the active
     /// `PreviewView` playhead timestamp, decoding on demand from `preview_source`
     /// when a user scrubs or steps to a frame outside the cached ring.
@@ -1056,6 +1062,7 @@ impl App {
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
         let target_frame = self.preview_view.transport.position.frame;
+        let checkerboard = self.preview_checkerboard_alpha();
         if let Some(path) = self.preview_source.clone() {
             let have_close = self
                 .preview_frames
@@ -1068,7 +1075,7 @@ impl App {
                     timecode: None,
                 };
                 if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
-                    let xrgb = decoded.to_xrgb();
+                    let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
                     if self.preview_view.viewport.size.is_empty() {
                         self.preview_view.viewport.size =
                             crate::preview_viewport::Size::new(decoded.width, decoded.height);
@@ -1089,13 +1096,18 @@ impl App {
         let Some(path) = self.operation.preview_source.clone() else {
             return;
         };
+        let checkerboard = match self.operation.field("checkerboard_alpha").trim() {
+            "true" => true,
+            "false" => false,
+            _ => self.preview_checkerboard_alpha(),
+        };
         let sel = crate::preview_viewport::FrameSelector {
             frame: Some(self.operation.preview_view.transport.position.frame),
             time_ms: None,
             timecode: None,
         };
         if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
-            let xrgb = decoded.to_xrgb();
+            let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
             self.operation.preview_meta = format!(
                 "{} · {} × {} · frame {}/{} · {}",
                 decoded.media.container.to_uppercase(),
@@ -1105,11 +1117,17 @@ impl App {
                 decoded.media.frame_count.max(1),
                 decoded.media.timecode
             );
+            let mut rgb_composited = Vec::with_capacity(xrgb.len() * 3);
+            for &px in &xrgb {
+                rgb_composited.push(((px >> 16) & 0xff) as u8);
+                rgb_composited.push(((px >> 8) & 0xff) as u8);
+                rgb_composited.push((px & 0xff) as u8);
+            }
             self.operation.picture_frame = Some(OperationFrame {
                 width: decoded.width as usize,
                 height: decoded.height as usize,
                 channels: 3,
-                pixels: decoded.rgb,
+                pixels: rgb_composited,
             });
             self.operation.preview_before = Some(xrgb.clone());
             self.operation.preview_rendered = Some(xrgb);
@@ -1246,11 +1264,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::viewport_bridge::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+            .map(|monitor| crate::viewport_bridge::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -3134,24 +3152,24 @@ mod ui_tests {
         app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         assert_eq!(
             app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Basic
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -3166,7 +3184,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -3207,13 +3225,13 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -3237,7 +3255,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saved_clip = None;
@@ -3285,7 +3303,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.
@@ -5266,6 +5284,109 @@ audio_mute track=3 mute=true
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
         );
+    }
+
+    #[test]
+    fn preview_and_operations_viewport_render_alpha_checkerboard_and_clean_hit_geometry() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("preview-viewport-canvas-pixels");
+        let mut app = App::try_new(start(true)).unwrap();
+
+        // Build a real 16-bit RGBA PNG with alpha=0 transparent pixels carrying bright magenta
+        // payload (to verify alpha never leaks raw RGB!) and opaque pure green on the right half.
+        let (w, h) = (32u32, 16u32);
+        let mut rgba16 = vec![0u16; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                if x < 16 {
+                    rgba16[i..i + 4].copy_from_slice(&[65_535, 0, 65_535, 0]);
+                } else {
+                    rgba16[i..i + 4].copy_from_slice(&[0, 65_535, 0, 65_535]);
+                }
+            }
+        }
+        let alpha_frame = disc_library::preview_media_io::FrameData::from_rgba16(
+            w,
+            h,
+            rgba16,
+            16,
+            true,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let png_path = home().join("alpha_check_preview.png");
+        fs::write(
+            &png_path,
+            disc_library::preview_media_io::encode_png_rgba(&alpha_frame, 16),
+        )
+        .unwrap();
+
+        // 1. Page::Preview with checkerboard_alpha enabled: transparent half renders checkerboard
+        //    (0x0040_4040 / 0x0080_8080) and NEVER leaks raw magenta (0x00FF_00FF); right half renders green.
+        let _ = app.studio_settings.set(
+            "preview_viewport.checkerboard_alpha",
+            disc_library::settings_registry::SettingValue::Bool(true),
+            disc_library::settings_registry::Origin::UserOverride,
+        );
+        app.page = Page::Preview;
+        app.preview_source = Some(png_path.clone());
+        app.preview_frames.clear();
+        app.preview_view.set_picture(crate::preview_viewport::Picture {
+            size: crate::preview_viewport::Size::new(w, h),
+            pixel_aspect: (1, 1),
+            duration_ms: 1000,
+            cadence: crate::preview_viewport::Cadence::from_parts(30, 1),
+        });
+        app.sync_preview_frame_to_transport();
+        assert_eq!(app.preview_frames.len(), 1);
+        let xrgb = &app.preview_frames[0].1;
+        assert_eq!(xrgb[0], 0x0040_4040, "transparent (0,0) must composite onto dark checkerboard");
+        assert_eq!(xrgb[8], 0x0080_8080, "transparent (8,0) must composite onto light checkerboard");
+        assert_eq!(xrgb[16], 0x0000_FF00, "opaque right half must preserve green");
+        assert!(!xrgb.contains(&0x00FF_00FF), "transparent RGB payload must never leak");
+
+        // Render Page::Preview at 1280x720, 1200x750, and 920x610 verifying clean hit geometry & live pixels.
+        for (label, cw, ch) in [("1280x720", 1280, 720), ("1200x750", 1200, 750), ("920x610", 920, 610)] {
+            let mut canvas = Canvas::new(cw, ch);
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, &format!("preview-{label}"));
+            let placement = app.preview_view.place(&canvas);
+            let dev = placement.device;
+            let px = canvas.data();
+            let sample_left = px[(dev.y as usize + 2) * (cw as usize) + (dev.x as usize + 2)];
+            let sample_right =
+                px[(dev.y as usize + 2) * (cw as usize) + ((dev.x + dev.w * 3 / 4) as usize)];
+            assert!(
+                sample_left == 0x0040_4040 || sample_left == 0x0080_8080,
+                "{label}: preview canvas left half should draw checkerboard pixel, got {sample_left:#08x}"
+            );
+            assert_eq!(
+                sample_right, 0x0000_FF00,
+                "{label}: preview canvas right half should draw green pixel"
+            );
+        }
+
+        // 2. Advanced Settings: external engine binary path pickers must be disabled (R1/R12).
+        app.page = Page::Settings;
+        app.adv_open = true;
+        let mut adv_canvas = Canvas::new(1280, 720);
+        app.draw(&mut adv_canvas);
+        for disabled_key in ["adv:ffmpeg_path", "adv:vlc_path", "adv:ffprobe_path"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == disabled_key),
+                "External engine path {disabled_key} must not expose an active picker hit"
+            );
+            app.action(disabled_key).unwrap();
+            assert!(
+                app.status.contains("Built-in"),
+                "{disabled_key} must report built-in engine active, got: {}",
+                app.status
+            );
+        }
     }
 }
 

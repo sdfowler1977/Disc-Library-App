@@ -37,7 +37,7 @@ pub(crate) fn operations_page() -> &'static serde_json::Value {
     })
 }
 
-use crate::dazzle_capture_widgets::{
+use crate::capture_widgets::{
     viewport, Declaration, FramingGuides, Rect as PictureRect, SCENE_NODE,
 };
 use crate::hdr_color::{PictureSettings, ToneMapper, TransferFunction};
@@ -1049,7 +1049,7 @@ fn draw_safe_areas(canvas: &mut Canvas, area: Rect, guides: &FramingGuides, size
     }
     let scale_x = area.w as f64 / size.width as f64;
     let scale_y = area.h as f64 / size.height as f64;
-    let mut frame_of = |guide: crate::dazzle_capture_widgets::Rect, colour: u32| {
+    let mut frame_of = |guide: crate::capture_widgets::Rect, colour: u32| {
         let left = area.x + (guide.x as f64 * scale_x).round() as i32;
         let top = area.y + (guide.y as f64 * scale_y).round() as i32;
         let right = left + (guide.width as f64 * scale_x).round() as i32;

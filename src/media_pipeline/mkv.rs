@@ -2521,6 +2521,17 @@ fn parse_block_frames(blk: &[u8]) -> Option<(u64, i16, u8, Vec<&[u8]>)> {
 /// without decoding or re-encoding pictures. Returns `Ok(None)` for audio-only
 /// Matroska files.
 pub fn extract_mkv_video(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
+    extract_mkv_video_filtered(path, false)
+}
+
+/// Extract compressed video packets for ANY Matroska/WebM video codec
+/// (`V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `V_VP8`, `V_VP9`, `V_AV1`,
+/// `V_PRORES`, `V_MJPEG`, `V_MPEG2`, `V_MS/VFW/FOURCC`, `V_UNCOMPRESSED`).
+pub fn extract_mkv_video_any(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
+    extract_mkv_video_filtered(path, true)
+}
+
+fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Option<MkvVideoTrack>, String> {
     let data = fs::read(path).map_err(|e| format!("Cannot read Matroska source: {e}"))?;
     if data.len() < 4 || data[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
         return Err("File is not a Matroska container".into());
@@ -2570,10 +2581,11 @@ pub fn extract_mkv_video(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
                             _ => {}
                         });
                         if ttype == 1
-                            && matches!(
-                                cid_str.as_str(),
-                                "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC"
-                            )
+                            && (accept_any_video
+                                || matches!(
+                                    cid_str.as_str(),
+                                    "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC"
+                                ))
                         {
                             vid_track_num = Some(tnum);
                             codec_id = cid_str;
@@ -2654,13 +2666,14 @@ pub fn extract_mkv_video(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
                                 !has_ref
                             };
                             for (idx, raw_frame) in frames.into_iter().enumerate() {
-                                let norm = normalize_nal_length_size(raw_frame, nal_len_size);
                                 let cleaned = if is_avc {
+                                    let norm = normalize_nal_length_size(raw_frame, nal_len_size);
                                     super::h264::strip_non_playback_sei(&norm)
                                 } else if is_hevc {
+                                    let norm = normalize_nal_length_size(raw_frame, nal_len_size);
                                     strip_hevc_non_playback_sei(&norm)
                                 } else {
-                                    norm
+                                    raw_frame.to_vec()
                                 };
                                 packets.push(MkvPacket {
                                     timestamp_ms: base_ts_ms

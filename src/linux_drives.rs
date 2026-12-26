@@ -120,16 +120,7 @@ pub fn eject(d: &Drive) -> R<()> {
     {
         return Err("Eject the original DVD manually".into());
     }
-    if std::process::Command::new("eject")
-        .arg(dev)
-        .status()
-        .msg()?
-        .success()
-    {
-        Ok(())
-    } else {
-        Err("Please eject manually".into())
-    }
+    disc_os_ffi::drives::linux_eject_optical(&dev, Some(&d.root))
 }
 #[test]
 fn escaped_mount() {

@@ -975,7 +975,7 @@ fn format_number(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::dazzle_scaling_widgets::{load_widget, scan_user_text, validate_widget};
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use serde_json::json;
 
     /// A solid picture at one luma level, the fixture the chapter

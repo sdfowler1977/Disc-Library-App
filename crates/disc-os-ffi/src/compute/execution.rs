@@ -78,7 +78,7 @@ const BINDING_ID: Guid = Guid(
 unsafe extern "system" {
     fn CreateEventW(attributes: Raw, manual: i32, initial: i32, name: *const u16) -> Raw;
     fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;
-    fn CloseHandle(handle: isize) -> i32;
+    fn CloseHandle(handle: Raw) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetCurrentProcess() -> Raw;
     fn LoadLibraryExW(name: *const u16, file: Raw, flags: u32) -> Raw;
@@ -849,10 +849,10 @@ unsafe fn submit(
             let wait: unsafe extern "system" fn(Raw, u64, Raw) -> i32 = transmute(method(fence, 9));
             let result = status(wait(fence, value, event), "SetEventOnCompletion");
             if result.is_ok() && WaitForSingleObject(event, 30_000) != 0 {
-                CloseHandle(event as isize);
+                CloseHandle(event);
                 return Err("compute command fence timed out or failed".into());
             }
-            CloseHandle(event as isize);
+            CloseHandle(event);
             result?;
         }
         if completed(fence) == u64::MAX {

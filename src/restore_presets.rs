@@ -3546,6 +3546,7 @@ pub fn apply_operation_with_control(
                 language: track.language,
                 sample_rate: track.sample_rate,
                 channels: track.channels,
+                source: crate::container_recording::AudioTrackSource::MixBus("source".into()),
             });
         }
         options.chapters = aux_ref.chapters.clone();

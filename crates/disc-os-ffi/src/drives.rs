@@ -75,3 +75,47 @@ pub fn mci_send_string(command: &str) -> u32 {
     // SAFETY: w is a NUL-terminated UTF-16 command string and return buffer length is 0 (NULL buffer).
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
+
+/// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR` / `CDROMEJECT`
+/// ioctls with zero external `eject` subprocess.
+#[cfg(target_os = "linux")]
+pub fn linux_eject_optical(dev: &std::path::Path, mount_root: Option<&std::path::Path>) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_ulong, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    const MNT_DETACH: c_int = 2;
+    const O_NONBLOCK: c_int = 0x800;
+    const CDROMEJECT: c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: c_ulong = 0x5329;
+
+    extern "C" {
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    if let Some(root) = mount_root {
+        if let Ok(root_c) = CString::new(root.as_os_str().as_bytes()) {
+            // SAFETY: `root_c` is NUL-terminated; MNT_DETACH detaches an active mount cleanly.
+            // Ignore errors if already unmounted or unprivileged (CDROMEJECT may still succeed).
+            let _ = unsafe { umount2(root_c.as_ptr(), MNT_DETACH) };
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(dev)
+        .map_err(|_| "Please eject manually".to_owned())?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open Linux optical block device descriptor; CDROM_LOCKDOOR(0) unlocks the tray
+    // and CDROMEJECT triggers hardware tray eject directly in the kernel driver.
+    unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0 as c_int);
+        if ioctl(fd, CDROMEJECT, 0 as c_int) == 0 {
+            return Ok(());
+        }
+    }
+    Err("Please eject manually".into())
+}

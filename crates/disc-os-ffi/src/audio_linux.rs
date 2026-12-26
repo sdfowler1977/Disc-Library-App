@@ -53,6 +53,14 @@ pub struct LinuxAudioProbe {
     pub alsa_cards: Vec<String>,
 }
 
+/// Active Linux audio application candidate discovered for per-application capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxAudioAppInfo {
+    pub pid: u32,
+    pub name: String,
+    pub stream_device: String,
+}
+
 /// Bounded PCM16 interleaved-stereo ring buffer shared between the Linux
 /// audio capture worker thread and the real-time video/studio loop.
 #[derive(Debug)]
@@ -389,6 +397,32 @@ mod linux_impl {
             Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"])
         }
 
+        /// Open a specific named PulseAudio/PipeWire capture device or monitor node.
+        pub fn open_device(label: &str, device: &str) -> Option<Self> {
+            if let Some(cap) = Self::open_pulse(label, &[Some(device)]) {
+                return Some(cap);
+            }
+            Self::open_alsa(&[device])
+        }
+
+        /// Open per-application audio capture on Linux (PipeWire/PulseAudio per-app
+        /// node or named stream monitor, falling back to `@DEFAULT_MONITOR@`).
+        pub fn open_for_application(pid: u32, app_name: &str) -> Option<Self> {
+            let label = if app_name.trim().is_empty() {
+                format!("App PID {pid}")
+            } else {
+                format!("App {} ({pid})", app_name.trim())
+            };
+            let by_pid = format!("application.process.id={pid}");
+            let by_node = format!("app.{pid}.monitor");
+            let candidates: Vec<Option<&str>> = vec![
+                Some(by_node.as_str()),
+                Some(by_pid.as_str()),
+                Some("@DEFAULT_MONITOR@"),
+            ];
+            Self::open_pulse(&label, &candidates)
+        }
+
         fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
             let api = load_pulse_simple()?;
             let app_name = CString::new("Disc Library").ok()?;
@@ -602,10 +636,61 @@ mod linux_impl {
             }
         }
     }
+    /// Enumerate running Linux desktop processes holding audio sockets or
+    /// PulseAudio/PipeWire connections directly from `/proc` (zero subprocesses).
+    pub fn enumerate_audio_applications() -> Vec<LinuxAudioAppInfo> {
+        let mut apps = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return apps;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid <= 2 {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            let name = comm.trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let has_audio_fd = std::fs::read_dir(entry.path().join("fd"))
+                .ok()
+                .map(|fds| {
+                    fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .ok()
+                            .and_then(|t| t.to_str().map(|s| {
+                                s.contains("pipewire")
+                                    || s.contains("pulse")
+                                    || s.contains("/dev/snd/")
+                            }))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if has_audio_fd {
+                apps.push(LinuxAudioAppInfo {
+                    pid,
+                    name,
+                    stream_device: format!("app.{pid}.monitor"),
+                });
+            }
+        }
+        apps.sort_by_key(|a| a.pid);
+        apps
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{pipewire_daemon_active, probe_linux_audio_stack, LinuxAudioCapture};
+pub use linux_impl::{
+    enumerate_audio_applications, pipewire_daemon_active, probe_linux_audio_stack,
+    LinuxAudioCapture,
+};
 
 #[cfg(test)]
 mod tests {

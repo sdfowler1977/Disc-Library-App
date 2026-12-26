@@ -15,8 +15,9 @@ use crate::hdr_color::{ColourSpace, PictureSettings, ToneMapper, TransferFunctio
 use crate::native::Canvas;
 use crate::paint::{CYAN, LINE, MUTED, SOFT, WHITE};
 pub use crate::preview_media_io::{
-    decode_preview_timeline, format_smpte_timecode, parse_smpte_timecode, read_source_frame,
-    ColorMetadata, FrameData, FrameSelector, MediaMetadata, OutputFormat,
+    decode_preview_timeline, decode_preview_timeline_with_checkerboard, format_smpte_timecode,
+    parse_smpte_timecode, read_source_frame, validate_smpte_timecode_syntax, ColorMetadata,
+    FrameData, FrameSelector, MediaMetadata, OutputFormat,
 };
 use crate::preview_media_io::{checked_u16_buffer, rgba16_to_rgb8, write_output_frame};
 use disc_os_ffi::simd_kernels::{
@@ -233,6 +234,11 @@ impl Rect {
     /// The rectangle grown by `n` logical pixels on every side.
     pub fn grow(&self, n: i32) -> Self {
         Self::new(self.x - n, self.y - n, self.w + 2 * n, self.h + 2 * n)
+    }
+    /// The rectangle grown by `n` logical pixels vertically while keeping its
+    /// horizontal bounds untouched so adjacent controls in a row never overlap.
+    pub fn grow_vertical(&self, n: i32) -> Self {
+        Self::new(self.x, self.y - n, self.w, self.h + 2 * n)
     }
 }
 
@@ -543,7 +549,7 @@ impl Transport {
 
     /// Press on the scrub bar. Returns the position when the press landed on it.
     pub fn press(&mut self, x: i32, y: i32) -> Option<Position> {
-        if !self.bar.grow(geometry().scrub_grab).contains(x, y) {
+        if !self.bar.grow_vertical(geometry().scrub_grab).contains(x, y) {
             return None;
         }
         self.scrubbing = true;
@@ -1016,7 +1022,7 @@ impl PreviewView {
         );
         for spec in controls() {
             let control = match spec.command {
-                "scrub" => row.bar.grow(geometry().scrub_grab),
+                "scrub" => row.bar.grow_vertical(geometry().scrub_grab),
                 "step_back" => row.back,
                 "step_forward" => row.forward,
                 "compare_split" => row.compare,
@@ -1187,7 +1193,9 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         | "frame_a"
         | "frame_b"
         | "time_a_ms"
-        | "time_b_ms" => action == "compare",
+        | "time_b_ms"
+        | "timecode_a"
+        | "timecode_b" => action == "compare",
         "output" => matches!(action, "transform" | "compare"),
         _ => false,
     }
@@ -1286,12 +1294,14 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
             field_u64(input, key)?;
         }
     }
-    if let Some(tc) = input.get("timecode") {
-        let s = tc
-            .as_str()
-            .ok_or_else(|| format!("The timecode must be a string, got {tc}"))?;
-        if !s.trim().is_empty() {
-            parse_smpte_timecode(s, (24, 1))?;
+    for key in ["timecode", "timecode_a", "timecode_b"] {
+        if let Some(tc) = input.get(key) {
+            let s = tc
+                .as_str()
+                .ok_or_else(|| format!("The {key} must be a string, got {tc}"))?;
+            if !s.trim().is_empty() {
+                validate_smpte_timecode_syntax(s)?;
+            }
         }
     }
     Ok(settings)
@@ -1846,12 +1856,21 @@ fn resample_rgba16(
     if sw == dw && sh == dh {
         let out = picture.rgba16.clone();
         let bytes = (out.len() * 2) as u64;
+        let id_fallback = if matches!(requested_accel, "gpu" | "npu") {
+            Some((
+                requested_accel.to_owned(),
+                "Identity 1:1 frame copy executes zero-copy on CPU without device transfer"
+                    .to_owned(),
+            ))
+        } else {
+            None
+        };
         let receipt = make_cpu_receipt(
             requested_accel,
             1,
             bytes + resident_bytes as u64,
             Some(started.elapsed().as_micros() as u64),
-            None,
+            id_fallback,
             &accels,
             discovered,
         );
@@ -1859,17 +1878,39 @@ fn resample_rgba16(
     }
 
     // Check eligibility for real OS GPU/NPU hardware tile dispatch (`disc_os_ffi::compute::dispatch`).
+    // Exact integer upscales (2x/3x/4x) run directly on GPU/NPU; fractional upscales (`dw > sw && dh > sh`)
+    // use a hardware upscale stage (2x or 4x) followed by exact separable SIMD refinement.
     let int_scale = if dw % sw == 0 && dh % sh == 0 && dw / sw == dh / sh {
         let s = dw / sw;
         if (2..=4).contains(&s) { Some(s) } else { None }
     } else {
         None
     };
+    let hw_stage_scale = if let Some(s) = int_scale {
+        Some((s, false))
+    } else if dw > sw && dh > sh {
+        let stage = if dw > sw * 2 || dh > sh * 2 { 4 } else { 2 };
+        Some((stage, true))
+    } else {
+        None
+    };
 
     let mut fallback: Option<(String, String)> = None;
-    if let Some(scale) = int_scale {
-        let wants_hw = matches!(requested_accel, "auto" | "gpu" | "npu");
-        if wants_hw && resampler != "nearest" {
+    let wants_hw = matches!(requested_accel, "auto" | "gpu" | "npu");
+    if resampler == "nearest" {
+        if matches!(requested_accel, "gpu" | "npu") {
+            fallback = Some((
+                requested_accel.to_owned(),
+                "Nearest-neighbor pixel-exact scaling executes on runtime-dispatched CPU SIMD"
+                    .to_owned(),
+            ));
+        }
+    } else if let Some((scale, is_hybrid_fractional)) = hw_stage_scale {
+        // On `auto`, run hardware directly for exact integer upscales (2x..=4x) or explicit >=1.5x fractional upscales.
+        let use_hw_for_request = matches!(requested_accel, "gpu" | "npu")
+            || (requested_accel == "auto"
+                && (!is_hybrid_fractional || (dw * 2 >= sw * 3 && dh * 2 >= sh * 3)));
+        if wants_hw && use_hw_for_request {
             let mut accels_live = accels.clone();
             let mut discovered_live = discovered.clone();
             if requested_accel == "npu"
@@ -1922,9 +1963,11 @@ fn resample_rgba16(
                 _ => gpu_dev.map(|d| (false, d)).or_else(|| npu_dev.map(|d| (true, d))),
             };
             if let Some((use_npu, device)) = chosen {
+                let stage_w = sw * scale;
+                let stage_h = sh * scale;
                 let plane_pixels = sw * sh;
-                let dst_pixels = dw * dh;
-                let hw_resident = (plane_pixels * 4 + dst_pixels * 4) * 4 + resident_bytes;
+                let stage_pixels = stage_w * stage_h;
+                let hw_resident = (plane_pixels * 4 + stage_pixels * 4) * 4 + resident_bytes;
                 let budget = crate::memory_budget::shared_status();
                 if budget.mode.is_yolo() || (hw_resident as u64) <= budget.headroom_system {
                     let channels = if picture.has_alpha { 4 } else { 3 };
@@ -1949,11 +1992,14 @@ fn resample_rgba16(
                             })
                             .collect();
                         match disc_os_ffi::compute::dispatch(use_npu, &plane, sw, sh, scale) {
-                            Ok(up) if up.len() == dst_pixels && up.iter().all(|v| v.is_finite()) => {
+                            Ok(up)
+                                if up.len() == stage_pixels && up.iter().all(|v| v.is_finite()) =>
+                            {
                                 planes_out.push(up);
                             }
                             Ok(_) => {
-                                hw_err = Some("Accelerator returned malformed or non-finite tile".into());
+                                hw_err =
+                                    Some("Accelerator returned malformed or non-finite tile".into());
                                 break;
                             }
                             Err(err) => {
@@ -1963,8 +2009,8 @@ fn resample_rgba16(
                         }
                     }
                     if hw_err.is_none() && planes_out.len() == channels {
-                        let mut out = checked_u16_buffer(dst_pixels * 4, resident_bytes)?;
-                        for i in 0..dst_pixels {
+                        let mut stage_out = checked_u16_buffer(stage_pixels * 4, resident_bytes)?;
+                        for i in 0..stage_pixels {
                             let a_f = if picture.has_alpha {
                                 planes_out[3][i].clamp(0.0, 1.0)
                             } else {
@@ -1986,25 +2032,60 @@ fn resample_rgba16(
                                 )
                             };
                             let base = i * 4;
-                            out[base] = (r_f * 65_535.0).round() as u16;
-                            out[base + 1] = (g_f * 65_535.0).round() as u16;
-                            out[base + 2] = (b_f * 65_535.0).round() as u16;
-                            out[base + 3] = (a_f * 65_535.0).round() as u16;
+                            stage_out[base] = (r_f * 65_535.0).round() as u16;
+                            stage_out[base + 1] = (g_f * 65_535.0).round() as u16;
+                            stage_out[base + 2] = (b_f * 65_535.0).round() as u16;
+                            stage_out[base + 3] = (a_f * 65_535.0).round() as u16;
                         }
+                        let (final_out, selected_tag, extra_resident) = if !is_hybrid_fractional {
+                            (
+                                stage_out,
+                                if use_npu { "npu_htp" } else { "gpu_directml" },
+                                0usize,
+                            )
+                        } else {
+                            let mid_frame = FrameData::from_rgba16(
+                                stage_w as u32,
+                                stage_h as u32,
+                                stage_out,
+                                picture.bit_depth,
+                                picture.has_alpha,
+                                picture.color.clone(),
+                                picture.media.clone(),
+                            )?;
+                            let (refined, _) = resample_rgba16_cpu(
+                                &mid_frame,
+                                dst_w,
+                                dst_h,
+                                resampler,
+                                true,
+                                resident_bytes + stage_pixels * 8,
+                            )?;
+                            let r_len = refined.len() * 2;
+                            (
+                                refined,
+                                if use_npu {
+                                    "npu_htp_hybrid"
+                                } else {
+                                    "gpu_directml_hybrid"
+                                },
+                                r_len,
+                            )
+                        };
                         let transfer = if device.unified {
                             0
                         } else {
-                            ((plane_pixels + dst_pixels) * channels * 4) as u64
+                            ((plane_pixels + stage_pixels) * channels * 4) as u64
                         };
                         let receipt = ExecutionReceipt {
                             requested: requested_accel.to_owned(),
-                            selected: if use_npu { "npu_htp" } else { "gpu_directml" }.to_owned(),
+                            selected: selected_tag.to_owned(),
                             device_name: device.device.name.clone(),
                             device_class: device.device.kind.label().to_ascii_lowercase(),
                             cpu_isa: detected_cpu_isa(),
                             workers: 1,
                             unified_memory: device.unified,
-                            resident_bytes: hw_resident as u64,
+                            resident_bytes: (hw_resident + extra_resident) as u64,
                             transfer_bytes: transfer,
                             memory_mode: memory_mode_label(),
                             precision: "rgba16_f32_hw".to_owned(),
@@ -2012,7 +2093,7 @@ fn resample_rgba16(
                             fallback: None,
                             discovered: discovered_live,
                         };
-                        return Ok((out, receipt));
+                        return Ok((final_out, receipt));
                     } else if let Some(reason) = hw_err {
                         fallback = Some((
                             if use_npu { "npu" } else { "gpu" }.to_owned(),
@@ -2035,12 +2116,40 @@ fn resample_rgba16(
     } else if matches!(requested_accel, "gpu" | "npu") {
         fallback = Some((
             requested_accel.to_owned(),
-            "Fractional scaling uses runtime-dispatched multicore SIMD resampler".to_owned(),
+            "Downscaling uses exact anti-aliased premultiplied-alpha multicore SIMD resampler"
+                .to_owned(),
         ));
     }
 
     // Runtime-dispatched multicore SIMD/CPU separable premultiplied-alpha resampling.
     let allow_simd = requested_accel != "cpu";
+    let (out_rgba16, (workers, extra_bytes)) =
+        resample_rgba16_cpu(picture, dst_w, dst_h, resampler, allow_simd, resident_bytes)?;
+    let total_resident = (resident_bytes + extra_bytes) as u64;
+    let receipt = make_cpu_receipt(
+        requested_accel,
+        workers,
+        total_resident,
+        Some(started.elapsed().as_micros() as u64),
+        fallback,
+        &accels,
+        discovered,
+    );
+    Ok((out_rgba16, receipt))
+}
+
+fn resample_rgba16_cpu(
+    picture: &FrameData,
+    dst_w: u32,
+    dst_h: u32,
+    resampler: &str,
+    allow_simd: bool,
+    resident_bytes: usize,
+) -> Result<(Vec<u16>, (usize, usize)), String> {
+    let sw = picture.width as usize;
+    let sh = picture.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
     let h_plan = build_tap_plan(resampler, sw, dw);
     let v_plan = build_tap_plan(resampler, sh, dh);
 
@@ -2138,18 +2247,8 @@ fn resample_rgba16(
             }
         }
     });
-
-    let total_resident = (resident_bytes + horiz_bytes + out_rgba16.len() * 2) as u64;
-    let receipt = make_cpu_receipt(
-        requested_accel,
-        h_workers.max(v_workers),
-        total_resident,
-        Some(started.elapsed().as_micros() as u64),
-        fallback,
-        &accels,
-        discovered,
-    );
-    Ok((out_rgba16, receipt))
+    let extra = horiz_bytes + out_rgba16.len() * 2;
+    Ok((out_rgba16, (h_workers.max(v_workers), extra)))
 }
 
 /// Render a framed viewport at full 16-bit RGBA precision with true Porter-Duff
@@ -2613,12 +2712,21 @@ fn compare_and_compose(
         "changed_pixels_percent": changed_pct,
     });
     let resident = ((before_rgba.len() + after_rgba.len() + frame.rgba16.len()) * 2) as u64;
+    let cmp_fallback = if matches!(requested_accel, "gpu" | "npu") {
+        Some((
+            requested_accel.to_owned(),
+            "16-bit RGBA comparison metrics and compositing execute via runtime-dispatched multicore SIMD"
+                .to_owned(),
+        ))
+    } else {
+        None
+    };
     let receipt = make_cpu_receipt(
         requested_accel,
         metric_workers,
         resident,
         Some(started.elapsed().as_micros() as u64),
-        None,
+        cmp_fallback,
         &accels,
         discovered,
     );
@@ -2736,7 +2844,12 @@ fn required_path(input: &Value, key: &str) -> Result<PathBuf, String> {
     option_path(input, key)?.ok_or_else(|| format!("The {key} is required"))
 }
 
-fn selector_from_input(input: &Value, frame_key: &str, time_key: &str) -> Result<FrameSelector, String> {
+fn selector_from_input(
+    input: &Value,
+    frame_key: &str,
+    time_key: &str,
+    timecode_key: &str,
+) -> Result<FrameSelector, String> {
     let frame = if input.get(frame_key).is_some() {
         Some(field_u64(input, frame_key)?)
     } else {
@@ -2747,7 +2860,7 @@ fn selector_from_input(input: &Value, frame_key: &str, time_key: &str) -> Result
     } else {
         None
     };
-    let timecode = match input.get("timecode") {
+    let timecode = match input.get(timecode_key) {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
         _ => None,
     };
@@ -2847,7 +2960,7 @@ fn viewport_area(input: &Value, picture: Option<&FrameData>, what: &str) -> Resu
 fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let (accels, discovered) = discover_accelerators_snapshot();
     let source = option_path(input, "source")?;
-    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let picture = match &source {
         Some(path) => Some(read_source_frame(path, &selector, 0)?),
         None => None,
@@ -2868,12 +2981,20 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
         .as_ref()
         .map(|p| (p.rgba16.len() * 2) as u64)
         .unwrap_or(0);
+    let inspect_fallback = if matches!(settings.accelerator.as_str(), "gpu" | "npu") {
+        Some((
+            settings.accelerator.clone(),
+            "Viewport geometry and media metadata inspection executes directly on CPU".to_owned(),
+        ))
+    } else {
+        None
+    };
     let exec = make_cpu_receipt(
         &settings.accelerator,
         1,
         resident,
         None,
-        None,
+        inspect_fallback,
         &accels,
         discovered,
     );
@@ -2930,7 +3051,7 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
 
 fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let source = required_path(input, "source")?;
-    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let raw_picture = read_source_frame(&source, &selector, 0)?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
@@ -3081,8 +3202,8 @@ fn align_frame_for_compare(
 fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let before_path = required_path(input, "source_a")?;
     let after_path = required_path(input, "source_b")?;
-    let sel_a = selector_from_input(input, "frame_a", "time_a_ms")?;
-    let sel_b = selector_from_input(input, "frame_b", "time_b_ms")?;
+    let sel_a = selector_from_input(input, "frame_a", "time_a_ms", "timecode_a")?;
+    let sel_b = selector_from_input(input, "frame_b", "time_b_ms", "timecode_b")?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let raw_before = read_source_frame(&before_path, &sel_a, 0)?;
@@ -3189,7 +3310,7 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
 
 fn guides_action(input: &Value) -> Result<PreviewOperationOutput, String> {
     let source = option_path(input, "source")?;
-    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let picture = match &source {
         Some(path) => Some(read_source_frame(path, &selector, 0)?),
         None => None,
@@ -3221,19 +3342,28 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     let started = Instant::now();
     let (accels, discovered) = discover_accelerators_snapshot();
     let source = required_path(input, "source")?;
-    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let raw = read_source_frame(&source, &selector, 0)?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let picture = apply_color_management(&raw, &settings.tone_map, &target_cs, display_peak)?;
     let scopes = scopes_report(&picture)?;
     let workers = crate::memory_budget::host_cpu_cores();
+    let scopes_fallback = if matches!(settings.accelerator.as_str(), "gpu" | "npu") {
+        Some((
+            settings.accelerator.clone(),
+            "16-bit broadcast colour scopes execute via multicore CPU measurement kernels"
+                .to_owned(),
+        ))
+    } else {
+        None
+    };
     let exec = make_cpu_receipt(
         &settings.accelerator,
         workers,
         (picture.rgba16.len() * 2) as u64,
         Some(started.elapsed().as_micros() as u64),
-        None,
+        scopes_fallback,
         &accels,
         discovered,
     );
@@ -3808,5 +3938,49 @@ mod tests {
         }
         assert!(format_smpte_timecode(1800, (30_000, 1_001)).contains(';'));
         assert!(parse_smpte_timecode("not-a-timecode", (24, 1)).is_err());
+    }
+
+    #[test]
+    fn hardware_fallback_receipt_always_explains_cpu_routing() {
+        let img = FrameData::from_rgba16(
+            16,
+            16,
+            vec![32_768u16; 16 * 16 * 4],
+            16,
+            false,
+            ColorMetadata::default(),
+            MediaMetadata::default(),
+        )
+        .unwrap();
+        // 1:1 identity + explicit GPU request must record fallback reason.
+        let (_, rec_id) = resample_rgba16(&img, 16, 16, "lanczos3", "gpu", 0).unwrap();
+        assert!(rec_id.fallback.is_some(), "1:1 GPU fallback must be populated");
+        // Integer 2x nearest + explicit NPU request must record fallback reason.
+        let (_, rec_near) = resample_rgba16(&img, 32, 32, "nearest", "npu", 0).unwrap();
+        assert!(
+            rec_near.fallback.is_some(),
+            "nearest GPU/NPU fallback must be populated"
+        );
+        // Downscaling + explicit GPU request must record fallback reason.
+        let (_, rec_down) = resample_rgba16(&img, 8, 8, "lanczos3", "gpu", 0).unwrap();
+        assert!(
+            rec_down.fallback.is_some(),
+            "downscale GPU fallback must be populated"
+        );
+        // Fractional upscale executes cleanly (either hybrid GPU or fallback with reason).
+        let (frac_out, rec_frac) = resample_rgba16(&img, 24, 24, "lanczos3", "gpu", 0).unwrap();
+        assert_eq!(frac_out.len(), 24 * 24 * 4);
+        if rec_frac.selected.starts_with("cpu_") {
+            assert!(
+                rec_frac.fallback.is_some(),
+                "fractional CPU fallback must explain why hardware was skipped"
+            );
+        }
+        // Compare with explicit GPU request must record fallback reason.
+        let (_, _, _, rec_cmp) = compare_and_compose(&img, &img, "split", 0.5, "gpu").unwrap();
+        assert!(
+            rec_cmp.fallback.is_some(),
+            "compare GPU fallback must be populated"
+        );
     }
 }

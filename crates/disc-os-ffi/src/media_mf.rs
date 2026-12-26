@@ -2711,6 +2711,72 @@ impl Drop for MfH264LiveEncoder {
     }
 }
 
+/// Decode one video frame at `target_frame` (or `target_time_ms`) through the
+/// Windows Media Foundation Source Reader into NV12 (`width * height * 3 / 2` bytes),
+/// enabling native OS codec decoding for AV1, VP9, HEVC 10-bit, VC-1/WMV, MPEG-4, etc.
+#[cfg(windows)]
+pub fn decode_video_frame_nv12(
+    path: &Path,
+    target_frame: u64,
+    target_time_ms: Option<u64>,
+) -> R<(u32, u32, (u32, u32), u64, u64, Vec<u8>)> {
+    let _s = Session::new()?;
+    let r = C::reader(path)?;
+    let info = r.info()?;
+    let (w, h) = info.size;
+    if w < 2 || h < 2 {
+        return Err("Media Foundation reader reported empty video geometry".into());
+    }
+    let fps = if info.fps.0 > 0 && info.fps.1 > 0 {
+        info.fps
+    } else {
+        (24, 1)
+    };
+    let duration_ms = info.ticks / 10_000;
+    r.select(ALL, false)?;
+    r.select(V, true)?;
+    let out_ty = C::ty(VID, NV)?;
+    out_ty.geometry((w, h), info.par, fps)?;
+    r.set(V, &out_ty)?;
+
+    let mut frame_seen = 0u64;
+    let mut first_ts: Option<i64> = None;
+    let mut best: Option<(u64, Vec<u8>)> = None;
+    let target_ms = target_time_ms;
+    loop {
+        let (sample, ts, flags) = r.read(V)?;
+        if flags & 2 != 0 {
+            break;
+        }
+        if sample.is_null() {
+            continue;
+        }
+        let start = *first_ts.get_or_insert(ts);
+        let rel_ms = ((ts - start).max(0) / 10_000) as u64;
+        let hit = match target_ms {
+            Some(ms) => rel_ms >= ms,
+            None => frame_seen >= target_frame,
+        };
+        if hit || best.is_none() {
+            let mut copy = Vec::new();
+            sample.pixels(|p| {
+                copy.extend_from_slice(p);
+                Ok(())
+            })?;
+            best = Some((rel_ms, copy));
+            if hit {
+                break;
+            }
+        }
+        frame_seen += 1;
+        if frame_seen > target_frame.saturating_add(1200) && target_ms.is_none() {
+            break;
+        }
+    }
+    let (time_ms, nv12) = best.ok_or("Media Foundation decoded no video frames")?;
+    Ok((w, h, fps, duration_ms, time_ms, nv12))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

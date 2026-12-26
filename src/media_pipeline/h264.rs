@@ -1535,6 +1535,10 @@ pub struct RateController {
     avg_qp_f64: f64,
     vbv_buffer_bits: i64,
     vbv_max_bits: i64,
+    peak_vbv_bits: i64,
+    peak_vbv_max_bits: i64,
+    pass2_qp_hint: Option<u8>,
+    pass2_target_bits: Option<u64>,
     total_bits: u64,
     total_frames: u64,
 }
@@ -1579,6 +1583,10 @@ impl RateController {
                 raw.clamp(qmin, qmax)
             }
         };
+        let peak_vbv_max = max_bitrate_kbps
+            .filter(|&m| m > 0)
+            .map(|m| i64::from(m.max(kbps)) * 1000)
+            .unwrap_or(0);
         Self {
             target_bitrate_kbps: kbps,
             max_bitrate_kbps,
@@ -1590,9 +1598,20 @@ impl RateController {
             avg_qp_f64: f64::from(initial_qp),
             vbv_buffer_bits: vbv_max / 2,
             vbv_max_bits: vbv_max,
+            peak_vbv_bits: 0,
+            peak_vbv_max_bits: peak_vbv_max,
+            pass2_qp_hint: None,
+            pass2_target_bits: None,
             total_bits: 0,
             total_frames: 0,
         }
+    }
+
+    /// Supply a per-frame complexity-calibrated QP and bit target from a Pass 1
+    /// analysis pass (cleared automatically when `None` is passed).
+    pub fn set_pass2_frame_hint(&mut self, qp: Option<u8>, target_bits: Option<u64>) {
+        self.pass2_qp_hint = qp.map(|q| q.clamp(self.qp_min, self.qp_max));
+        self.pass2_target_bits = target_bits;
     }
 
     pub fn select_qp(&self, is_idr: bool) -> u8 {
@@ -1605,7 +1624,27 @@ impl RateController {
                 }
             }
             _ => {
-                if is_idr {
+                if let Some(hint) = self.pass2_qp_hint {
+                    // Combine Pass 2 complexity-derived QP with live VBV peak-rate pressure.
+                    let peak_bump = if self.peak_vbv_max_bits > 0 {
+                        let peak_pct = (self.peak_vbv_bits * 100) / self.peak_vbv_max_bits.max(1);
+                        if peak_pct > 85 {
+                            3
+                        } else if peak_pct > 65 {
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let base = if is_idr {
+                        hint.saturating_sub(2)
+                    } else {
+                        hint
+                    };
+                    base.saturating_add(peak_bump).clamp(self.qp_min, self.qp_max)
+                } else if is_idr {
                     self.current_qp.saturating_sub(2).max(self.qp_min)
                 } else {
                     self.current_qp.clamp(self.qp_min, self.qp_max)
@@ -1620,9 +1659,28 @@ impl RateController {
         if matches!(self.mode, RateControlMode::Cqp { .. }) {
             return;
         }
-        let target_frame_bits = (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps);
+        let default_target_bits = (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps);
+        let target_frame_bits = self
+            .pass2_target_bits
+            .map(|b| (b as i64).max(1))
+            .unwrap_or(default_target_bits);
         self.vbv_buffer_bits = (self.vbv_buffer_bits + frame_bits as i64 - target_frame_bits)
             .clamp(0, self.vbv_max_bits);
+
+        // Enforce Premiere-style VBR `max_bitrate_kbps` ceiling via a 1-second peak leaky bucket.
+        let mut max_rate_dqp = 0i32;
+        if let Some(max_kbps) = self.max_bitrate_kbps.filter(|&m| m > 0) {
+            let max_frame_bits =
+                (i64::from(max_kbps.max(self.target_bitrate_kbps)) * 1000) / i64::from(self.fps);
+            self.peak_vbv_bits = (self.peak_vbv_bits + frame_bits as i64 - max_frame_bits)
+                .clamp(0, self.peak_vbv_max_bits.max(1));
+            let peak_pct = (self.peak_vbv_bits * 100) / self.peak_vbv_max_bits.max(1);
+            if frame_bits as i64 > max_frame_bits * 3 / 2 || peak_pct > 85 {
+                max_rate_dqp = 3;
+            } else if frame_bits as i64 > max_frame_bits || peak_pct > 65 {
+                max_rate_dqp = 1;
+            }
+        }
 
         // Smooth ABR/VBR controller with anti-windup: prevents dark/fade scenes from slamming QP to qp_min
         // and prevents single scene cuts from spiking QP to 48-51 (which wrecks MSE-weighted PSNR).
@@ -1630,7 +1688,7 @@ impl RateController {
         let ratio = (frame_bits as f64) / (target_frame_bits.max(1) as f64);
         let avg_ratio = if self.total_frames > 4 {
             let avg_b = (self.total_bits as f64) / (self.total_frames as f64);
-            avg_b / (target_frame_bits.max(1) as f64)
+            avg_b / (default_target_bits.max(1) as f64)
         } else {
             ratio
         };
@@ -1648,6 +1706,9 @@ impl RateController {
             dqp = -1;
         } else if fill_pct < 20 && avg_ratio < 0.88 {
             dqp = -1;
+        }
+        if max_rate_dqp > 0 {
+            dqp = dqp.max(max_rate_dqp);
         }
         let soft_lo = ((self.avg_qp_f64 - 5.0).round() as i32).max(i32::from(self.qp_min));
         let soft_hi = ((self.avg_qp_f64 + 8.0).round() as i32).min(i32::from(self.qp_max));
@@ -1940,6 +2001,11 @@ impl RealH264Encoder {
 
     pub fn recon_planes(&self) -> (&[u8], &[u8], &[u8]) {
         (&self.recon_y, &self.recon_u, &self.recon_v)
+    }
+
+    /// Pass 2 complexity-guided QP and bit-target override for the next picture.
+    pub fn set_pass2_frame_hint(&mut self, qp: Option<u8>, target_bits: Option<u64>) {
+        self.rate_ctrl.set_pass2_frame_hint(qp, target_bits);
     }
 
     pub fn avcc_record(&self) -> Vec<u8> {

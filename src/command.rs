@@ -715,13 +715,13 @@ pub fn cli(a: &[String]) -> R<String> {
 /// listener or window depend on copies of widget documents on disk.
 #[test]
 fn shipped_widget_declarations() {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations().unwrap();
-    crate::dazzle_studio_shell::validate_shipped_studio_shell().unwrap();
-    crate::dazzle_hdr_replay_widgets::validate_shipped_declarations().unwrap();
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations().unwrap();
+    crate::capture_studio_widgets::validate_shipped_declarations().unwrap();
+    crate::studio_shell::validate_shipped_studio_shell().unwrap();
+    crate::hdr_replay_widgets::validate_shipped_declarations().unwrap();
+    crate::codec_widgets::validate_shipped_codec_declarations().unwrap();
     crate::capture_monitor_picker::validate_shipped_declaration().unwrap();
-    crate::dazzle_restore_widgets::validate_shipped_restore_declarations().unwrap();
-    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations().unwrap();
+    crate::restore_widgets::validate_shipped_restore_declarations().unwrap();
+    crate::scaling_widgets::validate_shipped_scaling_declarations().unwrap();
 }
 
 #[cfg(test)]

@@ -1,11 +1,15 @@
-//! Multi-format media and high-bit-depth still picture I/O for the preview viewport.
+//! Multi-format media, mezzanine, legacy/VHS, and high-bit-depth still picture
+//! I/O for the preview viewport.
 //!
-//! Connects directly to Disc Library's own [`crate::media_pipeline`] decoders for
-//! video containers and elementary streams (MP4/MOV/M4V with H.264/HEVC, MKV/WebM
-//! with H.264/HEVC, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, bare MPEG-2 ES) and decodes
-//! high-precision still formats (8/16-bit PNG with full RFC 1951 DEFLATE, Adam7,
-//! alpha, and `cICP`/`sRGB`/`gAMA`/`mDCv`/`cLLi` metadata; 8/16-bit P7 PAM with
-//! alpha; 8/16-bit P6 PPM; 24/32-bit BMP) into end-to-end 16-bit RGBA [`FrameData`].
+//! Decodes video containers and elementary streams (MP4/MOV/M4V with H.264,
+//! HEVC, Apple ProRes 422/4444, DNxHD/DNxHR, MJPEG, v210/2vuy/yuvs/r210/raw,
+//! VP8, VP9, AV1; MKV/WebM with H.264, HEVC, VP8, VP9, AV1, ProRes, MJPEG,
+//! MPEG-2; MPEG-2 PS/VOB/MPG; MPEG-2 TS/M2TS with MPEG-2/H.264/HEVC; bare
+//! MPEG-2 ES; IVF VP8/VP9/AV1; YUV4MPEG2; AVI; FLV; VHS DISCTAPE1; plus native
+//! OS Media Foundation fallback) and broad still formats (8/16-bit PNG with
+//! HDR `cICP`/`mDCv`/`cLLi`, PAM, PPM/PGM/PBM/PFM HDR, BMP, JPEG baseline &
+//! progressive, 8/16-bit TIFF, TGA, QOI, animated GIF, 8/10/16-bit DPX, WebP
+//! lossless VP8L & lossy VP8) into end-to-end 16-bit RGBA [`FrameData`].
 
 use crate::hdr_color::{ColourSpace, PictureSettings, SignalRange, TransferFunction};
 use crate::media_pipeline::{
@@ -18,8 +22,13 @@ use crate::media_pipeline::{
     transport,
 };
 use crate::preview_viewport::{Cadence, Picture, Size};
-use disc_os_ffi::simd_kernels::narrow_u16_to_u8;
+use disc_os_ffi::simd_kernels::{composite_over_opaque_bg_rgba16, narrow_u16_to_u8};
 use serde_json::{json, Value};
+
+const PREVIEW_CHECKERBOARD_CELL: u32 = 8;
+const PREVIEW_CHECKERBOARD_DARK16: u16 = 64 * 257;
+const PREVIEW_CHECKERBOARD_LIGHT16: u16 = 128 * 257;
+const PREVIEW_BACKDROP_XRGB: u32 = 0x03070c;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -335,13 +344,68 @@ impl FrameData {
         })
     }
 
-    /// Pack into `0x00RRGGBB` display pixels for [`crate::preview_viewport::PreviewView`].
+    /// Pack into `0x00RRGGBB` display pixels for [`crate::preview_viewport::PreviewView`],
+    /// compositing any source alpha over the viewport backdrop at full 16-bit precision.
     pub fn to_xrgb(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity((self.width as usize) * (self.height as usize));
-        for px in self.rgb.chunks_exact(3) {
-            out.push(
-                (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
-            );
+        self.to_xrgb_composited(false, PREVIEW_BACKDROP_XRGB)
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels, compositing any source alpha over either
+    /// the 8x8 preview checkerboard (when `checkerboard` is true) or the viewport backdrop.
+    pub fn to_xrgb_with_checkerboard(&self, checkerboard: bool) -> Vec<u32> {
+        self.to_xrgb_composited(checkerboard, PREVIEW_BACKDROP_XRGB)
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
+    /// alpha compositing over either the 8x8 checkerboard or an opaque `0x00RRGGBB` backdrop.
+    pub fn to_xrgb_composited(&self, checkerboard: bool, backdrop: u32) -> Vec<u32> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut out = Vec::with_capacity(w * h);
+        if !self.has_alpha {
+            for px in self.rgb.chunks_exact(3) {
+                out.push(
+                    (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
+                );
+            }
+            return out;
+        }
+        let bg_r = (((backdrop >> 16) & 0xff) as u16) * 257;
+        let bg_g = (((backdrop >> 8) & 0xff) as u16) * 257;
+        let bg_b = ((backdrop & 0xff) as u16) * 257;
+        let mut bg_row = vec![0u16; w * 3];
+        let mut dst_row = vec![0u16; w * 4];
+        for y in 0..h {
+            if checkerboard {
+                let cy = (y as u32) / PREVIEW_CHECKERBOARD_CELL;
+                for x in 0..w {
+                    let parity = ((x as u32) / PREVIEW_CHECKERBOARD_CELL + cy) & 1;
+                    let c = if parity == 0 {
+                        PREVIEW_CHECKERBOARD_DARK16
+                    } else {
+                        PREVIEW_CHECKERBOARD_LIGHT16
+                    };
+                    let b = x * 3;
+                    bg_row[b] = c;
+                    bg_row[b + 1] = c;
+                    bg_row[b + 2] = c;
+                }
+            } else {
+                for x in 0..w {
+                    let b = x * 3;
+                    bg_row[b] = bg_r;
+                    bg_row[b + 1] = bg_g;
+                    bg_row[b + 2] = bg_b;
+                }
+            }
+            let src_row = &self.rgba16[y * w * 4..(y + 1) * w * 4];
+            composite_over_opaque_bg_rgba16(src_row, &bg_row, &mut dst_row, true);
+            for px in dst_row.chunks_exact(4) {
+                let r = u32::from(narrow_u16_to_u8(px[0]));
+                let g = u32::from(narrow_u16_to_u8(px[1]));
+                let b = u32::from(narrow_u16_to_u8(px[2]));
+                out.push((r << 16) | (g << 8) | b);
+            }
         }
         out
     }
@@ -417,39 +481,80 @@ pub fn format_smpte_timecode(frame_index: u64, fps: (u32, u32)) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}")
 }
 
-/// Parse a SMPTE timecode (`HH:MM:SS:FF` or `HH:MM:SS;FF`) into a zero-based frame index.
-pub fn parse_smpte_timecode(text: &str, fps: (u32, u32)) -> Result<u64, String> {
+/// Validate SMPTE timecode syntax (`HH:MM:SS:FF` or `HH:MM:SS;FF`) before source
+/// frame rate metadata is loaded, without assuming a hard-coded 24 fps ceiling.
+pub fn validate_smpte_timecode_syntax(text: &str) -> Result<(u64, u64, u64, u64, bool), String> {
     let trimmed = text.trim();
-    let drop = trimmed.contains(';');
-    let parts: Vec<&str> = trimmed.split([':', ';']).collect();
-    if parts.len() != 4 {
+    let (head, ff_str, drop) = if let Some((h, f)) = trimmed.rsplit_once(';') {
+        if h.contains(';') {
+            return Err(format!(
+                "Invalid timecode {text:?}: expected HH:MM:SS:FF or HH:MM:SS;FF"
+            ));
+        }
+        (h, f, true)
+    } else if let Some((h, f)) = trimmed.rsplit_once(':') {
+        (h, f, false)
+    } else {
+        return Err(format!(
+            "Invalid timecode {text:?}: expected HH:MM:SS:FF or HH:MM:SS;FF"
+        ));
+    };
+    let hms: Vec<&str> = head.split(':').collect();
+    if hms.len() != 3 {
         return Err(format!(
             "Invalid timecode {text:?}: expected HH:MM:SS:FF or HH:MM:SS;FF"
         ));
     }
-    let hh: u64 = parts[0]
-        .parse()
-        .map_err(|_| format!("Invalid hours in timecode {text:?}"))?;
-    let mm: u64 = parts[1]
-        .parse()
-        .map_err(|_| format!("Invalid minutes in timecode {text:?}"))?;
-    let ss: u64 = parts[2]
-        .parse()
-        .map_err(|_| format!("Invalid seconds in timecode {text:?}"))?;
-    let ff: u64 = parts[3]
-        .parse()
-        .map_err(|_| format!("Invalid frames in timecode {text:?}"))?;
+    let parse_component = |raw: &str, label: &str| -> Result<u64, String> {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid {label} in timecode {text:?}"));
+        }
+        raw.parse::<u64>()
+            .map_err(|_| format!("Invalid {label} in timecode {text:?}"))
+    };
+    let hh = parse_component(hms[0], "hours")?;
+    let mm = parse_component(hms[1], "minutes")?;
+    let ss = parse_component(hms[2], "seconds")?;
+    let ff = parse_component(ff_str, "frames")?;
+    if mm >= 60 || ss >= 60 {
+        return Err(format!(
+            "Timecode {text:?} has out-of-range minutes or seconds"
+        ));
+    }
+    if ff >= u64::from(Cadence::MAX_HERTZ) {
+        return Err(format!(
+            "Timecode {text:?} frame number {ff} exceeds maximum cadence {} fps",
+            Cadence::MAX_HERTZ
+        ));
+    }
+    Ok((hh, mm, ss, ff, drop))
+}
+
+/// Parse a SMPTE timecode (`HH:MM:SS:FF` or `HH:MM:SS;FF`) into a zero-based frame index
+/// against the exact source cadence `fps`.
+pub fn parse_smpte_timecode(text: &str, fps: (u32, u32)) -> Result<u64, String> {
+    let (hh, mm, ss, ff, drop) = validate_smpte_timecode_syntax(text)?;
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let nominal = cadence.hertz().round().max(1.0) as u64;
-    if mm >= 60 || ss >= 60 || ff >= nominal {
+    if ff >= nominal {
         return Err(format!(
             "Timecode {text:?} is out of range for {nominal} fps"
+        ));
+    }
+    if drop && nominal != 30 && nominal != 60 {
+        return Err(format!(
+            "Drop-frame timecode {text:?} is only valid for 29.97 or 59.94 fps sources (got {nominal} fps)"
         ));
     }
     let total_mins = hh * 60 + mm;
     let mut frames = (total_mins * 60 + ss) * nominal + ff;
     if drop && (nominal == 30 || nominal == 60) {
         let drop_count = if nominal == 60 { 4u64 } else { 2u64 };
+        if mm % 10 != 0 && ss == 0 && ff < drop_count {
+            return Err(format!(
+                "Drop-frame timecode {text:?} names a dropped frame at {nominal} fps"
+            ));
+        }
         let skipped = drop_count * (total_mins - total_mins / 10);
         frames = frames.saturating_sub(skipped);
     }
@@ -494,9 +599,10 @@ pub fn checked_u16_buffer(samples: usize, resident_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
-/// Read any supported still image (PNG, PAM, PPM, BMP) or media video source
-/// (MP4/MOV/M4V, MKV/WebM, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, bare MPEG-2 ES)
-/// into a full 16-bit RGBA [`FrameData`] with preserved color & timing metadata.
+/// Read any supported still image (PNG, PAM, PPM/PGM/PBM/PFM, BMP, JPEG, TIFF,
+/// TGA, QOI, GIF, DPX, WebP) or media video/mezzanine/legacy source (MP4/MOV/M4V,
+/// MKV/WebM, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, MPEG-2 ES, IVF, Y4M, AVI, FLV,
+/// DISCTAPE1 VHS, ASF/WMV) into full 16-bit RGBA [`FrameData`].
 pub fn read_source_frame(
     path: &Path,
     selector: &FrameSelector,
@@ -512,6 +618,7 @@ pub fn read_source_frame(
     let head_len = file.read(&mut magic).map_err(io_error)?;
     drop(file);
 
+    // Still image magic signatures (zero extension trust, content-first).
     if head_len >= 8 && magic[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return read_png(path, resident_bytes);
     }
@@ -521,9 +628,74 @@ pub fn read_source_frame(
     if head_len >= 2 && &magic[..2] == b"P6" {
         return read_ppm(path, resident_bytes);
     }
+    if head_len >= 2
+        && matches!(
+            &magic[..2],
+            b"P1" | b"P2" | b"P3" | b"P4" | b"P5" | b"PF" | b"Pf"
+        )
+    {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, resident_bytes);
+    }
     if head_len >= 2 && &magic[..2] == b"BM" {
         return read_bmp(path, resident_bytes);
     }
+    if head_len >= 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_jpeg_bytes(&bytes, resident_bytes);
+    }
+    if head_len >= 4
+        && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
+            || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
+    {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_tiff_bytes(&bytes, resident_bytes);
+    }
+    if head_len >= 4 && &magic[0..4] == b"qoif" {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_qoi_bytes(&bytes, resident_bytes);
+    }
+    if head_len >= 6 && (&magic[0..6] == b"GIF87a" || &magic[0..6] == b"GIF89a") {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_gif_bytes(&bytes, selector, resident_bytes);
+    }
+    if head_len >= 4 && (&magic[0..4] == b"SDPX" || &magic[0..4] == b"XPDS") {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_dpx_bytes(&bytes, resident_bytes);
+    }
+    if head_len >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_webp_bytes(&bytes, resident_bytes);
+    }
+
+    // Specialized video / broadcast / VHS container magic signatures.
+    if head_len >= 9 && &magic[0..9] == b"DISCTAPE1" {
+        return crate::preview_av_codecs::read_disctape_frame(path, selector, resident_bytes);
+    }
+    if head_len >= 9 && &magic[0..9] == b"YUV4MPEG2" {
+        return crate::preview_av_codecs::read_y4m_frame(path, selector, resident_bytes);
+    }
+    if head_len >= 4 && &magic[0..4] == b"DKIF" {
+        return crate::preview_av_codecs::read_ivf_frame(path, selector, resident_bytes);
+    }
+    if head_len >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"AVI " {
+        return crate::preview_av_codecs::read_avi_frame(path, selector, resident_bytes);
+    }
+    if head_len >= 3 && &magic[0..3] == b"FLV" {
+        return crate::preview_av_codecs::read_flv_frame(path, selector, resident_bytes);
+    }
+    // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
+    if head_len >= 8 && &magic[4..8] == b"icpf" {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        let dec = crate::mezzanine_codecs::decode_prores_frame(&bytes)?;
+        return mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0);
+    }
+    if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        let dec = crate::mezzanine_codecs::decode_dnx_frame(&bytes)?;
+        return mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0);
+    }
+
     if let Ok(kind) = source::detect(path) {
         return read_media_frame(path, kind, selector, resident_bytes);
     }
@@ -531,10 +703,104 @@ pub fn read_source_frame(
     if mp4::read_tracks(path).is_ok() {
         return read_media_frame(path, SourceKind::Mp4, selector, resident_bytes);
     }
+    // TGA has no fixed leading magic signature; probe by extension or footer/header structure.
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
+    {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::preview_stills::decode_tga_bytes(&bytes, resident_bytes);
+    }
+    // Last-resort OS media reader fallback for other OS-supported video formats (WMV/ASF/etc.).
+    if let Ok(frame) = crate::preview_av_codecs::decode_via_os_media_reader(
+        path,
+        selector,
+        None,
+        "media",
+        "os_media",
+        resident_bytes,
+    ) {
+        return Ok(frame);
+    }
     Err(format!(
-        "{}: unsupported preview source format (expected MP4, MOV, MKV, MPEG-2, TS, PNG, PAM, PPM, or BMP)",
+        "{}: unsupported preview source format (expected MP4, MOV, MKV, WebM, AVI, FLV, IVF, Y4M, DISCTAPE1, MPEG-2, TS, PNG, JPEG, TIFF, WebP, GIF, TGA, QOI, DPX, PAM, PNM/PFM, or BMP)",
         path.display()
     ))
+}
+
+fn mezzanine_to_frame(
+    dec: crate::mezzanine_codecs::DecodedMezzanineFrame,
+    container: &str,
+    frame_index: u64,
+    frame_count: u64,
+    fps: (u32, u32),
+    time_ms: u64,
+    duration_ms: u64,
+) -> Result<FrameData, String> {
+    let primaries = match dec.primaries {
+        9 => "bt2020",
+        12 => "display_p3",
+        5 | 6 => "bt601",
+        _ => "bt709",
+    };
+    let transfer = match dec.transfer {
+        16 => "pq",
+        18 => "hlg",
+        8 => "linear",
+        13 => "srgb",
+        _ => "bt709",
+    };
+    let matrix = match dec.matrix {
+        9 | 10 => "bt2020nc",
+        5 | 6 => "bt601",
+        0 => "rgb",
+        _ => "bt709",
+    };
+    let hdr = matches!(transfer, "pq" | "hlg") || primaries == "bt2020" || dec.bit_depth >= 10;
+    let color = ColorMetadata {
+        space: primaries.to_owned(),
+        transfer: transfer.to_owned(),
+        primaries: primaries.to_owned(),
+        matrix: matrix.to_owned(),
+        range: if dec.full_range { "full" } else { "limited" }.to_owned(),
+        hdr,
+        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        target_space: primaries.to_owned(),
+        target_transfer: transfer.to_owned(),
+        ..Default::default()
+    };
+    let media = MediaMetadata {
+        kind: if frame_count > 1 || container != "prores" && container != "dnx" {
+            "video"
+        } else {
+            "image"
+        }
+        .to_owned(),
+        container: container.to_owned(),
+        codec: dec.codec,
+        bit_depth: dec.bit_depth,
+        channels: if dec.has_alpha { 4 } else { 3 },
+        has_alpha: dec.has_alpha,
+        frame_index,
+        frame_count,
+        duration_ms,
+        fps,
+        pixel_aspect: (1, 1),
+        time_ms,
+        timecode: format_smpte_timecode(frame_index, fps),
+        interlaced: dec.interlaced,
+    };
+    FrameData::from_rgba16(
+        dec.width,
+        dec.height,
+        dec.rgba16,
+        dec.bit_depth,
+        dec.has_alpha,
+        color,
+        media,
+    )
 }
 
 /// Decode up to `max_frames` timeline frames of a video source for interactive
@@ -542,6 +808,16 @@ pub fn read_source_frame(
 pub fn decode_preview_timeline(
     path: &Path,
     max_frames: usize,
+) -> Result<(Picture, ColorMetadata, Vec<(i64, Vec<u32>)>), String> {
+    decode_preview_timeline_with_checkerboard(path, max_frames, false)
+}
+
+/// Decode up to `max_frames` timeline frames of a video source, compositing any
+/// alpha channel over the configured preview checkerboard or backdrop.
+pub fn decode_preview_timeline_with_checkerboard(
+    path: &Path,
+    max_frames: usize,
+    checkerboard: bool,
 ) -> Result<(Picture, ColorMetadata, Vec<(i64, Vec<u32>)>), String> {
     let kind = source::detect(path).or_else(|e| {
         if mp4::read_tracks(path).is_ok() {
@@ -560,14 +836,20 @@ pub fn decode_preview_timeline(
     let first = read_media_frame(path, kind, &FrameSelector::default(), 0)?;
     let picture = first.media.to_picture(first.width, first.height);
     let total = first.media.frame_count.min(cap as u64) as usize;
-    entries.push((first.media.time_ms as i64, first.to_xrgb()));
+    entries.push((
+        first.media.time_ms as i64,
+        first.to_xrgb_with_checkerboard(checkerboard),
+    ));
     for idx in 1..total {
         let sel = FrameSelector {
             frame: Some(idx as u64),
             ..Default::default()
         };
         if let Ok(f) = read_media_frame(path, kind, &sel, 0) {
-            entries.push((f.media.time_ms as i64, f.to_xrgb()));
+            entries.push((
+                f.media.time_ms as i64,
+                f.to_xrgb_with_checkerboard(checkerboard),
+            ));
         } else {
             break;
         }
@@ -617,6 +899,19 @@ fn resolve_frame_index(
         ));
     }
     Ok(requested as usize)
+}
+
+/// Public crate helper exposing exact YUV420p -> RGBA16 matrix/range conversion.
+pub(crate) fn yuv420p_to_rgba16_public(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    width: usize,
+    height: usize,
+    color: &ColorMetadata,
+    resident_bytes: usize,
+) -> Result<Vec<u16>, String> {
+    yuv420p_to_rgba16(y_plane, u_plane, v_plane, width, height, color, resident_bytes)
 }
 
 /// Convert YUV420p planes to full 16-bit RGBA using the exact source color matrix
@@ -741,6 +1036,26 @@ fn read_media_frame(
         SourceKind::TransportStream => {
             read_transport_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced)
         }
+        SourceKind::Avi => crate::preview_av_codecs::read_avi_frame(path, selector, resident_bytes),
+        SourceKind::Asf => crate::preview_av_codecs::decode_via_os_media_reader(
+            path,
+            selector,
+            Some(color),
+            "asf",
+            "wmv_asf",
+            resident_bytes,
+        ),
+        SourceKind::Legacy(crate::media_pipeline::legacy::Legacy::Flv) => {
+            crate::preview_av_codecs::read_flv_frame(path, selector, resident_bytes)
+        }
+        SourceKind::Legacy(legacy) => crate::preview_av_codecs::decode_via_os_media_reader(
+            path,
+            selector,
+            Some(color),
+            "legacy",
+            &format!("{legacy:?}").to_ascii_lowercase(),
+            resident_bytes,
+        ),
         other => Err(format!(
             "{}: detected {:?} container has no in-process video frame decoder for preview",
             path.display(),
@@ -839,11 +1154,189 @@ fn read_mp4_frame(
             let rgba16 = rgb24_to_rgba16(rgb, resident_bytes)?;
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
+        "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let dec = crate::mezzanine_codecs::decode_prores_frame(&sample)?;
+            return mezzanine_to_frame(
+                dec,
+                "mov",
+                display_idx as u64,
+                frame_count as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "AVdn" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let dec = crate::mezzanine_codecs::decode_dnx_frame(&sample)?;
+            return mezzanine_to_frame(
+                dec,
+                "mov",
+                display_idx as u64,
+                frame_count as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "jpeg" | "mjpa" | "mjpg" | "AVDJ" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let mut f = crate::preview_stills::decode_jpeg_bytes(&sample, resident_bytes)?;
+            f.media.kind = "video".to_owned();
+            f.media.container = "mov".to_owned();
+            f.media.codec = "mjpeg".to_owned();
+            f.media.frame_index = display_idx as u64;
+            f.media.frame_count = frame_count as u64;
+            f.media.duration_ms = duration_ms;
+            f.media.fps = fps;
+            f.media.pixel_aspect = par;
+            f.media.time_ms = time_ms;
+            f.media.timecode = format_smpte_timecode(display_idx as u64, fps);
+            return Ok(f);
+        }
+        "v210" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let dec = crate::mezzanine_codecs::decode_v210(
+                &sample,
+                video.width as usize,
+                video.height as usize,
+                1,
+            )?;
+            return mezzanine_to_frame(
+                dec,
+                "mov",
+                display_idx as u64,
+                frame_count as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "2vuy" | "yuvs" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let dec = crate::mezzanine_codecs::decode_packed_422_8bit(
+                &sample,
+                video.width as usize,
+                video.height as usize,
+                video.codec == "2vuy",
+                1,
+            )?;
+            return mezzanine_to_frame(
+                dec,
+                "mov",
+                display_idx as u64,
+                frame_count as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "r210" | "b64a" | "raw " => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
+                &sample,
+                video.width as usize,
+                video.height as usize,
+                &video.codec,
+            )?;
+            return mezzanine_to_frame(
+                dec,
+                "mov",
+                display_idx as u64,
+                frame_count as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "vp08" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            let (w, h, y, u, v) = crate::preview_av_codecs::decode_vp8_keyframe(&sample)?;
+            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, resident_bytes)?;
+            (w as u32, h as u32, rgba16, "vp8".to_owned())
+        }
+        "vp09" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            match crate::preview_av_codecs::decode_vp9_packet_pure_rust(&sample, resident_bytes) {
+                Ok((w, h, bd, c_out, rgba16)) => {
+                    let media = MediaMetadata {
+                        kind: "video".to_owned(),
+                        container: "mp4".to_owned(),
+                        codec: "vp9".to_owned(),
+                        bit_depth: bd,
+                        channels: 3,
+                        has_alpha: false,
+                        frame_index: display_idx as u64,
+                        frame_count: frame_count as u64,
+                        duration_ms,
+                        fps,
+                        pixel_aspect: par,
+                        time_ms,
+                        timecode: format_smpte_timecode(display_idx as u64, fps),
+                        interlaced,
+                    };
+                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                }
+                Err(_) => {
+                    return crate::preview_av_codecs::decode_via_os_media_reader(
+                        path,
+                        selector,
+                        Some(color),
+                        "mp4",
+                        "vp9",
+                        resident_bytes,
+                    );
+                }
+            }
+        }
+        "av01" => {
+            let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
+            match crate::preview_av_codecs::decode_av1_packet_pure_rust(
+                &sample,
+                &video.avcc_record,
+                resident_bytes,
+            ) {
+                Ok((w, h, bd, c_out, rgba16)) => {
+                    let media = MediaMetadata {
+                        kind: "video".to_owned(),
+                        container: "mp4".to_owned(),
+                        codec: "av1".to_owned(),
+                        bit_depth: bd,
+                        channels: 3,
+                        has_alpha: false,
+                        frame_index: display_idx as u64,
+                        frame_count: frame_count as u64,
+                        duration_ms,
+                        fps,
+                        pixel_aspect: par,
+                        time_ms,
+                        timecode: format_smpte_timecode(display_idx as u64, fps),
+                        interlaced,
+                    };
+                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                }
+                Err(_) => {
+                    return crate::preview_av_codecs::decode_via_os_media_reader(
+                        path,
+                        selector,
+                        Some(color),
+                        "mp4",
+                        "av1",
+                        resident_bytes,
+                    );
+                }
+            }
+        }
         other => {
-            return Err(format!(
-                "{}: MP4 video codec {other:?} is not decodable for preview",
-                path.display()
-            ));
+            return crate::preview_av_codecs::decode_via_os_media_reader(
+                path,
+                selector,
+                Some(color),
+                "mp4",
+                other,
+                resident_bytes,
+            );
         }
     };
 
@@ -875,7 +1368,7 @@ fn read_mkv_frame(
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
-    let track = mkv::extract_mkv_video(path)?
+    let track = mkv::extract_mkv_video_any(path)?
         .ok_or_else(|| format!("{}: Matroska file contains no decodable video track", path.display()))?;
     if track.packets.is_empty() {
         return Err(format!("{}: Matroska video track has no packets", path.display()));
@@ -932,11 +1425,188 @@ fn read_mkv_frame(
             let rgba16 = rgb24_to_rgba16(rgb, resident_bytes)?;
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
+        "V_VP8" => {
+            let (w, h, y, u, v) =
+                crate::preview_av_codecs::decode_vp8_keyframe(&track.packets[target_idx].data)?;
+            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, resident_bytes)?;
+            (w as u32, h as u32, rgba16, "vp8".to_owned())
+        }
+        "V_VP9" => {
+            match crate::preview_av_codecs::decode_vp9_packet_pure_rust(
+                &track.packets[target_idx].data,
+                resident_bytes,
+            ) {
+                Ok((w, h, bd, c_out, rgba16)) => {
+                    let media = MediaMetadata {
+                        kind: "video".to_owned(),
+                        container: "mkv".to_owned(),
+                        codec: "vp9".to_owned(),
+                        bit_depth: bd,
+                        channels: 3,
+                        has_alpha: false,
+                        frame_index: target_idx as u64,
+                        frame_count: track.packets.len() as u64,
+                        duration_ms,
+                        fps,
+                        pixel_aspect: par,
+                        time_ms,
+                        timecode: format_smpte_timecode(target_idx as u64, fps),
+                        interlaced,
+                    };
+                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                }
+                Err(_) => {
+                    return crate::preview_av_codecs::decode_via_os_media_reader(
+                        path,
+                        selector,
+                        Some(color),
+                        "mkv",
+                        "vp9",
+                        resident_bytes,
+                    );
+                }
+            }
+        }
+        "V_AV1" => {
+            match crate::preview_av_codecs::decode_av1_packet_pure_rust(
+                &track.packets[target_idx].data,
+                &track.codec_private,
+                resident_bytes,
+            ) {
+                Ok((w, h, bd, c_out, rgba16)) => {
+                    let media = MediaMetadata {
+                        kind: "video".to_owned(),
+                        container: "mkv".to_owned(),
+                        codec: "av1".to_owned(),
+                        bit_depth: bd,
+                        channels: 3,
+                        has_alpha: false,
+                        frame_index: target_idx as u64,
+                        frame_count: track.packets.len() as u64,
+                        duration_ms,
+                        fps,
+                        pixel_aspect: par,
+                        time_ms,
+                        timecode: format_smpte_timecode(target_idx as u64, fps),
+                        interlaced,
+                    };
+                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                }
+                Err(_) => {
+                    return crate::preview_av_codecs::decode_via_os_media_reader(
+                        path,
+                        selector,
+                        Some(color),
+                        "mkv",
+                        "av1",
+                        resident_bytes,
+                    );
+                }
+            }
+        }
+        "V_PRORES" => {
+            let dec = crate::mezzanine_codecs::decode_prores_frame(&track.packets[target_idx].data)?;
+            return mezzanine_to_frame(
+                dec,
+                "mkv",
+                target_idx as u64,
+                track.packets.len() as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
+        "V_MJPEG" => {
+            let mut f = crate::preview_stills::decode_jpeg_bytes(
+                &track.packets[target_idx].data,
+                resident_bytes,
+            )?;
+            f.media.kind = "video".to_owned();
+            f.media.container = "mkv".to_owned();
+            f.media.codec = "mjpeg".to_owned();
+            f.media.frame_index = target_idx as u64;
+            f.media.frame_count = track.packets.len() as u64;
+            f.media.duration_ms = duration_ms;
+            f.media.fps = fps;
+            f.media.pixel_aspect = par;
+            f.media.time_ms = time_ms;
+            f.media.timecode = format_smpte_timecode(target_idx as u64, fps);
+            return Ok(f);
+        }
+        "V_MPEG2" => {
+            let pkts: Vec<Vec<u8>> = track.packets.iter().map(|p| p.data.clone()).collect();
+            return crate::preview_av_codecs::decode_mpeg2_packets_frame(
+                &pkts,
+                fps,
+                color,
+                bit_depth,
+                par,
+                interlaced,
+                selector,
+                resident_bytes,
+            );
+        }
+        "V_MS/VFW/FOURCC" => {
+            let pkt = &track.packets[target_idx].data;
+            if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
+                let dec = crate::mezzanine_codecs::decode_dnx_frame(pkt)?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    target_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
+                let dec = crate::mezzanine_codecs::decode_prores_frame(pkt)?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    target_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            return crate::preview_av_codecs::decode_via_os_media_reader(
+                path,
+                selector,
+                Some(color),
+                "mkv",
+                "vfw",
+                resident_bytes,
+            );
+        }
+        "V_UNCOMPRESSED" => {
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
+                &track.packets[target_idx].data,
+                track.width as usize,
+                track.height as usize,
+                "raw ",
+            )?;
+            return mezzanine_to_frame(
+                dec,
+                "mkv",
+                target_idx as u64,
+                track.packets.len() as u64,
+                fps,
+                time_ms,
+                duration_ms,
+            );
+        }
         other => {
-            return Err(format!(
-                "{}: Matroska codec {other:?} is not decodable for preview",
-                path.display()
-            ));
+            return crate::preview_av_codecs::decode_via_os_media_reader(
+                path,
+                selector,
+                Some(color),
+                "mkv",
+                other,
+                resident_bytes,
+            );
         }
     };
 
@@ -1053,7 +1723,12 @@ fn read_transport_frame(
     let tracks = transport::demux(&bytes)?;
     let video_track = tracks
         .into_iter()
-        .find(|t| matches!(t.codec, transport::Codec::Video | transport::Codec::H264))
+        .find(|t| {
+            matches!(
+                t.codec,
+                transport::Codec::Video | transport::Codec::H264 | transport::Codec::Hevc
+            )
+        })
         .ok_or_else(|| format!("{}: transport stream has no decodable video track", path.display()))?;
     match video_track.codec {
         transport::Codec::Video => {
@@ -1151,6 +1826,15 @@ fn read_transport_frame(
                 media,
             )
         }
+        transport::Codec::Hevc => crate::preview_av_codecs::decode_hevc_annexb_frame(
+            &video_track.bytes,
+            selector,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+            resident_bytes,
+        ),
         _ => unreachable!(),
     }
 }
@@ -1628,6 +2312,10 @@ impl HuffTable {
         }
         Err("Invalid PNG Huffman code".into())
     }
+}
+
+pub(crate) fn inflate_zlib_public(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    inflate_zlib(data, max_bytes)
 }
 
 fn inflate_zlib(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -2402,4 +3090,254 @@ fn encode_bmp_bgra(frame: &FrameData) -> Vec<u8> {
         out.push(narrow_u16_to_u8(px[3]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_file(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "preview-media-io-{}-{nanos}-{name}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn smpte_timecode_supports_all_broadcast_rates_and_rejects_bad_drop_frames() {
+        // 30 fps frame 29 and 60 fps frame 59 pass syntax validation and resolve accurately!
+        assert!(validate_smpte_timecode_syntax("00:00:00:29").is_ok());
+        assert!(validate_smpte_timecode_syntax("00:00:00:59").is_ok());
+        assert!(validate_smpte_timecode_syntax("00:00:01;29").is_ok());
+        assert!(validate_smpte_timecode_syntax("00:00:01;59").is_ok());
+        assert_eq!(parse_smpte_timecode("00:00:00:29", (30, 1)).unwrap(), 29);
+        assert_eq!(parse_smpte_timecode("00:00:00:59", (60, 1)).unwrap(), 59);
+        assert!(parse_smpte_timecode("00:00:00:24", (24, 1)).is_err());
+        // Drop-frame SMPTE ST 12-1 non-existent dropped frames rejected.
+        assert!(parse_smpte_timecode("00:01:00;00", (30_000, 1_001)).is_err());
+        assert!(parse_smpte_timecode("00:01:00;01", (30_000, 1_001)).is_err());
+        assert!(parse_smpte_timecode("00:01:00;02", (30_000, 1_001)).is_ok());
+        assert!(parse_smpte_timecode("00:10:00;00", (30_000, 1_001)).is_ok());
+        // Full round-trip across 23.976, 24, 25, 29.97 DF, 30, 50, 59.94 DF, 60 fps.
+        for fps in [
+            (24_000, 1_001),
+            (24, 1),
+            (25, 1),
+            (30_000, 1_001),
+            (30, 1),
+            (50, 1),
+            (60_000, 1_001),
+            (60, 1),
+        ] {
+            for f in [0u64, 1, 23, 24, 29, 30, 59, 60, 1798, 1799, 1800, 17_982, 18_000] {
+                let tc = format_smpte_timecode(f, fps);
+                let parsed = parse_smpte_timecode(&tc, fps).unwrap();
+                assert_eq!(parsed, f, "fps={fps:?} tc={tc}");
+            }
+        }
+    }
+
+    #[test]
+    fn to_xrgb_composites_alpha_over_checkerboard_and_backdrop() {
+        // 16x8 image: (0,0) alpha=0, (8,0) alpha=0, (0,1) 50% red, (1,1) opaque green
+        let (w, h) = (16u32, 8u32);
+        let mut rgba16 = vec![0u16; (w * h * 4) as usize];
+        // Transparent pixels with bright RGB payload must NOT leak when alpha=0!
+        rgba16[0..4].copy_from_slice(&[65_535, 0, 65_535, 0]);
+        rgba16[8 * 4..8 * 4 + 4].copy_from_slice(&[0, 65_535, 65_535, 0]);
+        // Semi-transparent 50% pure red at (0, 1) (inside dark checkerboard cell [64,64,64])
+        let p_semi = (1 * w as usize + 0) * 4;
+        rgba16[p_semi..p_semi + 4].copy_from_slice(&[65_535, 0, 0, 32_768]);
+        // Opaque pure green at (1, 1)
+        let p_op = (1 * w as usize + 1) * 4;
+        rgba16[p_op..p_op + 4].copy_from_slice(&[0, 65_535, 0, 65_535]);
+
+        let frame = FrameData::from_rgba16(
+            w,
+            h,
+            rgba16,
+            16,
+            true,
+            ColorMetadata::default(),
+            MediaMetadata::default(),
+        )
+        .unwrap();
+
+        let checked = frame.to_xrgb_with_checkerboard(true);
+        assert_eq!(checked[0], 0x0040_4040, "alpha=0 at (0,0) renders dark checkerboard");
+        assert_eq!(checked[8], 0x0080_8080, "alpha=0 at (8,0) renders light checkerboard");
+        let semi = checked[w as usize];
+        let (sr, sg, sb) = ((semi >> 16) & 0xff, (semi >> 8) & 0xff, semi & 0xff);
+        assert!((sr as i32 - 160).abs() <= 2 && (sg as i32 - 32).abs() <= 2 && (sb as i32 - 32).abs() <= 2);
+        assert_eq!(checked[w as usize + 1], 0x0000_FF00, "opaque pixel preserved");
+
+        let on_backdrop = frame.to_xrgb();
+        assert_eq!(
+            on_backdrop[0], PREVIEW_BACKDROP_XRGB,
+            "alpha=0 with checkerboard off composites onto backdrop instead of leaking RGB"
+        );
+    }
+
+    #[test]
+    fn broad_still_and_mezzanine_decoders_round_trip_cleanly() {
+        // 1. QOI RGBA
+        let qoi_path = tmp_file("test.qoi");
+        let mut qoi = Vec::new();
+        qoi.extend_from_slice(b"qoif");
+        qoi.extend_from_slice(&2u32.to_be_bytes());
+        qoi.extend_from_slice(&1u32.to_be_bytes());
+        qoi.push(4); // RGBA
+        qoi.push(0); // sRGB
+        qoi.extend_from_slice(&[0xFF, 200, 100, 50, 128]);
+        qoi.extend_from_slice(&[0xFF, 10, 220, 30, 255]);
+        qoi.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        std::fs::write(&qoi_path, &qoi).unwrap();
+        let f_qoi = read_source_frame(&qoi_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!((f_qoi.width, f_qoi.height), (2, 1));
+        assert!(f_qoi.has_alpha);
+        assert_eq!(f_qoi.rgba16[0], 200 * 257);
+        assert_eq!(f_qoi.rgba16[3], 128 * 257);
+        let _ = std::fs::remove_file(&qoi_path);
+
+        // 2. TGA 32-bit BGRA with alpha
+        let tga_path = tmp_file("test.tga");
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; // uncompressed truecolor
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&1u16.to_le_bytes());
+        tga[16] = 32;
+        tga[17] = 0x28; // top-down, 8-bit alpha
+        tga.extend_from_slice(&[30, 120, 240, 64, 10, 20, 30, 255]);
+        std::fs::write(&tga_path, &tga).unwrap();
+        let f_tga = read_source_frame(&tga_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(f_tga.media.container, "tga");
+        assert!(f_tga.has_alpha);
+        assert_eq!(f_tga.rgba16[0], 240 * 257);
+        assert_eq!(f_tga.rgba16[3], 64 * 257);
+        let _ = std::fs::remove_file(&tga_path);
+
+        // 3. 16-bit Little-Endian TIFF RGB
+        let tif_path = tmp_file("test.tiff");
+        let mut tif = Vec::new();
+        tif.extend_from_slice(b"II");
+        tif.extend_from_slice(&42u16.to_le_bytes());
+        tif.extend_from_slice(&8u32.to_le_bytes()); // IFD at 8
+        let entries: [(u16, u16, u32, u32); 7] = [
+            (256, 4, 1, 2),       // width = 2
+            (257, 4, 1, 1),       // height = 1
+            (258, 3, 3, 98),      // bps = [16,16,16] at offset 98
+            (259, 3, 1, 1),       // uncompressed
+            (262, 3, 1, 2),       // RGB
+            (273, 4, 1, 104),     // strip offset = 104
+            (277, 3, 1, 3),       // samples per pixel = 3
+        ];
+        tif.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            tif.extend_from_slice(&tag.to_le_bytes());
+            tif.extend_from_slice(&ty.to_le_bytes());
+            tif.extend_from_slice(&cnt.to_le_bytes());
+            tif.extend_from_slice(&val.to_le_bytes());
+        }
+        tif.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0 (now at byte 98)
+        assert_eq!(tif.len(), 98);
+        for _ in 0..3 {
+            tif.extend_from_slice(&16u16.to_le_bytes());
+        }
+        assert_eq!(tif.len(), 104);
+        for s in [50_000u16, 25_000, 12_345, 1_000, 60_000, 40_000] {
+            tif.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&tif_path, &tif).unwrap();
+        let f_tif = read_source_frame(&tif_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(f_tif.media.container, "tiff");
+        assert_eq!(f_tif.bit_depth, 16);
+        assert_eq!(f_tif.rgba16[0], 50_000);
+        assert_eq!(f_tif.rgba16[2], 12_345);
+        let _ = std::fs::remove_file(&tif_path);
+
+        // 4. 10-bit YUV4MPEG2 (Y4M) with 60 fps timecode selection
+        let y4m_path = tmp_file("test.y4m");
+        let mut y4m = b"YUV4MPEG2 W4 H4 F60:1 Ip A1:1 C420p10\n".to_vec();
+        for f_idx in 0..30u16 {
+            y4m.extend_from_slice(b"FRAME\n");
+            let yv = 64u16 + f_idx * 25;
+            for _ in 0..16 {
+                y4m.extend_from_slice(&yv.to_le_bytes());
+            }
+            for _ in 0..8 {
+                y4m.extend_from_slice(&512u16.to_le_bytes());
+            }
+        }
+        std::fs::write(&y4m_path, &y4m).unwrap();
+        let sel = FrameSelector {
+            timecode: Some("00:00:00:29".to_owned()),
+            ..Default::default()
+        };
+        let f_y4m = read_source_frame(&y4m_path, &sel, 0).unwrap();
+        assert_eq!(f_y4m.media.container, "y4m");
+        assert_eq!(f_y4m.bit_depth, 10);
+        assert_eq!(f_y4m.media.frame_index, 29);
+        assert_eq!(f_y4m.media.timecode, "00:00:00:29");
+        let _ = std::fs::remove_file(&y4m_path);
+
+        // 5. IVF VP8 keyframe round-trip
+        let ivf_path = tmp_file("test.ivf");
+        let mut enc = crate::media_pipeline::vp8::Vp8Encoder::new(32, 32, 18, 2000);
+        let pkt = enc.encode_keyframe(&vec![180u8; 32 * 32], &vec![128u8; 16 * 16], &vec![128u8; 16 * 16]);
+        let mut ivf = Vec::new();
+        ivf.extend_from_slice(b"DKIF");
+        ivf.extend_from_slice(&0u16.to_le_bytes());
+        ivf.extend_from_slice(&32u16.to_le_bytes());
+        ivf.extend_from_slice(b"VP80");
+        ivf.extend_from_slice(&32u16.to_le_bytes());
+        ivf.extend_from_slice(&32u16.to_le_bytes());
+        ivf.extend_from_slice(&30u32.to_le_bytes());
+        ivf.extend_from_slice(&1u32.to_le_bytes());
+        ivf.extend_from_slice(&1u32.to_le_bytes());
+        ivf.extend_from_slice(&0u32.to_le_bytes());
+        ivf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&0u64.to_le_bytes());
+        ivf.extend_from_slice(&pkt);
+        std::fs::write(&ivf_path, &ivf).unwrap();
+        let f_ivf = read_source_frame(&ivf_path, &FrameSelector::default(), 0).unwrap();
+        assert_eq!(f_ivf.media.codec, "vp8");
+        assert_eq!((f_ivf.width, f_ivf.height), (32, 32));
+        let _ = std::fs::remove_file(&ivf_path);
+
+        // 6. VHS DISCTAPE1 capture container
+        let tape_path = tmp_file("test.disctape");
+        let mut tape = Vec::new();
+        tape.extend_from_slice(b"DISCTAPE1");
+        tape.extend_from_slice(&1u32.to_le_bytes()); // version
+        tape.extend_from_slice(&16u32.to_le_bytes()); // width
+        tape.extend_from_slice(&16u32.to_le_bytes()); // height
+        tape.extend_from_slice(&2u32.to_le_bytes()); // TFF interlaced
+        tape.extend_from_slice(&2u64.to_le_bytes()); // 2 frames
+        tape.extend_from_slice(&2u32.to_le_bytes()); // stereo
+        tape.extend_from_slice(&48_000u32.to_le_bytes());
+        tape.extend_from_slice(&0u64.to_le_bytes());
+        for yval in [60u8, 200u8] {
+            tape.extend_from_slice(&vec![yval; 16 * 16]);
+            tape.extend_from_slice(&vec![128u8; 8 * 8 * 2]);
+        }
+        std::fs::write(&tape_path, &tape).unwrap();
+        let f_tape = read_source_frame(
+            &tape_path,
+            &FrameSelector {
+                frame: Some(1),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(f_tape.media.container, "disctape");
+        assert!(f_tape.media.interlaced);
+        assert!(f_tape.rgba16[0] > 45_000);
+        let _ = std::fs::remove_file(&tape_path);
+    }
 }

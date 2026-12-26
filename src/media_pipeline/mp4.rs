@@ -2982,13 +2982,48 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(
+        &code,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+            | b"av01"
+            | b"vp08"
+            | b"vp09"
+            | b"apco"
+            | b"apcs"
+            | b"apcn"
+            | b"apch"
+            | b"ap4h"
+            | b"ap4x"
+            | b"AVdn"
+            | b"jpeg"
+            | b"mjpa"
+            | b"mjpg"
+            | b"AVDJ"
+            | b"v210"
+            | b"2vuy"
+            | b"yuvs"
+            | b"r210"
+            | b"raw "
+            | b"b64a"
+    ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
-            let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
-            if let Some(config) = find_child_box(body, 78, config_box) {
+        let config_box = match &code {
+            b"avc1" | b"avc3" => Some(b"avcC"),
+            b"hvc1" | b"hev1" => Some(b"hvcC"),
+            b"av01" => Some(b"av1C"),
+            b"vp08" | b"vp09" => Some(b"vpcC"),
+            _ => None,
+        };
+        if let Some(cfg_tag) = config_box {
+            if let Some(config) = find_child_box(body, 78, cfg_tag) {
                 avcc_record = config.to_vec();
             }
         }

@@ -1227,6 +1227,490 @@ impl Vp8Encoder {
     }
 }
 
+/// RFC 6386 boolean arithmetic decoder matching [`BoolEncoder`].
+struct BoolDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: i32,
+}
+
+impl<'a> BoolDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 2 {
+            return Err("Truncated VP8 boolean partition".into());
+        }
+        let value = (u32::from(data[0]) << 8) | u32::from(data[1]);
+        Ok(Self {
+            data,
+            pos: 2,
+            range: 255,
+            value,
+            bit_count: 8,
+        })
+    }
+
+    fn read_bool(&mut self, prob: u8) -> bool {
+        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+        let big_split = split << 8;
+        let bit = if self.value >= big_split {
+            self.range -= split;
+            self.value -= big_split;
+            true
+        } else {
+            self.range = split;
+            false
+        };
+        while self.range < 128 {
+            self.range <<= 1;
+            self.value <<= 1;
+            self.bit_count -= 1;
+            if self.bit_count == 0 {
+                if self.pos < self.data.len() {
+                    self.value |= u32::from(self.data[self.pos]);
+                    self.pos += 1;
+                }
+                self.bit_count = 8;
+            }
+        }
+        bit
+    }
+
+    fn read_flag(&mut self) -> bool {
+        self.read_bool(128)
+    }
+
+    fn read_literal(&mut self, bits: u32) -> u32 {
+        let mut out = 0u32;
+        for _ in 0..bits {
+            out = (out << 1) | u32::from(self.read_flag());
+        }
+        out
+    }
+
+    fn read_signed_literal(&mut self, bits: u32) -> i32 {
+        let v = self.read_literal(bits) as i32;
+        if self.read_flag() { -v } else { v }
+    }
+}
+
+fn decode_kf_y_mode(dec: &mut BoolDecoder<'_>) -> Result<IntraMode, String> {
+    if !dec.read_bool(145) {
+        return Err("VP8 B_PRED 4x4 subblock intra mode requires full 4x4 mode tree".into());
+    }
+    if !dec.read_bool(156) {
+        if !dec.read_bool(163) {
+            Ok(IntraMode::Dc)
+        } else {
+            Ok(IntraMode::V)
+        }
+    } else if !dec.read_bool(128) {
+        Ok(IntraMode::H)
+    } else {
+        Ok(IntraMode::Tm)
+    }
+}
+
+fn decode_kf_uv_mode(dec: &mut BoolDecoder<'_>) -> IntraMode {
+    if !dec.read_bool(142) {
+        IntraMode::Dc
+    } else if !dec.read_bool(114) {
+        IntraMode::V
+    } else if !dec.read_bool(183) {
+        IntraMode::H
+    } else {
+        IntraMode::Tm
+    }
+}
+
+fn decode_extra_bits(dec: &mut BoolDecoder<'_>, probs: &[u8]) -> u32 {
+    let mut val = 0u32;
+    for &p in probs {
+        val = (val << 1) | u32::from(dec.read_bool(p));
+    }
+    val
+}
+
+fn decode_coeff_block(
+    dec: &mut BoolDecoder<'_>,
+    probs_table: &[[[[u8; 11]; 3]; 8]; 4],
+    plane_type: usize,
+    first_coeff: usize,
+    initial_ctx: usize,
+) -> ([i32; 16], u8) {
+    let mut coeffs = [0i32; 16];
+    let mut ctx = initial_ctx;
+    let mut prev_zero = false;
+    let mut has_nz = 0u8;
+
+    for pos in first_coeff..16 {
+        let probs = &probs_table[plane_type][COEFF_BANDS[pos]][ctx];
+        if !prev_zero && !dec.read_bool(probs[0]) {
+            break; // EOB
+        }
+        if !dec.read_bool(probs[1]) {
+            ctx = 0;
+            prev_zero = true;
+            continue;
+        }
+        has_nz = 1;
+        let mag = if !dec.read_bool(probs[2]) {
+            ctx = 1;
+            1u32
+        } else {
+            ctx = 2;
+            if !dec.read_bool(probs[3]) {
+                if !dec.read_bool(probs[4]) {
+                    2
+                } else if !dec.read_bool(probs[5]) {
+                    3
+                } else {
+                    4
+                }
+            } else if !dec.read_bool(probs[6]) {
+                if !dec.read_bool(probs[7]) {
+                    5 + decode_extra_bits(dec, P_CAT1)
+                } else {
+                    7 + decode_extra_bits(dec, P_CAT2)
+                }
+            } else if !dec.read_bool(probs[8]) {
+                if !dec.read_bool(probs[9]) {
+                    11 + decode_extra_bits(dec, P_CAT3)
+                } else {
+                    19 + decode_extra_bits(dec, P_CAT4)
+                }
+            } else if !dec.read_bool(probs[10]) {
+                35 + decode_extra_bits(dec, P_CAT5)
+            } else {
+                67 + decode_extra_bits(dec, P_CAT6)
+            }
+        };
+        let neg = dec.read_flag();
+        coeffs[ZIGZAG[pos]] = if neg { -(mag as i32) } else { mag as i32 };
+        prev_zero = false;
+    }
+    (coeffs, has_nz)
+}
+
+/// Pure-Rust RFC 6386 VP8 keyframe decoder returning `(width, height, y, u, v)` YUV420p planes.
+pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    if data.len() < 12 {
+        return Err("Truncated VP8 frame".into());
+    }
+    let tag = u32::from(data[0]) | (u32::from(data[1]) << 8) | (u32::from(data[2]) << 16);
+    if (tag & 1) != 0 {
+        return Err("VP8 inter-predicted frame requires prior keyframe reference".into());
+    }
+    let part0_size = (tag >> 5) as usize;
+    if data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A {
+        return Err("Invalid VP8 keyframe start code".into());
+    }
+    let w = (u16::from_le_bytes([data[6], data[7]]) & 0x3FFF) as usize;
+    let h = (u16::from_le_bytes([data[8], data[9]]) & 0x3FFF) as usize;
+    if w == 0 || h == 0 || 10 + part0_size > data.len() {
+        return Err("Invalid VP8 keyframe dimensions or partition length".into());
+    }
+    let part0 = &data[10..10 + part0_size];
+    let mut p0 = BoolDecoder::new(part0)?;
+
+    let _color_space = p0.read_flag();
+    let _clamping = p0.read_flag();
+    let seg_enabled = p0.read_flag();
+    if seg_enabled {
+        let update_map = p0.read_flag();
+        let update_data = p0.read_flag();
+        if update_data {
+            let _abs = p0.read_flag();
+            for _ in 0..4 {
+                if p0.read_flag() {
+                    let _ = p0.read_signed_literal(7);
+                }
+            }
+            for _ in 0..4 {
+                if p0.read_flag() {
+                    let _ = p0.read_signed_literal(6);
+                }
+            }
+        }
+        if update_map {
+            for _ in 0..3 {
+                if p0.read_flag() {
+                    let _ = p0.read_literal(8);
+                }
+            }
+        }
+    }
+    let _filter_type = p0.read_flag();
+    let _filter_level = p0.read_literal(6);
+    let _sharpness = p0.read_literal(3);
+    if p0.read_flag() {
+        if p0.read_flag() {
+            for _ in 0..4 {
+                if p0.read_flag() {
+                    let _ = p0.read_signed_literal(6);
+                }
+            }
+            for _ in 0..4 {
+                if p0.read_flag() {
+                    let _ = p0.read_signed_literal(6);
+                }
+            }
+        }
+    }
+    let log2_parts = p0.read_literal(2) as usize;
+    let num_parts = 1usize << log2_parts;
+    let y_ac_qi = p0.read_literal(7) as i32;
+    let y_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let y2_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let y2_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let uv_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let uv_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let _refresh_probs = p0.read_flag();
+
+    let mut coeff_probs = DEFAULT_COEFF_PROBS;
+    for t in 0..4 {
+        for b in 0..8 {
+            for c in 0..3 {
+                for k in 0..11 {
+                    if p0.read_bool(COEFF_UPDATE_PROBS[t][b][c][k]) {
+                        coeff_probs[t][b][c][k] = p0.read_literal(8) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let mb_no_skip_coeff = p0.read_flag();
+    let prob_skip_false = if mb_no_skip_coeff { p0.read_literal(8) as u8 } else { 0 };
+
+    // Locate DCT token partitions.
+    let mut part_offset = 10 + part0_size;
+    let mut part_slices: Vec<&[u8]> = Vec::with_capacity(num_parts);
+    let mut sizes = Vec::with_capacity(num_parts);
+    if num_parts > 1 {
+        let tbl_bytes = (num_parts - 1) * 3;
+        if part_offset + tbl_bytes > data.len() {
+            return Err("Truncated VP8 partition size table".into());
+        }
+        for i in 0..(num_parts - 1) {
+            let p = part_offset + i * 3;
+            let sz = usize::from(data[p])
+                | (usize::from(data[p + 1]) << 8)
+                | (usize::from(data[p + 2]) << 16);
+            sizes.push(sz);
+        }
+        part_offset += tbl_bytes;
+    }
+    for sz in sizes {
+        if part_offset + sz > data.len() {
+            return Err("Truncated VP8 token partition".into());
+        }
+        part_slices.push(&data[part_offset..part_offset + sz]);
+        part_offset += sz;
+    }
+    part_slices.push(&data[part_offset..]);
+
+    let mut token_decoders: Vec<BoolDecoder<'_>> = part_slices
+        .into_iter()
+        .map(BoolDecoder::new)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let q_clamp = |q: i32| q.clamp(0, 127) as usize;
+    let _y1_dc_q = DC_QLOOKUP[q_clamp(y_ac_qi + y_dc_delta)];
+    let y1_ac_q = AC_QLOOKUP[q_clamp(y_ac_qi)];
+    let y2_dc_q = DC_QLOOKUP[q_clamp(y_ac_qi + y2_dc_delta)] * 2;
+    let y2_ac_q = (AC_QLOOKUP[q_clamp(y_ac_qi + y2_ac_delta)] * 155 / 100).max(8);
+    let uv_dc_q = DC_QLOOKUP[q_clamp(y_ac_qi + uv_dc_delta)].min(132);
+    let uv_ac_q = AC_QLOOKUP[q_clamp(y_ac_qi + uv_ac_delta)];
+
+    let mb_cols = w.div_ceil(16);
+    let mb_rows = h.div_ceil(16);
+    let coded_w = mb_cols * 16;
+    let coded_h = mb_rows * 16;
+    let coded_cw = mb_cols * 8;
+    let coded_ch = mb_rows * 8;
+    let mut rec_y = vec![128u8; coded_w * coded_h];
+    let mut rec_u = vec![128u8; coded_cw * coded_ch];
+    let mut rec_v = vec![128u8; coded_cw * coded_ch];
+
+    let mut above_y2 = vec![0u8; mb_cols];
+    let mut above_y = vec![0u8; mb_cols * 4];
+    let mut above_u = vec![0u8; mb_cols * 2];
+    let mut above_v = vec![0u8; mb_cols * 2];
+
+    for mb_y in 0..mb_rows {
+        let p1 = &mut token_decoders[mb_y % num_parts];
+        let mut left_y2 = 0u8;
+        let mut left_y = [0u8; 4];
+        let mut left_u = [0u8; 2];
+        let mut left_v = [0u8; 2];
+
+        for mb_x in 0..mb_cols {
+            let skip = mb_no_skip_coeff && p0.read_bool(prob_skip_false);
+            let y_mode = decode_kf_y_mode(&mut p0)?;
+            let uv_mode = decode_kf_uv_mode(&mut p0);
+
+            let y0 = mb_y * 16;
+            let x0 = mb_x * 16;
+            let cy0 = mb_y * 8;
+            let cx0 = mb_x * 8;
+            let has_above = mb_y > 0;
+            let has_left = mb_x > 0;
+
+            let mut above_row_y = [127u8; 16];
+            if has_above {
+                above_row_y.copy_from_slice(&rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16]);
+            }
+            let mut left_col_y = [129u8; 16];
+            if has_left {
+                for r in 0..16 {
+                    left_col_y[r] = rec_y[(y0 + r) * coded_w + (x0 - 1)];
+                }
+            }
+            let above_left_y = if !has_above {
+                127
+            } else if !has_left {
+                129
+            } else {
+                rec_y[(y0 - 1) * coded_w + (x0 - 1)]
+            };
+            let y_pred = predict_intra(y_mode, has_above, has_left, &above_row_y, &left_col_y, above_left_y);
+
+            let mut above_row_u = [127u8; 8];
+            let mut above_row_v = [127u8; 8];
+            if has_above {
+                above_row_u.copy_from_slice(&rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+                above_row_v.copy_from_slice(&rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+            }
+            let mut left_col_u = [129u8; 8];
+            let mut left_col_v = [129u8; 8];
+            if has_left {
+                for r in 0..8 {
+                    left_col_u[r] = rec_u[(cy0 + r) * coded_cw + (cx0 - 1)];
+                    left_col_v[r] = rec_v[(cy0 + r) * coded_cw + (cx0 - 1)];
+                }
+            }
+            let (above_left_u, above_left_v) = if !has_above {
+                (127, 127)
+            } else if !has_left {
+                (129, 129)
+            } else {
+                (
+                    rec_u[(cy0 - 1) * coded_cw + (cx0 - 1)],
+                    rec_v[(cy0 - 1) * coded_cw + (cx0 - 1)],
+                )
+            };
+            let u_pred = predict_intra(uv_mode, has_above, has_left, &above_row_u, &left_col_u, above_left_u);
+            let v_pred = predict_intra(uv_mode, has_above, has_left, &above_row_v, &left_col_v, above_left_v);
+
+            if skip {
+                above_y2[mb_x] = 0;
+                left_y2 = 0;
+                for bx in 0..4 {
+                    above_y[mb_x * 4 + bx] = 0;
+                    left_y[bx] = 0;
+                }
+                for bx in 0..2 {
+                    above_u[mb_x * 2 + bx] = 0;
+                    above_v[mb_x * 2 + bx] = 0;
+                    left_u[bx] = 0;
+                    left_v[bx] = 0;
+                }
+                for r in 0..16 {
+                    rec_y[(y0 + r) * coded_w + x0..(y0 + r) * coded_w + x0 + 16]
+                        .copy_from_slice(&y_pred[r]);
+                }
+                for r in 0..8 {
+                    rec_u[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8]
+                        .copy_from_slice(&u_pred[r]);
+                    rec_v[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8]
+                        .copy_from_slice(&v_pred[r]);
+                }
+                continue;
+            }
+
+            // Y2 WHT block
+            let y2_ctx = usize::from(above_y2[mb_x] + left_y2);
+            let (y2_q, y2_nz) = decode_coeff_block(p1, &coeff_probs, 1, 0, y2_ctx);
+            above_y2[mb_x] = y2_nz;
+            left_y2 = y2_nz;
+            let mut y2_dq = [0i32; 16];
+            y2_dq[0] = y2_q[0] * y2_dc_q;
+            for i in 1..16 {
+                y2_dq[i] = y2_q[i] * y2_ac_q;
+            }
+            let y2_dc = iwht4x4(&y2_dq);
+
+            // 16 Y1 blocks
+            for by in 0..4 {
+                for bx in 0..4 {
+                    let idx = by * 4 + bx;
+                    let ctx = usize::from(above_y[mb_x * 4 + bx] + left_y[by]);
+                    let (y1_q, nz) = decode_coeff_block(p1, &coeff_probs, 0, 1, ctx);
+                    above_y[mb_x * 4 + bx] = nz;
+                    left_y[by] = nz;
+                    let mut y1_dq = [0i32; 16];
+                    y1_dq[0] = y2_dc[idx];
+                    for i in 1..16 {
+                        y1_dq[i] = y1_q[i] * y1_ac_q;
+                    }
+                    let res = idct4x4(&y1_dq);
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            let val = (i32::from(y_pred[by * 4 + r][bx * 4 + c]) + res[r * 4 + c])
+                                .clamp(0, 255) as u8;
+                            rec_y[(y0 + by * 4 + r) * coded_w + (x0 + bx * 4 + c)] = val;
+                        }
+                    }
+                }
+            }
+
+            // U & V 4x4 blocks
+            for (pred_c, rec_c, above_c, left_c) in [
+                (&u_pred, &mut rec_u, &mut above_u, &mut left_u),
+                (&v_pred, &mut rec_v, &mut above_v, &mut left_v),
+            ] {
+                for by in 0..2 {
+                    for bx in 0..2 {
+                        let ctx = usize::from(above_c[mb_x * 2 + bx] + left_c[by]);
+                        let (cq, nz) = decode_coeff_block(p1, &coeff_probs, 2, 0, ctx);
+                        above_c[mb_x * 2 + bx] = nz;
+                        left_c[by] = nz;
+                        let mut cdq = [0i32; 16];
+                        cdq[0] = cq[0] * uv_dc_q;
+                        for i in 1..16 {
+                            cdq[i] = cq[i] * uv_ac_q;
+                        }
+                        let res = idct4x4(&cdq);
+                        for r in 0..4 {
+                            for c in 0..4 {
+                                let val = (i32::from(pred_c[by * 4 + r][bx * 4 + c]) + res[r * 4 + c])
+                                    .clamp(0, 255) as u8;
+                                rec_c[(cy0 + by * 4 + r) * coded_cw + (cx0 + bx * 4 + c)] = val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Crop from coded macroblock grid back to display `(w, h)`.
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut out_y = vec![0u8; w * h];
+    for r in 0..h {
+        out_y[r * w..(r + 1) * w].copy_from_slice(&rec_y[r * coded_w..r * coded_w + w]);
+    }
+    let mut out_u = vec![128u8; cw * ch];
+    let mut out_v = vec![128u8; cw * ch];
+    for r in 0..ch {
+        out_u[r * cw..(r + 1) * cw].copy_from_slice(&rec_u[r * coded_cw..r * coded_cw + cw]);
+        out_v[r * cw..(r + 1) * cw].copy_from_slice(&rec_v[r * coded_cw..r * coded_cw + cw]);
+    }
+    Ok((w, h, out_y, out_u, out_v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1753,14 @@ mod tests {
         assert_eq!(&frame[3..6], &[0x9D, 0x01, 0x2A], "VP8 start code");
         assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) & 0x3FFF, 128);
         assert_eq!(u16::from_le_bytes([frame[8], frame[9]]) & 0x3FFF, 96);
+        let (dw, dh, dy, du, dv) = decode_vp8_keyframe(&frame).expect("VP8 keyframe decodes cleanly");
+        assert_eq!((dw, dh), (128, 96));
+        assert_eq!(dy.len(), 128 * 96);
+        assert_eq!(du.len(), 64 * 48);
+        assert_eq!(dv.len(), 64 * 48);
+        let mean_u: f64 = du.iter().map(|&b| f64::from(b)).sum::<f64>() / du.len() as f64;
+        let mean_v: f64 = dv.iter().map(|&b| f64::from(b)).sum::<f64>() / dv.len() as f64;
+        assert!((mean_u - 110.0).abs() < 8.0, "mean_u={mean_u}");
+        assert!((mean_v - 145.0).abs() < 8.0, "mean_v={mean_v}");
     }
 }

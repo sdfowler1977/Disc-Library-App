@@ -3991,7 +3991,7 @@ fn operation_result_lines(
             return Some((viewport_lines(resp), "Details"));
         }
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4155,7 +4155,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -4278,7 +4278,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::viewport_bridge::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -6030,11 +6030,21 @@ impl App {
                                 .or_else(|| input.get("split_compare_ratio"))
                                 .and_then(OperationValue::as_f64)
                                 .unwrap_or(0.5);
+                            let checkerboard = input
+                                .get("checkerboard_alpha")
+                                .and_then(OperationValue::as_bool)
+                                .unwrap_or(false);
                             let out = crate::preview_viewport::operation_with_views(&input)?;
                             if let Some(frame) = out.rendered {
-                                let rendered_xrgb = frame.to_xrgb();
-                                let before_xrgb = out.before.as_ref().map(|f| f.to_xrgb());
-                                let after_xrgb = out.after.as_ref().map(|f| f.to_xrgb());
+                                let rendered_xrgb = frame.to_xrgb_with_checkerboard(checkerboard);
+                                let before_xrgb = out
+                                    .before
+                                    .as_ref()
+                                    .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
+                                let after_xrgb = out
+                                    .after
+                                    .as_ref()
+                                    .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
                                 let picture = frame.media.to_picture(frame.width, frame.height);
                                 let meta_line = format!(
                                     "{} ({}, {}-bit) · {} × {} · frame {}/{} · {}",
@@ -6047,12 +6057,18 @@ impl App {
                                     frame.media.frame_count.max(1),
                                     frame.media.timecode
                                 );
+                                let mut rgb_composited = Vec::with_capacity(rendered_xrgb.len() * 3);
+                                for &px in &rendered_xrgb {
+                                    rgb_composited.push(((px >> 16) & 0xff) as u8);
+                                    rgb_composited.push(((px >> 8) & 0xff) as u8);
+                                    rgb_composited.push((px & 0xff) as u8);
+                                }
                                 let _ = bundle_tx.send(OperationPreviewBundle {
                                     frame: OperationFrame {
                                         width: frame.width as usize,
                                         height: frame.height as usize,
                                         channels: 3,
-                                        pixels: frame.rgb,
+                                        pixels: rgb_composited,
                                     },
                                     picture,
                                     before_xrgb,
@@ -6356,9 +6372,31 @@ impl App {
                     let sy = y * frame.height / dh;
                     for x in 0..dw {
                         let src = (sy * frame.width + x * frame.width / dw) * frame.channels;
-                        let rgb = &frame.pixels[src..src + 3];
                         if let Some(pixel) = pixels.get_mut((top + y) * stride + left + x) {
-                            *pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+                            if frame.channels >= 4 {
+                                let a = u32::from(frame.pixels[src + 3]);
+                                if a == 255 {
+                                    *pixel = u32::from_be_bytes([
+                                        0,
+                                        frame.pixels[src],
+                                        frame.pixels[src + 1],
+                                        frame.pixels[src + 2],
+                                    ]);
+                                } else if a > 0 {
+                                    let inv = 255 - a;
+                                    let bg = *pixel;
+                                    let br = (bg >> 16) & 0xff;
+                                    let bg_g = (bg >> 8) & 0xff;
+                                    let bb = bg & 0xff;
+                                    let r = (u32::from(frame.pixels[src]) * a + br * inv + 127) / 255;
+                                    let g = (u32::from(frame.pixels[src + 1]) * a + bg_g * inv + 127) / 255;
+                                    let b = (u32::from(frame.pixels[src + 2]) * a + bb * inv + 127) / 255;
+                                    *pixel = (r << 16) | (g << 8) | b;
+                                }
+                            } else {
+                                let rgb = &frame.pixels[src..src + 3];
+                                *pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+                            }
                         }
                     }
                 }
@@ -6532,7 +6570,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::viewport_bridge::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,
