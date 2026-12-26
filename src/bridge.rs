@@ -4849,7 +4849,6 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        report_widget_diagnostics();
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -4865,25 +4864,6 @@ impl State {
         }
         Ok((s, rx))
     }
-}
-
-/// Declaration drift is diagnostic. Each operation validates the runtime
-/// inputs it actually consumes, independently of other widgets.
-pub(crate) fn report_widget_diagnostics() {
-    macro_rules! report {
-        ($check:expr) => {
-            if let Err(error) = $check {
-                eprintln!("Widget declaration: {error}");
-            }
-        };
-    }
-    report!(crate::dazzle_capture_studio_widgets::validate_shipped_declarations());
-    report!(crate::dazzle_studio_shell::validate_shipped_studio_shell());
-    report!(crate::dazzle_hdr_replay_widgets::validate_shipped_declarations());
-    report!(crate::dazzle_codec_widgets::validate_shipped_codec_declarations());
-    report!(crate::dazzle_monitor_picker::validate_shipped_declaration());
-    report!(crate::dazzle_restore_widgets::validate_shipped_restore_declarations());
-    report!(crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations());
 }
 
 /// Neutral server pairing key filename under the application data folder.

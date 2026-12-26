@@ -1,6 +1,4 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    // Widget diagnostics are independent of opening the UI and local recovery.
-    crate::bridge::report_widget_diagnostics();
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
         snapshot.is_some(),

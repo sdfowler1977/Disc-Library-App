@@ -1297,7 +1297,6 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             refusal.contains("link"),
             "the refusal does not name the link: {refusal}"
         );
-
     }
     // A path that walks out of its folder is refused.
     let outside = data.join("..").join("outside.bmp");
