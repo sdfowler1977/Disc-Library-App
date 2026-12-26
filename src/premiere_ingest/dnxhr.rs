@@ -1,4 +1,4 @@
-//! Avid DNxHR (VC-3) intraframe mezzanine codec: encoder and decoder in pure Rust.
+//! SMPTE ST 2042 DNxHR (VC-3) intraframe mezzanine codec: encoder and decoder in pure Rust.
 //!
 //! A DNxHR picture is one VC-3 frame: a header that names the coding
 //! identifier, a table of macroblock row offsets and one bitstream per
