@@ -1864,18 +1864,18 @@ impl RateController {
     }
 
     /// Maximum bits available for the next frame so the rolling 1-second window
-    /// stays at or below `max_bitrate_kbps`.
+    /// stays strictly at or below `max_bitrate_kbps`.
     pub fn max_bits_for_next_frame(&self, is_idr: bool) -> Option<u64> {
         let max_kbps = self.max_bitrate_kbps.filter(|&k| k > 0)?;
         let window_cap = u64::from(max_kbps) * 1000;
         let fps = u64::from(self.fps.max(1));
-        let avg_max = (window_cap / fps).max(512);
+        let avg_max = window_cap / fps;
         let per_frame_cap = if is_idr {
             // Allow modest IDR burst up to 1.8x average frame ceiling within the 1s cap.
-            ((avg_max * 9) / 5).min(window_cap)
+            (avg_max.saturating_mul(9) / 5).min(window_cap)
         } else {
             // Inter frames stay tightly bounded at 1.25x average frame ceiling.
-            ((avg_max * 5) / 4).min(window_cap)
+            (avg_max.saturating_mul(5) / 4).min(window_cap)
         };
         let evicted = if self.recent_window_bits.len() >= self.fps as usize {
             self.recent_window_bits.front().copied().unwrap_or(0)
@@ -1884,23 +1884,31 @@ impl RateController {
         };
         let used_without_oldest = self.recent_window_sum.saturating_sub(evicted);
         let remaining_window = window_cap.saturating_sub(used_without_oldest);
-        // Reserve a small minimum floor for any remaining frames in the 1-second window
-        // while never allowing the window itself to exceed `window_cap`.
+        // Never allow any artificial floor to push the rolling 1-second window
+        // above `window_cap`.
         let effective = if self.recent_window_bits.len() + 1 >= self.fps as usize {
-            per_frame_cap.min(remaining_window.max(512))
+            per_frame_cap.min(remaining_window)
         } else {
             let slots_left = (self.fps as usize - self.recent_window_bits.len()) as u64;
+            let remaining_after_this = slots_left.saturating_sub(1);
+            // Keep a minimal P-skip margin for the remaining slots of the
+            // opening second when the window budget can afford it, without
+            // ever raising the budget above `remaining_window`.
+            let reserve_per_slot = avg_max.min(256);
+            let max_spendable = remaining_window
+                .saturating_sub(remaining_after_this.saturating_mul(reserve_per_slot));
             let fair_remaining = remaining_window / slots_left.max(1);
-            per_frame_cap.min(remaining_window.max(512)).min(
-                if is_idr {
-                    fair_remaining.saturating_mul(2).max(avg_max)
-                } else {
-                    fair_remaining.saturating_mul(3) / 2
-                }
-                .max(512),
-            )
+            let burst_fair = if is_idr {
+                fair_remaining.saturating_mul(2).max(avg_max)
+            } else {
+                fair_remaining.saturating_mul(3) / 2
+            };
+            per_frame_cap
+                .min(burst_fair)
+                .min(max_spendable)
+                .min(remaining_window)
         };
-        Some(effective.min(window_cap))
+        Some(effective.min(remaining_window).min(window_cap))
     }
 
     /// Current trailing 1-second sliding-window bitrate in kbps (`bits_in_last_1s / 1000`).
@@ -2155,6 +2163,9 @@ pub struct RealH264Encoder {
     next_recon_v: Vec<u8>,
     /// Cumulative two-pass analysis & encode statistics for multipass modes.
     multipass_stats: MultipassStats,
+    /// True during peak-bitrate cap retries so slices use single-slice layout
+    /// and uniform QP (no downward VAQ offsets below the retry QP).
+    strict_cap_retry: bool,
 }
 
 /// Snapshot of mutable encoder state used to roll back and retry an over-cap
@@ -2284,6 +2295,7 @@ impl RealH264Encoder {
                 mode: multipass_mode,
                 ..MultipassStats::default()
             },
+            strict_cap_retry: false,
         }
     }
 
@@ -2385,8 +2397,18 @@ impl RealH264Encoder {
     }
 
     /// Encode one frame (IDR or inter P-frame) at `initial_qp` and enforce
-    /// `cap_bits` by rolling back encoder state and iteratively raising QP up to
-    /// 51 until the frame fits under the cap or QP 51 is reached.
+    /// `cap_bits` as a hard ceiling on the emitted AVCC bitstream.
+    ///
+    /// When the initial encode exceeds `cap_bits`, the encoder rolls back its
+    /// state and retries with progressively higher uniform single-slice QP up to
+    /// QP 51. If the frame still exceeds `cap_bits` at QP 51:
+    /// - an optional (non-forced) IDR with an existing reference retries as a
+    ///   capped inter P-frame;
+    /// - an inter P-frame (with a valid reference picture) falls back to a
+    ///   spec-compliant all-`P_Skip` slice holding the reference picture when
+    ///   that fits under `cap_bits`;
+    /// - otherwise the encoder rolls back its state cleanly and returns `Err`
+    ///   instead of publishing an over-cap frame.
     #[allow(clippy::too_many_arguments)]
     fn encode_capped_frame(
         &mut self,
@@ -2396,13 +2418,16 @@ impl RealH264Encoder {
         v: &[u8],
         pts_us: u64,
         is_idr: bool,
+        mandatory_idr: bool,
         initial_qp: u8,
         cap_bits: Option<u64>,
-    ) -> (CompressedFrame, ExecReceipt, u64, bool) {
+    ) -> Result<(CompressedFrame, ExecReceipt, u64), String> {
         let saved_rc_mode = self.rate_ctrl.mode;
+        let saved_strict = self.strict_cap_retry;
         let mut qp = initial_qp.min(51);
         let snap = cap_bits.map(|_| self.snapshot_state());
 
+        self.strict_cap_retry = false;
         self.rate_ctrl.mode = RateControlMode::Cqp { qp };
         let (mut compressed, mut receipt) =
             self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
@@ -2410,28 +2435,110 @@ impl RealH264Encoder {
         let mut clamps = 0u64;
 
         if let (Some(cap), Some(ref base_snap)) = (cap_bits, &snap) {
-            while actual_bits > cap && qp < 51 {
-                // Estimate QP step from overshoot ratio (~6 QP per 2x bitrate),
-                // guaranteed to advance by at least 2 QP per iteration.
-                let ratio = (actual_bits as f64 / cap.max(1) as f64).max(1.0);
-                let step = ((ratio.log2() * 6.0).ceil() as u8).clamp(2, 12);
-                qp = qp.saturating_add(step).min(51);
-                self.restore_state(base_snap.clone());
-                self.rate_ctrl.mode = RateControlMode::Cqp { qp };
-                let re =
-                    self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
-                compressed = re.0;
-                receipt = re.1;
-                actual_bits = (compressed.avcc_sample.len() as u64) * 8;
-                clamps += 1;
+            if actual_bits > cap {
+                self.strict_cap_retry = true;
+                let mut tried_strict_qp51 = false;
+                while actual_bits > cap && (qp < 51 || !tried_strict_qp51) {
+                    if qp < 51 {
+                        // Estimate QP step from overshoot ratio (~6 QP per 2x bitrate),
+                        // guaranteed to advance by at least 2 QP per iteration up to QP 51.
+                        let ratio = (actual_bits as f64 / cap.max(1) as f64).max(1.0);
+                        let step = ((ratio.log2() * 6.0).ceil() as u8).clamp(2, 12);
+                        qp = qp.saturating_add(step).min(51);
+                    }
+                    if qp == 51 {
+                        tried_strict_qp51 = true;
+                    }
+                    self.restore_state(base_snap.clone());
+                    self.rate_ctrl.mode = RateControlMode::Cqp { qp };
+                    let re = self.encode_picture_slice(
+                        topo,
+                        y,
+                        u,
+                        v,
+                        pts_us,
+                        PictureKind::Anchor,
+                        is_idr,
+                    );
+                    compressed = re.0;
+                    receipt = re.1;
+                    actual_bits = (compressed.avcc_sample.len() as u64) * 8;
+                    clamps += 1;
+                }
+
+                // If a heuristic (non-forced) IDR still exceeds the cap at QP 51
+                // and a reference frame exists, retry as a capped inter P-frame.
+                if actual_bits > cap && is_idr && !mandatory_idr && base_snap.has_ref {
+                    self.restore_state(base_snap.clone());
+                    self.rate_ctrl.mode = RateControlMode::Cqp { qp: 51 };
+                    let re = self.encode_picture_slice(
+                        topo,
+                        y,
+                        u,
+                        v,
+                        pts_us,
+                        PictureKind::Anchor,
+                        false,
+                    );
+                    compressed = re.0;
+                    receipt = re.1;
+                    actual_bits = (compressed.avcc_sample.len() as u64) * 8;
+                    clamps += 1;
+                }
+
+                // If a non-mandatory-IDR frame still exceeds the cap at QP 51
+                // and a reference frame exists, fall back to a spec-compliant
+                // all-P_Skip slice holding the reference picture if it fits.
+                if actual_bits > cap && (!is_idr || !mandatory_idr) && base_snap.has_ref {
+                    self.restore_state(base_snap.clone());
+                    self.rate_ctrl.mode = RateControlMode::Cqp { qp: 51 };
+                    if let Some(dup) = self.encode_duplicate_frame(pts_us) {
+                        let dup_bits = (dup.avcc_sample.len() as u64) * 8;
+                        if dup_bits <= cap {
+                            let dup_receipt = ExecReceipt {
+                                operation: "h264_peak_cap_pskip_frame".to_string(),
+                                device_id: "cpu:0".to_string(),
+                                engine: "owned-h264-pskip".to_string(),
+                                threads: 1,
+                                bytes_processed: dup.raw_yuv_bytes as u64,
+                                host_device_transfers: 0,
+                                fallback_used: true,
+                                fallback_reason: Some(format!(
+                                    "Peak bitrate cap {cap} bits required all-P_Skip frame ({dup_bits} bits)"
+                                )),
+                                elapsed_us: 0,
+                            };
+                            self.strict_cap_retry = saved_strict;
+                            self.rate_ctrl.mode = saved_rc_mode;
+                            return Ok((dup, dup_receipt, clamps + 1));
+                        }
+                        actual_bits = actual_bits.min(dup_bits);
+                    }
+                }
+
+                if actual_bits > cap {
+                    // Roll back encoder state completely and fail truthfully
+                    // instead of publishing an over-cap frame.
+                    self.restore_state(base_snap.clone());
+                    self.strict_cap_retry = saved_strict;
+                    self.rate_ctrl.mode = saved_rc_mode;
+                    self.multipass_stats.max_bitrate_clamps += clamps;
+                    self.multipass_stats.cap_exceeded_frames += 1;
+                    return Err(format!(
+                        "H.264 {} frame at pts {} us cannot fit within max_bitrate_kbps={}: minimum valid bitstream {} bits exceeds hard frame cap {} bits even at QP 51",
+                        if is_idr && mandatory_idr { "IDR" } else { "inter" },
+                        pts_us,
+                        self.rate_ctrl.max_bitrate_kbps.unwrap_or(0),
+                        actual_bits,
+                        cap
+                    ));
+                }
             }
-            let exceeded = actual_bits > cap;
-            self.rate_ctrl.mode = saved_rc_mode;
-            return (compressed, receipt, clamps, exceeded);
         }
 
+        self.strict_cap_retry = saved_strict;
         self.rate_ctrl.mode = saved_rc_mode;
-        (compressed, receipt, clamps, false)
+        Ok((compressed, receipt, clamps))
     }
 
     /// Execute a real complete-source two-pass VBR encode from pre-collected Pass-1
@@ -2485,45 +2592,51 @@ impl RealH264Encoder {
             }
 
             if is_duplicate && self.has_ref {
-                if let Some(dup) = self.encode_duplicate_frame(pts_us) {
-                    let bits = (dup.avcc_sample.len() as u64) * 8;
-                    self.multipass_stats.pass2_frames += 1;
-                    self.multipass_stats.pass2_actual_bits += bits;
-                    self.multipass_stats.frame_qps.push(dup.qp_used);
-                    self.multipass_stats.peak_window_bitrate_kbps = self
-                        .multipass_stats
-                        .peak_window_bitrate_kbps
-                        .max(self.rate_ctrl.rolling_window_bitrate_kbps());
-                    let receipt = ExecReceipt {
-                        operation: "h264_duplicate_frame".to_string(),
-                        device_id: "cpu:0".to_string(),
-                        engine: "owned-h264-pskip".to_string(),
-                        threads: 1,
-                        bytes_processed: dup.raw_yuv_bytes as u64,
-                        host_device_transfers: 0,
-                        fallback_used: false,
-                        fallback_reason: None,
-                        elapsed_us: 0,
-                    };
-                    out.push((dup, receipt));
-                    continue;
-                }
+                let dup = self.try_encode_duplicate_frame(pts_us)?;
+                let bits = (dup.avcc_sample.len() as u64) * 8;
+                self.multipass_stats.pass2_frames += 1;
+                self.multipass_stats.pass2_actual_bits += bits;
+                self.multipass_stats.frame_qps.push(dup.qp_used);
+                self.multipass_stats.peak_window_bitrate_kbps = self
+                    .multipass_stats
+                    .peak_window_bitrate_kbps
+                    .max(self.rate_ctrl.rolling_window_bitrate_kbps());
+                let receipt = ExecReceipt {
+                    operation: "h264_duplicate_frame".to_string(),
+                    device_id: "cpu:0".to_string(),
+                    engine: "owned-h264-pskip".to_string(),
+                    threads: 1,
+                    bytes_processed: dup.raw_yuv_bytes as u64,
+                    host_device_transfers: 0,
+                    fallback_used: false,
+                    fallback_reason: None,
+                    elapsed_us: 0,
+                };
+                out.push((dup, receipt));
+                continue;
             }
 
+            let mandatory_idr = force_kf || !self.has_ref;
             let is_idr = self.picture_is_idr(&y, force_kf || stat.keyframe);
             let planned_qp = stat.planned_qp.clamp(self.rate_ctrl.qp_min, self.rate_ctrl.qp_max);
             let cap_bits = self.rate_ctrl.max_bits_for_next_frame(is_idr);
-            let (compressed, receipt, clamps, exceeded) =
-                self.encode_capped_frame(topo, &y, &u, &v, pts_us, is_idr, planned_qp, cap_bits);
+            let (compressed, receipt, clamps) = self.encode_capped_frame(
+                topo,
+                &y,
+                &u,
+                &v,
+                pts_us,
+                is_idr,
+                mandatory_idr,
+                planned_qp,
+                cap_bits,
+            )?;
             let actual_bits = (compressed.avcc_sample.len() as u64) * 8;
 
-            // Note: `encode_picture_slice` already called `rate_ctrl.update_after_frame`
-            // on the final accepted encode (and `restore_state` reverted any retried attempts).
-            // Now feed VBR feedback for the non-Cqp mode cleanly on the rolling state.
+            // Note: `encode_picture_slice` / `encode_duplicate_frame` already called
+            // `rate_ctrl.update_after_frame` on the final accepted encode (and
+            // `restore_state` reverted any retried attempts).
             self.multipass_stats.max_bitrate_clamps += clamps;
-            if exceeded {
-                self.multipass_stats.cap_exceeded_frames += 1;
-            }
             self.multipass_stats.peak_window_bitrate_kbps = self
                 .multipass_stats
                 .peak_window_bitrate_kbps
@@ -2544,14 +2657,15 @@ impl RealH264Encoder {
     /// water-filling bit-allocation curve bounded by `bitrate_kbps` and
     /// `max_bitrate_kbps`. Pass 2 encodes every frame using its Pass-1-planned QP
     /// and enforces the configured peak bitrate ceiling across both keyframes and
-    /// inter frames.
+    /// inter frames, returning `Err` truthfully if a frame cannot satisfy the
+    /// configured peak ceiling.
     pub fn encode_two_pass_sequence(
         &mut self,
         topo: &ComputeTopology,
         frames: &[(&[u8], &[u8], &[u8], u64, bool)],
-    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+    ) -> Result<Vec<(CompressedFrame, ExecReceipt)>, String> {
         if frames.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut analyzer = Pass1Analyzer::new(self.width, self.height, self.config.multipass);
         for &(y, _u, _v, pts_us, force_kf) in frames {
@@ -2564,7 +2678,6 @@ impl RealH264Encoder {
             let (y, u, v, pts_us, force_kf) = frames[idx];
             Ok((y.to_vec(), u.to_vec(), v.to_vec(), pts_us, force_kf, false))
         })
-        .unwrap_or_default()
     }
 
     /// Compatibility alias forwarding to [`Self::encode_two_pass_sequence`].
@@ -2572,11 +2685,14 @@ impl RealH264Encoder {
         &mut self,
         topo: &ComputeTopology,
         frames: &[(&[u8], &[u8], &[u8], u64, bool)],
-    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+    ) -> Result<Vec<(CompressedFrame, ExecReceipt)>, String> {
         self.encode_two_pass_sequence(topo, frames)
     }
 
-    pub fn encode_yuv420p(
+    /// Fallibly encode one YUV420p frame, enforcing `max_bitrate_kbps` as a
+    /// strict peak ceiling and returning `Err` instead of publishing an
+    /// over-cap frame when the configured peak cannot be met.
+    pub fn try_encode_yuv420p(
         &mut self,
         topo: &ComputeTopology,
         y: &[u8],
@@ -2584,10 +2700,11 @@ impl RealH264Encoder {
         v: &[u8],
         pts_us: u64,
         force_keyframe: bool,
-    ) -> (CompressedFrame, ExecReceipt) {
+    ) -> Result<(CompressedFrame, ExecReceipt), String> {
         if self.config.rate_control == RateControlMode::Lossless {
-            return self.encode_lossless_ipcm_frame(y, u, v, pts_us);
+            return Ok(self.encode_lossless_ipcm_frame(y, u, v, pts_us));
         }
+        let mandatory_idr = force_keyframe || !self.has_ref;
         let is_idr = self.picture_is_idr(y, force_keyframe);
         let spatial_cplx = measure_plane_spatial_complexity(y, self.width, self.height);
         let temporal_mad = if is_idr {
@@ -2600,43 +2717,76 @@ impl RealH264Encoder {
                 .rate_ctrl
                 .select_qp_for_frame(is_idr, spatial_cplx, temporal_mad);
             if let Some(cap_bits) = self.rate_ctrl.max_bits_for_next_frame(is_idr) {
-                let (frame, receipt, clamps, exceeded) =
-                    self.encode_capped_frame(topo, y, u, v, pts_us, is_idr, crf_qp, Some(cap_bits));
+                let (frame, receipt, clamps) = self.encode_capped_frame(
+                    topo,
+                    y,
+                    u,
+                    v,
+                    pts_us,
+                    is_idr,
+                    mandatory_idr,
+                    crf_qp,
+                    Some(cap_bits),
+                )?;
                 self.multipass_stats.max_bitrate_clamps += clamps;
-                if exceeded {
-                    self.multipass_stats.cap_exceeded_frames += 1;
-                }
                 self.multipass_stats.peak_window_bitrate_kbps = self
                     .multipass_stats
                     .peak_window_bitrate_kbps
                     .max(self.rate_ctrl.rolling_window_bitrate_kbps());
-                return (frame, receipt);
+                return Ok((frame, receipt));
             }
-            return self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
+            return Ok(self.encode_picture_slice(
+                topo,
+                y,
+                u,
+                v,
+                pts_us,
+                PictureKind::Anchor,
+                is_idr,
+            ));
         }
-        if matches!(
-            self.rate_ctrl.mode,
-            RateControlMode::Vbr | RateControlMode::Cbr
-        ) {
-            if let Some(cap_bits) = self.rate_ctrl.max_bits_for_next_frame(is_idr) {
-                let init_qp = self.rate_ctrl.select_qp(is_idr);
-                let (frame, receipt, clamps, exceeded) =
-                    self.encode_capped_frame(topo, y, u, v, pts_us, is_idr, init_qp, Some(cap_bits));
-                self.multipass_stats.max_bitrate_clamps += clamps;
-                if exceeded {
-                    self.multipass_stats.cap_exceeded_frames += 1;
-                }
-                self.multipass_stats.peak_window_bitrate_kbps = self
-                    .multipass_stats
-                    .peak_window_bitrate_kbps
-                    .max(self.rate_ctrl.rolling_window_bitrate_kbps());
+        if let Some(cap_bits) = self.rate_ctrl.max_bits_for_next_frame(is_idr) {
+            let init_qp = self.rate_ctrl.select_qp(is_idr);
+            let (frame, receipt, clamps) = self.encode_capped_frame(
+                topo,
+                y,
+                u,
+                v,
+                pts_us,
+                is_idr,
+                mandatory_idr,
+                init_qp,
+                Some(cap_bits),
+            )?;
+            self.multipass_stats.max_bitrate_clamps += clamps;
+            self.multipass_stats.peak_window_bitrate_kbps = self
+                .multipass_stats
+                .peak_window_bitrate_kbps
+                .max(self.rate_ctrl.rolling_window_bitrate_kbps());
+            if matches!(
+                self.rate_ctrl.mode,
+                RateControlMode::Vbr | RateControlMode::Cbr
+            ) {
                 // Run VBR/CBR VBV QP adaptation without double-counting frame totals/window.
                 self.rate_ctrl
                     .update_vbv_only((frame.avcc_sample.len() as u64) * 8);
-                return (frame, receipt);
             }
+            return Ok((frame, receipt));
         }
-        self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+        Ok(self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr))
+    }
+
+    pub fn encode_yuv420p(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+    ) -> (CompressedFrame, ExecReceipt) {
+        self.try_encode_yuv420p(topo, y, u, v, pts_us, force_keyframe)
+            .unwrap_or_else(|err| panic!("{err}"))
     }
 
     /// Encode one mathematically lossless H.264 IDR frame using ITU-T H.264 §7.3.5
@@ -2764,6 +2914,31 @@ impl RealH264Encoder {
             },
             receipt,
         )
+    }
+
+    /// Code a non-reference all-`P_Skip` duplicate of the latest reference
+    /// picture while enforcing `max_bitrate_kbps` if configured.
+    pub fn try_encode_duplicate_frame(&mut self, pts_us: u64) -> Result<CompressedFrame, String> {
+        let cap_bits = self.rate_ctrl.max_bits_for_next_frame(false);
+        let snap = cap_bits.map(|_| self.snapshot_state());
+        let dup = self
+            .encode_duplicate_frame(pts_us)
+            .ok_or_else(|| "No reference picture available to hold".to_owned())?;
+        if let (Some(cap), Some(base_snap)) = (cap_bits, snap) {
+            let bits = (dup.avcc_sample.len() as u64) * 8;
+            if bits > cap {
+                self.restore_state(base_snap);
+                self.multipass_stats.cap_exceeded_frames += 1;
+                return Err(format!(
+                    "H.264 duplicate frame at pts {} us cannot fit within max_bitrate_kbps={}: {} bits exceeds hard frame cap {} bits",
+                    pts_us,
+                    self.rate_ctrl.max_bitrate_kbps.unwrap_or(0),
+                    bits,
+                    cap
+                ));
+            }
+        }
+        Ok(dup)
     }
 
     /// Code a non-reference all-`P_Skip` duplicate of the latest reference
@@ -2903,8 +3078,10 @@ impl RealH264Encoder {
         let h4 = mb_h * 4;
         let cw = w / 2;
         let ch = h / 2;
-        let frame_vaq_qps = if matches!(self.config.rate_control, RateControlMode::Cqp { .. })
-            && matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. })
+        let frame_vaq_qps = if self.strict_cap_retry
+            || qp >= 51
+            || (matches!(self.config.rate_control, RateControlMode::Cqp { .. })
+                && matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. }))
         {
             vec![qp; mb_w * mb_h]
         } else {
@@ -2913,8 +3090,13 @@ impl RealH264Encoder {
         // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
         // prediction, motion-vector prediction, and CABAC probability adaptation
         // stay intact while still saturating CPU cores on 1080p (8 slices) and
-        // 4K (10-12 slices).
-        let num_slices = topo.active_workers(mb_h).min(mb_h / 8).max(1);
+        // 4K (10-12 slices). During strict peak-bitrate clamping, collapse to a
+        // single slice to eliminate per-slice header and CABAC reset overhead.
+        let num_slices = if self.strict_cap_retry {
+            1
+        } else {
+            topo.active_workers(mb_h).min(mb_h / 8).max(1)
+        };
         let base_rows = mb_h / num_slices;
         let extra_rows = mb_h % num_slices;
         let mut ranges = Vec::with_capacity(num_slices);
@@ -3455,8 +3637,10 @@ impl RealH264Encoder {
         let mut mb_is_8x8 = vec![false; self.mb_w * self.mb_h];
         let mut mb_qps = vec![qp; self.mb_w * self.mb_h];
         let mut mb_refs = vec![if is_idr { -1i8 } else { 0i8 }; self.mb_w * self.mb_h];
-        let frame_vaq_qps = if matches!(self.config.rate_control, RateControlMode::Cqp { .. })
-            && matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. })
+        let frame_vaq_qps = if self.strict_cap_retry
+            || qp >= 51
+            || (matches!(self.config.rate_control, RateControlMode::Cqp { .. })
+                && matches!(self.rate_ctrl.mode, RateControlMode::Cqp { .. }))
         {
             vec![qp; self.mb_w * self.mb_h]
         } else {
@@ -4074,8 +4258,35 @@ impl RealH264Encoder {
             }
         }
         self.display_index = display_index;
-        let (frame, receipt) =
-            self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
+        let (frame, receipt) = if self.config.rate_control != RateControlMode::Lossless {
+            if let Some(cap_bits) = self.rate_ctrl.max_bits_for_next_frame(is_idr) {
+                let mandatory_idr = force_keyframe || !self.has_ref;
+                let init_qp = self.rate_ctrl.select_qp(is_idr);
+                let (f, r, clamps) = self
+                    .encode_capped_frame(
+                        topo,
+                        y,
+                        u,
+                        v,
+                        pts_us,
+                        is_idr,
+                        mandatory_idr,
+                        init_qp,
+                        Some(cap_bits),
+                    )
+                    .unwrap_or_else(|err| panic!("{err}"));
+                self.multipass_stats.max_bitrate_clamps += clamps;
+                self.multipass_stats.peak_window_bitrate_kbps = self
+                    .multipass_stats
+                    .peak_window_bitrate_kbps
+                    .max(self.rate_ctrl.rolling_window_bitrate_kbps());
+                (f, r)
+            } else {
+                self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+            }
+        } else {
+            self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+        };
         out.push((frame, receipt));
         if !is_idr {
             // The pictures that wait for this one are predicted from this one
@@ -14264,7 +14475,7 @@ fn plan_pass2_allocation(
             Some(max_k) => {
                 let avg_max = (f64::from(max_k) * 1000.0) / fps_f;
                 let burst = if s.keyframe { 1.8 } else { 1.25 };
-                (avg_max * burst).min(f64::from(max_k) * 1000.0).max(512.0)
+                (avg_max * burst).min(f64::from(max_k) * 1000.0)
             }
             None => f64::INFINITY,
         })
@@ -14328,7 +14539,11 @@ fn plan_pass2_allocation(
     let mean_complexity = stats.iter().map(|s| s.complexity).sum::<f64>() / (n as f64);
     let mean_alloc = total_budget_bits / (n as f64);
     for (i, stat) in stats.iter_mut().enumerate() {
-        let alloc = allocs[i].max(512.0);
+        let alloc = if effective_max.is_some() {
+            allocs[i].max(0.0)
+        } else {
+            allocs[i].max(512.0)
+        };
         stat.target_bits = alloc.round() as u64;
         // Derive planned QP from both relative complexity and any peak-cap bit reduction.
         let rel_cplx = (stat.complexity / mean_complexity.max(1.0)).clamp(0.25, 4.0);
@@ -14836,7 +15051,7 @@ mod tests {
             cfg.rate_control = RateControlMode::Vbr;
             cfg.multipass = mode;
             let mut enc = RealH264Encoder::with_config(cfg);
-            let coded = enc.encode_two_pass_window(&topo, &raw_frames);
+            let coded = enc.encode_two_pass_window(&topo, &raw_frames).unwrap();
             assert_eq!(coded.len(), raw_frames.len());
             let stats = enc.multipass_stats();
             assert_eq!(stats.mode, mode);
@@ -14896,11 +15111,15 @@ mod tests {
         cfg.rate_control = RateControlMode::Vbr;
         cfg.multipass = MultipassMode::FullRes;
         let mut enc = RealH264Encoder::with_config(cfg);
-        let coded = enc.encode_two_pass_sequence(&topo, &refs);
+        let coded = enc.encode_two_pass_sequence(&topo, &refs).unwrap();
         assert_eq!(coded.len(), 45);
         let stats = enc.multipass_stats();
         assert_eq!(stats.pass1_frames, 45);
         assert_eq!(stats.pass2_frames, 45);
+        assert_eq!(
+            stats.cap_exceeded_frames, 0,
+            "hard peak cap must never emit an over-cap frame: {stats:?}"
+        );
         assert!(
             stats.max_bitrate_clamps > 0,
             "tight max_bitrate_kbps must trigger peak clamping: {stats:?}"
@@ -14908,7 +15127,7 @@ mod tests {
         // Verify planned average target honored max_bitrate_kbps (120 kbps), not 4000 kbps.
         let planned_kbps = (stats.pass2_target_bits * 30) / (45 * 1000);
         assert!(
-            planned_kbps <= 126,
+            planned_kbps <= 120,
             "max_bitrate_kbps below target must cap allocation (got {planned_kbps} kbps)"
         );
         // Verify inter frames were also clamped (raised QP when needed) and all frames decode.
@@ -14927,23 +15146,24 @@ mod tests {
             "inter frames under tight max_bitrate_kbps must raise QP: {inter_qps:?}"
         );
         // Verify BOTH encoder-tracked peak AND directly measured 1-second sliding
-        // windows over the emitted AVCC bitstream stay bounded at the 120 kbps ceiling.
+        // windows over the emitted AVCC bitstream stay strictly <= the 120 kbps ceiling.
         assert!(
-            stats.peak_window_bitrate_kbps <= 125,
-            "peak rolling window bitrate {} kbps exceeded 120 kbps ceiling",
+            stats.peak_window_bitrate_kbps <= 120,
+            "peak rolling window bitrate {} kbps exceeded hard 120 kbps ceiling",
             stats.peak_window_bitrate_kbps
         );
-        let measured_peak_kbps = coded
+        let measured_peak_bits = coded
             .windows(30)
             .map(|win| {
-                let bits: u64 = win.iter().map(|(f, _)| (f.avcc_sample.len() as u64) * 8).sum();
-                bits / 1000
+                win.iter()
+                    .map(|(f, _)| (f.avcc_sample.len() as u64) * 8)
+                    .sum::<u64>()
             })
             .max()
             .unwrap_or(0);
         assert!(
-            measured_peak_kbps <= 125,
-            "directly measured 1s sliding window peak {measured_peak_kbps} kbps exceeded 120 kbps ceiling"
+            measured_peak_bits <= 120_000,
+            "directly measured 1s sliding window peak {measured_peak_bits} bits exceeded hard 120,000 bit (120 kbps) ceiling"
         );
         let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
         for (f, _) in &coded {
@@ -15021,5 +15241,95 @@ mod tests {
             cqp_bits, crf_bits,
             "CRF adaptive rate control must produce distinct bit distribution from fixed CQP"
         );
+    }
+
+    #[test]
+    fn peak_bitrate_cap_refuses_impossible_frame_truthfully_and_rolls_back_state() {
+        let (w, h) = (128usize, 96usize);
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        // High-contrast checkerboard cannot possibly fit in 1 kbps (~33 bits/frame) even at QP 51.
+        let busy: Vec<u8> = (0..w * h)
+            .map(|i| if ((i % w) / 4 + (i / w) / 4) % 2 == 0 { 235 } else { 20 })
+            .collect();
+
+        // 1. Single-pass `try_encode_yuv420p` must fail truthfully without committing over-cap state.
+        let mut cfg = H264EncoderConfig::new(w, h, 30, 1);
+        cfg.max_bitrate_kbps = Some(1);
+        cfg.rate_control = RateControlMode::Vbr;
+        let mut enc = RealH264Encoder::with_config(cfg.clone());
+        let err = enc
+            .try_encode_yuv420p(&topo, &busy, &uv, &uv, 0, true)
+            .expect_err("impossible 1 kbps IDR cap must return Err instead of emitting over-cap frame");
+        assert!(err.contains("max_bitrate_kbps=1"), "{err}");
+        assert_eq!(enc.frame_count, 0, "failed capped encode must roll back frame_count");
+        assert!(!enc.has_ref, "failed capped IDR must not commit reference state");
+        assert_eq!(enc.rate_ctrl.rolling_window_bitrate_kbps(), 0);
+        assert_eq!(enc.multipass_stats().cap_exceeded_frames, 1);
+
+        // 2. Two-pass `encode_two_pass_sequence` must also propagate the error cleanly.
+        let mut enc2 = RealH264Encoder::with_config(cfg);
+        let frames = [
+            (&busy[..], &uv[..], &uv[..], 0u64, true),
+            (&busy[..], &uv[..], &uv[..], 33_333, false),
+        ];
+        let err2 = enc2
+            .encode_two_pass_sequence(&topo, &frames)
+            .expect_err("two-pass encode must propagate hard peak cap failure");
+        assert!(err2.contains("max_bitrate_kbps=1"), "{err2}");
+    }
+
+    #[test]
+    fn peak_bitrate_cap_uses_pskip_fallback_to_enforce_hard_ceiling_on_inter_frames() {
+        let (w, h) = (128usize, 96usize);
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        // Smooth initial IDR followed by abrupt high-contrast noise inter frames
+        // under a tight 32 kbps peak ceiling (~1,066 bits/frame at 30 fps) where
+        // even QP 51 inter coding can exceed remaining window budget and must
+        // engage the spec-compliant all-P_Skip fallback rather than exceeding 32 kbps.
+        let calm = vec![96u8; w * h];
+        let mut noisy = Vec::new();
+        for f in 1..=35usize {
+            let y: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    let x = i % w;
+                    let r = i / w;
+                    let hash = (x.wrapping_mul(37) ^ r.wrapping_mul(73) ^ f.wrapping_mul(131)) & 0xFF;
+                    (32 + (hash % 192)) as u8
+                })
+                .collect();
+            noisy.push(y);
+        }
+
+        let mut cfg = H264EncoderConfig::new(w, h, 30, 32);
+        cfg.max_bitrate_kbps = Some(32);
+        cfg.rate_control = RateControlMode::Vbr;
+        cfg.keyframe_interval = 120;
+        let mut enc = RealH264Encoder::with_config(cfg);
+
+        let mut samples = Vec::new();
+        let (f0, _) = enc.try_encode_yuv420p(&topo, &calm, &uv, &uv, 0, true).unwrap();
+        samples.push(f0);
+        for (idx, y) in noisy.iter().enumerate() {
+            let (f, _) = enc
+                .try_encode_yuv420p(&topo, y, &uv, &uv, ((idx + 1) as u64) * 33_333, false)
+                .expect("32 kbps ceiling must hold via QP clamp + all-P_Skip fallback");
+            samples.push(f);
+        }
+        assert_eq!(enc.multipass_stats().cap_exceeded_frames, 0);
+        assert!(enc.multipass_stats().peak_window_bitrate_kbps <= 32);
+        for (win_idx, win) in samples.windows(30).enumerate() {
+            let bits: u64 = win.iter().map(|f| (f.avcc_sample.len() as u64) * 8).sum();
+            assert!(
+                bits <= 32_000,
+                "1s window starting at frame {win_idx} emitted {bits} bits (> 32,000 hard cap)"
+            );
+        }
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+        for f in &samples {
+            let d = dec.decode_avcc_sample(&f.avcc_sample).unwrap();
+            assert_eq!((d.width, d.height), (w, h));
+        }
     }
 }

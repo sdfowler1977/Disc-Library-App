@@ -238,6 +238,19 @@ impl MockMediaServer {
                                 let _ = stream.write_all(hdr.as_bytes());
                                 let _ = stream.write_all(&ep2_c);
                             }
+                            "/live_endless" => {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-name: Endless Live FM\r\nicy-genre: Live\r\nicy-br: 192\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let chunk = &ep1_c[..ep1_c.len().min(2048)];
+                                let start = std::time::Instant::now();
+                                // Stream continuously until client stops at max_duration (safety cap 10s).
+                                while start.elapsed() < Duration::from_secs(10) {
+                                    if stream.write_all(chunk).is_err() {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(40));
+                                }
+                            }
                             _ => {
                                 let _ = stream.write_all(
                                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -309,6 +322,10 @@ struct ServedMcp {
 
 impl ServedMcp {
     fn start(dir: &Path) -> Self {
+        Self::start_with_poll(dir, None)
+    }
+
+    fn start_with_poll(dir: &Path, poll_ms: Option<u64>) -> Self {
         fs::create_dir_all(dir).unwrap();
         fs::write(
             dir.join("settings"),
@@ -319,7 +336,11 @@ impl ServedMcp {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let mut child = process(dir)
+        let mut cmd = process(dir);
+        if let Some(ms) = poll_ms {
+            cmd.env("DISC_LIBRARY_SCHEDULE_POLL_MS", ms.to_string());
+        }
+        let mut child = cmd
             .args(["--serve", &port.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -681,5 +702,222 @@ fn podcast_subscriptions_transcode_scheduled_poll_and_mcp_parity_work_end_to_end
         "operations widget content_digest must match canonical digest"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to_end() {
+    let dir = scratch("radio-unattended-yolo-e2e");
+    let server = MockMediaServer::start();
+
+    // 1. Verify Standard vs YOLO byte caps via CLI and `--memory-budget-mode yolo`.
+    let std_rec = cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "record_station",
+            &json!({
+                "name": "Jazz Horizon FM",
+                "url": format!("{}/radio1", server.base_url),
+                "output_dir": dir.join("cap_out"),
+                "duration_seconds": 2,
+                "max_bytes": 1_073_741_824u64,
+                "resource_mode": "standard"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(std_rec["resource_mode"], "standard");
+    assert_eq!(std_rec["software_io_caps_lifted"], false);
+    assert_eq!(
+        std_rec["effective_max_bytes"].as_u64(),
+        Some(512 * 1024 * 1024),
+        "Standard mode must keep 512 MiB ceiling: {std_rec}"
+    );
+
+    // Second recording into the EXACT same output_dir exercises F-07 collision naming AND F-06 YOLO cap lifting!
+    let yolo_rec = cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "record_station",
+            &json!({
+                "name": "Jazz Horizon FM",
+                "url": format!("{}/radio1", server.base_url),
+                "output_dir": dir.join("cap_out"),
+                "duration_seconds": 2,
+                "max_bytes": 1_073_741_824u64,
+                "resource_mode": "yolo"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_rec["resource_mode"], "yolo");
+    assert_eq!(yolo_rec["software_io_caps_lifted"], true);
+    assert_eq!(
+        yolo_rec["effective_max_bytes"].as_u64(),
+        Some(1_073_741_824),
+        "YOLO mode must lift 512 MiB ceiling: {yolo_rec}"
+    );
+    for t in yolo_rec["tracks"].as_array().unwrap() {
+        let p = t["path"].as_str().unwrap();
+        assert!(
+            !p.contains("(2)") && !p.contains("(3)"),
+            "collision output name must not use sequence suffixes: {p}"
+        );
+        assert!(Path::new(p).is_file(), "collision track missing: {p}");
+    }
+
+    // YOLO with omitted max_bytes lifts the cap completely (effective_max_bytes = null).
+    let yolo_uncapped = cli(
+        &dir,
+        &[
+            "--memory-budget-mode",
+            "yolo",
+            "--radio-recorder",
+            "record_station",
+            &json!({
+                "name": "Endless Live FM",
+                "url": format!("{}/live_endless", server.base_url),
+                "output_dir": dir.join("live_out"),
+                "duration_seconds": 1
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_uncapped["resource_mode"], "yolo");
+    assert_eq!(yolo_uncapped["software_io_caps_lifted"], true);
+    assert!(
+        yolo_uncapped["effective_max_bytes"].is_null(),
+        "YOLO mode with omitted max_bytes must lift cap completely: {yolo_uncapped}"
+    );
+    assert!(yolo_uncapped["total_audio_bytes"].as_u64().unwrap() > 1000);
+
+    // 2. Prepare a due radio schedule + a due podcast refresh BEFORE starting `--serve`,
+    //    then start `--serve` and verify BOTH execute unattended WITHOUT calling `schedule_run_due`!
+    cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "station_add",
+            &json!({
+                "id": "unattended-fm",
+                "name": "Unattended FM",
+                "url": format!("{}/radio2", server.base_url),
+                "genre": "Ambient"
+            })
+            .to_string(),
+        ],
+    );
+    let auto_radio_dir = dir.join("unattended_radio");
+    cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "schedule_add",
+            &json!({
+                "id": "unattended-radio-job",
+                "name": "Unattended Radio Capture",
+                "station_id": "unattended-fm",
+                "start_utc": "2020-01-01T00:00:00Z",
+                "duration_seconds": 1,
+                "recurrence": "once",
+                "output_dir": auto_radio_dir
+            })
+            .to_string(),
+        ],
+    );
+
+    let auto_pod_dir = dir.join("unattended_podcasts");
+    let sub = cli(
+        &dir,
+        &[
+            "--podcast-manager",
+            "subscribe",
+            &json!({
+                "feed_url": format!("{}/podcast.xml", server.base_url),
+                "output_dir": auto_pod_dir,
+                "output_format": "flac",
+                "poll_interval_minutes": 5,
+                "auto_download": true
+            })
+            .to_string(),
+        ],
+    );
+    let sub_id = sub["subscription_id"].as_str().unwrap().to_owned();
+    // Set `next_refresh_utc` in the past via schedule_set + now_utc so the podcast poll is due now.
+    cli(
+        &dir,
+        &[
+            "--podcast-manager",
+            "schedule_set",
+            &json!({
+                "subscription_id": sub_id,
+                "poll_interval_minutes": 5,
+                "auto_download": true,
+                "schedule_enabled": true,
+                "now_utc": "2020-01-01T00:00:00Z"
+            })
+            .to_string(),
+        ],
+    );
+    server.publish_episode_two();
+
+    // Launch real headless server (`--serve`); DO NOT call `schedule_run_due`!
+    let mcp = ServedMcp::start_with_poll(&dir, Some(150));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut radio_done = false;
+    let mut podcast_done = false;
+    while std::time::Instant::now() < deadline && !(radio_done && podcast_done) {
+        let (ok_r, scheds) = mcp.call_tool("radio_recorder", json!({"action": "schedule_list"}));
+        if ok_r {
+            if let Some(arr) = scheds["schedules"].as_array() {
+                if arr.iter().any(|s| {
+                    s["id"] == "unattended-radio-job"
+                        && s["last_status"] == "completed"
+                        && s["run_count"].as_u64().unwrap_or(0) >= 1
+                }) {
+                    radio_done = true;
+                }
+            }
+        }
+        let (ok_p, subs) = mcp.call_tool("podcast_manager", json!({"action": "list_subscriptions"}));
+        if ok_p {
+            if let Some(arr) = subs["subscriptions"].as_array() {
+                if arr.iter().any(|s| {
+                    s["id"] == sub_id
+                        && s["episodes_count"].as_u64().unwrap_or(0) >= 2
+                        && s["downloaded_count"].as_u64().unwrap_or(0) >= 1
+                }) {
+                    podcast_done = true;
+                }
+            }
+        }
+        if !(radio_done && podcast_done) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert!(radio_done, "unattended server must run due radio schedule without manual Run due");
+    assert!(podcast_done, "unattended server must run due podcast poll without manual Run due");
+
+    // Verify truthful scheduler status telemetry on both operations.
+    let (ok_rs, rs) = mcp.call_tool("radio_recorder", json!({"action": "status"}));
+    assert!(ok_rs, "radio status failed: {rs}");
+    assert_eq!(rs["scheduler"]["active"], true, "{rs}");
+    assert_eq!(rs["scheduler"]["owner"], "headless_server", "{rs}");
+    assert_eq!(rs["scheduler"]["startup_scan_completed"], true, "{rs}");
+    assert!(rs["scheduler"]["ticks"].as_u64().unwrap_or(0) >= 1, "{rs}");
+
+    let (ok_ps, ps) = mcp.call_tool("podcast_manager", json!({"action": "status"}));
+    assert!(ok_ps, "podcast status failed: {ps}");
+    assert_eq!(ps["scheduler"]["active"], true, "{ps}");
+    assert!(ps["scheduler"]["podcast_runs_executed"].as_u64().unwrap_or(0) >= 1, "{ps}");
+
+    // Explicit manual `schedule_run_due` still works cleanly too.
+    let (ok_manual, manual_res) = mcp.call_tool("radio_recorder", json!({"action": "schedule_run_due"}));
+    assert!(ok_manual, "manual schedule_run_due must remain operational: {manual_res}");
+    assert_eq!(manual_res["executed_count"], 0);
+
+    drop(mcp);
     let _ = fs::remove_dir_all(&dir);
 }

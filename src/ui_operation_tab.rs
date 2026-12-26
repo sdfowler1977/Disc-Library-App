@@ -283,13 +283,21 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
             let history = response["history_count"].as_u64().unwrap_or(0);
             let fmt = response["output_format"].as_str().unwrap_or("source");
             let dir = response["default_output_dir"].as_str().unwrap_or("");
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
+            let sched_label = if sched_active {
+                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                format!("active ({}s)", (ms / 1000).max(1))
+            } else {
+                "manual/standby".to_owned()
+            };
             push_wrapped(
                 &mut lines,
                 format!("Radio recorder  ·  Stations: {stations}  ·  Schedules: {schedules} ({active} active, {due} due)"),
             );
             push_wrapped(
                 &mut lines,
-                format!("Wishlist: {wishlist}  ·  Captured history: {history}  ·  Format: {fmt}"),
+                format!("Wishlist: {wishlist}  ·  History: {history}  ·  Format: {fmt}  ·  Mode: {mode}  ·  Auto: {sched_label}"),
             );
             if !dir.is_empty() {
                 push_wrapped(&mut lines, format!("Output folder: {dir}"));
@@ -469,13 +477,20 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             let due = response["due_refreshes"].as_u64().unwrap_or(0);
             let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
             let fmt = response["output_format"].as_str().unwrap_or("source");
+            let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
+            let sched_label = if sched_active {
+                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                format!("active ({}s)", (ms / 1000).max(1))
+            } else {
+                "manual/standby".to_owned()
+            };
             push_wrapped(
                 &mut lines,
                 format!("Podcast manager  ·  Subscriptions: {subs}  ·  Episodes: {eps} ({dl} downloaded)  ·  Due polls: {due}"),
             );
             push_wrapped(
                 &mut lines,
-                format!("Default poll: {poll} min  ·  Format: {fmt}"),
+                format!("Default poll: {poll} min  ·  Format: {fmt}  ·  Auto: {sched_label}"),
             );
         }
         "list_subscriptions" => {

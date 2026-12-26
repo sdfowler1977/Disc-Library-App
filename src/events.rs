@@ -150,7 +150,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         a.status = format!("Recording recovery: {error}");
     }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {

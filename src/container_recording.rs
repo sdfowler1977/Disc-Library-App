@@ -2980,7 +2980,7 @@ impl ContainerMediaSink {
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
-                    enc.encode_yuv420p(&self.topology, y, u, v, seg_pts_us, force_idr);
+                    enc.try_encode_yuv420p(&self.topology, y, u, v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
             VideoCoder::Hevc(enc) => {
@@ -3084,12 +3084,10 @@ impl ContainerMediaSink {
                     let (ry, ru, rv) = enc.recon_planes();
                     let (ry, ru, rv) = (ry.to_vec(), ru.to_vec(), rv.to_vec());
                     let (sample, _) =
-                        enc.encode_yuv420p(&self.topology, &ry, &ru, &rv, seg_pts_us, true);
+                        enc.try_encode_yuv420p(&self.topology, &ry, &ru, &rv, seg_pts_us, true)?;
                     (sample.avcc_sample, sample.keyframe)
                 } else {
-                    let sample = enc
-                        .encode_duplicate_frame(seg_pts_us)
-                        .ok_or("No reference picture available to hold")?;
+                    let sample = enc.try_encode_duplicate_frame(seg_pts_us)?;
                     (sample.avcc_sample, sample.keyframe)
                 }
             }
@@ -3222,7 +3220,7 @@ impl ContainerMediaSink {
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
-                    enc.encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr);
+                    enc.try_encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
             VideoCoder::Hevc(enc) => {
@@ -6923,6 +6921,26 @@ mod tests {
         assert_eq!(lp_stats.pass1_frames, 42);
         assert_eq!(lp_stats.pass2_frames, 42);
         lp_sink.finish().unwrap();
+
+        // Also confirm an impossible H.264 peak cap fails truthfully instead of
+        // silently publishing an over-cap sample into an MP4 container.
+        let impossible_mp4 = dir.join("impossible_cap.mp4");
+        let mut bad_cap_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            w,
+            h,
+            (30, 1),
+            1,
+            None,
+        );
+        bad_cap_opts.rate_control = "vbr".to_owned();
+        bad_cap_opts.max_bitrate_kbps = Some(1);
+        let mut bad_sink = ContainerMediaSink::create(&impossible_mp4, bad_cap_opts).unwrap();
+        let cap_err = bad_sink
+            .push_bgra(&test_frame_bgra(w, h, 7))
+            .expect_err("impossible 1 kbps H.264 peak cap must fail push_bgra truthfully");
+        assert!(cap_err.contains("max_bitrate_kbps=1"), "{cap_err}");
+        drop(bad_sink);
 
         // Verify CRF container recording uses RateControlMode::Crf distinctly from CQP.
         let crf_mp4 = dir.join("crf_mode.mp4");

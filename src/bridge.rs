@@ -5541,13 +5541,14 @@ impl Desktop {
                     "split_on_metadata": {"type": "boolean"},
                     "split_on_silence": {"type": "boolean"},
                     "write_tags": {"type": "boolean"},
-                    "max_parallel_stations": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1},
                     "start_utc": {"type": "string"},
                     "now_utc": {"type": "string"},
                     "recurrence": {"type": "string", "enum": crate::radio_podcast::SCHEDULE_RECURRENCES},
                     "days_of_week": {"type": "array", "items": {"type": "string"}},
                     "enabled": {"type": "boolean"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
                 });
             } else if name == "podcast_manager" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -5570,7 +5571,8 @@ impl Desktop {
                     "schedule_enabled": {"type": "boolean"},
                     "now_utc": {"type": "string"},
                     "downloaded_only": {"type": "boolean"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
@@ -7534,8 +7536,13 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "headless_server",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     let mut queue = crate::queue::history();
     for url in s.addresses() {
         println!("{url}");

@@ -822,7 +822,7 @@ impl Delivery {
         let keyframe = index % u64::from(self.plan.gop.interval_frames.max(1)) == 0;
         let (frame, _receipt) =
             self.encoder
-                .encode_yuv420p(&self.topology, &y, &u, &v, pts_us, keyframe);
+                .try_encode_yuv420p(&self.topology, &y, &u, &v, pts_us, keyframe)?;
         let sample = Sample {
             data: &frame.avcc_sample,
             duration: self.picture_ticks,

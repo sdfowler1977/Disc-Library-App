@@ -6343,8 +6343,14 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
-        "radio_recorder" => radio_podcast::radio_operation(&x),
-        "podcast_manager" => radio_podcast::podcast_operation(&x),
+        "radio_recorder" => {
+            sync_memory_budget_settings()?;
+            radio_podcast::radio_operation(&x)
+        }
+        "podcast_manager" => {
+            sync_memory_budget_settings()?;
+            radio_podcast::podcast_operation(&x)
+        }
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }

@@ -127,6 +127,22 @@ impl TlsStream {
         }
     }
 
+    /// Configure the per-read timeout on the underlying TCP socket.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.set_read_timeout(timeout)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = timeout;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Native TLS stream is not available in this build",
+            ))
+        }
+    }
+
     /// Gracefully send a TLS close_notify and shut down the send half of the
     /// underlying TCP connection.
     pub fn shutdown(&mut self) {
@@ -374,13 +390,32 @@ mod win_schannel {
             low_latency: bool,
         ) -> Result<Self, String> {
             let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-            let addr = (clean_host, port)
+            let addrs: Vec<_> = (clean_host, port)
                 .to_socket_addrs()
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
-            let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("The TLS endpoint {host}:{port} resolved to nothing"));
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let socket = connected.ok_or_else(|| {
+                format!(
+                    "Could not reach {host}:{port}: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "connection failed".to_owned())
+                )
+            })?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -763,6 +798,10 @@ mod win_schannel {
                 bufs[0].cb_buffer as usize + bufs[1].cb_buffer as usize + bufs[2].cb_buffer as usize;
             self.socket.write_all(&wire[..total])?;
             Ok(chunk.len())
+        }
+
+        pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.socket.set_read_timeout(timeout)
         }
 
         pub(super) fn flush(&mut self) -> io::Result<()> {
@@ -1262,6 +1301,13 @@ mod winhttp {
             if read == 0 {
                 break;
             }
+            body.try_reserve(read as usize).map_err(|e| {
+                format!(
+                    "HTTPS reply memory allocation failed while growing buffer from {} bytes by {} bytes: {e}",
+                    body.len(),
+                    read
+                )
+            })?;
             body.extend_from_slice(&block[..read as usize]);
         }
         Ok(Reply {
@@ -1588,18 +1634,38 @@ mod system_tls {
             Ok(())
         }
 
-        fn read(&self, buffer: &mut [u8]) -> Result<usize, String> {
-            // SAFETY: the connection is live and the buffer is valid for the
-            // whole count.
-            let count = unsafe { SSL_read(self.ssl, buffer.as_mut_ptr(), buffer.len() as i32) };
+        fn read(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let len = buffer.len().min(i32::MAX as usize) as i32;
+            // SAFETY: the connection is live and the buffer is valid for `len` bytes.
+            let count = unsafe { SSL_read(self.ssl, buffer.as_mut_ptr(), len) };
             if count > 0 {
                 return Ok(count as usize);
             }
             // SAFETY: the connection is live and the code came from the call above.
-            if unsafe { SSL_get_error(self.ssl, count) } == SSL_ERROR_ZERO_RETURN {
-                return Ok(0);
+            match unsafe { SSL_get_error(self.ssl, count) } {
+                SSL_ERROR_ZERO_RETURN => Ok(0),
+                SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS read timed out",
+                )),
+                _ => {
+                    let os = std::io::Error::last_os_error();
+                    if matches!(
+                        os.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "TLS read timed out",
+                        ))
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            stalled(self.ssl, count),
+                        ))
+                    }
+                }
             }
-            Err(stalled(self.ssl, count))
         }
 
         fn write_cancellable(
@@ -1752,6 +1818,13 @@ mod system_tls {
             let count = self
                 .read_cancellable(fd, &mut block, deadline, cancel)?
                 .min(limit - raw.len());
+            raw.try_reserve(count).map_err(|e| {
+                format!(
+                    "HTTPS reply memory allocation failed while growing buffer from {} bytes by {} bytes: {e}",
+                    raw.len(),
+                    count
+                )
+            })?;
             raw.extend_from_slice(&block[..count]);
             Ok(count)
         }
@@ -1788,13 +1861,32 @@ mod system_tls {
             low_latency: bool,
         ) -> Result<Self, String> {
             let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-            let addr = (clean_host, port)
+            let addrs: Vec<_> = (clean_host, port)
                 .to_socket_addrs()
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
-            let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("The TLS endpoint {host}:{port} resolved to nothing"));
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let socket = connected.ok_or_else(|| {
+                format!(
+                    "Could not reach {host}:{port}: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "connection failed".to_owned())
+                )
+            })?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -1809,12 +1901,18 @@ mod system_tls {
             })
         }
 
+        pub(super) fn set_read_timeout(
+            &self,
+            timeout: Option<std::time::Duration>,
+        ) -> std::io::Result<()> {
+            self.socket.set_read_timeout(timeout)
+        }
+
         pub(super) fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let Some(ref conn) = self.conn else {
                 return Ok(0);
             };
             conn.read(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
         }
 
         pub(super) fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
