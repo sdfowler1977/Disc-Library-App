@@ -5,13 +5,16 @@
 
 #[path = "support/remote_disc.rs"]
 mod remote_disc;
-use remote_disc::{bluray_fixture, disc_fixture, dvd_iso_fixture, warning_intro_dvd_fixture};
+use remote_disc::{
+    bluray_fixture, disc_fixture, dvd_iso_fixture, long_progressive_dvd_fixture,
+    lpcm_dts_dvd_fixture, unsupported_vm_dvd_fixture, warning_intro_dvd_fixture,
+};
 use disc_library::settings_registry::{self, Origin, SettingValue, SettingsRegistry};
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Mutex, OnceLock},
@@ -91,6 +94,7 @@ struct Serve {
     child: Child,
     port: u16,
     key: String,
+    stderr_log: PathBuf,
 }
 
 impl Serve {
@@ -101,19 +105,18 @@ impl Serve {
             "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n\nadv.serve_acp=true\nadv.serve_a2a=true\n",
         )
         .expect("the settings enable MCP");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is bound");
-        let port = listener.local_addr().expect("the port is known").port();
-        drop(listener);
+        let stderr_log = data.join("serve.stderr.log");
+        let stderr_file = fs::File::create(&stderr_log).expect("stderr log file");
         let child = Command::new(binary())
             .current_dir(data)
             .arg("--serve")
-            .arg(port.to_string())
+            .arg("0")
             .env("DISC_LIBRARY_DATA", data)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .expect("the RPC server starts");
-        let mut server = Self { child, port, key: String::new() };
+        let mut server = Self { child, port: 0, key: String::new(), stderr_log };
         let mut address = String::new();
         BufReader::new(server.child.stdout.take().expect("the server prints its address"))
             .read_line(&mut address)
@@ -122,6 +125,12 @@ impl Serve {
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
+        server.port = address
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|p| p.parse::<u16>().ok())
+            .expect("the printed server address carries a valid port");
         server.key = fs::read_to_string(data.join("server.key")).expect("the server key exists");
         server
     }
@@ -143,7 +152,14 @@ impl Serve {
         )
         .expect("the request is written");
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).expect("the reply is read");
+        if let Err(err) = stream.read_to_end(&mut response) {
+            let log = fs::read_to_string(&self.stderr_log).unwrap_or_default();
+            panic!(
+                "the reply is read: {err:?} (partial={} bytes: {:?}; server stderr: {log:?})",
+                response.len(),
+                String::from_utf8_lossy(&response)
+            );
+        }
         let split = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -292,7 +308,7 @@ fn inspect_reports_the_real_disc_through_command_and_rpc() {
     let properties = &tool["inputSchema"]["properties"];
     assert_eq!(
         properties["action"]["enum"],
-        json!(["inspect", "press", "jump", "keymap", "status", "frame", "window"]),
+        json!(["inspect", "press", "jump", "keymap", "status", "frame", "window", "unload"]),
         "{tool}"
     );
     for field in ["source", "button", "alias"] {
@@ -973,7 +989,7 @@ fn widget_registry_and_catalog_carry_the_operation() {
     assert_eq!(control["label"], "Virtual remote", "{control}");
     assert_eq!(
         control["actions"],
-        json!(["inspect", "press", "jump", "keymap", "status", "frame", "window"]),
+        json!(["inspect", "press", "jump", "keymap", "status", "frame", "window", "unload"]),
         "{control}"
     );
     let fields: Vec<String> = control["fields"]
@@ -1064,7 +1080,9 @@ fn widget_registry_and_catalog_carry_the_operation() {
     // The panel's four actions all drive the real disc end to end.
     let data = workspace("widget-registry");
     let disc = disc_fixture(&data);
-    for action in ["inspect", "press", "jump", "keymap", "status", "frame", "window"] {
+    for action in [
+        "inspect", "press", "jump", "keymap", "status", "frame", "window", "unload",
+    ] {
         let mut payload = json!({"source": disc, "action": action});
         if action == "press" {
             payload["button"] = json!("enter");
@@ -1377,4 +1395,129 @@ fn iso_bluray_warning_skip_migration_and_local_failure_isolation() {
     let healthy = server.structured("dvd_remote", json!({"source": dvd_iso, "action": "inspect"}));
     assert_eq!(healthy["playback"]["media_backed"], true);
     assert!(server.structured("list_jobs", json!({}))["jobs"].is_array());
+}
+
+#[test]
+fn progressive_playback_reaches_eos_without_looping_unloads_on_demand_and_reports_audio_truthfully() {
+    let root = workspace("progressive-audio-r16");
+    let data = root.join("data");
+    let server = Serve::start(&data);
+
+    // 1. Long 40-frame multi-cell DVD plays progressively past 24 frames across cells
+    //    and stops truthfully at end-of-stream (`state: "ended"`, `end_of_stream: true`)
+    //    instead of modulo-looping a 24-frame prefix.
+    let long_disc = long_progressive_dvd_fixture(&root);
+    let started = server.structured(
+        "dvd_remote",
+        json!({"source": long_disc, "action": "press", "button": "enter"}),
+    );
+    assert_eq!(started["in_title"], true);
+    assert_eq!(started["playback"]["state"], "playing");
+    assert_eq!(started["playback"]["end_of_stream"], false);
+    assert!(started["playback"]["frames_decoded"].as_u64().unwrap() >= 1);
+    assert!(started["playback"]["resident_bytes"].as_u64().unwrap() > 0);
+    assert!(started["playback"]["active_players"].as_u64().unwrap() >= 1);
+
+    // Wait ~1.55s (> 40 frames / 29.97 fps = 1.335s) to traverse all 40 frames across both cells to EOS.
+    std::thread::sleep(Duration::from_millis(1600));
+    let ended = server.structured(
+        "dvd_remote",
+        json!({"source": long_disc, "action": "status"}),
+    );
+    assert_eq!(
+        ended["playback"]["end_of_stream"], true,
+        "40-frame title must reach truthful EOS without modulo-looping: {ended}"
+    );
+    assert_eq!(ended["playback"]["state"], "ended", "{ended}");
+    assert_eq!(ended["playback"]["clock_running"], false, "{ended}");
+    assert_eq!(
+        ended["playback"]["total_frames_decoded"].as_u64().unwrap(),
+        40,
+        "must progressively decode all 40 frames across both cells: {ended}"
+    );
+    assert_eq!(
+        ended["playback"]["frames_presented"].as_u64().unwrap(),
+        40,
+        "frames_presented must stop at EOS rather than growing modulo-forever: {ended}"
+    );
+    assert_eq!(ended["playback"]["active_cell"], 2, "{ended}");
+
+    // On-demand R16 unload frees the cached player and resident frame buffer cleanly.
+    let unloaded = server.structured(
+        "dvd_remote",
+        json!({"source": long_disc, "action": "unload"}),
+    );
+    assert_eq!(unloaded["action"], "unload");
+    assert_eq!(unloaded["unloaded"], true, "{unloaded}");
+    assert_eq!(unloaded["active_players"], 0, "{unloaded}");
+    assert_eq!(unloaded["resident_bytes"], 0, "{unloaded}");
+
+    // 2. Truthful audio telemetry: 24-bit 96 kHz DVD LPCM decodes real PCM preserving
+    //    sample rate & bit depth; DTS reports `audio_decoded: false`, `audio_decode_status:
+    //    "bitstream_only"`, `audio_samples_decoded: 0` with real bitstream header metadata.
+    let audio_disc = lpcm_dts_dvd_fixture(&root);
+    let lpcm_play = server.structured(
+        "dvd_remote",
+        json!({"source": audio_disc, "action": "press", "button": "enter"}),
+    );
+    assert_eq!(lpcm_play["playback"]["audio_codec"], "lpcm", "{lpcm_play}");
+    assert_eq!(lpcm_play["playback"]["audio_decoded"], true, "{lpcm_play}");
+    assert_eq!(lpcm_play["playback"]["audio_decode_status"], "decoded");
+    assert_eq!(lpcm_play["playback"]["audio_sample_rate"], 96_000, "{lpcm_play}");
+    assert_eq!(lpcm_play["playback"]["audio_bit_depth"], 24, "{lpcm_play}");
+    assert_eq!(lpcm_play["playback"]["audio_channels"], 2, "{lpcm_play}");
+    assert!(
+        lpcm_play["playback"]["audio_samples_decoded"].as_u64().unwrap() >= 16,
+        "{lpcm_play}"
+    );
+
+    server.structured(
+        "dvd_remote",
+        json!({"source": audio_disc, "action": "jump", "title": 2}),
+    );
+    let dts_play = server.structured(
+        "dvd_remote",
+        json!({"source": audio_disc, "action": "status"}),
+    );
+    assert_eq!(dts_play["playback"]["audio_codec"], "dts", "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_decoded"], false, "{dts_play}");
+    assert_eq!(
+        dts_play["playback"]["audio_decode_status"],
+        "bitstream_only",
+        "{dts_play}"
+    );
+    assert_eq!(
+        dts_play["playback"]["audio_samples_decoded"], 0,
+        "DTS must never fabricate decoded PCM sample counts: {dts_play}"
+    );
+    assert_eq!(dts_play["playback"]["audio_sample_rate"], 0, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_channels"], 0, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_bitstream_frames"], 1, "{dts_play}");
+    assert_eq!(
+        dts_play["playback"]["audio_stream_sample_rate"], 48_000,
+        "{dts_play}"
+    );
+    assert_eq!(dts_play["playback"]["audio_stream_channels"], 6, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_stream_bit_depth"], 24, "{dts_play}");
+
+    // 3. Unsupported DVD VM opcode refuses locally with explicit diagnostic without harming other discs.
+    let bad_vm_disc = unsupported_vm_dvd_fixture(&root.join("bad-vm"));
+    let bad_vm = server.call(
+        "dvd_remote",
+        json!({"source": bad_vm_disc, "action": "press", "button": "enter"}),
+    );
+    assert_eq!(bad_vm["isError"], true, "unsupported VM opcode must fail: {bad_vm}");
+    assert!(
+        bad_vm["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unsupported DVD VM"),
+        "must report unsupported DVD VM opcode: {bad_vm}"
+    );
+    // Healthy disc still works cleanly after VM refusal.
+    let still_ok = server.structured(
+        "dvd_remote",
+        json!({"source": audio_disc, "action": "status"}),
+    );
+    assert_eq!(still_ok["playback"]["media_backed"], true);
 }

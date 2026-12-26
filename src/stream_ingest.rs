@@ -38,6 +38,8 @@ pub enum StreamProtocol {
     Rtsp,
     MpegTsHttp,
     MpegTsUdp,
+    IcecastRadio,
+    PodcastFeed,
 }
 
 impl StreamProtocol {
@@ -51,6 +53,9 @@ impl StreamProtocol {
         if lower.starts_with("udp://") || lower.starts_with("rtp://") {
             return Ok(Self::MpegTsUdp);
         }
+        if lower.starts_with("icy://") || lower.starts_with("shoutcast://") {
+            return Ok(Self::IcecastRadio);
+        }
         if lower.starts_with("http://") || lower.starts_with("https://") {
             let path_no_q = lower.split('?').next().unwrap_or(&lower);
             if path_no_q.ends_with(".m3u8") || path_no_q.ends_with(".m3u") {
@@ -59,10 +64,26 @@ impl StreamProtocol {
             if path_no_q.ends_with(".mpd") {
                 return Ok(Self::Dash);
             }
+            if path_no_q.ends_with(".rss")
+                || path_no_q.ends_with(".xml")
+                || path_no_q.ends_with(".atom")
+                || path_no_q.contains("/podcast")
+                || path_no_q.ends_with("/feed")
+            {
+                return Ok(Self::PodcastFeed);
+            }
+            if path_no_q.ends_with(".mp3")
+                || path_no_q.ends_with(".aac")
+                || path_no_q.ends_with(".ogg")
+                || path_no_q.ends_with(".pls")
+                || path_no_q.contains("/radio")
+            {
+                return Ok(Self::IcecastRadio);
+            }
             return Ok(Self::MpegTsHttp);
         }
         Err(format!(
-            "Unsupported stream ingest URL (expected http/https HLS/DASH/TS, rtsp, or udp): {url}"
+            "Unsupported stream ingest URL (expected http/https HLS/DASH/TS/radio/podcast, icy, rtsp, or udp): {url}"
         ))
     }
 
@@ -73,6 +94,8 @@ impl StreamProtocol {
             Self::Rtsp => "RTSP/RTP (RFC 2326)",
             Self::MpegTsHttp => "MPEG-TS over HTTP(S)",
             Self::MpegTsUdp => "MPEG-TS over UDP",
+            Self::IcecastRadio => "Icecast/SHOUTcast Live Radio (ICY)",
+            Self::PodcastFeed => "Podcast RSS/Atom Feed",
         }
     }
 }
@@ -458,7 +481,7 @@ impl ParsedUrl {
             .ok_or_else(|| format!("URL missing scheme: {url}"))?;
         let scheme = scheme.to_ascii_lowercase();
         let default_port = match scheme.as_str() {
-            "http" => 80,
+            "http" | "icy" | "shoutcast" => 80,
             "https" => 443,
             "rtsp" => 554,
             "rtsps" => 322,
@@ -1894,6 +1917,805 @@ pub fn capture_stream(
         StreamProtocol::Rtsp => ingest_rtsp(url, config, stop),
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
+        StreamProtocol::IcecastRadio => {
+            let radio = capture_radio_stream(
+                url,
+                &config.library_root,
+                &config.title,
+                config.max_bytes,
+                config.max_segments,
+                config.timeout,
+                &config.headers,
+                stop,
+            )?;
+            Ok(StreamIngestSummary {
+                protocol: StreamProtocol::IcecastRadio,
+                selected_variant: Some(radio.station.name),
+                output_files: radio.tracks.iter().map(|t| t.path.clone()).collect(),
+                segments_captured: radio.tracks.len(),
+                bytes_written: radio.total_bytes,
+                aes128_decrypted_segments: 0,
+                episodes_split: radio.tracks.len(),
+            })
+        }
+        StreamProtocol::PodcastFeed => {
+            let pod = capture_podcast_feed(
+                url,
+                &config.library_root,
+                config.max_segments,
+                config.timeout,
+                &config.headers,
+                stop,
+            )?;
+            Ok(StreamIngestSummary {
+                protocol: StreamProtocol::PodcastFeed,
+                selected_variant: Some(pod.feed_title),
+                output_files: pod.output_files,
+                segments_captured: pod.episodes_captured,
+                bytes_written: pod.bytes_written,
+                aes128_decrypted_segments: 0,
+                episodes_split: pod.episodes_captured,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Icecast / SHOUTcast Live Radio Capture + Automatic Song Splitting
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioStationInfo {
+    pub name: String,
+    pub genre: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub content_type: String,
+    pub metaint: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioTrackReceipt {
+    pub index: usize,
+    pub artist: Option<String>,
+    pub title: String,
+    pub raw_stream_title: String,
+    pub path: PathBuf,
+    pub bytes_written: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RadioCaptureSummary {
+    pub station: RadioStationInfo,
+    pub tracks: Vec<RadioTrackReceipt>,
+    pub total_bytes: u64,
+}
+
+fn sanitize_path_component(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\r' | '\n' | '\0' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Parse an ICY metadata block (`StreamTitle='Artist - Title';StreamUrl='...';`)
+/// returning `(artist, title, raw_stream_title)`.
+pub fn parse_icy_stream_title(meta: &[u8]) -> Option<(Option<String>, String, String)> {
+    let trimmed = meta
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<u8>>();
+    let text = String::from_utf8_lossy(&trimmed);
+    let key = "StreamTitle='";
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let end = rest.find("';").or_else(|| rest.rfind('\''))?;
+    let raw = rest[..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((artist, title)) = raw.split_once(" - ") {
+        let a = artist.trim();
+        let t = title.trim();
+        if !a.is_empty() && !t.is_empty() {
+            return Some((Some(a.to_owned()), t.to_owned(), raw.to_owned()));
+        }
+    }
+    Some((None, raw.to_owned(), raw.to_owned()))
+}
+
+fn radio_extension_from_content_type(ct: &str) -> &'static str {
+    let lower = ct.to_ascii_lowercase();
+    if lower.contains("aac") {
+        "aac"
+    } else if lower.contains("ogg") || lower.contains("opus") {
+        "ogg"
+    } else if lower.contains("flac") {
+        "flac"
+    } else {
+        "mp3"
+    }
+}
+
+/// Capture a live Icecast / SHOUTcast internet radio stream, demuxing inline
+/// ICY metadata (`icy-metaint`) and automatically splitting each song into its
+/// own organized file under `<library_root>/Radio/<Station>/`.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_radio_stream(
+    url: &str,
+    library_root: &Path,
+    fallback_station: &str,
+    max_bytes: Option<usize>,
+    max_tracks: Option<usize>,
+    timeout: Duration,
+    headers: &[(String, String)],
+    stop: &AtomicBool,
+) -> R<RadioCaptureSummary> {
+    let parsed = ParsedUrl::parse(url)?;
+    if parsed.scheme == "https" {
+        return Err(
+            "Streaming ICY radio capture requires an http:// or icy:// endpoint (HTTPS streaming radio uses TLS tunnel)".into(),
+        );
+    }
+    let clean_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+    let addr = (clean_host, parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Resolve radio {}:{}: {e}", parsed.host, parsed.port))?
+        .next()
+        .ok_or_else(|| format!("Radio host {} resolved to no addresses", parsed.host))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("Connect radio {}:{}: {e}", parsed.host, parsed.port))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut req = format!(
+        "GET {} HTTP/1.0\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryRadio/1.0\r\nIcy-MetaData: 1\r\nConnection: close\r\n",
+        parsed.path, parsed.host, parsed.port
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Radio request write failed: {e}"))?;
+
+    // Read HTTP or legacy `ICY 200 OK` response header byte-by-byte up to `\r\n\r\n`.
+    let mut hdr_buf = Vec::with_capacity(512);
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read_exact(&mut b) {
+            Ok(()) => {
+                hdr_buf.push(b[0]);
+                if hdr_buf.len() >= 4 && &hdr_buf[hdr_buf.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+                if hdr_buf.len() > 32_768 {
+                    return Err("Radio response headers exceeded 32 KiB".into());
+                }
+            }
+            Err(e) => return Err(format!("Radio header read failed: {e}")),
+        }
+    }
+    let hdr_text = String::from_utf8_lossy(&hdr_buf[..hdr_buf.len() - 4]);
+    let mut lines = hdr_text.lines();
+    let status = lines.next().ok_or("Empty radio response header")?;
+    let status_ok = status.contains(" 200") || status.starts_with("ICY 200");
+    if !status_ok {
+        return Err(format!("Radio server rejected request: {status}"));
+    }
+
+    let mut station_name = if fallback_station.trim().is_empty() {
+        "Internet Radio".to_owned()
+    } else {
+        fallback_station.trim().to_owned()
+    };
+    let mut genre = None;
+    let mut bitrate_kbps = None;
+    let mut content_type = "audio/mpeg".to_owned();
+    let mut metaint = 0usize;
+
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "icy-name" if !val.is_empty() => station_name = val.to_owned(),
+                "icy-genre" if !val.is_empty() => genre = Some(val.to_owned()),
+                "icy-br" => bitrate_kbps = val.parse::<u32>().ok(),
+                "icy-metaint" => metaint = val.parse::<usize>().unwrap_or(0),
+                "content-type" if !val.is_empty() => content_type = val.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    let station = RadioStationInfo {
+        name: station_name.clone(),
+        genre,
+        bitrate_kbps,
+        content_type: content_type.clone(),
+        metaint,
+    };
+    let ext = radio_extension_from_content_type(&content_type);
+    let station_dir = library_root
+        .join("Radio")
+        .join(sanitize_path_component(&station_name, "Internet Radio"));
+    fs::create_dir_all(&station_dir)
+        .map_err(|e| format!("Create {}: {e}", station_dir.display()))?;
+
+    let open_track = |idx: usize,
+                      artist: Option<&str>,
+                      title: &str,
+                      raw_title: &str|
+     -> R<(File, RadioTrackReceipt)> {
+        let base = match artist {
+            Some(a) => format!(
+                "{idx:02} - {} - {}",
+                sanitize_path_component(a, "Unknown Artist"),
+                sanitize_path_component(title, "Track")
+            ),
+            None => format!("{idx:02} - {}", sanitize_path_component(title, "Live Broadcast")),
+        };
+        let path = station_dir.join(format!("{base}.{ext}"));
+        let file = File::create(&path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+        Ok((
+            file,
+            RadioTrackReceipt {
+                index: idx,
+                artist: artist.map(str::to_owned),
+                title: title.to_owned(),
+                raw_stream_title: raw_title.to_owned(),
+                path,
+                bytes_written: 0,
+            },
+        ))
+    };
+
+    let mut tracks: Vec<RadioTrackReceipt> = Vec::new();
+    let mut current: Option<(File, RadioTrackReceipt)> = None;
+    let mut current_raw_title = String::new();
+    let mut total_bytes = 0u64;
+    let mut audio_until_meta = metaint;
+    let mut buf = [0u8; 4096];
+
+    while !stop.load(Ordering::Relaxed) {
+        if max_bytes.is_some_and(|m| total_bytes as usize >= m) {
+            break;
+        }
+        if metaint > 0 && audio_until_meta == 0 {
+            let mut len_byte = [0u8; 1];
+            match stream.read_exact(&mut len_byte) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            let meta_len = usize::from(len_byte[0]) * 16;
+            if meta_len > 0 {
+                let mut meta = vec![0u8; meta_len];
+                if stream.read_exact(&mut meta).is_err() {
+                    break;
+                }
+                if let Some((artist, title, raw_title)) = parse_icy_stream_title(&meta) {
+                    if raw_title != current_raw_title {
+                        if let Some((mut prev_file, prev_rec)) = current.take() {
+                            let _ = prev_file.flush();
+                            if prev_rec.bytes_written > 0 {
+                                tracks.push(prev_rec);
+                            } else {
+                                let _ = fs::remove_file(&prev_rec.path);
+                            }
+                        }
+                        if max_tracks.is_some_and(|mt| tracks.len() >= mt) {
+                            break;
+                        }
+                        let next_idx = tracks.len() + 1;
+                        current = Some(open_track(
+                            next_idx,
+                            artist.as_deref(),
+                            &title,
+                            &raw_title,
+                        )?);
+                        current_raw_title = raw_title;
+                    }
+                }
+            }
+            audio_until_meta = metaint;
+            continue;
+        }
+
+        let mut want = buf.len();
+        if metaint > 0 {
+            want = want.min(audio_until_meta);
+        }
+        if let Some(limit) = max_bytes {
+            want = want.min(limit.saturating_sub(total_bytes as usize));
+        }
+        if want == 0 {
+            break;
+        }
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if current.is_none() {
+                    let next_idx = tracks.len() + 1;
+                    current = Some(open_track(next_idx, None, &station_name, &station_name)?);
+                    current_raw_title = station_name.clone();
+                }
+                if let Some((ref mut file, ref mut rec)) = current {
+                    file.write_all(&buf[..n])
+                        .map_err(|e| format!("Write radio track: {e}"))?;
+                    rec.bytes_written = rec.bytes_written.saturating_add(n as u64);
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if metaint > 0 {
+                    audio_until_meta = audio_until_meta.saturating_sub(n);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("Radio stream read failed: {e}")),
+        }
+    }
+
+    if let Some((mut last_file, last_rec)) = current.take() {
+        let _ = last_file.flush();
+        if last_rec.bytes_written > 0 {
+            tracks.push(last_rec);
+        } else {
+            let _ = fs::remove_file(&last_rec.path);
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err(format!("Radio stream {url} delivered zero audio bytes"));
+    }
+
+    Ok(RadioCaptureSummary {
+        station,
+        tracks,
+        total_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Podcast RSS 2.0 / Atom Feed Discovery & Episode Capture
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodcastEpisode {
+    pub title: String,
+    pub enclosure_url: String,
+    pub mime_type: Option<String>,
+    pub length_bytes: Option<u64>,
+    pub pub_date: Option<String>,
+    pub duration: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodcastFeed {
+    pub title: String,
+    pub description: Option<String>,
+    pub link: Option<String>,
+    pub episodes: Vec<PodcastEpisode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PodcastCaptureSummary {
+    pub feed_title: String,
+    pub episodes_discovered: usize,
+    pub episodes_captured: usize,
+    pub output_files: Vec<PathBuf>,
+    pub bytes_written: u64,
+}
+
+fn xml_unescape(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw.trim());
+    stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn xml_extract_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start_open = xml.find(&open)?;
+    let after_name = xml.as_bytes().get(start_open + open.len()).copied()?;
+    if !matches!(after_name, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let gt = xml[start_open..].find('>')? + start_open + 1;
+    let end = xml[gt..].find(&close)? + gt;
+    Some(xml_unescape(&xml[gt..end]))
+}
+
+fn xml_extract_attr(tag_slice: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag_slice.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(end) = tag_slice[start..].find(quote) {
+                return Some(xml_unescape(&tag_slice[start..start + end]));
+            }
+        }
+    }
+    None
+}
+
+/// Parse an RSS 2.0 or Atom podcast XML document into structured feed & episode metadata.
+pub fn parse_podcast_feed(xml: &str) -> R<PodcastFeed> {
+    let is_atom = xml.contains("<feed") && !xml.contains("<channel");
+    let block_open = if is_atom { "<entry" } else { "<item" };
+    let block_close = if is_atom { "</entry>" } else { "</item>" };
+
+    let header_slice = xml.split(block_open).next().unwrap_or(xml);
+    let title = xml_extract_tag_text(header_slice, "title")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Podcast".to_owned());
+    let description = xml_extract_tag_text(header_slice, "description")
+        .or_else(|| xml_extract_tag_text(header_slice, "subtitle"));
+    let link = xml_extract_tag_text(header_slice, "link");
+
+    let mut episodes = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find(block_open) {
+        let start = cursor + rel;
+        let Some(after) = xml.as_bytes().get(start + block_open.len()).copied() else {
+            break;
+        };
+        if !matches!(after, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+            cursor = start + block_open.len();
+            continue;
+        }
+        let Some(end_rel) = xml[start..].find(block_close) else {
+            break;
+        };
+        let block = &xml[start..start + end_rel + block_close.len()];
+        cursor = start + end_rel + block_close.len();
+
+        let ep_title = xml_extract_tag_text(block, "title")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Episode {}", episodes.len() + 1));
+
+        // RSS `<enclosure url="..." type="..." length="..."/>` or Atom `<link rel="enclosure" href="..."/>`
+        let enclosure = if let Some(enc_pos) = block.find("<enclosure") {
+            let end_gt = block[enc_pos..].find('>').map(|n| enc_pos + n + 1).unwrap_or(block.len());
+            let tag = &block[enc_pos..end_gt];
+            xml_extract_attr(tag, "url").map(|u| {
+                (
+                    u,
+                    xml_extract_attr(tag, "type"),
+                    xml_extract_attr(tag, "length").and_then(|l| l.parse::<u64>().ok()),
+                )
+            })
+        } else {
+            let mut found = None;
+            let mut lpos = 0usize;
+            while let Some(rel_l) = block[lpos..].find("<link") {
+                let s = lpos + rel_l;
+                let e = block[s..].find('>').map(|n| s + n + 1).unwrap_or(block.len());
+                let tag = &block[s..e];
+                lpos = e;
+                if xml_extract_attr(tag, "rel").as_deref() == Some("enclosure") {
+                    if let Some(href) = xml_extract_attr(tag, "href") {
+                        found = Some((
+                            href,
+                            xml_extract_attr(tag, "type"),
+                            xml_extract_attr(tag, "length").and_then(|l| l.parse::<u64>().ok()),
+                        ));
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        let Some((enclosure_url, mime_type, length_bytes)) = enclosure else {
+            continue;
+        };
+        let pub_date = xml_extract_tag_text(block, "pubDate")
+            .or_else(|| xml_extract_tag_text(block, "published"))
+            .or_else(|| xml_extract_tag_text(block, "updated"));
+        let duration = xml_extract_tag_text(block, "itunes:duration")
+            .or_else(|| xml_extract_tag_text(block, "duration"));
+        let ep_desc = xml_extract_tag_text(block, "description")
+            .or_else(|| xml_extract_tag_text(block, "summary"));
+
+        episodes.push(PodcastEpisode {
+            title: ep_title,
+            enclosure_url,
+            mime_type,
+            length_bytes,
+            pub_date,
+            duration,
+            description: ep_desc,
+        });
+    }
+
+    if episodes.is_empty() {
+        return Err("Podcast feed contains no downloadable audio/video enclosures".into());
+    }
+
+    Ok(PodcastFeed {
+        title,
+        description,
+        link,
+        episodes,
+    })
+}
+
+fn podcast_extension(mime: Option<&str>, url: &str) -> &'static str {
+    if let Some(m) = mime {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("mp4") || lower.contains("m4a") || lower.contains("aac") {
+            return "m4a";
+        }
+        if lower.contains("ogg") || lower.contains("opus") {
+            return "ogg";
+        }
+        if lower.contains("wav") {
+            return "wav";
+        }
+        if lower.contains("flac") {
+            return "flac";
+        }
+    }
+    let clean = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if clean.ends_with(".m4a") {
+        "m4a"
+    } else if clean.ends_with(".ogg") || clean.ends_with(".opus") {
+        "ogg"
+    } else if clean.ends_with(".wav") {
+        "wav"
+    } else if clean.ends_with(".flac") {
+        "flac"
+    } else {
+        "mp3"
+    }
+}
+
+/// Discover and download podcast episodes from an RSS/Atom feed into
+/// `<library_root>/Podcasts/<Show>/<NN> - <Episode>.<ext>`.
+pub fn capture_podcast_feed(
+    feed_url: &str,
+    library_root: &Path,
+    max_episodes: Option<usize>,
+    timeout: Duration,
+    headers: &[(String, String)],
+    stop: &AtomicBool,
+) -> R<PodcastCaptureSummary> {
+    let xml_bytes = fetch_url(feed_url, headers, timeout)?;
+    let xml_text = String::from_utf8_lossy(&xml_bytes);
+    let feed = parse_podcast_feed(&xml_text)?;
+
+    let show_dir = library_root
+        .join("Podcasts")
+        .join(sanitize_path_component(&feed.title, "Podcast"));
+    fs::create_dir_all(&show_dir).map_err(|e| format!("Create {}: {e}", show_dir.display()))?;
+
+    let limit = max_episodes.unwrap_or(feed.episodes.len());
+    let mut output_files = Vec::new();
+    let mut bytes_written = 0u64;
+
+    for (idx, ep) in feed.episodes.iter().take(limit).enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let ep_url = resolve_url(feed_url, &ep.enclosure_url)?;
+        let data = fetch_url(&ep_url, headers, timeout)?;
+        let ext = podcast_extension(ep.mime_type.as_deref(), &ep_url);
+        let file_name = format!(
+            "{:02} - {}.{}",
+            idx + 1,
+            sanitize_path_component(&ep.title, "Episode"),
+            ext
+        );
+        let out_path = show_dir.join(file_name);
+        fs::write(&out_path, &data).map_err(|e| format!("Write {}: {e}", out_path.display()))?;
+        bytes_written = bytes_written.saturating_add(data.len() as u64);
+        output_files.push(out_path);
+    }
+
+    Ok(PodcastCaptureSummary {
+        feed_title: feed.title,
+        episodes_discovered: feed.episodes.len(),
+        episodes_captured: output_files.len(),
+        output_files,
+        bytes_written,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Scheduled Recording Engine (One-Shot, Daily, Weekly + Persistence)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleRecurrence {
+    Once,
+    Daily,
+    Weekly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleStatus {
+    Pending,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub library_root: PathBuf,
+    pub start_epoch_secs: u64,
+    pub duration_secs: u64,
+    pub recurrence: ScheduleRecurrence,
+    pub status: ScheduleStatus,
+    pub last_run_epoch_secs: Option<u64>,
+    pub output_files: Vec<PathBuf>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RecordingSchedule {
+    pub entries: Vec<ScheduleEntry>,
+}
+
+impl RecordingSchedule {
+    pub fn load(path: &Path) -> R<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("Parse schedule {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Read schedule {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+    }
+
+    /// Add a scheduled recording entry after validating duration, URL, and
+    /// checking overlapping time-window conflicts against pending schedules.
+    pub fn add(&mut self, entry: ScheduleEntry, reject_conflicts: bool) -> R<()> {
+        if entry.id.trim().is_empty() {
+            return Err("Scheduled recording id cannot be empty".into());
+        }
+        if entry.url.trim().is_empty() {
+            return Err("Scheduled recording url cannot be empty".into());
+        }
+        if entry.duration_secs == 0 {
+            return Err("Scheduled recording duration_secs must be positive".into());
+        }
+        if self.entries.iter().any(|e| e.id == entry.id) {
+            return Err(format!("Scheduled recording id {:?} already exists", entry.id));
+        }
+        let new_end = entry.start_epoch_secs.saturating_add(entry.duration_secs);
+        if reject_conflicts {
+            for existing in &self.entries {
+                if existing.status != ScheduleStatus::Pending {
+                    continue;
+                }
+                let ex_end = existing.start_epoch_secs.saturating_add(existing.duration_secs);
+                let overlaps = entry.start_epoch_secs < ex_end && existing.start_epoch_secs < new_end;
+                if overlaps && existing.url == entry.url {
+                    return Err(format!(
+                        "Schedule {:?} overlaps existing schedule {:?} on {}",
+                        entry.id, existing.id, entry.url
+                    ));
+                }
+            }
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, id: &str) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.status = ScheduleStatus::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn due_entries(&self, now_epoch_secs: u64) -> Vec<&ScheduleEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.status == ScheduleStatus::Pending && e.start_epoch_secs <= now_epoch_secs)
+            .collect()
+    }
+
+    /// Execute every due pending schedule entry with a bounded wall-clock stop
+    /// timer (`duration_secs`), updating status, output files, and recurring
+    /// next-run timestamps (`Daily`: +86400s, `Weekly`: +604800s).
+    pub fn execute_due(
+        &mut self,
+        now_epoch_secs: u64,
+        timeout: Duration,
+    ) -> Vec<(String, R<Vec<PathBuf>>)> {
+        let mut results = Vec::new();
+        for entry in &mut self.entries {
+            if entry.status != ScheduleStatus::Pending || entry.start_epoch_secs > now_epoch_secs {
+                continue;
+            }
+            entry.status = ScheduleStatus::Running;
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let stop_timer = stop.clone();
+            let dur = Duration::from_secs(entry.duration_secs.max(1));
+            let _timer = std::thread::spawn(move || {
+                std::thread::sleep(dur);
+                stop_timer.store(true, Ordering::Relaxed);
+            });
+
+            let mut cfg = StreamIngestConfig::new(entry.library_root.clone(), entry.name.clone());
+            cfg.timeout = timeout;
+            let outcome = capture_stream(&entry.url, &cfg, &stop);
+            stop.store(true, Ordering::Relaxed);
+            entry.last_run_epoch_secs = Some(now_epoch_secs);
+
+            match outcome {
+                Ok(summary) => {
+                    entry.output_files = summary.output_files.clone();
+                    entry.last_error = None;
+                    match entry.recurrence {
+                        ScheduleRecurrence::Once => {
+                            entry.status = ScheduleStatus::Completed;
+                        }
+                        ScheduleRecurrence::Daily => {
+                            entry.start_epoch_secs = entry.start_epoch_secs.saturating_add(86_400);
+                            entry.status = ScheduleStatus::Pending;
+                        }
+                        ScheduleRecurrence::Weekly => {
+                            entry.start_epoch_secs = entry.start_epoch_secs.saturating_add(604_800);
+                            entry.status = ScheduleStatus::Pending;
+                        }
+                    }
+                    results.push((entry.id.clone(), Ok(summary.output_files)));
+                }
+                Err(err) => {
+                    entry.last_error = Some(err.clone());
+                    entry.status = ScheduleStatus::Failed;
+                    results.push((entry.id.clone(), Err(err)));
+                }
+            }
+        }
+        results
     }
 }
 
@@ -2345,5 +3167,199 @@ seg0.ts
         let err = guard.observe(2, 4, true).unwrap_err();
         assert!(err.contains("DRM black-frame guard tripped"));
         assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn icecast_radio_demuxes_icy_metadata_and_splits_songs_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let song1_audio = [0xAAu8; 32];
+        let song2_audio = [0xBBu8; 32];
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = s.read(&mut req).unwrap();
+            let req_text = String::from_utf8_lossy(&req[..n]);
+            assert!(req_text.contains("Icy-MetaData: 1"), "must request ICY metadata");
+
+            let build_icy_block = |title: &str| -> Vec<u8> {
+                let raw = format!("StreamTitle='{title}';");
+                let blocks = raw.len().div_ceil(16);
+                let mut out = vec![blocks as u8];
+                out.extend_from_slice(raw.as_bytes());
+                out.resize(1 + blocks * 16, 0);
+                out
+            };
+
+            let mut resp = Vec::new();
+            resp.extend_from_slice(
+                b"ICY 200 OK\r\nicy-name: Midnight Jazz FM\r\nicy-genre: Jazz\r\nicy-br: 192\r\nicy-metaint: 32\r\ncontent-type: audio/mpeg\r\n\r\n",
+            );
+            // Chunk 1 (32 bytes song 1) + ICY title for song 2 + Chunk 2 (32 bytes song 2) + zero meta
+            resp.extend_from_slice(&build_icy_block("Miles Davis - So What"));
+            // Wait: ICY protocol sends `metaint` audio bytes BEFORE the first metadata block!
+            // Re-order cleanly: audio0 (32) -> meta("Miles Davis - So What") -> audio1 (32) -> meta("John Coltrane - Blue Train") -> audio2 (32)
+            resp.truncate(
+                b"ICY 200 OK\r\nicy-name: Midnight Jazz FM\r\nicy-genre: Jazz\r\nicy-br: 192\r\nicy-metaint: 32\r\ncontent-type: audio/mpeg\r\n\r\n".len(),
+            );
+            resp.extend_from_slice(&[0x11u8; 32]); // initial station bumper before first metadata
+            resp.extend_from_slice(&build_icy_block("Miles Davis - So What"));
+            resp.extend_from_slice(&song1_audio);
+            resp.extend_from_slice(&build_icy_block("John Coltrane - Blue Train"));
+            resp.extend_from_slice(&song2_audio);
+            resp.push(0); // empty metadata block
+            s.write_all(&resp).unwrap();
+        });
+
+        let dir = temp_dir("radio");
+        let stop = AtomicBool::new(false);
+        let summary = capture_radio_stream(
+            &format!("http://127.0.0.1:{port}/radio.mp3"),
+            &dir,
+            "Fallback FM",
+            None,
+            None,
+            Duration::from_secs(5),
+            &[],
+            &stop,
+        )
+        .unwrap();
+
+        assert_eq!(summary.station.name, "Midnight Jazz FM");
+        assert_eq!(summary.station.genre.as_deref(), Some("Jazz"));
+        assert_eq!(summary.station.bitrate_kbps, Some(192));
+        assert_eq!(summary.station.metaint, 32);
+        assert_eq!(summary.tracks.len(), 3);
+        assert_eq!(summary.tracks[1].artist.as_deref(), Some("Miles Davis"));
+        assert_eq!(summary.tracks[1].title, "So What");
+        assert_eq!(fs::read(&summary.tracks[1].path).unwrap(), song1_audio);
+        assert_eq!(summary.tracks[2].artist.as_deref(), Some("John Coltrane"));
+        assert_eq!(summary.tracks[2].title, "Blue Train");
+        assert_eq!(fs::read(&summary.tracks[2].path).unwrap(), song2_audio);
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn podcast_rss_feed_discovers_and_captures_episodes() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title><![CDATA[Systems &amp; Rust Weekly]]></title>
+    <description>Deep dives into media engineering</description>
+    <item>
+      <title>Episode 1: ProRes Internals</title>
+      <enclosure url="/ep1.mp3" type="audio/mpeg" length="12"/>
+      <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+      <itunes:duration>42:10</itunes:duration>
+    </item>
+    <item>
+      <title>Episode 2: DVD VM</title>
+      <enclosure url="/ep2.m4a" type="audio/mp4" length="10"/>
+      <itunes:duration>38:05</itunes:duration>
+    </item>
+  </channel>
+</rss>"#;
+
+        let mut routes = HashMap::new();
+        routes.insert("/podcast.rss".into(), rss.as_bytes().to_vec());
+        routes.insert("/ep1.mp3".into(), b"ID3_EP1_DATA".to_vec());
+        routes.insert("/ep2.m4a".into(), b"FTYP_EP2_M".to_vec());
+
+        let (port, srv) = spawn_http_server(routes, 3);
+        let dir = temp_dir("podcast");
+        let stop = AtomicBool::new(false);
+        let summary = capture_podcast_feed(
+            &format!("http://127.0.0.1:{port}/podcast.rss"),
+            &dir,
+            None,
+            Duration::from_secs(5),
+            &[],
+            &stop,
+        )
+        .unwrap();
+
+        assert_eq!(summary.feed_title, "Systems & Rust Weekly");
+        assert_eq!(summary.episodes_discovered, 2);
+        assert_eq!(summary.episodes_captured, 2);
+        assert_eq!(summary.output_files.len(), 2);
+        assert!(summary.output_files[0].to_string_lossy().ends_with(".mp3"));
+        assert!(summary.output_files[1].to_string_lossy().ends_with(".m4a"));
+        assert_eq!(fs::read(&summary.output_files[0]).unwrap(), b"ID3_EP1_DATA");
+        assert_eq!(fs::read(&summary.output_files[1]).unwrap(), b"FTYP_EP2_M");
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_recording_engine_persists_executes_due_jobs_and_advances_recurrence() {
+        let rss = r#"<rss><channel><title>Daily Brief</title><item><title>Today</title><enclosure url="/today.mp3" type="audio/mpeg" length="8"/></item></channel></rss>"#;
+        let mut routes = HashMap::new();
+        routes.insert("/feed.rss".into(), rss.as_bytes().to_vec());
+        routes.insert("/today.mp3".into(), b"BRIEF_01".to_vec());
+        let (port, srv) = spawn_http_server(routes, 2);
+
+        let dir = temp_dir("schedule");
+        let sched_path = dir.join("schedules.json");
+        let feed_url = format!("http://127.0.0.1:{port}/feed.rss");
+
+        let mut sched = RecordingSchedule::default();
+        sched
+            .add(
+                ScheduleEntry {
+                    id: "daily-brief".into(),
+                    name: "Daily Brief".into(),
+                    url: feed_url.clone(),
+                    library_root: dir.clone(),
+                    start_epoch_secs: 1_700_000_000,
+                    duration_secs: 60,
+                    recurrence: ScheduleRecurrence::Daily,
+                    status: ScheduleStatus::Pending,
+                    last_run_epoch_secs: None,
+                    output_files: Vec::new(),
+                    last_error: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        // Overlapping duplicate schedule on same URL is rejected when reject_conflicts=true.
+        assert!(sched
+            .add(
+                ScheduleEntry {
+                    id: "overlap".into(),
+                    name: "Conflict".into(),
+                    url: feed_url,
+                    library_root: dir.clone(),
+                    start_epoch_secs: 1_700_000_030,
+                    duration_secs: 60,
+                    recurrence: ScheduleRecurrence::Once,
+                    status: ScheduleStatus::Pending,
+                    last_run_epoch_secs: None,
+                    output_files: Vec::new(),
+                    last_error: None,
+                },
+                true,
+            )
+            .is_err());
+
+        sched.save(&sched_path).unwrap();
+        let mut reloaded = RecordingSchedule::load(&sched_path).unwrap();
+        assert_eq!(reloaded.due_entries(1_699_999_999).len(), 0);
+        assert_eq!(reloaded.due_entries(1_700_000_000).len(), 1);
+
+        let outcomes = reloaded.execute_due(1_700_000_010, Duration::from_secs(5));
+        assert_eq!(outcomes.len(), 1);
+        let files = outcomes[0].1.as_ref().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(&files[0]).unwrap(), b"BRIEF_01");
+        assert_eq!(reloaded.entries[0].status, ScheduleStatus::Pending);
+        assert_eq!(reloaded.entries[0].start_epoch_secs, 1_700_086_400);
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

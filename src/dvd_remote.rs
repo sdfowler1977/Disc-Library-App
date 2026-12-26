@@ -24,7 +24,8 @@ use crate::disc_optical::ifo::{
 };
 use crate::settings_registry::SettingsRegistry;
 
-pub use playback_engine::{live_frame, DecodedFrame};
+pub use playback_engine::{live_frame, unload_all_players, unload_player, DecodedFrame};
+pub(crate) use playback_engine::active_player_count;
 
 use disc_io::DiscMedium;
 use playback_engine::{sync_live_playback, write_frame_png, PlaybackRequest, PlaybackSnapshot};
@@ -69,7 +70,7 @@ fn is_known_button(name: &str) -> bool {
 /// Drive one disc through the virtual remote using the default product data directory.
 pub fn operation(input: &Value) -> Result<Value, String> {
     let dir = crate::overrides::unified_data_dir();
-    if input["action"] == "keymap" {
+    if input["action"] == "keymap" || input["action"] == "unload" {
         return operation_in(input, &dir);
     }
     let registry = load_registry(&dir)?;
@@ -118,6 +119,43 @@ pub fn operation_with_frame(
     if action == "keymap" {
         return keymap_operation(input, dir, requested_contract).map(|v| (v, None));
     }
+    if action == "unload" {
+        let source = input
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty());
+        let (unloaded, unloaded_count, canon_source) = match source {
+            Some(raw) => {
+                let p = Path::new(raw);
+                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let removed = unload_player(dir, p);
+                (
+                    removed,
+                    usize::from(removed),
+                    Some(canon.to_string_lossy().into_owned()),
+                )
+            }
+            None => {
+                let count = unload_all_players();
+                (count > 0, count, None)
+            }
+        };
+        let mut report = json!({
+            "operation": "dvd_remote",
+            "contract": CONTRACT_NAME,
+            "contract_version": requested_contract,
+            "supported_contract_versions": SUPPORTED_CONTRACT_VERSIONS,
+            "action": "unload",
+            "unloaded": unloaded,
+            "unloaded_count": unloaded_count,
+            "active_players": active_player_count(),
+            "resident_bytes": 0,
+        });
+        if let Some(src) = canon_source {
+            report["source"] = json!(src);
+        }
+        return Ok((report, None));
+    }
     if !matches!(action, "inspect" | "status" | "press" | "jump" | "frame") {
         return Err(format!("Unknown dvd_remote action \"{action}\""));
     }
@@ -151,6 +189,9 @@ pub fn operation_with_frame(
         "press" => {
             let button = resolve_button(input, &remote.keymap)?;
             let change = remote.press(&button)?;
+            if button == "stop" {
+                let _ = unload_player(dir, &remote.disc.source);
+            }
             reset_clock = change.reset_clock;
             freeze_clock_now = change.freeze_clock_now;
             resume_clock_now = change.resume_clock_now;
@@ -1580,12 +1621,12 @@ impl Remote {
                     }
                     Ok(PressClockChange::NONE)
                 } else {
-                    self.open_menu(MenuDomain::TitleMenu);
+                    self.open_menu(MenuDomain::TitleMenu)?;
                     Ok(PressClockChange::NONE)
                 }
             }
             "top_menu" => {
-                self.open_menu(MenuDomain::TitleMenu);
+                self.open_menu(MenuDomain::TitleMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "popup_menu" => {
@@ -1599,32 +1640,32 @@ impl Remote {
                         self.session.highlighted_button = self.session.current_chapter as usize;
                     }
                 } else {
-                    self.open_menu(MenuDomain::PopupMenu);
+                    self.open_menu(MenuDomain::PopupMenu)?;
                 }
                 Ok(PressClockChange::NONE)
             }
             "root_menu" => {
-                self.open_menu(MenuDomain::RootMenu);
+                self.open_menu(MenuDomain::RootMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "chapter_menu" => {
-                self.open_menu(MenuDomain::ChapterMenu);
+                self.open_menu(MenuDomain::ChapterMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "audio_menu" => {
-                self.open_menu(MenuDomain::AudioMenu);
+                self.open_menu(MenuDomain::AudioMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "subtitle_menu" => {
-                self.open_menu(MenuDomain::SubtitleMenu);
+                self.open_menu(MenuDomain::SubtitleMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "angle_menu" => {
-                self.open_menu(MenuDomain::AngleMenu);
+                self.open_menu(MenuDomain::AngleMenu)?;
                 Ok(PressClockChange::NONE)
             }
             "stop" => {
-                self.open_menu(MenuDomain::TitleMenu);
+                self.open_menu(MenuDomain::TitleMenu)?;
                 self.session.position_ms = 0;
                 Ok(PressClockChange {
                     reset_clock: true,
@@ -1657,7 +1698,7 @@ impl Remote {
                 self.cycle_subtitle()?;
                 Ok(PressClockChange::NONE)
             }
-            "play" => Ok(self.play()),
+            "play" => self.play(),
             "pause" => Ok(self.pause()),
             other => Err(format!("Unknown button \"{other}\"")),
         }
@@ -1769,13 +1810,13 @@ impl Remote {
         }
     }
 
-    fn anchor_title(&mut self) {
+    fn anchor_title(&mut self) -> Result<(), String> {
         self.apply_title_defaults();
         self.session.in_title = true;
         self.session.menu_open = false;
         self.session.menu_domain = MenuDomain::None;
         self.session.paused = false;
-        self.execute_title_entry_vm();
+        self.execute_title_entry_vm()?;
         self.vm.sync_sprms(
             self.session.current_title,
             self.session.current_chapter,
@@ -1784,38 +1825,73 @@ impl Remote {
             self.session.current_subtitle,
             self.session.highlighted_button,
         );
+        Ok(())
     }
 
-    fn execute_title_entry_vm(&mut self) {
+    fn execute_title_entry_vm(&mut self) -> Result<(), String> {
         // Execute DVD PGC pre-commands or Blu-ray MovieObject HDMV commands on title start.
         if let Some(dvd) = self.disc.dvd.as_ref() {
             if let Some(title) = self.disc.dvd_title(self.session.current_title) {
                 let key = (title.vts_number, title.vts_title_number.max(1));
                 if let Some(cmds) = dvd.pgc_vm_commands.get(&key).cloned() {
-                    if let Ok(effect) = self.vm.execute(&cmds) {
-                        self.apply_non_interrupting_vm_effect(effect);
-                    }
+                    let effect = self.vm.execute(&cmds)?;
+                    self.apply_non_interrupting_vm_effect(effect);
                 }
             }
         } else if let Some(bd) = self.disc.bluray.as_ref() {
             let obj_idx = self.session.current_title.saturating_sub(1) as usize;
-            if let Ok(Some(HdmvEffect::PlayPlaylist { playlist, mark })) =
-                bd.movie_objects.execute_object(obj_idx, &mut self.vm)
-            {
-                if let Some(&slot) = bd.playlist_numbers.get(&playlist) {
-                    if let Some(title_pos) = bd.title_order.iter().position(|&s| s == slot) {
-                        self.session.current_title = (title_pos + 1) as u32;
+            let effect = bd.movie_objects.execute_object(obj_idx, &mut self.vm)?;
+            match effect {
+                Some(HdmvEffect::PlayPlaylist { playlist, mark }) => {
+                    if let Some(&slot) = bd.playlist_numbers.get(&playlist) {
+                        if let Some(title_pos) = bd.title_order.iter().position(|&s| s == slot) {
+                            self.session.current_title = (title_pos + 1) as u32;
+                        }
+                    }
+                    if let Some(ch) = mark {
+                        let max_ch = self.disc.title_chapters(self.session.current_title);
+                        self.session.current_chapter = ch.clamp(1, max_ch);
+                        self.session.position_ms = self.disc.chapter_start_ms(
+                            self.session.current_title,
+                            self.session.current_chapter,
+                        );
                     }
                 }
-                if let Some(ch) = mark {
-                    let max_ch = self.disc.title_chapters(self.session.current_title);
-                    self.session.current_chapter = ch.clamp(1, max_ch);
-                    self.session.position_ms = self
-                        .disc
-                        .chapter_start_ms(self.session.current_title, self.session.current_chapter);
+                Some(HdmvEffect::JumpTitle(title)) => {
+                    if title >= 1 && title as usize <= self.disc.title_count() {
+                        self.session.current_title = title;
+                        self.session.current_chapter = 1;
+                        self.session.position_ms = self.disc.chapter_start_ms(title, 1);
+                    }
                 }
+                Some(HdmvEffect::JumpMark(mark)) => {
+                    let max_ch = self.disc.title_chapters(self.session.current_title);
+                    self.session.current_chapter = mark.clamp(1, max_ch);
+                    self.session.position_ms = self.disc.chapter_start_ms(
+                        self.session.current_title,
+                        self.session.current_chapter,
+                    );
+                }
+                Some(HdmvEffect::SetStreams {
+                    audio,
+                    subtitle,
+                    angle,
+                }) => {
+                    self.apply_non_interrupting_vm_effect(VmEffect::SetStreams {
+                        audio,
+                        subtitle,
+                        angle,
+                    });
+                }
+                Some(HdmvEffect::TerminatePlaylist) => {
+                    self.session.in_title = false;
+                    self.session.menu_open = true;
+                    self.session.menu_domain = MenuDomain::TitleMenu;
+                }
+                Some(HdmvEffect::JumpObject(_)) | Some(HdmvEffect::Resume) | None => {}
             }
         }
+        Ok(())
     }
 
     fn apply_non_interrupting_vm_effect(&mut self, effect: VmEffect) {
@@ -1893,15 +1969,43 @@ impl Remote {
                             }
                         }
                     }
-                    self.anchor_title();
+                    self.anchor_title()?;
+                    return Ok(PressClockChange {
+                        reset_clock: true,
+                        ..PressClockChange::NONE
+                    });
+                }
+                VmEffect::JumpChapter(ch) => {
+                    let max_ch = self.disc.title_chapters(self.session.current_title);
+                    self.session.current_chapter = ch.clamp(1, max_ch);
+                    self.session.selected.chapter = true;
+                    self.anchor_title()?;
+                    return Ok(PressClockChange {
+                        reset_clock: true,
+                        ..PressClockChange::NONE
+                    });
+                }
+                VmEffect::JumpCell(cell) => {
+                    let max_ch = self.disc.title_chapters(self.session.current_title);
+                    self.session.current_chapter = cell.clamp(1, max_ch);
+                    self.session.selected.chapter = true;
+                    self.anchor_title()?;
                     return Ok(PressClockChange {
                         reset_clock: true,
                         ..PressClockChange::NONE
                     });
                 }
                 VmEffect::JumpMenu(domain) => {
-                    self.open_menu(domain);
+                    self.open_menu(domain)?;
                     return Ok(PressClockChange::NONE);
+                }
+                VmEffect::Exit => {
+                    self.open_menu(MenuDomain::TitleMenu)?;
+                    self.session.position_ms = 0;
+                    return Ok(PressClockChange {
+                        reset_clock: true,
+                        ..PressClockChange::NONE
+                    });
                 }
                 VmEffect::SetStreams {
                     audio,
@@ -1918,25 +2022,29 @@ impl Remote {
                     self.session.selected.angle |= angle.is_some();
                     return Ok(PressClockChange::NONE);
                 }
+                VmEffect::HighlightButton(btn) => {
+                    self.session.highlighted_button = btn.max(1);
+                    return Ok(PressClockChange::NONE);
+                }
                 VmEffect::ResumeTitle => {
-                    self.anchor_title();
+                    self.anchor_title()?;
                     return Ok(PressClockChange {
                         reset_clock: true,
                         ..PressClockChange::NONE
                     });
                 }
-                _ => {}
+                VmEffect::None => {}
             }
         }
 
-        self.anchor_title();
+        self.anchor_title()?;
         Ok(PressClockChange {
             reset_clock: true,
             ..PressClockChange::NONE
         })
     }
 
-    fn open_menu(&mut self, domain: MenuDomain) {
+    fn open_menu(&mut self, domain: MenuDomain) -> Result<(), String> {
         self.session.in_title = false;
         self.session.menu_open = true;
         self.session.menu_domain = domain;
@@ -1955,9 +2063,11 @@ impl Remote {
         }
         if let Some(dvd) = self.disc.dvd.as_ref() {
             if !self.settings.auto_skip_warnings && !dvd.summary.menu_vm_commands.is_empty() {
-                let _ = self.vm.execute(&dvd.summary.menu_vm_commands);
+                let effect = self.vm.execute(&dvd.summary.menu_vm_commands)?;
+                self.apply_non_interrupting_vm_effect(effect);
             }
         }
+        Ok(())
     }
 
     fn step_chapter(&mut self, delta: i32) {
@@ -2014,21 +2124,21 @@ impl Remote {
         Ok(())
     }
 
-    fn play(&mut self) -> PressClockChange {
+    fn play(&mut self) -> Result<PressClockChange, String> {
         if self.session.paused {
             self.session.paused = false;
-            PressClockChange {
+            Ok(PressClockChange {
                 resume_clock_now: true,
                 ..PressClockChange::NONE
-            }
+            })
         } else if !self.session.in_title && self.disc.title_count() > 0 {
-            self.anchor_title();
-            PressClockChange {
+            self.anchor_title()?;
+            Ok(PressClockChange {
                 reset_clock: true,
                 ..PressClockChange::NONE
-            }
+            })
         } else {
-            PressClockChange::NONE
+            Ok(PressClockChange::NONE)
         }
     }
 

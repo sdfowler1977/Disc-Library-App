@@ -2166,13 +2166,15 @@ pub struct KeyMaterial {
 }
 
 impl KeyMaterial {
-    /// Derive the key of a link from the passphrase.
+    /// Derive the key of a link from the passphrase using bounded multicore
+    /// parallel derivation across independent key tags.
     pub fn establish(config: &EncryptionConfig) -> R<Self> {
-        let secret_key = derive_key(config, 0)?;
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let keys = derive_keys_parallel(config, &[0, 1, 2, 3, 4])?;
+        let secret_key = keys[0];
+        let wrap_key = keys[1];
+        let wrap_iv = keys[2];
+        let data_iv = keys[3];
+        let mac_key = keys[4];
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2186,10 +2188,11 @@ impl KeyMaterial {
 
     /// Take the key of a link back from the wrapped form the peer sent.
     pub fn restore(config: &EncryptionConfig, wrapped_secret: &[u8]) -> R<Self> {
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let keys = derive_keys_parallel(config, &[1, 2, 3, 4])?;
+        let wrap_key = keys[0];
+        let wrap_iv = keys[1];
+        let data_iv = keys[2];
+        let mac_key = keys[3];
         let secret = ctr_apply(&wrap_key, &wrap_iv, wrapped_secret)?;
         if secret.len() != 16 {
             return Err("the wrapped key does not hold a session key".into());
@@ -2256,8 +2259,44 @@ fn derive_key(config: &EncryptionConfig, tag: u8) -> R<[u8; 16]> {
     Ok(key)
 }
 
-/// The keyed hash of a message.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+/// Derive independent link subkeys in parallel across available CPU cores
+/// (deterministic assembly order, zero oversubscription).
+fn derive_keys_parallel(config: &EncryptionConfig, tags: &[u8]) -> R<Vec<[u8; 16]>> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores <= 1 || tags.len() <= 1 {
+        return tags.iter().map(|&tag| derive_key(config, tag)).collect();
+    }
+    let workers = cores.min(tags.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R<[u8; 16]>>>> =
+        (0..tags.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= tags.len() {
+                    break;
+                }
+                let res = derive_key(config, tags[idx]);
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(tags.len());
+    for slot in slots {
+        let res = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| "key derivation worker did not produce a key".to_string())?;
+        out.push(res?);
+    }
+    Ok(out)
+}
+
+/// Precompute the inner and outer SHA-256 key-pad states for HMAC-SHA256.
+fn hmac_sha256_init(key: &[u8]) -> (Sha256, Sha256) {
     let mut block = [0u8; 64];
     if key.len() > 64 {
         let digest = Sha256::digest(key);
@@ -2273,14 +2312,27 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(inner_pad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
     let mut outer = Sha256::new();
     outer.update(outer_pad);
+    (inner, outer)
+}
+
+#[inline]
+fn hmac_sha256_with_state(inner_base: &Sha256, outer_base: &Sha256, message: &[u8]) -> [u8; 32] {
+    let mut inner = inner_base.clone();
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = outer_base.clone();
     outer.update(inner_digest);
     let mut out = [0u8; 32];
     out.copy_from_slice(&outer.finalize());
     out
+}
+
+/// The keyed hash of a message.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let (inner_base, outer_base) = hmac_sha256_init(key);
+    hmac_sha256_with_state(&inner_base, &outer_base, message)
 }
 
 /// Derive a key of the stated length from a passphrase and a salt.
@@ -2300,15 +2352,17 @@ pub fn pbkdf2_hmac_sha256(
     if length == 0 {
         return Err("the derived key has no length".into());
     }
+    let (inner_base, outer_base) = hmac_sha256_init(password);
     let mut out: Vec<u8> = Vec::with_capacity(length + 32);
     let mut block: u32 = 1;
     while out.len() < length {
-        let mut seeded = salt.to_vec();
+        let mut seeded = Vec::with_capacity(salt.len() + 4);
+        seeded.extend_from_slice(salt);
         seeded.extend_from_slice(&block.to_be_bytes());
-        let mut previous = hmac_sha256(password, &seeded);
+        let mut previous = hmac_sha256_with_state(&inner_base, &outer_base, &seeded);
         let mut folded = previous;
         for _ in 1..iterations {
-            previous = hmac_sha256(password, &previous);
+            previous = hmac_sha256_with_state(&inner_base, &outer_base, &previous);
             for index in 0..32 {
                 folded[index] ^= previous[index];
             }

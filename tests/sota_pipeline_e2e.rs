@@ -3691,60 +3691,6 @@ mod engine_cli {
     }
 }
 
-#[cfg(windows)]
-mod streaming_backend {
-    use disc_library::streaming_outputs::{CameraConfig, Frame, PixelFormat, VirtualCamera};
-    use std::sync::{Mutex, OnceLock};
-
-    struct LiveVcamState {
-        camera: VirtualCamera,
-        config: CameraConfig,
-    }
-
-    static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-    pub(crate) fn publish_live_recorder_vcam_frame(
-        sequence: u64,
-        width: u32,
-        height: u32,
-        fps: u32,
-        pts_ms: u64,
-        bgra: &[u8],
-    ) {
-        let Ok(config) = CameraConfig::new(
-            width,
-            height,
-            fps.max(1),
-            4,
-            PixelFormat::Rgba,
-            vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-        ) else {
-            return;
-        };
-        let mut rgba = Vec::with_capacity(bgra.len());
-        for px in bgra.chunks_exact(4) {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-        let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
-        let mut guard = LIVE_VCAM_RING
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let needs_reinit = guard
-            .as_ref()
-            .is_none_or(|st| st.config.width != width || st.config.height != height);
-        if needs_reinit {
-            if let Ok(mut cam) = VirtualCamera::new(config.clone()) {
-                let _ = cam.start();
-                *guard = Some(LiveVcamState { camera: cam, config });
-            }
-        }
-        if let Some(st) = guard.as_mut() {
-            let _ = st.camera.publish(&frame, pts_ms);
-        }
-    }
-}
-
 /// The capture leaf modules the multi-monitor geometry lives in.
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]
@@ -5243,4 +5189,50 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
     assert_eq!(scale_from_dpi(72), 75);
     assert_eq!(scale_from_dpi(0), 50);
     assert_eq!(scale_from_dpi(10_000), 500);
+}
+
+#[test]
+fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    disc_library::streaming_outputs::reset_live_vcam_ring();
+    // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(0, 0, 180, 30, 0, &[])
+            .is_err(),
+        "zero width must return an error"
+    );
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+            0,
+            64,
+            36,
+            30,
+            0,
+            &[0u8; 16],
+        )
+        .is_err(),
+        "truncated BGRA payload must return an error"
+    );
+
+    let bgra = vec![0x80u8; 64 * 36 * 4];
+    let r1 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        0, 64, 36, 30, 0, &bgra,
+    )
+    .expect("valid production virtual camera frame publishes");
+    assert!(r1.accepted);
+    assert_eq!(r1.frames_published, 1);
+    assert_eq!(r1.ring_depth, 1);
+    assert_eq!(r1.width, 64);
+    assert_eq!(r1.height, 36);
+
+    let r2 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        1, 64, 36, 30, 33, &bgra,
+    )
+    .expect("second frame publishes to the same shared production ring");
+    assert_eq!(r2.frames_published, 2);
+    assert_eq!(r2.ring_depth, 2);
+    let last = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+        .expect("last receipt recorded");
+    assert_eq!(last.frames_published, 2);
+    assert_eq!(last.pts_ms, 33);
+    disc_library::streaming_outputs::reset_live_vcam_ring();
 }

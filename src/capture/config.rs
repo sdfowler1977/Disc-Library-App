@@ -730,12 +730,12 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422 or prores_422_hq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {
         return Err(format!(
-            "The {mode} rate control must be cbr, vbr, cqp or lossless, not {rate_control:?}"
+            "The {mode} rate control must be cbr, vbr, vbr_2pass, crf, cqp or lossless, not {rate_control:?}"
         ));
     }
     if timing != "cfr" && timing != "vfr" {

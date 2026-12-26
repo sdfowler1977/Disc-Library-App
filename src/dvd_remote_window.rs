@@ -740,6 +740,7 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
                 if let Some(handle) = active.handle.take() {
                     let _ = handle.join();
                 }
+                let _ = crate::dvd_remote::unload_player(dir, &active.source);
                 if let Some(r) = reply {
                     return Ok(r);
                 }

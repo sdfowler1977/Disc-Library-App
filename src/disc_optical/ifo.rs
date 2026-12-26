@@ -1126,6 +1126,33 @@ pub fn parse_vts_audio_map(bytes: &[u8]) -> Result<Vec<ResolvedAudioTrack>, Stri
     parse_vts_audio_map_for_pgc(bytes, 1)
 }
 
+/// Read the DVD `VTS_AST_ATR` sample rate (48_000 or 96_000 Hz) and quantization
+/// bit depth (16, 20, or 24 bits) for a 0-based audio track index.
+pub fn parse_vts_audio_format(bytes: &[u8], track_index: u8) -> Option<(u32, u16)> {
+    if bytes.len() < SECTOR_SIZE || &bytes[0..12] != b"DVDVIDEO-VTS" {
+        return None;
+    }
+    let audio_count = read_u16_be(bytes, 0x202).ok()?.min(8) as u8;
+    if track_index >= audio_count {
+        return None;
+    }
+    let a = 0x204 + usize::from(track_index) * 8;
+    let b1 = *bytes.get(a + 1)?;
+    let quant_code = (b1 >> 6) & 0x03;
+    let rate_code = (b1 >> 4) & 0x03;
+    let bit_depth = match quant_code {
+        0 => 16,
+        1 => 20,
+        2 => 24,
+        _ => 16,
+    };
+    let sample_rate = match rate_code {
+        1 => 96_000,
+        _ => 48_000,
+    };
+    Some((sample_rate, bit_depth))
+}
+
 /// Selects the default audio stream for a title:
 /// 1. Available track matching `preferred_lang` (e.g. "en") with Normal or Unspecified role
 ///    (never VisuallyImpaired or DirectorsComments when a main track exists), preferring

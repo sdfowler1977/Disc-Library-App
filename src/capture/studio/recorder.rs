@@ -1018,14 +1018,21 @@ fn run(
                 );
                 let _ = vc.publish(&vc_frame, pts);
             }
-            crate::streaming_backend::publish_live_recorder_vcam_frame(
+            if let Err(vcam_err) = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
                 count,
                 frame.canvas.width,
                 frame.canvas.height,
                 settings.studio.fps.max(1),
                 pts,
                 &frame.canvas.bgra,
-            );
+            ) {
+                if let Some(ref ctrl_arc) = control {
+                    if let Ok(mut c) = ctrl_arc.lock() {
+                        c.virtual_camera_status =
+                            format!("Virtual camera publish refused: {vcam_err}");
+                    }
+                }
+            }
             if let Some(ref dev_path) = vcam_loopback_dev {
                 let _ = std::fs::OpenOptions::new()
                     .write(true)

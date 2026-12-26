@@ -285,9 +285,18 @@ pub fn disc_fixture(root: &Path) -> PathBuf {
         (0x21u8, 28u16, 28u16, 3u8), // French subtitle strip (cyan/white)
     ];
     let angle_lumas: [[&[u8]; 2]; 3] = [
-        [&[42, 68, 94, 120], &[180, 195, 210, 225]],
-        [&[76, 102, 128, 154], &[196, 212, 228, 240]],
-        [&[110, 136, 162, 188], &[160, 176, 192, 208]],
+        [
+            &[42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119],
+            &[180, 184, 188, 192, 196, 200, 204, 208, 212, 216, 220, 224],
+        ],
+        [
+            &[76, 82, 88, 94, 100, 106, 112, 118, 124, 130, 136, 142],
+            &[196, 200, 204, 208, 212, 216, 220, 224, 228, 232, 236, 240],
+        ],
+        [
+            &[110, 116, 122, 128, 134, 140, 146, 152, 158, 164, 170, 176],
+            &[160, 164, 168, 172, 176, 180, 184, 188, 192, 196, 200, 204],
+        ],
     ];
     for (ch_idx, pair) in angle_lumas.iter().enumerate() {
         for (ang_idx, lumas) in pair.iter().enumerate() {
@@ -716,7 +725,7 @@ fn build_movie_object_bdmv() -> Vec<u8> {
     section.extend_from_slice(&0u32.to_be_bytes()); // reserved
     section.extend_from_slice(&1u16.to_be_bytes()); // 1 movie object
     section.extend_from_slice(&[0x80, 0x00, 0x00, 0x01]); // resume=1, 1 command
-    section.extend_from_slice(&0x0800_0000u32.to_be_bytes()); // HDMV PlayPL
+    section.extend_from_slice(&0x0A00_0000u32.to_be_bytes()); // HDMV PlayPL imm_op1=1
     section.extend_from_slice(&0u32.to_be_bytes()); // playlist 00000
     section.extend_from_slice(&0u32.to_be_bytes());
     let len = (section.len() - 4) as u32;
@@ -904,4 +913,189 @@ pub fn bluray_fixture(root: &Path, package_iso: bool) -> PathBuf {
     )
     .expect("author Blu-ray UDF 2.50 ISO image");
     iso_path
+}
+
+/// Multi-cell progressive DVD fixture carrying 40 distinct frames across 2 cells
+/// (exceeding the old 24-frame prefix ceiling) to verify progressive decoding
+/// and truthful end-of-stream stopping without modulo looping.
+#[allow(dead_code)]
+pub fn long_progressive_dvd_fixture(root: &Path) -> PathBuf {
+    let disc = root.join("long-progressive-dvd");
+    let video_ts = disc.join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).expect("VIDEO_TS is created");
+
+    let mut vob = Vec::new();
+    let mut cells = Vec::new();
+    let cell1_lumas: Vec<u8> = (0..20u8).map(|i| 24 + i * 4).collect();
+    let cell2_lumas: Vec<u8> = (0..20u8).map(|i| 120 + i * 5).collect();
+    for (idx, lumas) in [&cell1_lumas, &cell2_lumas].iter().enumerate() {
+        let first_sector = (vob.len() / 2048) as u32;
+        let bytes = build_cell_vob(lumas, VideoAspect::Ratio16x9, &[(0x80, Ac3Role::Main)], &[]);
+        vob.extend_from_slice(&bytes);
+        let last_sector = (vob.len() / 2048).saturating_sub(1) as u32;
+        cells.push(CellSpec {
+            vob_id: 1,
+            cell_id: (idx + 1) as u8,
+            first_sector,
+            last_sector,
+            duration_secs: 2,
+        });
+    }
+    let vts = VtsSpec {
+        vts_number: 1,
+        aspect: AspectRatio::Ratio16x9,
+        angles: 1,
+        audio_tracks: vec![AudioTrack {
+            index: 0,
+            coding: AudioCoding::Ac3,
+            channels: 2,
+            language: "en".to_string(),
+            role: AudioRole::Normal,
+        }],
+        pgcs: vec![PgcSpec {
+            chapters: 2,
+            cells,
+            vm_commands: vec![],
+        }],
+    };
+    fs::write(
+        video_ts.join("VIDEO_TS.IFO"),
+        build_vmg_ifo(std::slice::from_ref(&vts), &[]),
+    )
+    .unwrap();
+    let mut ifo = build_vts_ifo(&vts);
+    patch_vts_pgc_playback_tables(&mut ifo, 1, &[1, 2], &[0x00, 0x00]);
+    fs::write(video_ts.join("VTS_01_0.IFO"), ifo).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), vob).unwrap();
+    disc
+}
+
+/// Two-title DVD fixture verifying truthful high-resolution LPCM decoding and
+/// honest DTS bitstream-only reporting:
+/// - Title 1: real DVD 24-bit 96 kHz stereo LPCM (`0xA0`)
+/// - Title 2: real ETSI TS 102 114 DTS 5.1 48 kHz 24-bit syncframe (`0x88`)
+#[allow(dead_code)]
+pub fn lpcm_dts_dvd_fixture(root: &Path) -> PathBuf {
+    let disc = root.join("lpcm-dts-dvd");
+    let video_ts = disc.join("VIDEO_TS");
+    fs::create_dir_all(&video_ts).expect("VIDEO_TS is created");
+
+    // Title 1: MPEG-2 + real 24-bit 96 kHz stereo DVD LPCM private_stream_1 (0xA0)
+    let mut vts1_vob = build_cell_vob(&[60, 90, 120, 150], VideoAspect::Ratio16x9, &[], &[]);
+    let mut lpcm_priv = vec![
+        0xA0, // LPCM substream 0
+        0x01, 0x00, 0x04, // frame count + access unit ptr
+        0x00, // flags
+        (2 << 6) | (1 << 4) | 1, // 24-bit (quant=2), 96 kHz (rate=1), 2 ch (ch-1=1)
+        0x80, // DRC
+    ];
+    // 16 stereo 24-bit frames (8 pairs of 2 frames, 12 bytes per pair = 96 bytes)
+    for _ in 0..8 {
+        for _ in 0..4 {
+            lpcm_priv.extend_from_slice(&0x4000i16.to_be_bytes());
+        }
+        lpcm_priv.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    }
+    vts1_vob.extend_from_slice(&ps_pack(0xBD, &lpcm_priv));
+    let vts1_last = (vts1_vob.len() / 2048).saturating_sub(1) as u32;
+
+    // Title 2: MPEG-2 + real ETSI TS 102 114 DTS 5.1 48 kHz 24-bit syncframe (0x88)
+    let mut vts2_vob = build_cell_vob(&[70, 100, 130, 160], VideoAspect::Ratio16x9, &[], &[]);
+    let mut dts = vec![0u8; 128];
+    dts[0..4].copy_from_slice(&0x7FFE_8001u32.to_be_bytes());
+    let set_bits = |buf: &mut [u8], start: usize, len: usize, val: u32| {
+        for i in 0..len {
+            let bit = ((val >> (len - 1 - i)) & 1) as u8;
+            let b = start + i;
+            buf[b / 8] |= bit << (7 - (b % 8));
+        }
+    };
+    set_bits(&mut dts, 46, 14, 127); // fsize = 128 bytes
+    set_bits(&mut dts, 60, 6, 9); // amode = 9 (5ch)
+    set_bits(&mut dts, 66, 4, 13); // sfreq = 13 (48 kHz)
+    set_bits(&mut dts, 85, 2, 1); // lff = 1 (+LFE -> 6ch)
+    set_bits(&mut dts, 95, 3, 6); // pcmr = 6 (24-bit)
+    let mut dts_priv = vec![0x88, 0x01, 0x00, 0x01];
+    dts_priv.extend_from_slice(&dts);
+    vts2_vob.extend_from_slice(&ps_pack(0xBD, &dts_priv));
+    let vts2_last = (vts2_vob.len() / 2048).saturating_sub(1) as u32;
+
+    let t1 = VtsSpec {
+        vts_number: 1,
+        aspect: AspectRatio::Ratio16x9,
+        angles: 1,
+        audio_tracks: vec![AudioTrack {
+            index: 0,
+            coding: AudioCoding::Lpcm,
+            channels: 2,
+            language: "en".to_string(),
+            role: AudioRole::Normal,
+        }],
+        pgcs: vec![PgcSpec {
+            chapters: 1,
+            cells: vec![CellSpec {
+                vob_id: 1,
+                cell_id: 1,
+                first_sector: 0,
+                last_sector: vts1_last,
+                duration_secs: 10,
+            }],
+            vm_commands: vec![],
+        }],
+    };
+    let t2 = VtsSpec {
+        vts_number: 2,
+        aspect: AspectRatio::Ratio16x9,
+        angles: 1,
+        audio_tracks: vec![AudioTrack {
+            index: 0,
+            coding: AudioCoding::Dts,
+            channels: 6,
+            language: "ja".to_string(),
+            role: AudioRole::Normal,
+        }],
+        pgcs: vec![PgcSpec {
+            chapters: 1,
+            cells: vec![CellSpec {
+                vob_id: 2,
+                cell_id: 1,
+                first_sector: 0,
+                last_sector: vts2_last,
+                duration_secs: 10,
+            }],
+            vm_commands: vec![],
+        }],
+    };
+
+    fs::write(
+        video_ts.join("VIDEO_TS.IFO"),
+        build_vmg_ifo(&[t1.clone(), t2.clone()], &[]),
+    )
+    .unwrap();
+    let mut ifo1 = build_vts_ifo(&t1);
+    // Set VTS_AST_ATR[0] byte 1 quantization=2 (24-bit) and sample_rate=1 (96 kHz).
+    ifo1[0x205] = (2 << 6) | (1 << 4) | 1;
+    patch_vts_pgc_playback_tables(&mut ifo1, 1, &[1], &[0x00]);
+    fs::write(video_ts.join("VTS_01_0.IFO"), ifo1).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), vts1_vob).unwrap();
+
+    let mut ifo2 = build_vts_ifo(&t2);
+    patch_vts_pgc_playback_tables(&mut ifo2, 1, &[1], &[0x00]);
+    fs::write(video_ts.join("VTS_02_0.IFO"), ifo2).unwrap();
+    fs::write(video_ts.join("VTS_02_1.VOB"), vts2_vob).unwrap();
+    disc
+}
+
+/// Authored DVD whose PCI menu button 1 carries an unsupported DVD VM opcode
+/// (`0xFF`) to verify explicit scoped refusal rather than silent no-op.
+#[allow(dead_code)]
+pub fn unsupported_vm_dvd_fixture(root: &Path) -> PathBuf {
+    let disc = disc_fixture(root);
+    let menu_path = disc.join("VIDEO_TS/VIDEO_TS.VOB");
+    let mut menu = fs::read(&menu_path).expect("read menu VOB");
+    // Patch Button 1 command at sector 0, PCI pkt + 0x8E + 10 -> 0xFF unsupported class/op.
+    let cmd_off = 21 + 0x8E + 10;
+    menu[cmd_off..cmd_off + 8].copy_from_slice(&[0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    fs::write(&menu_path, menu).expect("write patched menu VOB");
+    disc
 }

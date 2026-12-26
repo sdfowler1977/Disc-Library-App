@@ -2150,8 +2150,23 @@ fn interop_run(
 }
 
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
-    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
-    s.write_all(b).s()
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",
+        b.len()
+    );
+    let mut frame = Vec::with_capacity(header.len() + b.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(b);
+    s.write_all(&frame).s()?;
+    let _ = s.flush();
+    // RFC 7230 §6.6 graceful teardown: send FIN first and wait briefly for the
+    // peer to drain and close before closesocket(), avoiding Windows loopback
+    // WSAECONNRESET (10054) races under concurrent RPC traffic.
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 64];
+    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
+    Ok(())
 }
 type Subs = Mutex<std::collections::HashSet<String>>;
 /// Whether an endpoint is served right now.

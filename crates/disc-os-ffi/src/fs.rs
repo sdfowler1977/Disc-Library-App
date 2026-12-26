@@ -405,3 +405,98 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+/// Terminate a Windows child process and all of its descendants natively via
+/// `CreateToolhelp32Snapshot` + `TerminateProcess` (zero `taskkill.exe` spawn).
+#[cfg(windows)]
+pub fn kill_process_tree(root_pid: u32) {
+    use core::ffi::c_void;
+
+    if root_pid == 0 || root_pid == std::process::id() {
+        return;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE: *mut c_void = (-1isize) as *mut c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    // SAFETY: TH32CS_SNAPPROCESS enumerates process entries cleanly.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != INVALID_HANDLE {
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        // SAFETY: `entry.dw_size` is initialized to `size_of::<ProcessEntry32W>()`.
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: `snap` is a valid Toolhelp snapshot handle.
+        unsafe { CloseHandle(snap) };
+    }
+
+    let mut targets = vec![root_pid];
+    let mut cursor = 0usize;
+    while cursor < targets.len() {
+        let parent = targets[cursor];
+        cursor += 1;
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && pid != 0 && pid != std::process::id() && !targets.contains(&pid) {
+                targets.push(pid);
+            }
+        }
+    }
+
+    // Terminate descendants first, then root.
+    for pid in targets.into_iter().rev() {
+        // SAFETY: `OpenProcess` returns NULL on error; `CloseHandle` balances non-null handles.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn kill_process_tree(_root_pid: u32) {}

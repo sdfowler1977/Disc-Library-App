@@ -6603,8 +6603,11 @@ impl App {
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 30, bw + gap, 36)
             } else if self.operation.kind == "dvd_remote" && actions.len() > 5 {
-                let cols = actions.len().min(7);
-                (cols, 102, 36, 108, 44)
+                let usable = (width - 48).max(560);
+                let cols = actions.len().min(8);
+                let gap = 6;
+                let bw = ((usable - (cols as i32 - 1) * gap) / cols as i32).min(102);
+                (cols, bw, 36, bw + gap, 44)
             } else {
                 (5usize, 105, 36, 112, 44)
             };
@@ -6617,6 +6620,7 @@ impl App {
                 ("dvd_remote", "keymap") => "Keymap",
                 ("dvd_remote", "frame") => "Frame",
                 ("dvd_remote", "window") => "Window",
+                ("dvd_remote", "unload") => "Unload",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
                 ("output_projector", "configure") => "Configure",
