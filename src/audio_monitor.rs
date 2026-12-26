@@ -455,6 +455,12 @@ pub fn live_routing_snapshot() -> LiveMonitorRouting {
         .clone()
 }
 
+/// Read the active cue controls without copying the track table on every draw.
+pub fn live_level() -> Option<(f64, bool)> {
+    let routing = routing_cell().read().unwrap_or_else(|e| e.into_inner());
+    routing.running.then_some((routing.volume_db, routing.muted))
+}
+
 /// Update a single track's live monitoring mode in the authoritative live
 /// routing table (and running [`MonitorEngine`], if active), bumping
 /// [`routing_revision`] only when the track's mode actually changes.
@@ -502,6 +508,11 @@ pub fn set_live_track_mode(track: u64, mode: MonitorMode) {
 /// example when loading persisted studio settings before a recording starts).
 pub fn sync_routing_from_config(config: &MonitorConfig) {
     let mut guard = routing_cell().write().unwrap_or_else(|e| e.into_inner());
+    // A general settings reload must not replace a running session's explicit
+    // start parameters or subsequent edits. The pump publishes those changes.
+    if guard.running {
+        return;
+    }
     guard.default_mode = config.default_mode;
     guard.track_modes.clear();
     for track in &config.tracks {
@@ -509,7 +520,6 @@ pub fn sync_routing_from_config(config: &MonitorConfig) {
     }
     guard.volume_db = config.volume_db;
     guard.muted = config.muted;
-    guard.running = MONITOR_RUNNING.load(Ordering::Relaxed);
     let rev = ROUTING_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     guard.revision = rev;
 }
@@ -521,8 +531,8 @@ fn publish_routing(
     muted: bool,
     running: bool,
 ) {
-    MONITOR_RUNNING.store(running, Ordering::Relaxed);
     let mut guard = routing_cell().write().unwrap_or_else(|e| e.into_inner());
+    MONITOR_RUNNING.store(running, Ordering::Relaxed);
     guard.default_mode = default_mode;
     guard.track_modes.clear();
     for track in tracks {
@@ -1534,14 +1544,14 @@ fn run_monitor_pump(
     handle: Arc<LivePumpHandle>,
     chunk_ms: u32,
     initial_tone_frame: u64,
-) {
+) -> R<()> {
     let chunk_duration = Duration::from_millis(u64::from(chunk_ms.clamp(10, 40)));
     let chunk_frames =
         ((u64::from(handle.sample_rate) * u64::from(chunk_ms.clamp(10, 40))) / 1_000).max(64)
             as usize;
     let mut tone_frame = initial_tone_frame;
 
-    loop {
+    'pump: loop {
         let (maybe_chunk, keepalive) = {
             let queue = handle.ring.lock().unwrap_or_else(|e| e.into_inner());
             if queue.stop {
@@ -1584,11 +1594,24 @@ fn run_monitor_pump(
                 volume_db,
                 muted,
             );
-            let res = if adapted.is_empty() {
-                Ok(0)
+            // A capture callback can hand us seconds of PCM at once. Keep
+            // the resampler continuous, but check Stop between device writes.
+            // Synchronous writes have already been split by write_and_wait.
+            let block_samples = if chunk.apply_master {
+                chunk_frames * handle.channels as usize
             } else {
-                stream.write_i16_interleaved(&adapted)
+                adapted.len().max(1)
             };
+            let mut res = Ok(());
+            for block in adapted.chunks(block_samples) {
+                if handle.ring.lock().unwrap_or_else(|e| e.into_inner()).stop {
+                    break 'pump;
+                }
+                if let Err(error) = stream.write_i16_interleaved(block) {
+                    res = Err(error);
+                    break;
+                }
+            }
             handle
                 .stats
                 .frames_written
@@ -1650,7 +1673,7 @@ fn run_monitor_pump(
                 }
             };
             tone_frame = tone_frame.saturating_add(chunk_frames as u64);
-            stream.write_i16_interleaved(&samples)
+            stream.write_i16_interleaved(&samples).map(|_| ())
         };
 
         handle
@@ -1674,7 +1697,7 @@ fn run_monitor_pump(
         }
     }
 
-    let _ = stream.stop();
+    let result = stream.stop();
     handle
         .stats
         .frames_written
@@ -1683,7 +1706,8 @@ fn run_monitor_pump(
         .stats
         .underruns
         .store(stream.underruns(), Ordering::Relaxed);
-    *handle.stats.state.lock().unwrap_or_else(|e| e.into_inner()) = "stopped";
+    *handle.stats.state.lock().unwrap_or_else(|e| e.into_inner()) = stream.state();
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,7 +1719,7 @@ fn run_monitor_pump(
 pub struct MonitorEngine {
     config: MonitorConfig,
     pump: Option<Arc<LivePumpHandle>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<R<()>>>,
     running: bool,
     started_at: Option<Instant>,
 }
@@ -1796,9 +1820,7 @@ impl MonitorEngine {
         let chunk_ms = (self.config.buffer_ms / 2).clamp(10, 40);
         let worker = thread::Builder::new()
             .name("disc-audio-monitor-pump".into())
-            .spawn(move || {
-                run_monitor_pump(stream, thread_handle, chunk_ms, initial_tone_frame);
-            })
+            .spawn(move || run_monitor_pump(stream, thread_handle, chunk_ms, initial_tone_frame))
             .map_err(|error| format!("Could not start the monitoring pump thread: {error}"))?;
 
         self.started_at = Some(Instant::now());
@@ -1848,15 +1870,21 @@ impl MonitorEngine {
     }
 
     /// Stop the continuous pump thread immediately without draining buffered
-    /// audio, close the device, and report what it played.
+    /// audio, close the device, and report frames accepted by the device.
     pub fn stop(&mut self) -> Value {
+        self.stop_session().unwrap_or_else(|error| {
+            json!({"action": "stop", "running": false, "live": false, "state": "error", "error": error})
+        })
+    }
+
+    fn stop_session(&mut self) -> R<Value> {
         *active_pump_cell().write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(pump) = self.pump.as_ref() {
             pump.request_stop();
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let result = self.worker.take().map_or(Ok(()), |worker| {
+            worker.join().unwrap_or_else(|_| Err("The monitoring pump failed during playback".into()))
+        });
         let mut receipt = self.status();
         self.pump = None;
         self.running = false;
@@ -1867,10 +1895,11 @@ impl MonitorEngine {
             self.config.muted,
             false,
         );
+        result?;
         receipt["running"] = json!(false);
         receipt["live"] = json!(false);
         receipt["state"] = json!("stopped");
-        receipt
+        Ok(receipt)
     }
 
     /// The live status: the device, the level, the per-track routing, and the
@@ -2316,6 +2345,12 @@ pub const ACTIONS: [&str; 7] = [
 /// configuration is read from the input; the live session is kept in the
 /// process-wide cell so `--serve` and the GUI carry one monitor across calls.
 pub fn operation(input: &Value) -> R<Value> {
+    operation_with_fields(input, |_| true)
+}
+
+/// Settings fill missing configuration at startup. For a live level edit,
+/// only fields the caller actually supplied may change the current cue.
+pub(crate) fn operation_with_fields(input: &Value, requested: impl Fn(&str) -> bool) -> R<Value> {
     let action = input
         .get("action")
         .and_then(Value::as_str)
@@ -2354,7 +2389,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "stop" => {
             let mut cell = lock_live();
             match cell.as_mut() {
-                Some(engine) => Ok(engine.stop()),
+                Some(engine) => engine.stop_session(),
                 None => Ok(json!({
                     "action": "stop",
                     "running": false,
@@ -2421,36 +2456,39 @@ pub fn operation(input: &Value) -> R<Value> {
             }))
         }
         "set_volume" => {
-            let has_volume = input.get("volume_db").is_some_and(|value| !value.is_null());
-            let has_muted = input.get("muted").is_some_and(|value| !value.is_null());
+            // A settings-backed call can persist the effective level without
+            // supplying edits. A bare engine request still needs a level.
+            let has_volume = !input["volume_db"].is_null();
+            let has_muted = !input["muted"].is_null();
             if !has_volume && !has_muted {
                 return Err(
                     "The audio monitor volume change names neither a level nor a mute".into(),
                 );
             }
-            let volume_db = check_volume_db(
-                "monitor volume",
-                optional_f64(input, "volume_db", config.volume_db)?,
-            )?;
-            let muted = optional_bool(input, "muted", config.muted)?;
             let mut cell = lock_live();
-            if let Some(engine) = cell.as_mut().filter(|e| e.running()) {
-                engine.config_mut().volume_db = volume_db;
-                engine.config_mut().muted = muted;
+            let level = if let Some(engine) = cell.as_mut().filter(|e| e.running()) {
+                if has_volume && requested("volume_db") {
+                    engine.config_mut().volume_db = config.volume_db;
+                }
+                if has_muted && requested("muted") {
+                    engine.config_mut().muted = config.muted;
+                }
                 engine.sync_live_params();
+                &engine.config
             } else {
                 publish_routing(
                     config.default_mode,
                     &config.tracks,
-                    volume_db,
-                    muted,
+                    config.volume_db,
+                    config.muted,
                     false,
                 );
-            }
+                &config
+            };
             Ok(json!({
                 "action": "set_volume",
-                "volume_db": volume_db,
-                "muted": muted,
+                "volume_db": level.volume_db,
+                "muted": level.muted,
             }))
         }
         "status" => {

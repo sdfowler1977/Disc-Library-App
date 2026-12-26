@@ -18,14 +18,15 @@ use audio_monitor::{Bus, MonitorConfig, MonitorMode, TrackConfig, TrackSource};
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 static LIVE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A fresh folder inside the project work tree, removed when the guard drops.
+/// A fresh folder in the test output directory, removed when the guard drops.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let path = Path::new(env!("CARGO_BIN_EXE_disc-library"))
+            .parent()
+            .expect("the test binary has a parent directory")
             .join("audio-monitor-output-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -1009,9 +1010,6 @@ fn module_strict_parsing_rejects_malformed_inputs() {
             json!({"action": "start", "duration_ms": 5}),
             "playback must sit between 10 and 60000 milliseconds",
         ),
-        // A merged CLI request always carries a level from the built-in
-        // audio.monitoring_volume_db default, so this refusal is the
-        // module's own.
         (
             json!({"action": "set_volume"}),
             "names neither a level nor a mute",
@@ -1156,8 +1154,50 @@ fn served_tools_list_and_call_drive_the_monitor() {
     let null_input = post(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audio_monitor","arguments":{"input":null}}}).to_string());
     assert_eq!(null_input["result"]["isError"], json!(true), "{null_input}");
 
+    // A live start can override both saved controls. Neither a partial edit
+    // nor a rejected request may restore the other control's stale default.
+    let call = |input: Value| {
+        let reply = post(&json!({
+            "jsonrpc":"2.0", "id":6, "method":"tools/call",
+            "params":{"name":"audio_monitor", "arguments":{"input":input}}
+        }).to_string());
+        reply["result"].clone()
+    };
+    let saved = call(json!({"action":"set_volume", "volume_db":-6.0, "muted":false}));
+    let start = call(json!({
+        "action":"start", "duration_ms":1500, "buffer_ms":4000,
+        "volume_db":-31.0, "muted":true
+    }));
+    let trim = call(json!({"action":"set_volume", "volume_db":-12.0}));
+    let invalid = call(json!({"action":"set_volume", "volume_db":200}));
+    let status = call(json!({"action":"status"}));
+    let before = Instant::now();
+    let stop = call(json!({"action":"stop"}));
+    let elapsed = before.elapsed();
+    let restart = call(json!({"action":"start", "duration_ms":50, "volume_db":-24.0}));
+    let unmute = call(json!({"action":"set_volume", "muted":false}));
+    let current = call(json!({"action":"set_volume"}));
+    let end = call(json!({"action":"stop"}));
     server.kill().expect("the serve process is stopped");
     let _ = server.wait();
+
+    for result in [&saved, &start, &trim, &status, &stop, &restart, &unmute, &current, &end] {
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    assert_eq!(start["structuredContent"]["running"], true);
+    assert_eq!(trim["structuredContent"]["muted"], true);
+    assert_eq!(invalid["isError"], true);
+    assert_eq!(status["structuredContent"]["running"], true);
+    assert_eq!(status["structuredContent"]["volume_db"], -12.0);
+    assert_eq!(status["structuredContent"]["muted"], true);
+    assert_eq!(stop["structuredContent"]["state"], "stopped");
+    assert!(elapsed < Duration::from_secs(1), "stop took {elapsed:?}");
+    assert_eq!(restart["structuredContent"]["muted"], true);
+    assert_eq!(unmute["structuredContent"]["volume_db"], -24.0);
+    assert_eq!(unmute["structuredContent"]["muted"], false);
+    assert_eq!(current["structuredContent"], unmute["structuredContent"]);
+    assert_eq!(saved_audio_monitor(&data)["volume_db"], -24.0);
+    assert_eq!(saved_audio_monitor(&data)["muted"], false);
 }
 
 #[test]
@@ -1859,6 +1899,8 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
         channels: u32,
         frames: u64,
         fail_writes: bool,
+        fail_stop: bool,
+        live_write: Option<std::sync::mpsc::SyncSender<u64>>,
         #[allow(dead_code)]
         drain_called: Arc<AtomicBool>,
         stop_called: Arc<AtomicBool>,
@@ -1871,6 +1913,12 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
             }
             let ch = self.channels.max(1) as usize;
             let f = (samples.len() / ch) as u64;
+            if let Some(tx) = &self.live_write {
+                if samples.first() == Some(&12_000) {
+                    let _ = tx.try_send(f);
+                    std::thread::sleep(Duration::from_secs_f64(f as f64 / self.rate as f64));
+                }
+            }
             self.frames += f;
             Ok(f)
         }
@@ -1881,6 +1929,9 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
         }
         fn stop(&mut self) -> Result<(), String> {
             self.stop_called.store(true, Ordering::SeqCst);
+            if self.fail_stop {
+                return Err("device refused stop".into());
+            }
             self.stopped = true;
             Ok(())
         }
@@ -1927,6 +1978,8 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
         channels: 2,
         frames: 0,
         fail_writes: false,
+        fail_stop: false,
+        live_write: None,
         drain_called: Arc::clone(&drain_called),
         stop_called: Arc::clone(&stop_called),
         stopped: false,
@@ -1966,6 +2019,8 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
         channels: 2,
         frames: 0,
         fail_writes: true,
+        fail_stop: false,
+        live_write: None,
         drain_called: Arc::clone(&err_drain),
         stop_called: Arc::clone(&err_stop),
         stopped: false,
@@ -1990,7 +2045,39 @@ fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
         "error-recovery stop must return immediately (elapsed={err_elapsed:?})"
     );
 
-    // 3. Real OS PCM device probe (reproducing the 4000 ms buffer / 1500 ms
+    // A large live capture block must also be interruptible while the device
+    // is consuming it. A failed device stop must reach the caller after cleanup.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let paced = Box::new(SlowDrainPcm {
+        rate: 48_000,
+        channels: 2,
+        frames: 0,
+        fail_writes: false,
+        fail_stop: true,
+        live_write: Some(tx),
+        drain_called: Arc::clone(&drain_called),
+        stop_called: Arc::clone(&stop_called),
+        stopped: false,
+    });
+    let mut live = audio_monitor::MonitorEngine::new(MonitorConfig {
+        buffer_ms: 4_000,
+        ..MonitorConfig::default()
+    });
+    live.start_with_stream(paced, 0).unwrap();
+    assert!(audio_monitor::push_live_monitor_pcm(48_000, 2, &vec![12_000; 144_000]));
+    let first_frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let before = Instant::now();
+    let error = live.stop();
+    assert!(before.elapsed() < Duration::from_millis(750));
+    assert!((1..=1_920).contains(&first_frames), "{first_frames}");
+    assert!(!drain_called.load(Ordering::SeqCst));
+    assert_eq!(error["state"], "error");
+    assert_eq!(error["error"], "device refused stop");
+    assert!(!live.running());
+    assert_eq!(audio_monitor::live_level(), None);
+    assert!(!audio_monitor::push_live_monitor_pcm(48_000, 2, &[0, 0]));
+
+    // Real OS PCM device probe (reproducing the 4000 ms buffer / 1500 ms
     //    burst stop latency scenario): immediate stop must drop queued frames
     //    instead of blocking for the buffered duration.
     if !audio_monitor::enumerate_devices().is_empty() {

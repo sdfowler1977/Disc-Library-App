@@ -4778,8 +4778,15 @@ impl OperationPanel {
         }
     }
     fn effective_bool(&self, key: &str) -> bool {
-        self.fields.get(key).map(|value| value == "true")
-            .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
+        if let Some(value) = self.fields.get(key) {
+            return value == "true";
+        }
+        if self.kind == "audio_monitor" && self.action == "set_volume" && key == "muted" {
+            if let Some((_, muted)) = crate::audio_monitor::live_level() {
+                return muted;
+            }
+        }
+        self.bool_defaults.get(key).copied().unwrap_or(false)
     }
     fn field(&self, key: &str) -> &str {
         match key {
@@ -5804,9 +5811,10 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for key in ["muted"] {
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(false));
-                }
+                self.operation.bool_defaults.insert(
+                    "muted".into(),
+                    configured["muted"].as_bool().unwrap_or(false),
+                );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "output_projector" {
@@ -6192,7 +6200,14 @@ impl App {
     fn operation_field(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, key: &str, label: &str) {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
-        let value = self.operation.field(key).to_string();
+        let mut value = self.operation.field(key).to_string();
+        if !active && value.is_empty() && self.operation.kind == "audio_monitor"
+            && self.operation.action == "set_volume" && key == "volume_db"
+        {
+            if let Some((volume, _)) = crate::audio_monitor::live_level() {
+                value = format!("{volume} dB");
+            }
+        }
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -6249,6 +6264,14 @@ impl App {
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == "audio_monitor" && v["action"] == "set_volume" {
+                            // The persisted result becomes the editable default. Do not
+                            // replay a previous edit over a later live level change.
+                            self.operation.bool_defaults.insert("muted".into(), v["muted"] == true);
+                            self.operation.fields.remove("muted");
+                            self.operation.fields.remove("volume_db");
+                            self.operation.dynamic_editing.clear();
+                        }
                         self.operation.last_response = Some(v.clone());
                         let job = v["jobs"]
                             .as_array()
@@ -6799,6 +6822,7 @@ impl App {
                     0,
                 );
             } else if kind == "bool" {
+                let enabled = self.operation.effective_bool(key);
                 self.btn(
                     c,
                     fx,
@@ -6809,14 +6833,10 @@ impl App {
                     &format!(
                         "{}: {}{}",
                         key.replace('_', " "),
-                        self.operation.effective_bool(key),
+                        enabled,
                         if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
                     ),
-                    if self.operation.effective_bool(key) {
-                        2
-                    } else {
-                        0
-                    },
+                    if enabled { 2 } else { 0 },
                 );
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
@@ -12863,6 +12883,67 @@ mod operation_tests {
             peak > 1000,
             "unmuted render_monitor must produce audible signal overriding persisted muted=true (peak={peak})"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn audio_monitor_live_controls_follow_the_pump_across_saved_defaults_and_reloads() {
+        let _guard = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("monitor-live-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        app.action("op:action:set_volume").unwrap();
+        app.action("op:field:volume_db").unwrap();
+        app.input("-6");
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["muted"], false);
+
+        // Use the system's null PCM for silent, device-independent UI exercise.
+        app.action("op:action:start").unwrap();
+        for (field, value) in [("device", "null"), ("volume_db", "-31"), ("duration_ms", "40")] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:toggle:muted").unwrap();
+        execute(&mut app, &mut canvas);
+        struct Session;
+        impl Drop for Session {
+            fn drop(&mut self) {
+                let _ = crate::audio_monitor::operation(&serde_json::json!({"action":"stop"}));
+            }
+        }
+        let _session = Session;
+        assert_eq!(crate::audio_monitor::live_level(), Some((-31.0, true)), "{}", app.operation.result);
+
+        app.reload_studio_settings_from_disk().unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        app.action("op:action:set_volume").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.effective_bool("muted"));
+        let toggle = app.hits.iter().find(|hit| hit.action == "op:toggle:muted").unwrap();
+        app.hover = (toggle.x + toggle.w / 2, toggle.y + toggle.h / 2);
+        let selected = app.hits[app.at().expect("visible mute target")].action.clone();
+        assert_eq!(selected, "op:toggle:muted");
+        app.action(&selected).unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(crate::audio_monitor::live_level(), Some((-31.0, false)));
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["volume_db"], -31.0);
+
+        // A change from another surface must survive the next UI trim.
+        crate::engine_cli::operation("audio_monitor", r#"{"action":"set_volume","muted":true}"#).unwrap();
+        assert!(app.operation.effective_bool("muted"));
+        app.action("op:field:volume_db").unwrap();
+        app.input("-12");
+        execute(&mut app, &mut canvas);
+        assert_eq!(crate::audio_monitor::live_level(), Some((-12.0, true)));
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["muted"], true);
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["state"], "stopped");
+        assert_eq!(crate::audio_monitor::live_level(), None);
     }
 
     #[test]

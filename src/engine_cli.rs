@@ -5873,6 +5873,10 @@ pub fn gui_disc_mastering(
 }
 
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
+    resolve_operation_input(name, input, gui).map(|(fields, _)| fields)
+}
+
+fn resolve_operation_input(name: &str, input: &str, gui: bool) -> R<(Value, Vec<String>)> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -5935,12 +5939,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    // The request keys the caller named, kept because the GUI path consumes
-    // the request map before the settings merge: for an operation whose
-    // saved settings are defaults rather than redirects, a field the panel
-    // names itself must survive the merge.
+    // The GUI consumes the request before the settings merge. Live monitor
+    // edits also need to distinguish requested fields from saved defaults
+    // when they reach the pump, regardless of the calling surface.
     let named_request_keys: Vec<String> =
-        if gui && matches!(name, "restore_presets" | "audio_monitor") {
+        if name == "audio_monitor" || (gui && name == "restore_presets") {
             explicit.keys().cloned().collect()
         } else {
             Vec::new()
@@ -6218,7 +6221,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
-    Ok(Value::Object(fields))
+    Ok((Value::Object(fields), named_request_keys))
 }
 
 /// The saved delivery settings the encoder tuning and codec widget
@@ -6513,7 +6516,7 @@ fn live_layout_context(
 
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
-    let x = operation_input(name, input, gui)?;
+    let (x, requested) = resolve_operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -6573,6 +6576,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "audio_monitor" if x["action"] == "set_volume" => {
+            audio_monitor::operation_with_fields(&x, |key| requested.iter().any(|k| k == key))
+        }
         "audio_monitor" => audio_monitor::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
