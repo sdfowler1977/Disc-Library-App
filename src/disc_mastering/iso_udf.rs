@@ -1943,7 +1943,7 @@ fn write_tree_image(
         out.seek(SeekFrom::Start(0))
             .map_err(|e| format!("Seek failed: {e}"))?;
         let chunk_cap = crate::memory_budget::delivery_chunk_bytes(
-            &crate::memory_budget::shared_policy(),
+            &crate::memory_budget::shared_system_policy(),
             1024 * 1024,
         )
         .max(SECTOR_SIZE);

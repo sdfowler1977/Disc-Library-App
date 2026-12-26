@@ -262,6 +262,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {
+                "controls" if name == "photo_slideshow" => continue,
+                "images" if name == "photo_slideshow" => {
+                    props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
+                        {"type":"string","minLength":1},
+                        {"type":"object","required":["path"],"additionalProperties":false,
+                         "properties":{"path":{"type":"string","minLength":1},"duration_ms":{"type":"integer","minimum":1}}}
+                    ]}})
+                }
                 "text_file" => props["text"] = json!({"type":"string"}),
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
@@ -432,7 +440,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["head_switch"] = json!({"type":["number","string"]});
                 props["hum"] = json!({"type":["number","string"]});
                 props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
-                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss", "wow_flutter"] {
                     props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
                 }
                 props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
