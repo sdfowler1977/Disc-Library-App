@@ -3773,7 +3773,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "vhs_restore",
-        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, hum, hiss, clicks, dc)",
+        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, tbc, hum, hiss, wow flutter, clicks, dc)",
         r#"{}"#,
     ),
     (
@@ -3823,7 +3823,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("ab_compare.cfr", "Force constant frame rate output on comparison video export", ValueType::Bool, Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.keyframe_interval", "Comparison video keyframe interval in frames (zero auto, one for all-intra)", ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.preset", "Comparison video encoder preset", ValueType::Text, Unit::Choice, SettingValue::Text("balanced".into()), Rule::Choice(&["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]), BOTH_MODES, 2));
-    entries.push(descriptor("ab_compare.profile", "Comparison video bitstream profile", ValueType::Text, Unit::Choice, SettingValue::Text("high".into()), Rule::Choice(&["baseline", "main", "high", "main10", "high422", "high444"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.profile", "Comparison video H.264 bitstream profile (baseline, main, high)", ValueType::Text, Unit::Choice, SettingValue::Text("high".into()), Rule::Choice(&["baseline", "main", "high"]), BOTH_MODES, 2));
     entries.push(descriptor(
         "burn.write_speed",
         "Optical write speed (zero for maximum)",

@@ -1953,7 +1953,7 @@ fn validate_ab_compare_option_fields(
         ),
         (
             "profile",
-            &["baseline", "main", "high", "main10", "high422", "high444"][..],
+            &["baseline", "main", "high"][..],
         ),
     ] {
         if let Some(val) = fields.get(field) {

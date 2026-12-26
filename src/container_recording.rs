@@ -35,7 +35,7 @@ use crate::media_pipeline::{
     compute::ComputeTopology,
     h264::{
         plan_two_pass_rate_control, EncoderPreference as H264Pref, EnhancementMode,
-        H264EncoderConfig, Pass1FrameStats, RateControlMode, RealH264Encoder, TextureCleanup,
+        H264EncoderConfig, H264Profile, Pass1FrameStats, RateControlMode, RealH264Encoder,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     prores::{ProResEncoder, ProResProfile},
@@ -228,6 +228,11 @@ pub struct ContainerEncodeReport {
     pub container: String,
     pub video_codec: String,
     pub rate_control: String,
+    pub profile: String,
+    pub profile_idc: Option<u8>,
+    pub preset: String,
+    pub sample_bit_depth: u8,
+    pub high_depth_preserved: bool,
     pub multipass: String,
     pub passes_executed: u8,
     pub pass1_width: Option<usize>,
@@ -1434,6 +1439,7 @@ pub struct ContainerMediaSink {
     video_coder: VideoCoder,
     two_pass: Option<TwoPassState>,
     total_video_bytes: u64,
+    high_depth_frames_encoded: bool,
     audio_coder: Option<AudioCoder>,
     extra_audio: Vec<ExtraAudioTrackState>,
     topology: ComputeTopology,
@@ -1661,9 +1667,11 @@ impl ContainerMediaSink {
                     } else {
                         options.bframes
                     };
-                    hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
-                    hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
+                    let rc_norm = options.rate_control.trim().to_ascii_lowercase();
+                    hcfg.rate_control = match rc_norm.as_str() {
                         "cbr" => RateControlMode::Cbr,
+                        "vbr" | "" => RateControlMode::Vbr,
+                        "abr" => RateControlMode::Abr,
                         "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
                         },
@@ -1672,28 +1680,60 @@ impl ContainerMediaSink {
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
-                            RateControlMode::Cqp { qp: 4 }
+                            hcfg.qp_max = 0;
+                            RateControlMode::Lossless
                         }
-                        _ => RateControlMode::Vbr,
+                        other => {
+                            return Err(format!(
+                                "Unsupported H.264 rate_control {other:?}; expected one of vbr, cbr, abr, crf, cqp, lossless"
+                            ));
+                        }
                     };
-                    match options.preset.to_ascii_lowercase().as_str() {
-                        "ultrafast" | "low_latency" => {
-                            hcfg.max_ref_frames = 1;
-                        }
-                        "quality" | "max_quality" => {
-                            hcfg.max_ref_frames = 2;
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Grain;
-                                hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                    let prof_norm = options.profile.trim().to_ascii_lowercase();
+                    let resolved_profile = if hcfg.rate_control == RateControlMode::Lossless {
+                        match prof_norm.as_str() {
+                            "high" | "high444" | "" => H264Profile::High444Predictive,
+                            "baseline" | "main" => {
+                                return Err(format!(
+                                    "H.264 lossless (QP=0 transform bypass) requires High 4:4:4 Predictive (profile_idc=244) and cannot be combined with profile {prof_norm:?}"
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "H.264 lossless encoder emits 8-bit 4:2:0 High 4:4:4 Predictive (profile_idc=244); profile {other:?} is unsupported"
+                                ));
                             }
                         }
-                        _ => {
-                            if options.psycho_visual {
-                                hcfg.texture_cleanup = TextureCleanup::Balanced;
+                    } else {
+                        match prof_norm.as_str() {
+                            "baseline" => H264Profile::Baseline,
+                            "main" => H264Profile::Main,
+                            "high" | "" => H264Profile::High,
+                            "main10" | "high422" | "high444" => {
+                                return Err(format!(
+                                    "H.264 encoder emits 8-bit 4:2:0 bitstreams (baseline, main, high, or lossless High 4:4:4 Predictive); profile {prof_norm:?} is unsupported on H.264 (use ProRes 422 for 10-bit 4:2:2 mezzanine)"
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unsupported H.264 profile {other:?}; expected one of baseline, main, high"
+                                ));
                             }
                         }
+                    };
+                    hcfg.profile = Some(resolved_profile);
+                    hcfg.use_cabac = resolved_profile.use_cabac();
+                    hcfg.apply_preset(&options.preset, options.psycho_visual)?;
+                    if options.video_codec == RecordingVideoCodec::H264Intra
+                        || resolved_profile == H264Profile::Baseline
+                        || hcfg.rate_control == RateControlMode::Lossless
+                        || hcfg.zero_latency
+                    {
+                        hcfg.b_frames = 0;
                     }
-                    if want_two_pass {
+                    if resolved_profile == H264Profile::Baseline {
+                        hcfg.max_ref_frames = 1;
+                    } else if want_two_pass {
                         hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
                         hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     }
@@ -2014,6 +2054,7 @@ impl ContainerMediaSink {
             video_coder,
             two_pass,
             total_video_bytes: 0,
+            high_depth_frames_encoded: false,
             audio_coder,
             extra_audio,
             topology,
@@ -2514,6 +2555,136 @@ impl ContainerMediaSink {
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
 
+    /// Encode and mux one top-down 16-bit RGBA frame (`width * height` pixels of
+    /// `[R, G, B, A]`), preserving >8-bit source precision directly into 10-bit
+    /// 4:2:2 ProRes mezzanine streams without intermediate 8-bit quantization.
+    pub fn push_rgba16(&mut self, rgba16: &[[u16; 4]]) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels {
+            return Err(format!(
+                "Picture has invalid RGBA16 pixel length {} (expected {})",
+                rgba16.len(),
+                pixels
+            ));
+        }
+        if matches!(self.video_coder, VideoCoder::ProRes(_)) {
+            let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            let pts_ms = pts_us / 1_000;
+            let split_due = self.segment_frames > 0
+                && (self.split_requested()
+                    || match self.options.split_mode.as_str() {
+                        "time" if self.options.split_minutes > 0 => {
+                            pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                        }
+                        "size" if self.options.split_megabytes > 0 => {
+                            self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                        }
+                        _ => false,
+                    });
+            if split_due {
+                self.rotate_segment()?;
+            }
+            let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            self.force_keyframe_next = false;
+            let sample_bytes = match &mut self.video_coder {
+                VideoCoder::ProRes(enc) => {
+                    let au = enc.encode_rgba16(&self.topology, rgba16)?;
+                    self.last_hevc_sample = Some(au.clone());
+                    au
+                }
+                _ => unreachable!(),
+            };
+            self.high_depth_frames_encoded = true;
+            return self.write_video_sample_to_backend(
+                &sample_bytes,
+                true,
+                seg_pts_us,
+                self.options.fps.1,
+            );
+        }
+        let mut bgra = Vec::with_capacity(pixels * 4);
+        for &[r, g, b, a] in rgba16 {
+            bgra.push(((u32::from(b) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(g) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(r) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(a) * 255 + 32767) / 65535) as u8);
+        }
+        self.push_bgra(&bgra)
+    }
+
+    /// Encode and mux one top-down 16-bit RGBA frame with explicit VFR timing,
+    /// preserving >8-bit source precision directly into 10-bit 4:2:2 ProRes.
+    pub fn push_rgba16_vfr(&mut self, rgba16: &[[u16; 4]], pts_us: u64, duration_us: u64) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels {
+            return Err(format!(
+                "Picture has invalid RGBA16 pixel length {} (expected {})",
+                rgba16.len(),
+                pixels
+            ));
+        }
+        if matches!(self.video_coder, VideoCoder::ProRes(_)) {
+            let split_due = self.segment_frames > 0
+                && (self.split_requested()
+                    || match self.options.split_mode.as_str() {
+                        "time" if self.options.split_minutes > 0 => {
+                            self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
+                        }
+                        "size" if self.options.split_megabytes > 0 => {
+                            self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                        }
+                        _ => false,
+                    });
+            if split_due {
+                self.rotate_segment()?;
+            }
+            let clamped_dur_us = duration_us.max(1_000);
+            let seg_pts_us = if self.segment_index == 1 {
+                pts_us
+            } else {
+                self.vfr_total_us
+            };
+            let duration_90k = ((u128::from(clamped_dur_us) * 90_000 + 500_000) / 1_000_000)
+                .clamp(1, u128::from(u32::MAX)) as u32;
+            self.force_keyframe_next = false;
+            let sample_bytes = match &mut self.video_coder {
+                VideoCoder::ProRes(enc) => {
+                    let au = enc.encode_rgba16(&self.topology, rgba16)?;
+                    self.last_hevc_sample = Some(au.clone());
+                    au
+                }
+                _ => unreachable!(),
+            };
+            self.high_depth_frames_encoded = true;
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            return self.write_video_sample_to_backend(
+                &sample_bytes,
+                true,
+                seg_pts_us,
+                duration_90k,
+            );
+        }
+        let mut bgra = Vec::with_capacity(pixels * 4);
+        for &[r, g, b, a] in rgba16 {
+            bgra.push(((u32::from(b) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(g) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(r) * 255 + 32767) / 65535) as u8);
+            bgra.push(((u32::from(a) * 255 + 32767) / 65535) as u8);
+        }
+        self.push_bgra_vfr(&bgra, pts_us, duration_us)
+    }
+
     /// Encode and mux one top-down BGRA8888 frame (`width * height * 4` bytes).
     pub fn push_bgra(&mut self, bgra: &[u8]) -> R<()> {
         let pixels = self
@@ -2751,7 +2922,7 @@ impl ContainerMediaSink {
                 (idr, true)
             }
             VideoCoder::ProRes(enc) => {
-                let au = enc.encode_yuv420p(&self.topology, &y, &u, &v)?;
+                let au = enc.encode_bgra(&self.topology, bgra)?;
                 self.last_hevc_sample = Some(au.clone());
                 (au, true)
             }
@@ -3487,6 +3658,19 @@ impl ContainerMediaSink {
         } else {
             self.options.keyframe_interval_frames.max(1)
         };
+        let (emitted_profile, emitted_profile_idc, sample_bit_depth) = match &self.video_coder {
+            VideoCoder::H264(enc) => {
+                let p = enc.profile();
+                (p.key().to_owned(), Some(p.profile_idc()), 8u8)
+            }
+            VideoCoder::ProRes(enc) => (
+                enc.profile.compressor_name().to_owned(),
+                None,
+                10u8,
+            ),
+            VideoCoder::Hevc(_) => ("main".to_owned(), None, 8u8),
+            VideoCoder::Vp8(_) => ("vp8".to_owned(), None, 8u8),
+        };
         Ok(ContainerEncodeReport {
             container: self.options.container.key().to_owned(),
             video_codec: if self.options.container == RecordingContainer::WebM {
@@ -3495,6 +3679,11 @@ impl ContainerMediaSink {
                 self.options.video_codec.key().to_owned()
             },
             rate_control: self.options.rate_control.clone(),
+            profile: emitted_profile,
+            profile_idc: emitted_profile_idc,
+            preset: self.options.preset.clone(),
+            sample_bit_depth,
+            high_depth_preserved: self.high_depth_frames_encoded && sample_bit_depth > 8,
             multipass: if passes_executed == 2 {
                 self.options.multipass.clone()
             } else {
@@ -6308,6 +6497,152 @@ mod tests {
         let video = tracks.iter().find(|t| t.is_video()).unwrap();
         assert_eq!(video.sizes.len(), 4);
         assert_eq!(video.sync_samples.len(), 4, "H.264 All-Intra must mark every frame as sync sample");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truthful_h264_controls_and_10bit_prores_rgba16_precision() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-controls-precision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Baseline/Main/High emit matching SPS profile_idc (66/77/100) in MP4 avcC.
+        for (prof, exp_idc) in [("baseline", 66u8), ("main", 77u8), ("high", 100u8)] {
+            let out = dir.join(format!("prof_{prof}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (25, 1),
+                2000,
+                None,
+            );
+            opts.profile = prof.to_owned();
+            opts.rate_control = "abr".to_owned();
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+            sink.push_bgra(&test_frame_bgra(64, 48, 0)).unwrap();
+            sink.push_bgra(&test_frame_bgra(64, 48, 1)).unwrap();
+            let rep = sink.finish_with_report().unwrap();
+            assert_eq!(rep.profile, prof);
+            assert_eq!(rep.profile_idc, Some(exp_idc));
+            assert_eq!(rep.rate_control, "abr");
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(
+                video.avcc_record.get(1).copied(),
+                Some(exp_idc),
+                "MP4 avcC profile_idc mismatch for {prof}"
+            );
+        }
+
+        // 2. True H.264 lossless emits profile_idc=244 and decodes bit-exact YUV420p.
+        let ll_out = dir.join("lossless.mp4");
+        let mut ll_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (25, 1),
+            4000,
+            None,
+        );
+        ll_opts.rate_control = "lossless".to_owned();
+        let mut ll_sink = ContainerMediaSink::create(&ll_out, ll_opts).unwrap();
+        let y_in: Vec<u8> = (0..64 * 48).map(|i| ((i * 13 + 7) % 256) as u8).collect();
+        let u_in: Vec<u8> = (0..32 * 24).map(|i| ((i * 5 + 31) % 256) as u8).collect();
+        let v_in: Vec<u8> = (0..32 * 24).map(|i| ((i * 11 + 61) % 256) as u8).collect();
+        ll_sink.push_yuv420p(&y_in, &u_in, &v_in).unwrap();
+        let ll_rep = ll_sink.finish_with_report().unwrap();
+        assert_eq!(ll_rep.profile_idc, Some(244));
+        assert_eq!(ll_rep.rate_control, "lossless");
+        let tracks = crate::media_pipeline::mp4::read_tracks(&ll_out).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(video.avcc_record.get(1).copied(), Some(244));
+        let mut file = std::fs::File::open(&ll_out).unwrap();
+        let mut sample = vec![0u8; video.sizes[0] as usize];
+        file.seek(SeekFrom::Start(video.offsets[0])).unwrap();
+        file.read_exact(&mut sample).unwrap();
+        let mut dec = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+        let decoded = dec.decode_avcc_sample(&sample).unwrap();
+        assert_eq!(decoded.y, y_in);
+        assert_eq!(decoded.u, u_in);
+        assert_eq!(decoded.v, v_in);
+
+        // 3. Unimplemented H.264 profiles & invalid controls are strictly refused.
+        for bad_prof in ["main10", "high422", "high444"] {
+            let p = dir.join(format!("bad_{bad_prof}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (25, 1),
+                2000,
+                None,
+            );
+            opts.profile = bad_prof.to_owned();
+            assert!(ContainerMediaSink::create(&p, opts).is_err(), "{bad_prof} must be rejected");
+            assert!(!p.exists());
+        }
+        {
+            let p = dir.join("bad_ll_baseline.mp4");
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (25, 1),
+                2000,
+                None,
+            );
+            opts.rate_control = "lossless".to_owned();
+            opts.profile = "baseline".to_owned();
+            assert!(ContainerMediaSink::create(&p, opts).is_err());
+            assert!(!p.exists());
+        }
+
+        // 4. High-depth push_rgba16 into 10-bit ProRes 422 HQ distinguishes two 16-bit
+        // greys (32770 vs 33020) that both quantize to the exact same 8-bit value 128!
+        let pr_mov = dir.join("high_depth_prores.mov");
+        let mut pr_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::QuickTime,
+            64,
+            32,
+            (25, 1),
+            12_000,
+            None,
+        );
+        pr_opts.video_codec = RecordingVideoCodec::ProRes422Hq;
+        let mut pr_sink = ContainerMediaSink::create(&pr_mov, pr_opts).unwrap();
+        let mut rgba16 = vec![[0u16, 0, 0, u16::MAX]; 64 * 32];
+        for row in 0..32 {
+            for col in 0..64 {
+                let val = if col < 32 { 32770u16 } else { 33020u16 };
+                rgba16[row * 64 + col] = [val, val, val, u16::MAX];
+            }
+        }
+        pr_sink.push_rgba16(&rgba16).unwrap();
+        let pr_rep = pr_sink.finish_with_report().unwrap();
+        assert_eq!(pr_rep.sample_bit_depth, 10);
+        assert!(pr_rep.high_depth_preserved);
+        let tracks = crate::media_pipeline::mp4::read_tracks(&pr_mov).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        let mut f = std::fs::File::open(&pr_mov).unwrap();
+        let mut au = vec![0u8; video.sizes[0] as usize];
+        f.seek(SeekFrom::Start(video.offsets[0])).unwrap();
+        f.read_exact(&mut au).unwrap();
+        let dec16 = crate::media_pipeline::prores::decode_frame_rgba16(&au).unwrap();
+        let left_y10 = dec16.y10[16 * 64 + 16];
+        let right_y10 = dec16.y10[16 * 64 + 48];
+        assert!(
+            right_y10 > left_y10 + 1,
+            "10-bit ProRes must preserve sub-8-bit step: left_y10={left_y10}, right_y10={right_y10}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

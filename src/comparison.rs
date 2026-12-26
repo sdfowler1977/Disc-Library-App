@@ -73,7 +73,7 @@ const PRESET_CHOICES: [&str; 6] = [
     "max_quality",
     "low_latency",
 ];
-const PROFILE_CHOICES: [&str; 6] = ["baseline", "main", "high", "main10", "high422", "high444"];
+const PROFILE_CHOICES: [&str; 3] = ["baseline", "main", "high"];
 
 #[derive(Clone, Debug)]
 struct VideoExportSettings {
@@ -164,6 +164,17 @@ fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
     };
     let preset = choice_of(x, "preset", "balanced", &PRESET_CHOICES)?;
     let profile = choice_of(x, "profile", "high", &PROFILE_CHOICES)?;
+    if rate_control == "lossless"
+        && matches!(
+            video_codec,
+            RecordingVideoCodec::H264 | RecordingVideoCodec::H264Intra
+        )
+        && matches!(profile.as_str(), "baseline" | "main")
+    {
+        return Err(format!(
+            "H.264 lossless (QP=0 transform bypass) requires High 4:4:4 Predictive (profile_idc=244) and cannot be combined with profile {profile:?}"
+        ));
+    }
     Ok(VideoExportSettings {
         video_codec,
         rate_control,

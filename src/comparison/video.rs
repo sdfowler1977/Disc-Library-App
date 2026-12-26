@@ -790,9 +790,7 @@ fn load_matroska_video(
     } else {
         video_rate(2, track.default_duration)?
     };
-    let mut emit = |w, h, rgb: &[u8], b: &BudgetGuard| {
-        video_output(&mut output, path, w, h, nominal)?.push_picture(rgb, b)
-    };
+    let is_prores = matches!(decoder, VideoDecoder::ProRes);
     video_elements(file, root, |file, seg| {
         if seg.id != 0x18538067 {
             return Ok(());
@@ -881,17 +879,46 @@ fn load_matroska_video(
                             .ok_or("Matroska timestamp overflow")?,
                         &live.with_reserved(decoder.resident_bytes(), "Matroska decoder")?,
                     )?;
-                    decoder.push(
-                        part,
-                        &live.with_reserved(clock.bytes(), "Matroska clock")?,
-                        &mut emit,
-                    )?;
+                    if is_prores {
+                        let decoded = crate::media_pipeline::prores::decode_frame_rgba16(part)?;
+                        let live_dec = live.with_reserved(
+                            clock.bytes().saturating_add(
+                                (decoded.rgb24.capacity() + decoded.rgba16.capacity() * 8) as u64,
+                            ),
+                            "Matroska ProRes high-depth picture",
+                        )?;
+                        let target = match &mut output {
+                            Some(existing) => existing,
+                            None => {
+                                output = Some(LoadedInput::video_precise(
+                                    path,
+                                    decoded.width,
+                                    decoded.height,
+                                    nominal,
+                                )?);
+                                output.as_mut().unwrap()
+                            }
+                        };
+                        target.push_picture_precise(&decoded.rgb24, &decoded.rgba16, &live_dec)?;
+                    } else {
+                        decoder.push(
+                            part,
+                            &live.with_reserved(clock.bytes(), "Matroska clock")?,
+                            |w, h, rgb, b| {
+                                video_output(&mut output, path, w, h, nominal)?
+                                    .push_picture(rgb, b)
+                            },
+                        )?;
+                    }
                 }
                 Ok(())
             })
         })
     })?;
-    decoder.flush(&base.with_reserved(clock.bytes(), "Matroska clock")?, emit)?;
+    decoder.flush(
+        &base.with_reserved(clock.bytes(), "Matroska clock")?,
+        |w, h, rgb, b| video_output(&mut output, path, w, h, nominal)?.push_picture(rgb, b),
+    )?;
     drop(decoder);
     clock.finish(output.ok_or("No Matroska pictures")?, hevc, &base)
 }

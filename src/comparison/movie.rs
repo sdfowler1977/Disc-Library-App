@@ -522,7 +522,12 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         u32::try_from(total_ticks / divisor)
             .map_err(|_| "Movie cadence exceeds supported range")?,
     );
-    let mut out = LoadedInput::video(path, w, h, fps)?;
+    let is_prores = matches!(track.codec.as_str(), "apcn" | "apch" | "apcs" | "apco");
+    let mut out = if is_prores {
+        LoadedInput::video_precise(path, w, h, fps)?
+    } else {
+        LoadedInput::video(path, w, h, fps)?
+    };
     let index_bytes = (samples.capacity() * std::mem::size_of::<MovieSample>()) as u64;
     let base = budget.with_reserved(
         parser_bound
@@ -531,7 +536,6 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             .saturating_add(top_bytes),
         "movie metadata",
     )?;
-    let is_prores = matches!(track.codec.as_str(), "apcn" | "apch" | "apcs" | "apco");
     let mut decoder = if is_prores {
         VideoDecoder::prores()
     } else {
@@ -594,8 +598,9 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             .map_err(|e| e.to_string())?;
         file.read_exact(&mut sample).map_err(|e| e.to_string())?;
         let push_budget = live.with_reserved(sample.capacity() as u64, "movie sample")?;
-        decoder.push(&sample, &push_budget, |fw, fh, rgb, b| {
-            if fw != w || fh != h || rgb.len() != frame_bytes {
+        if is_prores {
+            let decoded = crate::media_pipeline::prores::decode_frame_rgba16(&sample)?;
+            if decoded.width != w || decoded.height != h || decoded.rgb24.len() != frame_bytes {
                 return Err("Movie picture dimensions differ from track".into());
             }
             let stamp = times
@@ -603,8 +608,24 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
                 .ok_or("Movie decoder emitted excess pictures")?
                 .0;
             emitted += 1;
-            out.push_timed_picture(rgb, stamp, b)
-        })?;
+            let live_dec = push_budget.with_reserved(
+                (decoded.rgb24.capacity() + decoded.rgba16.capacity() * 8) as u64,
+                "ProRes decoded high-depth picture",
+            )?;
+            out.push_timed_picture_precise(&decoded.rgb24, &decoded.rgba16, stamp, &live_dec)?;
+        } else {
+            decoder.push(&sample, &push_budget, |fw, fh, rgb, b| {
+                if fw != w || fh != h || rgb.len() != frame_bytes {
+                    return Err("Movie picture dimensions differ from track".into());
+                }
+                let stamp = times
+                    .get(emitted)
+                    .ok_or("Movie decoder emitted excess pictures")?
+                    .0;
+                emitted += 1;
+                out.push_timed_picture(rgb, stamp, b)
+            })?;
+        }
     }
     let flush_budget = base.with_reserved(
         sample.capacity() as u64 + times.capacity() as u64 * 16,

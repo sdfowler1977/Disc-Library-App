@@ -51,6 +51,13 @@ impl InputMeta {
             .filter(|&n| n > 0)
             .ok_or_else(|| "Invalid picture size".into())
     }
+    fn precise_bytes(&self) -> R<usize> {
+        self.width
+            .checked_mul(self.height)
+            .and_then(|n| n.checked_mul(8))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "Invalid precise picture size".into())
+    }
     fn frame_time(&self, index: usize) -> R<u64> {
         let (n, d) = self.fps.unwrap_or(STILL_VIDEO_FPS);
         if n == 0 || d == 0 {
@@ -64,10 +71,12 @@ impl InputMeta {
 enum Pictures {
     Still(Frame),
     // Each record contains an eight-byte presentation time followed by one
-    // tightly packed RGB plane. A seek doesn't need an in-memory frame index.
+    // tightly packed RGB plane and (when `precise` is true) a 16-bit RGBA plane.
+    // A seek doesn't need an in-memory frame index.
     Video {
         file: std::fs::File,
         _guard: TempFileGuard,
+        precise: bool,
     },
 }
 struct LoadedInput {
@@ -77,6 +86,18 @@ struct LoadedInput {
 
 impl LoadedInput {
     fn video(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
+        Self::video_with_precision(path, width, height, fps, false)
+    }
+    fn video_precise(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
+        Self::video_with_precision(path, width, height, fps, true)
+    }
+    fn video_with_precision(
+        path: &Path,
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        precise: bool,
+    ) -> R<Self> {
         let meta = InputMeta {
             path: path.to_owned(),
             width,
@@ -86,6 +107,9 @@ impl LoadedInput {
             presentation_end_ns: None,
         };
         meta.rgb_len()?;
+        if precise {
+            meta.precise_bytes()?;
+        }
         meta.frame_time(1)?;
         let (guard, file) = reserve_temp_sibling(&std::env::temp_dir().join("pictures"))?;
         Ok(Self {
@@ -93,23 +117,80 @@ impl LoadedInput {
             pictures: Pictures::Video {
                 file,
                 _guard: guard,
+                precise,
             },
         })
     }
     fn push_picture(&mut self, rgb: &[u8], budget: &BudgetGuard) -> R<()> {
         self.push_timed_picture(rgb, self.meta.frame_time(self.meta.frames)?, budget)
     }
+    fn push_picture_precise(
+        &mut self,
+        rgb: &[u8],
+        rgba16: &[[u16; 4]],
+        budget: &BudgetGuard,
+    ) -> R<()> {
+        self.push_timed_picture_precise(
+            rgb,
+            rgba16,
+            self.meta.frame_time(self.meta.frames)?,
+            budget,
+        )
+    }
     fn push_timed_picture(&mut self, rgb: &[u8], time_ns: u64, _budget: &BudgetGuard) -> R<()> {
         check_cancelled()?;
         if rgb.len() != self.meta.rgb_len()? {
             return Err("Decoded picture size mismatch".into());
         }
-        let Pictures::Video { file, .. } = &mut self.pictures else {
+        let Pictures::Video { file, precise, .. } = &mut self.pictures else {
             return Err("Expected a clip".into());
         };
+        if *precise {
+            return Err("Precise video clip requires 16-bit samples".into());
+        }
         file.write_all(&time_ns.to_le_bytes())
             .and_then(|_| file.write_all(rgb))
             .map_err(|e| format!("Cannot stage comparison picture: {e}"))?;
+        self.meta.frames = self
+            .meta
+            .frames
+            .checked_add(1)
+            .ok_or("Picture count overflow")?;
+        Ok(())
+    }
+    fn push_timed_picture_precise(
+        &mut self,
+        rgb: &[u8],
+        rgba16: &[[u16; 4]],
+        time_ns: u64,
+        _budget: &BudgetGuard,
+    ) -> R<()> {
+        check_cancelled()?;
+        let expected_px = self
+            .meta
+            .width
+            .checked_mul(self.meta.height)
+            .ok_or("Picture pixel count overflow")?;
+        if rgb.len() != self.meta.rgb_len()? || rgba16.len() != expected_px {
+            return Err("Decoded precise picture size mismatch".into());
+        }
+        let Pictures::Video { file, precise, .. } = &mut self.pictures else {
+            return Err("Expected a clip".into());
+        };
+        if !*precise {
+            return Err("Standard 8-bit video clip cannot store precise plane".into());
+        }
+        let mut raw = Vec::with_capacity(expected_px * 8);
+        for &[r, g, b, a] in rgba16 {
+            raw.extend_from_slice(&r.to_le_bytes());
+            raw.extend_from_slice(&g.to_le_bytes());
+            raw.extend_from_slice(&b.to_le_bytes());
+            raw.extend_from_slice(&a.to_le_bytes());
+        }
+        file.write_all(&time_ns.to_le_bytes())
+            .and_then(|_| file.write_all(rgb))
+            .and_then(|_| file.write_all(&raw))
+            .map_err(|e| format!("Cannot stage precise comparison picture: {e}"))?;
         self.meta.frames = self
             .meta
             .frames
@@ -121,11 +202,13 @@ impl LoadedInput {
         if order.len() != self.meta.frames {
             return Err("Picture order length mismatch".into());
         }
-        let mut sorted = Self::video(
+        let is_precise = matches!(self.pictures, Pictures::Video { precise: true, .. });
+        let mut sorted = Self::video_with_precision(
             &self.meta.path,
             self.meta.width,
             self.meta.height,
             self.meta.fps.unwrap_or(STILL_VIDEO_FPS),
+            is_precise,
         )?;
         let mut last = 0;
         for &(time, index) in order {
@@ -133,7 +216,11 @@ impl LoadedInput {
                 return Err("Invalid presentation order".into());
             }
             let frame = self.picture(index, budget)?;
-            sorted.push_timed_picture(&frame.rgb, time, budget)?;
+            if let Some(exact) = &frame.precise {
+                sorted.push_timed_picture_precise(&frame.rgb, exact, time, budget)?;
+            } else {
+                sorted.push_timed_picture(&frame.rgb, time, budget)?;
+            }
             last = time;
         }
         *self = sorted;
@@ -172,8 +259,14 @@ impl LoadedInput {
         if index >= self.meta.frames {
             return Err("Picture index outside the source".into());
         }
-        (self.meta.rgb_len()? as u64 + 8)
-            .checked_mul(index as u64)
+        let extra = match self.pictures {
+            Pictures::Video { precise: true, .. } => self.meta.precise_bytes()? as u64,
+            _ => 0,
+        };
+        (self.meta.rgb_len()? as u64)
+            .checked_add(8)
+            .and_then(|n| n.checked_add(extra))
+            .and_then(|stride| stride.checked_mul(index as u64))
             .ok_or_else(|| "Picture offset overflow".into())
     }
     fn time(&self, index: usize) -> R<u64> {
@@ -193,18 +286,34 @@ impl LoadedInput {
         let offset = self.offset(index)?;
         match &self.pictures {
             Pictures::Still(frame) => Ok(Cow::Borrowed(frame)),
-            Pictures::Video { file, .. } => {
+            Pictures::Video { file, precise, .. } => {
                 let mut rgb = budget.alloc_zeroed(self.meta.rgb_len()?, "video picture")?;
                 let mut stream = file;
                 stream
                     .seek(SeekFrom::Start(offset + 8))
                     .and_then(|_| stream.read_exact(&mut rgb))
                     .map_err(|e| format!("Cannot read comparison picture: {e}"))?;
-                Ok(Cow::Owned(Frame::new(
-                    self.meta.width,
-                    self.meta.height,
-                    rgb,
-                )))
+                let mut frame = Frame::new(self.meta.width, self.meta.height, rgb);
+                if *precise {
+                    let pbytes = self.meta.precise_bytes()?;
+                    let pbudget = budget.with_reserved(frame.rgb.capacity() as u64, "video RGB")?;
+                    let mut raw = pbudget.alloc_zeroed(pbytes, "precise video picture bytes")?;
+                    stream
+                        .read_exact(&mut raw)
+                        .map_err(|e| format!("Cannot read precise comparison picture: {e}"))?;
+                    let pixels = self.meta.width * self.meta.height;
+                    let mut exact = reserved_vec(pixels, "precise video picture")?;
+                    for chunk in raw.chunks_exact(8) {
+                        exact.push([
+                            u16::from_le_bytes([chunk[0], chunk[1]]),
+                            u16::from_le_bytes([chunk[2], chunk[3]]),
+                            u16::from_le_bytes([chunk[4], chunk[5]]),
+                            u16::from_le_bytes([chunk[6], chunk[7]]),
+                        ]);
+                    }
+                    frame.precise = Some(exact);
+                }
+                Ok(Cow::Owned(frame))
             }
         }
     }

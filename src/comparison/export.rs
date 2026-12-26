@@ -176,13 +176,26 @@ fn export(
                         if let Some(encoder) = sink.as_mut() {
                             let encoded = frame_budget
                                 .with_reserved(rendered.resident(), "rendered frame")?;
-                            let bgra = frame_to_even_bgra(&rendered, out_w, out_h, &encoded)?;
                             check_cancelled()?;
-                            if !video_cfr && sources.timed {
-                                let (pts, span) = sources.reference_interval(index)?;
-                                encoder.push_bgra_vfr(&bgra, pts / 1000, span / 1000)?;
+                            if rendered.precise.is_some()
+                                && video_encode.video_codec.prores_profile().is_some()
+                            {
+                                let rgba16 =
+                                    frame_to_even_rgba16(&rendered, out_w, out_h, &encoded)?;
+                                if !video_cfr && sources.timed {
+                                    let (pts, span) = sources.reference_interval(index)?;
+                                    encoder.push_rgba16_vfr(&rgba16, pts / 1000, span / 1000)?;
+                                } else {
+                                    encoder.push_rgba16(&rgba16)?;
+                                }
                             } else {
-                                encoder.push_bgra(&bgra)?;
+                                let bgra = frame_to_even_bgra(&rendered, out_w, out_h, &encoded)?;
+                                if !video_cfr && sources.timed {
+                                    let (pts, span) = sources.reference_interval(index)?;
+                                    encoder.push_bgra_vfr(&bgra, pts / 1000, span / 1000)?;
+                                } else {
+                                    encoder.push_bgra(&bgra)?;
+                                }
                             }
                         } else {
                             stage = Some(stage_still(&output, &format, &rendered, frame_budget)?);
@@ -260,6 +273,11 @@ fn export(
             "container": match &format { OutputFormat::Video(c) => c.key(), _ => rep.container.as_str() },
             "video_codec": rep.video_codec,
             "rate_control": rep.rate_control,
+            "profile": rep.profile,
+            "profile_idc": rep.profile_idc,
+            "preset": rep.preset,
+            "sample_bit_depth": rep.sample_bit_depth,
+            "high_depth_preserved": rep.high_depth_preserved,
             "multipass": rep.multipass,
             "passes_executed": rep.passes_executed,
             "pass1_width": rep.pass1_width,

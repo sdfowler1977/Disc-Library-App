@@ -196,6 +196,66 @@ impl ProResEncoder {
         self.profile.fourcc()
     }
 
+    /// Encode one top-down 16-bit RGBA frame (`width * height` pixels of `[R, G, B, A]`)
+    /// directly into native 10-bit 4:2:2 SMPTE RDD 36 ProRes without any intermediate
+    /// 8-bit quantization or 4:2:0 vertical chroma subsampling loss.
+    pub fn encode_rgba16(&self, topo: &ComputeTopology, rgba16: &[[u16; 4]]) -> R<Vec<u8>> {
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("ProRes dimensions overflow")?;
+        if rgba16.len() < pixels {
+            return Err("ProRes encoder received truncated RGBA16 buffer".into());
+        }
+        let cw = self.width.div_ceil(2);
+        let (kr, kb) = match self.matrix_coefficients {
+            1 => (0.2126f64, 0.0722f64),
+            9 => (0.2627f64, 0.0593f64),
+            _ => (0.2990f64, 0.1140f64),
+        };
+        let kg = 1.0 - kr - kb;
+        let mut y10 = vec![512u16; pixels];
+        let mut cb10 = vec![512u16; cw * self.height];
+        let mut cr10 = vec![512u16; cw * self.height];
+        for row in 0..self.height {
+            let row_px = row * self.width;
+            let row_c = row * cw;
+            for cx in 0..cw {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let p0 = rgba16[row_px + x0];
+                let p1 = rgba16[row_px + x1];
+                let (r0, g0, b0) = (
+                    f64::from(p0[0]) / 65535.0,
+                    f64::from(p0[1]) / 65535.0,
+                    f64::from(p0[2]) / 65535.0,
+                );
+                let (r1, g1, b1) = (
+                    f64::from(p1[0]) / 65535.0,
+                    f64::from(p1[1]) / 65535.0,
+                    f64::from(p1[2]) / 65535.0,
+                );
+
+                let y0_n = kr * r0 + kg * g0 + kb * b0;
+                let y1_n = kr * r1 + kg * g1 + kb * b1;
+                y10[row_px + x0] = (64.0 + y0_n * 876.0).round().clamp(64.0, 940.0) as u16;
+                if x1 != x0 {
+                    y10[row_px + x1] = (64.0 + y1_n * 876.0).round().clamp(64.0, 940.0) as u16;
+                }
+
+                let r_avg = (r0 + r1) * 0.5;
+                let g_avg = (g0 + g1) * 0.5;
+                let b_avg = (b0 + b1) * 0.5;
+                let y_avg = kr * r_avg + kg * g_avg + kb * b_avg;
+                let cb_n = (b_avg - y_avg) / (2.0 * (1.0 - kb));
+                let cr_n = (r_avg - y_avg) / (2.0 * (1.0 - kr));
+                cb10[row_c + cx] = (512.0 + cb_n * 896.0).round().clamp(64.0, 960.0) as u16;
+                cr10[row_c + cx] = (512.0 + cr_n * 896.0).round().clamp(64.0, 960.0) as u16;
+            }
+        }
+        self.encode_yuv422_10bit(topo, &y10, &cb10, &cr10)
+    }
+
     /// Encode one top-down BGRA8888 frame directly into native 10-bit 4:2:2
     /// SMPTE RDD 36 ProRes without any 4:2:0 vertical chroma subsampling loss.
     pub fn encode_bgra(&self, topo: &ComputeTopology, bgra: &[u8]) -> R<Vec<u8>> {
@@ -446,8 +506,33 @@ pub struct DecodedProResFrame {
     pub rgb24: Vec<u8>,
 }
 
-/// Decode one SMPTE RDD 36 ProRes 422 frame into RGB24 pixels.
-pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame> {
+/// Decoded SMPTE RDD 36 picture preserving full 10-bit 4:2:2 precision as
+/// 16-bit RGBA plus 8-bit RGB24 display samples and raw 10-bit YCbCr planes.
+#[derive(Clone, Debug)]
+pub struct DecodedProResFrame16 {
+    pub width: usize,
+    pub height: usize,
+    pub chroma_format: u8,
+    pub slice_count: usize,
+    pub y10: Vec<u16>,
+    pub cb10: Vec<u16>,
+    pub cr10: Vec<u16>,
+    pub rgb24: Vec<u8>,
+    pub rgba16: Vec<[u16; 4]>,
+}
+
+struct DecodedProResPlanes {
+    width: usize,
+    height: usize,
+    chroma_format: u8,
+    matrix: u8,
+    slice_count: usize,
+    y10: Vec<u16>,
+    cb10: Vec<u16>,
+    cr10: Vec<u16>,
+}
+
+fn decode_frame_planes_10bit(data: &[u8]) -> R<DecodedProResPlanes> {
     if data.len() < 28 || &data[4..8] != b"icpf" {
         return Err("Not a valid SMPTE RDD 36 ProRes frame".into());
     }
@@ -559,14 +644,65 @@ pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame> {
         }
     }
 
-    let mut rgb24 = vec![0u8; width * height * 3];
-    for row in 0..height {
-        for col in 0..width {
-            let y_val = f64::from(y10[row * width + col]) / 4.0;
-            let cb_val = f64::from(cb10[row * cw + (col / 2).min(cw - 1)]) / 4.0;
-            let cr_val = f64::from(cr10[row * cw + (col / 2).min(cw - 1)]) / 4.0;
-            let (r, g, b) = yuv_to_rgb8(y_val, cb_val, cr_val, matrix);
-            let at = (row * width + col) * 3;
+    Ok(DecodedProResPlanes {
+        width,
+        height,
+        chroma_format,
+        matrix,
+        slice_count,
+        y10,
+        cb10,
+        cr10,
+    })
+}
+
+/// Decode one SMPTE RDD 36 ProRes 422 frame preserving full 10-bit precision
+/// into both 16-bit RGBA and 8-bit RGB24 buffers.
+pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
+    let p = decode_frame_planes_10bit(data)?;
+    let cw = p.width.div_ceil(2);
+    let pixels = p.width * p.height;
+    let mut rgb24 = vec![0u8; pixels * 3];
+    let mut rgba16 = vec![[0u16, 0, 0, u16::MAX]; pixels];
+    for row in 0..p.height {
+        for col in 0..p.width {
+            let y10 = f64::from(p.y10[row * p.width + col]);
+            let cb10 = f64::from(p.cb10[row * cw + (col / 2).min(cw - 1)]);
+            let cr10 = f64::from(p.cr10[row * cw + (col / 2).min(cw - 1)]);
+            let (r16, g16, b16) = yuv10_to_rgb16(y10, cb10, cr10, p.matrix);
+            let idx = row * p.width + col;
+            rgba16[idx] = [r16, g16, b16, u16::MAX];
+            let at = idx * 3;
+            rgb24[at] = ((u32::from(r16) * 255 + 32767) / 65535) as u8;
+            rgb24[at + 1] = ((u32::from(g16) * 255 + 32767) / 65535) as u8;
+            rgb24[at + 2] = ((u32::from(b16) * 255 + 32767) / 65535) as u8;
+        }
+    }
+    Ok(DecodedProResFrame16 {
+        width: p.width,
+        height: p.height,
+        chroma_format: p.chroma_format,
+        slice_count: p.slice_count,
+        y10: p.y10,
+        cb10: p.cb10,
+        cr10: p.cr10,
+        rgb24,
+        rgba16,
+    })
+}
+
+/// Decode one SMPTE RDD 36 ProRes 422 frame into RGB24 pixels.
+pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame> {
+    let p = decode_frame_planes_10bit(data)?;
+    let cw = p.width.div_ceil(2);
+    let mut rgb24 = vec![0u8; p.width * p.height * 3];
+    for row in 0..p.height {
+        for col in 0..p.width {
+            let y_val = f64::from(p.y10[row * p.width + col]) / 4.0;
+            let cb_val = f64::from(p.cb10[row * cw + (col / 2).min(cw - 1)]) / 4.0;
+            let cr_val = f64::from(p.cr10[row * cw + (col / 2).min(cw - 1)]) / 4.0;
+            let (r, g, b) = yuv_to_rgb8(y_val, cb_val, cr_val, p.matrix);
+            let at = (row * p.width + col) * 3;
             rgb24[at] = r;
             rgb24[at + 1] = g;
             rgb24[at + 2] = b;
@@ -574,12 +710,30 @@ pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame> {
     }
 
     Ok(DecodedProResFrame {
-        width,
-        height,
-        chroma_format,
-        slice_count,
+        width: p.width,
+        height: p.height,
+        chroma_format: p.chroma_format,
+        slice_count: p.slice_count,
         rgb24,
     })
+}
+
+fn yuv10_to_rgb16(y10: f64, cb10: f64, cr10: f64, matrix: u8) -> (u16, u16, u16) {
+    let y_n = (y10 - 64.0) / 876.0;
+    let u_n = (cb10 - 512.0) / 896.0;
+    let v_n = (cr10 - 512.0) / 896.0;
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722), // BT.709
+        9 => (0.2627, 0.0593), // BT.2020
+        _ => (0.2990, 0.1140), // BT.601
+    };
+    let kg = 1.0 - kr - kb;
+    let r = (y_n + 2.0 * (1.0 - kr) * v_n).clamp(0.0, 1.0) * 65535.0;
+    let b = (y_n + 2.0 * (1.0 - kb) * u_n).clamp(0.0, 1.0) * 65535.0;
+    let g = (y_n - (2.0 * kr * (1.0 - kr) / kg) * v_n - (2.0 * kb * (1.0 - kb) / kg) * u_n)
+        .clamp(0.0, 1.0)
+        * 65535.0;
+    (r.round() as u16, g.round() as u16, b.round() as u16)
 }
 
 fn yuv_to_rgb8(y: f64, cb: f64, cr: f64, matrix: u8) -> (u8, u8, u8) {

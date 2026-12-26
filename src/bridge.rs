@@ -5894,7 +5894,7 @@ impl Desktop {
                     "cfr": {"type": "boolean"},
                     "keyframe_interval": {"type": "integer", "minimum": 0},
                     "preset": {"type": "string", "enum": ["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]},
-                    "profile": {"type": "string", "enum": ["baseline", "main", "high", "main10", "high422", "high444"]}
+                    "profile": {"type": "string", "enum": ["baseline", "main", "high"]}
                 });
                 let mut direct = entry["inputSchema"]["properties"].clone();
                 direct.as_object_mut().unwrap().remove("input");

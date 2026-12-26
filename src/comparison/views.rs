@@ -185,6 +185,49 @@ fn heat_colour(t: f64) -> [u8; 3] {
     STOPS[4].1
 }
 
+fn heat_colour_16(t: f64) -> [u16; 3] {
+    const STOPS: [(f64, [u16; 3]); 5] = [
+        (0.0, [0, 0, 65535]),
+        (0.25, [0, 65535, 65535]),
+        (0.5, [0, 65535, 0]),
+        (0.75, [65535, 65535, 0]),
+        (1.0, [65535, 0, 0]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for window in STOPS.windows(2) {
+        if t <= window[1].0 {
+            let span = window[1].0 - window[0].0;
+            let blend = if span == 0.0 {
+                0.0
+            } else {
+                (t - window[0].0) / span
+            };
+            let from = window[0].1;
+            let to = window[1].1;
+            return [
+                (from[0] as f64 + (to[0] as f64 - from[0] as f64) * blend).round() as u16,
+                (from[1] as f64 + (to[1] as f64 - from[1] as f64) * blend).round() as u16,
+                (from[2] as f64 + (to[2] as f64 - from[2] as f64) * blend).round() as u16,
+            ];
+        }
+    }
+    STOPS[4].1
+}
+
+fn alloc_precise_buffer(
+    pixels: usize,
+    budget: &BudgetGuard,
+    label: &str,
+) -> R<Vec<[u16; 4]>> {
+    let bytes = pixels
+        .checked_mul(8)
+        .ok_or_else(|| format!("{label} size overflows"))?;
+    budget.check(bytes as u64, label)?;
+    let mut exact = reserved_vec(pixels, label)?;
+    exact.resize(pixels, [0, 0, 0, u16::MAX]);
+    Ok(exact)
+}
+
 /// Render one comparison frame for the requested mode under the active R16
 /// memory budget.
 fn render_comparison(
@@ -210,6 +253,7 @@ fn render_comparison_with_delta(
     parallel_rows: bool,
     precomputed_delta: Option<&[f32]>,
 ) -> R<Frame> {
+    let wide = first.precise.is_some() || second.precise.is_some();
     match mode {
         "side_by_side" => {
             let width = first
@@ -217,9 +261,11 @@ fn render_comparison_with_delta(
                 .checked_add(second.width)
                 .ok_or_else(|| "Comparison output width overflows".to_string())?;
             let height = first.height.max(second.height);
-            let rgb_len = width
+            let pixels = width
                 .checked_mul(height)
-                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output pixel count overflows".to_string())?;
+            let rgb_len = pixels
+                .checked_mul(3)
                 .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
             let mut rgb = budget.alloc_zeroed(rgb_len, "comparison side_by_side frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
@@ -239,14 +285,41 @@ fn render_comparison_with_delta(
                 parallel_rows && height >= 8,
                 render_row,
             )?;
-            Ok(Frame::new(width, height, rgb))
+            let mut out = Frame::new(width, height, rgb);
+            if wide {
+                let precise_budget =
+                    budget.with_reserved(out.rgb.capacity() as u64, "side_by_side display RGB")?;
+                let mut exact = alloc_precise_buffer(
+                    pixels,
+                    &precise_budget,
+                    "comparison side_by_side precise frame",
+                )?;
+                rows_mut(&mut exact, width, parallel_rows && height >= 8, |row, dst| {
+                    if row < first.height {
+                        let base = row * first.width;
+                        for x in 0..first.width {
+                            dst[x] = first.sample(base + x);
+                        }
+                    }
+                    if row < second.height {
+                        let base = row * second.width;
+                        for x in 0..second.width {
+                            dst[first.width + x] = second.sample(base + x);
+                        }
+                    }
+                })?;
+                out.precise = Some(exact);
+            }
+            Ok(out)
         }
         "split_vertical" => {
             let cut = ((split_ratio * first.width as f64).round() as usize).min(first.width);
-            let rgb_len = first
+            let pixels = first
                 .width
                 .checked_mul(first.height)
-                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output pixel count overflows".to_string())?;
+            let rgb_len = pixels
+                .checked_mul(3)
                 .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
             let mut rgb = budget.alloc_zeroed(rgb_len, "comparison split_vertical frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
@@ -267,14 +340,45 @@ fn render_comparison_with_delta(
                 parallel_rows && first.height >= 8,
                 render_row,
             )?;
-            Ok(Frame::new(first.width, first.height, rgb))
+            let mut out = Frame::new(first.width, first.height, rgb);
+            if wide {
+                let precise_budget = budget
+                    .with_reserved(out.rgb.capacity() as u64, "split_vertical display RGB")?;
+                let mut exact = alloc_precise_buffer(
+                    pixels,
+                    &precise_budget,
+                    "comparison split_vertical precise frame",
+                )?;
+                rows_mut(
+                    &mut exact,
+                    first.width,
+                    parallel_rows && first.height >= 8,
+                    |row, dst| {
+                        let fbase = row * first.width;
+                        for x in 0..first.width {
+                            dst[x] = first.sample(fbase + x);
+                        }
+                        if cut < first.width && row < second.height && cut < second.width {
+                            let copy_pixels = (first.width - cut).min(second.width - cut);
+                            let sbase = row * second.width + cut;
+                            for i in 0..copy_pixels {
+                                dst[cut + i] = second.sample(sbase + i);
+                            }
+                        }
+                    },
+                )?;
+                out.precise = Some(exact);
+            }
+            Ok(out)
         }
         "split_horizontal" => {
             let cut = ((split_ratio * first.height as f64).round() as usize).min(first.height);
-            let rgb_len = first
+            let pixels = first
                 .width
                 .checked_mul(first.height)
-                .and_then(|p| p.checked_mul(3))
+                .ok_or_else(|| "Comparison output pixel count overflows".to_string())?;
+            let rgb_len = pixels
+                .checked_mul(3)
                 .ok_or_else(|| "Comparison output buffer size overflows".to_string())?;
             let mut rgb = budget.alloc_zeroed(rgb_len, "comparison split_horizontal frame")?;
             let render_row = |row: usize, dst_row: &mut [u8]| {
@@ -294,7 +398,38 @@ fn render_comparison_with_delta(
                 parallel_rows && first.height >= 8,
                 render_row,
             )?;
-            Ok(Frame::new(first.width, first.height, rgb))
+            let mut out = Frame::new(first.width, first.height, rgb);
+            if wide {
+                let precise_budget = budget
+                    .with_reserved(out.rgb.capacity() as u64, "split_horizontal display RGB")?;
+                let mut exact = alloc_precise_buffer(
+                    pixels,
+                    &precise_budget,
+                    "comparison split_horizontal precise frame",
+                )?;
+                rows_mut(
+                    &mut exact,
+                    first.width,
+                    parallel_rows && first.height >= 8,
+                    |row, dst| {
+                        if row < cut {
+                            let fbase = row * first.width;
+                            for x in 0..first.width {
+                                dst[x] = first.sample(fbase + x);
+                            }
+                        } else {
+                            let srow = row.min(second.height - 1);
+                            let sbase = srow * second.width;
+                            let span = first.width.min(second.width);
+                            for x in 0..span {
+                                dst[x] = second.sample(sbase + x);
+                            }
+                        }
+                    },
+                )?;
+                out.precise = Some(exact);
+            }
+            Ok(out)
         }
         "difference" => {
             let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison difference frame")?;
@@ -311,8 +446,7 @@ fn render_comparison_with_delta(
             let device_delta = precomputed_delta.or(owned_delta.as_deref());
             let plane = first.width * first.height;
             let fast_unit_rgb8 = device_delta.is_none()
-                && first.precise.is_none()
-                && second.precise.is_none()
+                && !wide
                 && (gain - 1.0).abs() < 1e-12;
             let render_row = |row: usize, dst_row: &mut [u8]| {
                 if fast_unit_rgb8 {
@@ -345,7 +479,39 @@ fn render_comparison_with_delta(
                 parallel_rows && first.height >= 8,
                 render_row,
             )?;
-            Ok(Frame::new(first.width, first.height, rgb))
+            let mut out = Frame::new(first.width, first.height, rgb);
+            if wide {
+                let precise_budget = budget
+                    .with_reserved(out.rgb.capacity() as u64, "difference display RGB")?;
+                let mut exact = alloc_precise_buffer(
+                    plane,
+                    &precise_budget,
+                    "comparison difference precise frame",
+                )?;
+                rows_mut(
+                    &mut exact,
+                    first.width,
+                    parallel_rows && first.height >= 8,
+                    |row, dst| {
+                        for x in 0..first.width {
+                            let pixel = row * first.width + x;
+                            let a = first.sample(pixel);
+                            let b = second.sample(pixel);
+                            let alpha16 = a[3].abs_diff(b[3]) as f64;
+                            let mut px = [0u16, 0, 0, u16::MAX];
+                            for channel in 0..3 {
+                                let delta16 = a[channel].abs_diff(b[channel]) as f64;
+                                px[channel] = (delta16.max(alpha16) * gain)
+                                    .round()
+                                    .clamp(0.0, 65535.0) as u16;
+                            }
+                            dst[x] = px;
+                        }
+                    },
+                )?;
+                out.precise = Some(exact);
+            }
+            Ok(out)
         }
         _ => {
             let mut rgb = budget.alloc_zeroed(first.rgb.len(), "comparison heatmap frame")?;
@@ -390,9 +556,64 @@ fn render_comparison_with_delta(
                 parallel_rows && first.height >= 8,
                 render_row,
             )?;
-            Ok(Frame::new(first.width, first.height, rgb))
+            let mut out = Frame::new(first.width, first.height, rgb);
+            if wide {
+                let precise_budget =
+                    budget.with_reserved(out.rgb.capacity() as u64, "heatmap display RGB")?;
+                let mut exact = alloc_precise_buffer(
+                    plane,
+                    &precise_budget,
+                    "comparison heatmap precise frame",
+                )?;
+                rows_mut(
+                    &mut exact,
+                    first.width,
+                    parallel_rows && first.height >= 8,
+                    |row, dst| {
+                        for x in 0..first.width {
+                            let pixel = row * first.width + x;
+                            let a = first.sample(pixel);
+                            let b = second.sample(pixel);
+                            let mut delta16 = a[3].abs_diff(b[3]) as f64;
+                            for channel in 0..3 {
+                                let mag = a[channel].abs_diff(b[channel]) as f64;
+                                if mag > delta16 {
+                                    delta16 = mag;
+                                }
+                            }
+                            let c16 = heat_colour_16((delta16 * gain / 65535.0).clamp(0.0, 1.0));
+                            dst[x] = [c16[0], c16[1], c16[2], u16::MAX];
+                        }
+                    },
+                )?;
+                out.precise = Some(exact);
+            }
+            Ok(out)
         }
     }
+}
+
+/// Convert a high-depth rendered comparison frame into an even-dimension 16-bit
+/// RGBA buffer for 10-bit mezzanine/ProRes encoding without 8-bit quantization.
+fn frame_to_even_rgba16(
+    frame: &Frame,
+    enc_width: usize,
+    enc_height: usize,
+    budget: &BudgetGuard,
+) -> R<Vec<[u16; 4]>> {
+    let pixels = enc_width
+        .checked_mul(enc_height)
+        .ok_or_else(|| "Comparison video RGBA16 dimensions overflow".to_string())?;
+    let mut out = alloc_precise_buffer(pixels, budget, "comparison video RGBA16 frame")?;
+    for y in 0..frame.height {
+        check_cancelled()?;
+        let src_base = y * frame.width;
+        let dst_base = y * enc_width;
+        for x in 0..frame.width {
+            out[dst_base + x] = frame.sample(src_base + x);
+        }
+    }
+    Ok(out)
 }
 
 /// Convert a rendered comparison frame into an even-dimension BGRA buffer
@@ -442,6 +663,44 @@ mod view_tests {
         assert!(!view_execution()["accelerator_executed"]
             .as_bool()
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn high_depth_precision_preserved_across_all_views_and_even_rgba16() {
+        let mut first = Frame::new(2, 2, vec![128; 12]);
+        let mut second = Frame::new(2, 2, vec![128; 12]);
+        // Both 32770 and 33020 quantize to the exact same 8-bit value 128,
+        // so preserving them in rendered.precise proves zero 8-bit bottleneck.
+        first.precise = Some(vec![[32770, 32770, 32770, u16::MAX]; 4]);
+        second.precise = Some(vec![[33020, 33020, 33020, u16::MAX]; 4]);
+        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 1 << 20);
+
+        let sbs = render_comparison("side_by_side", &first, &second, 0.5, 1.0, &budget, false).unwrap();
+        let sbs_p = sbs.precise.as_ref().expect("side_by_side keeps precise");
+        assert_eq!(sbs_p[0][0], 32770);
+        assert_eq!(sbs_p[2][0], 33020);
+
+        let sv = render_comparison("split_vertical", &first, &second, 0.5, 1.0, &budget, false).unwrap();
+        let sv_p = sv.precise.as_ref().expect("split_vertical keeps precise");
+        assert_eq!(sv_p[0][0], 32770);
+        assert_eq!(sv_p[1][0], 33020);
+
+        let sh = render_comparison("split_horizontal", &first, &second, 0.5, 1.0, &budget, false).unwrap();
+        let sh_p = sh.precise.as_ref().expect("split_horizontal keeps precise");
+        assert_eq!(sh_p[0][0], 32770);
+        assert_eq!(sh_p[2][0], 33020);
+
+        let diff = render_comparison("difference", &first, &second, 0.5, 1.0, &budget, false).unwrap();
+        let diff_p = diff.precise.as_ref().expect("difference keeps precise");
+        assert_eq!(diff_p[0][0], 250, "sub-8-bit delta 250 must survive in precise difference");
+
+        let heat = render_comparison("heatmap", &first, &second, 0.5, 4.0, &budget, false).unwrap();
+        let heat_p = heat.precise.as_ref().expect("heatmap keeps precise");
+        assert!(heat_p[0][1] > 0, "sub-8-bit delta must advance 16-bit heatmap green stop");
+
+        let even16 = frame_to_even_rgba16(&sbs, 4, 2, &budget).unwrap();
+        assert_eq!(even16[0][0], 32770);
+        assert_eq!(even16[2][0], 33020);
     }
 }
 

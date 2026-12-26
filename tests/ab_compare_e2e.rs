@@ -1108,7 +1108,7 @@ fn operations_widget_declares_the_ab_compare_control() {
             "cfr:bool",
             "keyframe_interval:uint",
             "preset:choice:ultrafast|fast|balanced|quality|max_quality|low_latency",
-            "profile:choice:baseline|main|high|main10|high422|high444",
+            "profile:choice:baseline|main|high",
         ])
     );
 
@@ -2654,4 +2654,235 @@ fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_re
         );
         assert!(!bad_out.exists(), "{name}: refused export must not create file");
     }
+}
+
+#[test]
+fn ab_compare_truthful_profiles_lossless_abr_presets_and_10bit_high_depth_export() {
+    let temp = scratch_dir("ab-truthful-controls-10bit");
+    let dir = temp.path();
+    let clip_a = write_video_fixture(dir, "a.m2v", 60);
+    let clip_b = write_video_fixture(dir, "b.m2v", 95);
+
+    // 1. All 3 advertised H.264 profiles emit matching SPS profile_idc (66 / 77 / 100).
+    for (profile, expected_idc) in [("baseline", 66u64), ("main", 77u64), ("high", 100u64)] {
+        let out = dir.join(format!("prof_{profile}.mp4"));
+        let res = comparison(
+            &clip_a,
+            &clip_b,
+            &out,
+            json!({
+                "mode": "side_by_side",
+                "video_codec": "h264",
+                "rate_control": "abr",
+                "profile": profile,
+                "video_bitrate_kbps": 1600,
+            }),
+        );
+        assert_eq!(res["encode"]["profile"], profile);
+        assert_eq!(res["encode"]["profile_idc"], expected_idc);
+        assert_eq!(res["encode"]["rate_control"], "abr");
+        // Confirm the written MP4 file's avcC box actually carries that profile_idc.
+        let mp4_bytes = fs::read(&out).unwrap();
+        let avcc_pos = mp4_bytes
+            .windows(4)
+            .position(|w| w == b"avcC")
+            .expect("MP4 contains avcC box");
+        assert_eq!(
+            mp4_bytes[avcc_pos + 5],
+            expected_idc as u8,
+            "MP4 avcC profile_idc must match {profile}"
+        );
+    }
+
+    // 2. True H.264 lossless emits profile_idc=244 (High 4:4:4 Predictive transform bypass) and reads back cleanly.
+    let ll_out = dir.join("lossless.mp4");
+    let ll_res = comparison(
+        &clip_a,
+        &clip_b,
+        &ll_out,
+        json!({
+            "mode": "side_by_side",
+            "video_codec": "h264",
+            "rate_control": "lossless",
+        }),
+    );
+    assert_eq!(ll_res["encode"]["rate_control"], "lossless");
+    assert_eq!(ll_res["encode"]["profile_idc"], 244);
+    let ll_bytes = fs::read(&ll_out).unwrap();
+    let ll_avcc = ll_bytes
+        .windows(4)
+        .position(|w| w == b"avcC")
+        .expect("lossless MP4 contains avcC box");
+    assert_eq!(ll_bytes[ll_avcc + 5], 244);
+    let ll_rb = comparison(
+        &ll_out,
+        &ll_out,
+        &dir.join("ll_rb.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(ll_rb["metrics"]["identical_frames"], ll_res["frames"]);
+
+    // 3. All 6 advertised presets run cleanly and report truthful preset metadata.
+    for preset in [
+        "ultrafast",
+        "fast",
+        "balanced",
+        "quality",
+        "max_quality",
+        "low_latency",
+    ] {
+        let out = dir.join(format!("preset_{preset}.mp4"));
+        let res = comparison(
+            &clip_a,
+            &clip_b,
+            &out,
+            json!({
+                "mode": "split_vertical",
+                "video_codec": "h264",
+                "preset": preset,
+                "video_bitrate_kbps": 1500,
+            }),
+        );
+        assert_eq!(res["encode"]["preset"], preset);
+        assert!(out.exists());
+    }
+
+    // 4. Unimplemented H.264 profiles and lossless+baseline/main are strictly refused.
+    for (name, extra) in [
+        ("bad_main10.mp4", json!({"profile": "main10"})),
+        ("bad_high422.mp4", json!({"profile": "high422"})),
+        ("bad_high444.mp4", json!({"profile": "high444"})),
+        (
+            "bad_ll_baseline.mp4",
+            json!({"rate_control": "lossless", "profile": "baseline"}),
+        ),
+        (
+            "bad_ll_main.mp4",
+            json!({"rate_control": "lossless", "profile": "main"}),
+        ),
+    ] {
+        let bad_out = dir.join(name);
+        let mut req = json!({
+            "source": clip_a,
+            "second": clip_b,
+            "output": bad_out,
+            "video_codec": "h264",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let err = run_refused(dir, &["--ab-compare", &req.to_string()]);
+        assert!(!err.is_empty(), "{name} should be refused");
+        assert!(!bad_out.exists(), "{name} must not create output file");
+    }
+
+    // 5. High-depth (>8-bit) 16-bit PNGs exported to 10-bit ProRes 422 HQ .mov
+    // preserve sub-8-bit precision (32770 vs 33020 both quantize to 8-bit 128!).
+    let w = 32usize;
+    let h = 32usize;
+    let make_16bit_png = |val: u16| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(h * (1 + w * 6));
+        for _ in 0..h {
+            raw.push(0); // filter = None
+            for _ in 0..w {
+                let be = val.to_be_bytes();
+                raw.extend_from_slice(&be);
+                raw.extend_from_slice(&be);
+                raw.extend_from_slice(&be);
+            }
+        }
+        // Uncompressed stored zlib stream around `raw`.
+        let mut zlib = vec![0x78u8, 0x01];
+        let mut rem = raw.as_slice();
+        while !rem.is_empty() {
+            let take = rem.len().min(65535);
+            let final_blk = take == rem.len();
+            zlib.push(u8::from(final_blk));
+            let len = take as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&rem[..take]);
+            rem = &rem[take..];
+        }
+        // Adler-32
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if (c & 1) != 0 {
+                        (c >> 1) ^ 0xEDB8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        };
+        let chunk = |kind: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let c = crc32(&out[4..]);
+            out.extend_from_slice(&c.to_be_bytes());
+            out
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[16, 2, 0, 0, 0]); // 16-bit RGB
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &zlib));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        png
+    };
+    let png_lo = dir.join("hi16_lo.png");
+    let png_hi = dir.join("hi16_hi.png");
+    fs::write(&png_lo, make_16bit_png(32770)).unwrap();
+    fs::write(&png_hi, make_16bit_png(33020)).unwrap();
+
+    let mov_lo = dir.join("hi16_lo_prores.mov");
+    let mov_hi = dir.join("hi16_hi_prores.mov");
+    let res_lo = comparison(
+        &png_lo,
+        &png_lo,
+        &mov_lo,
+        json!({"mode": "split_vertical", "video_codec": "prores_hq", "cfr": true}),
+    );
+    let res_hi = comparison(
+        &png_hi,
+        &png_hi,
+        &mov_hi,
+        json!({"mode": "split_vertical", "video_codec": "prores_hq", "cfr": true}),
+    );
+    assert_eq!(res_lo["encode"]["sample_bit_depth"], 10);
+    assert_eq!(res_lo["encode"]["high_depth_preserved"], true);
+    assert_eq!(res_hi["encode"]["sample_bit_depth"], 10);
+    assert_eq!(res_hi["encode"]["high_depth_preserved"], true);
+
+    // Compare the two exported 10-bit ProRes MOVs back through ab_compare:
+    // if either encode or decode quantized through 8-bit RGB, max_delta would be 0!
+    let cmp_back = comparison(
+        &mov_lo,
+        &mov_hi,
+        &dir.join("hi16_prores_diff.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(
+        cmp_back["metrics"]["identical_frames"], 0,
+        "10-bit ProRes A/B export must preserve sub-8-bit difference (32770 vs 33020): {cmp_back}"
+    );
+    assert!(
+        cmp_back["metrics"]["max_delta"].as_u64().unwrap_or(0) > 0,
+        "decoded 10-bit ProRes MOVs must retain non-zero high-depth delta: {cmp_back}"
+    );
 }
