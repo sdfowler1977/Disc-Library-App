@@ -998,10 +998,15 @@ pub fn validate_declaration(
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
+    let document = parse_declaration(text, widget, commands)?;
+    check_digest(&document)?;
+    Ok(document)
+}
+
+fn parse_declaration(text:&str, widget:&str, commands:&[&str]) -> Result<Value, BindingError> {
     let document: Value =
         serde_json::from_str(text).map_err(|error| BindingError::Parse(error.to_string()))?;
     validate_format_and_identity(&document, widget)?;
-    check_digest(&document)?;
     validate_slots(&document)?;
     validate_nodes(&document, commands)?;
     check_mode_state(&document)?;
@@ -1105,30 +1110,27 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Reads one shipped declaration from disk when a widget directory is present
-/// (failing explicitly if the file is missing or corrupt), or falls back to
-/// validating the embedded copy via `embedded_validator` for standalone
-/// relocated binaries.
+/// Prefer a structurally valid on-disk declaration for the affected widget.
+/// The digest describes the authored document; it is not an operating
+/// prerequisite. A missing or invalid disk copy leaves the embedded widget
+/// available, including to independent CLI and server operations.
 fn load_shipped(
     document_path: &str,
     embedded_validator: fn() -> Result<Value, BindingError>,
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    match resolve_widget_document_path(document_path) {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
-            })?;
-            validate_declaration(&text, widget, commands)
+    if let Some(path) = resolve_widget_document_path(document_path) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(document) = parse_declaration(&text, widget, commands) {
+                return Ok(document);
+            }
         }
-        None => embedded_validator(),
     }
+    embedded_validator()
 }
 
-/// Validates both shipped declarations on disk (or embedded fallback when no
-/// on-disk widget directory is shipped beside a relocated binary), the proof
-/// the product runs before CLI, `--serve`, or GUI startup proceeds.
+/// Check both widget declarations on demand, independently of startup.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,

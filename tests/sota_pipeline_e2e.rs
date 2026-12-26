@@ -3583,6 +3583,20 @@ mod queue {
     pub fn home() -> std::path::PathBuf {
         std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let saved = std::fs::read_to_string(home().join("settings")).unwrap_or_default();
+            let device = saved.lines().nth(12).filter(|value| !value.is_empty()).unwrap_or("cpu");
+            Self { device: device.to_owned() }
+        }
+    }
 }
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
@@ -3619,17 +3633,37 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
+// The legacy footage decoder uses explicit paths for its path-loaded children.
 #[cfg(windows)]
 #[path = "support/legacy_footage_shim.rs"]
 mod legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+#[path = "../src/streaming_backend.rs"]
+mod streaming_backend;
 
 mod engine_cli {
+    #[cfg(windows)]
+    pub fn settings_command(args: &[String]) -> Result<String, String> {
+        use disc_library::settings_registry::{cli_dispatch, view_to_json, CliOutcome};
+        let mut registry = runtime_settings()?;
+        match cli_dispatch(args, &mut registry) {
+            CliOutcome::Failed(error) => Err(error),
+            CliOutcome::Set(view) => {
+                let path = crate::queue::home().join("studio.json");
+                std::fs::create_dir_all(crate::queue::home()).map_err(|e| e.to_string())?;
+                std::fs::write(path, registry.to_json_string()).map_err(|e| e.to_string())?;
+                Ok(view_to_json(&view).to_string())
+            }
+            CliOutcome::Got(view) => Ok(view_to_json(&view).to_string()),
+            CliOutcome::Described(rows) => Ok(serde_json::Value::Array(
+                rows.iter().map(view_to_json).collect(),
+            ).to_string()),
+        }
+    }
+
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {

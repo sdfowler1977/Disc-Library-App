@@ -304,33 +304,20 @@ struct DpbPicture {
 }
 
 impl DpbPicture {
-    fn to_cropped_frame(&self) -> DecodedHevcFrame {
+    fn to_cropped_frame(&self) -> R<DecodedHevcFrame> {
         let dw = self.width - self.crop_left - self.crop_right;
         let dh = self.height - self.crop_top - self.crop_bottom;
         let cw = self.width / 2;
         let dcw = dw / 2;
         let dch = dh / 2;
-        if self.crop_left == 0
-            && self.crop_right == 0
-            && self.crop_top == 0
-            && self.crop_bottom == 0
-        {
-            return DecodedHevcFrame {
-                width: dw,
-                height: dh,
-                y: self.y.clone(),
-                u: self.u.clone(),
-                v: self.v.clone(),
-            };
-        }
-        let mut y = Vec::with_capacity(dw * dh);
+        let mut y = picture_storage(dw * dh)?;
         for row in 0..dh {
             let sy = self.crop_top + row;
             let start = sy * self.width + self.crop_left;
             y.extend_from_slice(&self.y[start..start + dw]);
         }
-        let mut u = Vec::with_capacity(dcw * dch);
-        let mut v = Vec::with_capacity(dcw * dch);
+        let mut u = picture_storage(dcw * dch)?;
+        let mut v = picture_storage(dcw * dch)?;
         let cl = self.crop_left / 2;
         let ct = self.crop_top / 2;
         for row in 0..dch {
@@ -339,13 +326,13 @@ impl DpbPicture {
             u.extend_from_slice(&self.u[start..start + dcw]);
             v.extend_from_slice(&self.v[start..start + dcw]);
         }
-        DecodedHevcFrame {
+        Ok(DecodedHevcFrame {
             width: dw,
             height: dh,
             y,
             u,
             v,
-        }
+        })
     }
 }
 
@@ -398,12 +385,24 @@ struct ActivePicture {
     ref_is_lt: [Vec<bool>; 2],
 }
 
+fn picture_storage<T>(length: usize) -> R<Vec<T>> {
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(length).map_err(|_| "Cannot allocate HEVC picture storage")?;
+    Ok(storage)
+}
+
+fn picture_values<T: Clone>(value: T, length: usize) -> R<Vec<T>> {
+    let mut storage = picture_storage(length)?;
+    storage.resize(length, value);
+    Ok(storage)
+}
+
 impl ActivePicture {
-    fn new(sps: HevcSps, pps: HevcPps, poc: i32, pic_output_flag: bool) -> Self {
+    fn new(sps: HevcSps, pps: HevcPps, poc: i32, pic_output_flag: bool) -> R<Self> {
         let ctb_cnt = sps.ctb_width * sps.ctb_height;
-        let mut ctb_tile_id = vec![0u16; ctb_cnt];
-        let mut ctb_ts_to_rs = Vec::with_capacity(ctb_cnt);
-        let mut ctb_rs_to_ts = vec![0usize; ctb_cnt];
+        let mut ctb_tile_id = picture_values(0u16, ctb_cnt)?;
+        let mut ctb_ts_to_rs = picture_storage(ctb_cnt)?;
+        let mut ctb_rs_to_ts = picture_values(0usize, ctb_cnt)?;
 
         let num_tcols = pps.tile_col_bd.len() - 1;
         let num_trows = pps.tile_row_bd.len() - 1;
@@ -432,30 +431,30 @@ impl ActivePicture {
         let bh4 = sps.height / 4;
         let cnt4 = bw4 * bh4;
 
-        Self {
-            y: vec![128u8; sps.width * sps.height],
-            u: vec![128u8; (sps.width / 2) * (sps.height / 2)],
-            v: vec![128u8; (sps.width / 2) * (sps.height / 2)],
+        Ok(Self {
+            y: picture_values(128u8, sps.width * sps.height)?,
+            u: picture_values(128u8, (sps.width / 2) * (sps.height / 2))?,
+            v: picture_values(128u8, (sps.width / 2) * (sps.height / 2))?,
             ctb_tile_id,
-            ctb_slice_addr: vec![u32::MAX; ctb_cnt],
+            ctb_slice_addr: picture_values(u32::MAX, ctb_cnt)?,
             ctb_ts_to_rs,
             ctb_rs_to_ts,
-            sao_ctus: vec![CtuSaoParams::default(); ctb_cnt],
-            cb_depth: vec![0u8; min_cb_cnt],
-            cb_skip: vec![false; min_cb_cnt],
-            cb_qp_y: vec![26i8; min_cb_cnt],
+            sao_ctus: picture_values(CtuSaoParams::default(), ctb_cnt)?,
+            cb_depth: picture_values(0u8, min_cb_cnt)?,
+            cb_skip: picture_values(false, min_cb_cnt)?,
+            cb_qp_y: picture_values(26i8, min_cb_cnt)?,
             bw4,
             bh4,
-            decoded_4x4: vec![false; cnt4],
-            intra_mode_4x4: vec![1u8; cnt4], // INTRA_DC default
-            is_intra_4x4: vec![false; cnt4],
-            mv_4x4: vec![MvField::default(); cnt4],
-            deblock_info: vec![DeblockBlockInfo::default(); cnt4],
-            ver_tu_edge: vec![false; cnt4],
-            hor_tu_edge: vec![false; cnt4],
-            ver_pu_edge: vec![false; cnt4],
-            hor_pu_edge: vec![false; cnt4],
-            bypass_lf_4x4: vec![false; cnt4],
+            decoded_4x4: picture_values(false, cnt4)?,
+            intra_mode_4x4: picture_values(1u8, cnt4)?, // INTRA_DC default
+            is_intra_4x4: picture_values(false, cnt4)?,
+            mv_4x4: picture_values(MvField::default(), cnt4)?,
+            deblock_info: picture_values(DeblockBlockInfo::default(), cnt4)?,
+            ver_tu_edge: picture_values(false, cnt4)?,
+            hor_tu_edge: picture_values(false, cnt4)?,
+            ver_pu_edge: picture_values(false, cnt4)?,
+            hor_pu_edge: picture_values(false, cnt4)?,
+            bypass_lf_4x4: picture_values(false, cnt4)?,
             prev_qp_y: 26,
             cur_qp_y: 26,
             qg_qp_delta_coded: false,
@@ -470,7 +469,7 @@ impl ActivePicture {
             pps,
             poc,
             pic_output_flag,
-        }
+        })
     }
 
     #[inline]
@@ -546,7 +545,7 @@ impl ActivePicture {
         }
     }
 
-    fn finish_to_dpb(mut self) -> DpbPicture {
+    fn finish_to_dpb(mut self) -> R<DpbPicture> {
         deblock_picture(
             &self.sps,
             &self.pps,
@@ -566,10 +565,10 @@ impl ActivePicture {
             &mut self.v,
             &self.sao_ctus,
             &self.bypass_lf_4x4,
-        );
+        )?;
         let mv_w16 = self.sps.width.div_ceil(16);
         let mv_h16 = self.sps.height.div_ceil(16);
-        let mut mv_16 = vec![MvField::default(); mv_w16 * mv_h16];
+        let mut mv_16 = picture_values(MvField::default(), mv_w16 * mv_h16)?;
         for y16 in 0..mv_h16 {
             let by = (y16 * 4).min(self.bh4 - 1);
             for x16 in 0..mv_w16 {
@@ -577,7 +576,7 @@ impl ActivePicture {
                 mv_16[y16 * mv_w16 + x16] = self.mv_4x4[by * self.bw4 + bx];
             }
         }
-        DpbPicture {
+        Ok(DpbPicture {
             poc: self.poc,
             width: self.sps.width,
             height: self.sps.height,
@@ -593,7 +592,7 @@ impl ActivePicture {
             is_ref: true,
             is_long_term: false,
             output_needed: self.pic_output_flag,
-        }
+        })
     }
 }
 
@@ -619,6 +618,24 @@ pub(super) struct HevcMainDecoder {
 }
 
 impl HevcMainDecoder {
+    pub(super) fn picture_bytes(&self) -> u64 {
+        // Full coded rectangles, including any conformance crop. Reference
+        // pictures have their own luma/chroma, motion and reorder storage.
+        let mut bytes = 0u64;
+        for p in &self.dpb {
+            bytes += (p.y.capacity() + p.u.capacity() + p.v.capacity()
+                + p.mv_16.capacity() * std::mem::size_of::<MvField>()) as u64;
+            if p.output_needed {
+                bytes += (p.width * p.height * 3 / 2) as u64;
+            }
+        }
+        let pixels = self.sps_map.iter().flatten().chain(self.active.iter().map(|a| &a.sps))
+            .map(|s| (s.width * s.height) as u64).max().unwrap_or(0);
+        // Active and incoming picture maps, slice scratch, filtering planes,
+        // cropped copies and the packed display frame can coexist at IDR.
+        bytes.saturating_add(pixels.saturating_mul(28))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             sps_map: vec![None; 16],
@@ -678,18 +695,19 @@ impl HevcMainDecoder {
         std::mem::take(&mut self.output_queue)
     }
 
-    pub(super) fn flush(&mut self) -> Vec<DecodedHevcFrame> {
-        self.finalize_active_picture();
-        self.drain_dpb_all();
-        std::mem::take(&mut self.output_queue)
+    pub(super) fn flush(&mut self) -> R<Vec<DecodedHevcFrame>> {
+        self.finalize_active_picture()?;
+        self.drain_dpb_all()?;
+        Ok(std::mem::take(&mut self.output_queue))
     }
 
-    fn finalize_active_picture(&mut self) {
+    fn finalize_active_picture(&mut self) -> R<()> {
         let Some(active) = self.active.take() else {
-            return;
+            return Ok(());
         };
         let reorder_limit = active.sps.max_num_reorder_pics;
-        let pic = active.finish_to_dpb();
+        let pic = active.finish_to_dpb()?;
+        self.dpb.try_reserve_exact(1).map_err(|_| "Cannot allocate HEVC reference index")?;
         self.dpb.push(pic);
 
         // Emit ready pictures in ascending POC order whenever buffered outputs exceed max_num_reorder_pics.
@@ -706,7 +724,8 @@ impl HevcMainDecoder {
                 .min_by_key(|(_, p)| p.poc)
                 .map(|(i, _)| i);
             if let Some(i) = min_idx {
-                self.output_queue.push(self.dpb[i].to_cropped_frame());
+                self.output_queue.try_reserve_exact(1).map_err(|_| "Cannot allocate HEVC display index")?;
+                self.output_queue.push(self.dpb[i].to_cropped_frame()?);
                 self.dpb[i].output_needed = false;
             } else {
                 break;
@@ -714,9 +733,10 @@ impl HevcMainDecoder {
         }
         // Evict non-reference pictures that have already been output.
         self.dpb.retain(|p| p.is_ref || p.output_needed);
+        Ok(())
     }
 
-    fn drain_dpb_all(&mut self) {
+    fn drain_dpb_all(&mut self) -> R<()> {
         loop {
             let min_idx = self
                 .dpb
@@ -726,13 +746,15 @@ impl HevcMainDecoder {
                 .min_by_key(|(_, p)| p.poc)
                 .map(|(i, _)| i);
             if let Some(i) = min_idx {
-                self.output_queue.push(self.dpb[i].to_cropped_frame());
+                self.output_queue.try_reserve_exact(1).map_err(|_| "Cannot allocate HEVC display index")?;
+                self.output_queue.push(self.dpb[i].to_cropped_frame()?);
                 self.dpb[i].output_needed = false;
             } else {
                 break;
             }
         }
         self.dpb.retain(|p| p.is_ref);
+        Ok(())
     }
 
     fn compute_poc(&mut self, sps: &HevcSps, hdr: &SliceHeader) -> i32 {
@@ -921,7 +943,7 @@ impl HevcMainDecoder {
         if (nal_type == 8 || nal_type == 9) && self.no_rasl_output {
             return Ok(());
         }
-        let (rbsp, raw_to_rbsp) = remove_epb_with_map(payload);
+        let (rbsp, raw_to_rbsp) = remove_epb_with_map(payload)?;
         let hdr = parse_slice_header(
             &rbsp,
             nal_type,
@@ -940,10 +962,10 @@ impl HevcMainDecoder {
             .clone();
 
         if hdr.first_slice_in_pic {
-            self.finalize_active_picture();
+            self.finalize_active_picture()?;
             let is_idr = nal_type == 19 || nal_type == 20;
             if is_idr {
-                self.drain_dpb_all();
+                self.drain_dpb_all()?;
                 for p in &mut self.dpb {
                     p.is_ref = false;
                 }
@@ -952,7 +974,7 @@ impl HevcMainDecoder {
             let poc = self.compute_poc(&sps, &hdr);
             self.first_pic_seen = true;
             let (ref_list, ref_poc, ref_is_lt) = self.build_ref_lists(&sps, &hdr, poc);
-            let mut active = ActivePicture::new(sps.clone(), pps.clone(), poc, hdr.pic_output_flag);
+            let mut active = ActivePicture::new(sps.clone(), pps.clone(), poc, hdr.pic_output_flag)?;
             active.ref_list = ref_list;
             active.ref_poc = ref_poc;
             active.ref_is_lt = ref_is_lt;
@@ -1144,9 +1166,9 @@ impl HevcMainDecoder {
 /// Remove emulation-prevention `0x03` bytes while recording `raw_to_rbsp[raw_idx] = rbsp_idx`
 /// (with length `payload.len() + 1`) so ITU-T H.265 raw NAL `entry_point_offsets` map exactly
 /// onto RBSP substream boundaries.
-fn remove_epb_with_map(payload: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    let mut rbsp = Vec::with_capacity(payload.len());
-    let mut map = Vec::with_capacity(payload.len() + 1);
+fn remove_epb_with_map(payload: &[u8]) -> R<(Vec<u8>, Vec<usize>)> {
+    let mut rbsp = picture_storage(payload.len())?;
+    let mut map = picture_storage(payload.len() + 1)?;
     let mut zeros = 0u8;
     for &b in payload {
         map.push(rbsp.len());
@@ -1162,7 +1184,7 @@ fn remove_epb_with_map(payload: &[u8]) -> (Vec<u8>, Vec<usize>) {
         }
     }
     map.push(rbsp.len());
-    (rbsp, map)
+    Ok((rbsp, map))
 }
 
 // ---------------------------------------------------------------------------
@@ -3157,7 +3179,7 @@ impl HvccStreamDecoder {
         Ok(self.dec.drain_ready())
     }
 
-    pub fn flush(&mut self) -> Vec<DecodedHevcFrame> {
+    pub fn flush(&mut self) -> R<Vec<DecodedHevcFrame>> {
         self.dec.flush()
     }
 }
@@ -3172,7 +3194,7 @@ pub fn decode_hvcc_samples_yuv420p(
     for sample in samples {
         frames.extend(stream.push_sample(sample)?);
     }
-    frames.extend(stream.flush());
+    frames.extend(stream.flush()?);
     let first = frames
         .first()
         .ok_or_else(|| "HEVC stream decoded zero pictures".to_owned())?;
@@ -3193,7 +3215,7 @@ pub fn decode_annexb_yuv420p(
         dec.feed_nal(nal)?;
     }
     let fr = dec.frame_rate;
-    let frames = dec.flush();
+    let frames = dec.flush()?;
     let first = frames
         .first()
         .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;

@@ -3923,6 +3923,13 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
     }
     push_wrapped(&mut lines, header);
 
+    if response["mismatch"] == true {
+        push_wrapped(&mut lines, format!("Cadence or length mismatch · {} reference · {} alignment",
+            response["reference"].as_str().unwrap_or("first"),response["alignment"].as_str().unwrap_or("frame")));
+    }
+    if response["metrics"]["samples"].is_string() {
+        push_wrapped(&mut lines, "Source samples measured at full precision · SSIM on luma · 8-bit RGB view".to_owned());
+    }
     if !output.is_empty() {
         push_wrapped(&mut lines, format!("Output: {output}"));
     }
@@ -4307,6 +4314,9 @@ fn operation_names() -> Vec<&'static str> {
 }
 
 struct OperationPanel {
+    ab_view: Option<crate::preview_viewport::PreviewView>,
+    ab_pair: Option<crate::comparison::PreviewPair>,
+    ab_open: bool,
     kind: &'static str,
     action: &'static str,
     action_explicit: bool,
@@ -4352,6 +4362,9 @@ struct OperationPanel {
 impl Default for OperationPanel {
     fn default() -> Self {
         Self {
+            ab_view: None,
+            ab_pair: None,
+            ab_open: false,
             kind: "transport_srt",
             action: "send",
             action_explicit: false,
@@ -5213,6 +5226,76 @@ impl OperationPanel {
     }
 }
 impl App {
+    fn ab_preview_refresh(&mut self) -> R<()> {
+        self.operation.ab_pair = None;
+        let index = self.operation.ab_view.as_ref().map_or(0, |view| view.transport.position.frame as usize);
+        let mut input: OperationValue = serde_json::from_str(&self.operation.payload()?)
+            .map_err(|e| e.to_string())?;
+        if let Some(object) = input.as_object_mut() {
+            object.retain(|key,_|matches!(key.as_str(),"source"|"second"));
+            object.insert("alignment".into(), self.operation.field("alignment").to_owned().into());
+            object.insert("reference".into(), self.operation.field("reference").to_owned().into());
+        }
+        match crate::comparison::preview(&input, index) {
+            Ok(pair) => {
+                let view = self.operation.ab_view.as_mut().expect("open inspection view");
+                view.set_picture(crate::preview_viewport::Picture {
+                    size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
+                    pixel_aspect: (1, 1),
+                    duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
+                        .time_at(pair.frames as u64),
+                    cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
+                });
+                view.transport.seek_frame(pair.index as u64);
+                self.operation.ab_pair = Some(pair);
+                self.operation.result.clear();
+            }
+            Err(error) => {
+                self.operation.ab_pair = None;
+                self.operation.result = format!("Preview: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_ab_preview(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        let x = 54;
+        self.btn(c, x, 94, 120, 38, "op:ab:close", "‹ Fields", 0);
+        c.txt(x + 140, 100, w - x - 160, "A/B input inspection", 22, true, WHITE);
+        let reference = if self.operation.field("reference") == "second" { "Second" } else { "First" };
+        let alignment = if self.operation.field("alignment") == "time" { "Time" } else { "Frame" };
+        self.btn(c, x, 140, 184, 36, "op:ab:reference", &format!("Reference: {reference}"), 0);
+        self.btn(c, x + 194, 140, 184, 36, "op:ab:alignment", &format!("Align by: {alignment}"), 0);
+        if let Some(pair) = &self.operation.ab_pair {
+            let status = if pair.mismatch { "Cadence or length mismatch" } else { "Sources aligned" };
+            let (a,b)=if reference=="Second" {(pair.second_index,pair.index)}else{(pair.index,pair.second_index)};
+            let units=if pair.frames==1 {"pair"} else {"pairs"};
+            c.txt(x + 390, 148, w - x - 410,
+                &format!("{status} · A frame {} · B frame {} · {} {units}", a + 1, b + 1, pair.frames),
+                14, false, if pair.mismatch { AMBER } else { SOFT });
+        }
+        if let Some(view) = self.operation.ab_view.as_mut() {
+            view.viewport.area = crate::preview_viewport::Rect::new(x, 188, (w - x * 2).max(320), (h - 285).max(180));
+            let labels=if reference=="Second" {("B","A")}else{("A","B")};
+            let regions = view.draw_labeled(c,
+                self.operation.ab_pair.as_ref().map(|pair| pair.first.as_slice()),
+                self.operation.ab_pair.as_ref().map(|pair| pair.second.as_slice()),Some(labels));
+            for (control, rect) in regions {
+                let action = match control {
+                    crate::preview_viewport::Control::StepBack => "op:ab:back",
+                    crate::preview_viewport::Control::StepForward => "op:ab:forward",
+                    crate::preview_viewport::Control::Scrub => "op:ab:scrub",
+                    crate::preview_viewport::Control::Split => "op:ab:split",
+                    crate::preview_viewport::Control::Compare => "op:ab:compare",
+                };
+                self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
+            }
+        }
+        if !self.operation.result.is_empty() {
+            c.txt(x, h - 36, w - x * 2, &self.operation.result, 13, false, AMBER);
+        }
+    }
+
     fn operation_action(&mut self, key: &str) -> R<()> {
         let res = self.operation_action_inner(key);
         if let Err(ref e) = res {
@@ -5225,6 +5308,51 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if key == "op:ab:close" {
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
+            crate::comparison::clear_preview();
+            return Ok(());
+        }
+        if key == "op:ab:open" {
+            self.operation.ab_open = true;
+            self.operation.ab_pair = None;
+            let mut view=crate::preview_viewport::PreviewView::new(
+                crate::preview_viewport::Rect::new(62, 154, 800, 420),
+            );
+            view.comparison.enabled=true;
+            view.comparison.divider=self.operation.field("split_ratio").parse::<f64>().ok().filter(|v|v.is_finite()).unwrap_or(0.5).clamp(0.,1.);
+            self.operation.ab_view=Some(view);
+            return self.ab_preview_refresh();
+        }
+        if self.operation.ab_open && key.starts_with("op:ab:") {
+            if key == "op:ab:reference" || key == "op:ab:alignment" {
+                let field = if key == "op:ab:reference" { "reference" } else { "alignment" };
+                let next = if field == "reference" {
+                    if self.operation.field(field) == "second" { "first" } else { "second" }
+                } else if self.operation.field(field) == "time" { "frame" } else { "time" };
+                self.operation.fields.insert(field.into(), next.into());
+                return self.ab_preview_refresh();
+            }
+            let Some(view) = self.operation.ab_view.as_mut() else { return Ok(()) };
+            match key {
+                "op:ab:back" => { view.transport.step(-1); }
+                "op:ab:forward" => { view.transport.step(1); }
+                "op:ab:scrub" => { view.transport.seek(view.transport.position_at(self.hover.0)); }
+                "op:ab:split" => {
+                    let rect = view.viewport.area;
+                    let ratio = view.comparison.drag_to(self.hover.0, rect);
+                    self.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                }
+                "op:ab:compare" => { view.comparison.toggle(); }
+                _ => return Ok(()),
+            }
+            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
+                return self.ab_preview_refresh();
+            }
+            return Ok(());
+        }
         if key == "operations_page" {
             self.page = Page::Operations;
             return Ok(());
@@ -5433,6 +5561,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:kind:") {
+            if self.operation.ab_open || self.operation.ab_pair.is_some() {
+                crate::comparison::clear_preview();
+            }
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
             self.operation.menu_frame = None;
             self.operation.menu_open = false;
             let operations = operation_names();
@@ -5636,6 +5770,8 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "ab_compare" {
+                self.operation.fields.insert("alignment".into(), "frame".into());
+                self.operation.fields.insert("reference".into(), "first".into());
                 let settings = crate::engine_cli::runtime_settings()?;
                 let mut effective_metrics = false;
                 if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
@@ -5973,6 +6109,10 @@ impl App {
                 if let Some(target) = self.operation.field_mut(field) {
                     *target = path.to_string_lossy().into_owned();
                 }
+                if self.operation.kind == "ab_compare" && matches!(field, "source" | "second") {
+                    self.operation.ab_pair = None;
+                    crate::comparison::clear_preview();
+                }
             }
             return Ok(());
         }
@@ -6086,6 +6226,10 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if self.operation.kind == "ab_compare" && self.operation.ab_open {
+            self.draw_ab_preview(c, w, h);
+            return;
+        }
         if let Some(prx) = &self.operation.progress_rx {
             while let Ok(update) = prx.try_recv() {
                 self.operation.progress = Some(update);
@@ -6831,6 +6975,8 @@ impl App {
         );
         if self.operation.menu_frame.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
+        } else if self.operation.kind == "ab_compare" {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:ab:open", "Inspect inputs", 0);
         } else if self.operation.preview.is_some() {
             self.btn(
                 c,
@@ -11230,6 +11376,31 @@ mod operation_tests {
         app.action("op:field:split_ratio").unwrap();
         app.input("0.5");
         app.action("op:toggle:metrics").unwrap();
+
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:open"));
+        if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
+            let form=std::path::PathBuf::from(path).with_file_name("form.png");
+            canvas.save_snapshot(form.to_str().unwrap(), "operations-ab-form");
+        }
+        app.action("op:ab:open").unwrap();
+        assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
+        app.draw(&mut canvas);
+        if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(path.to_str().expect("snapshot path"), "operations-ab-preview");
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:split"));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:scrub"));
+        app.action("op:ab:reference").unwrap();
+        assert_eq!(app.operation.field("reference"), "second");
+        app.action("op:ab:alignment").unwrap();
+        assert_eq!(app.operation.field("alignment"), "time");
+        assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["alignment"], "time");
+        assert_eq!(request["reference"], "second");
+        app.action("op:ab:close").unwrap();
+        assert!(app.operation.output == output.to_string_lossy());
 
         execute(&mut app, &mut canvas);
         assert!(

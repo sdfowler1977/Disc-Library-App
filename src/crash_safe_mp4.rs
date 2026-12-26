@@ -1299,51 +1299,6 @@ fn remux(
     collected: &Collected,
 ) -> Result<Summary, String> {
     let mut source = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let ftyp = if collected.ftyp.is_empty() {
-        build_ftyp()
-    } else {
-        collected.ftyp.clone()
-    };
-    let shapes: Vec<&TrackShape> = collected.shapes.iter().collect();
-
-    // Inside the media data payload the tracks are packed whole, each after
-    // the one before it, in the order they are declared. The movie header has
-    // to name the position of every track, and that position depends on the
-    // length of the header, so the layout is settled before the header is
-    // written.
-    let mut starts = Vec::with_capacity(collected.tables.len());
-    let mut cursor = 0u64;
-    for tables in &collected.tables {
-        starts.push(cursor);
-        cursor += tables
-            .sizes
-            .iter()
-            .map(|size| u64::from(*size))
-            .sum::<u64>();
-    }
-    let payload_length = cursor;
-
-    // A payload that does not fit the thirty-two bit size field of a media
-    // data box takes the extended form, and the sample tables widen to match.
-    let large_mdat = payload_length + 16 > u64::from(u32::MAX);
-    let mdat_header_len = if large_mdat { 16 } else { 8 };
-    let use_co64 = payload_length + 1_048_576 > u64::from(u32::MAX);
-
-    // The header is built twice: once to measure its length, then again with
-    // the offsets it will carry. The width of the offset tables is settled
-    // before the first build, so the two builds come out the same size.
-    let zero = vec![0u64; starts.len()];
-    let probe = build_moov_of_shapes(&shapes, Some(&collected.tables), &zero, use_co64);
-    let payload_offset = ftyp.len() as u64 + probe.len() as u64 + mdat_header_len;
-    let absolute: Vec<u64> = starts.iter().map(|start| payload_offset + start).collect();
-    let moov = build_moov_of_shapes(&shapes, Some(&collected.tables), &absolute, use_co64);
-
-    let mut header = ftyp;
-    header.extend_from_slice(&moov);
-    // The recovered header is the part of the file that describes the work,
-    // so it is the part the playback-only rule is proved against.
-    metadata::verify_clean_metadata(&header)?;
-
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -1395,9 +1350,76 @@ fn remux(
         #[cfg(target_os = "macos")]
         temp_opts.custom_flags(0x0100);
     }
-    let mut target = temp_opts
+    let target = temp_opts
         .open(temporary)
         .map_err(|e| format!("{}: {e}", temporary.display()))?;
+    write_flat(&mut source, target, collected)?;
+    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    // The recovered file holds every sample that survived: it carries no
+    // fragment and no torn tail.
+    let mut summary = summarize(collected);
+    summary.fragments = 0;
+    summary.dropped_bytes = 0;
+    Ok(summary)
+}
+
+/// Flatten an owned fragment stream into a second reserved, empty file.
+/// Neither name is reopened, replaced or removed during finalization.
+pub(crate) fn flatten_into(mut source: File, target: File) -> Result<(), String> {
+    let collected = collect_file(source.try_clone().map_err(|e|e.to_string())?)?;
+    if collected.fragments == 0 || collected.dropped_bytes != 0 {
+        return Err("Incomplete comparison recording".into());
+    }
+    write_flat(&mut source, target, &collected)
+}
+
+fn write_flat(source: &mut File, mut target: File, collected: &Collected) -> Result<(), String> {
+    let ftyp = if collected.ftyp.is_empty() {
+        build_ftyp()
+    } else {
+        collected.ftyp.clone()
+    };
+    let shapes: Vec<&TrackShape> = collected.shapes.iter().collect();
+
+    // Inside the media data payload the tracks are packed whole, each after
+    // the one before it, in the order they are declared. The movie header has
+    // to name the position of every track, and that position depends on the
+    // length of the header, so the layout is settled before the header is
+    // written.
+    let mut starts = Vec::with_capacity(collected.tables.len());
+    let mut cursor = 0u64;
+    for tables in &collected.tables {
+        starts.push(cursor);
+        cursor += tables
+            .sizes
+            .iter()
+            .map(|size| u64::from(*size))
+            .sum::<u64>();
+    }
+    let payload_length = cursor;
+
+    // A payload that does not fit the thirty-two bit size field of a media
+    // data box takes the extended form, and the sample tables widen to match.
+    let large_mdat = payload_length + 16 > u64::from(u32::MAX);
+    let mdat_header_len = if large_mdat { 16 } else { 8 };
+    let use_co64 = payload_length + 1_048_576 > u64::from(u32::MAX);
+
+    // The header is built twice: once to measure its length, then again with
+    // the offsets it will carry. The width of the offset tables is settled
+    // before the first build, so the two builds come out the same size.
+    let zero = vec![0u64; starts.len()];
+    let probe = build_moov_of_shapes(&shapes, Some(&collected.tables), &zero, use_co64);
+    let payload_offset = ftyp.len() as u64 + probe.len() as u64 + mdat_header_len;
+    let absolute: Vec<u64> = starts.iter().map(|start| payload_offset + start).collect();
+    let moov = build_moov_of_shapes(&shapes, Some(&collected.tables), &absolute, use_co64);
+
+    let mut header = ftyp;
+    header.extend_from_slice(&moov);
+    // The recovered header is the part of the file that describes the work,
+    // so it is the part the playback-only rule is proved against.
+    metadata::verify_clean_metadata(&header)?;
+
     target
         .write_all(&header)
         .map_err(|e| format!("the write failed: {e}"))?;
@@ -1415,20 +1437,12 @@ fn remux(
             .map_err(|e| format!("the write failed: {e}"))?;
     }
     for tables in &collected.tables {
-        copy_samples(&mut source, &mut target, tables)?;
+        copy_samples(source, &mut target, tables)?;
     }
     target
         .sync_data()
         .map_err(|e| format!("the synchronize failed: {e}"))?;
-    drop(target);
-    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
-
-    // The recovered file holds every sample that survived: it carries no
-    // fragment and no torn tail.
-    let mut summary = summarize(collected);
-    summary.fragments = 0;
-    summary.dropped_bytes = 0;
-    Ok(summary)
+    Ok(())
 }
 
 /// Copy the samples of one track from the recording into the recovered file.
@@ -1461,7 +1475,9 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
         .seek(SeekFrom::Start(start))
         .map_err(|e| format!("the seek failed: {e}"))?;
     let mut left = length;
-    let mut buffer = vec![0u8; COPY_CHUNK];
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(COPY_CHUNK).map_err(|_|"Cannot allocate recording transfer buffer")?;
+    buffer.resize(COPY_CHUNK,0u8);
     while left > 0 {
         let want = (left.min(COPY_CHUNK as u64)) as usize;
         let mut filled = 0usize;
@@ -1486,11 +1502,12 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
 
 /// Read a recording and gather the samples that survived.
 fn collect(path: &Path) -> Result<Collected, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_length = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    collect_file(file).map_err(|e| format!("{}: {e}",path.display()))
+}
+
+fn collect_file(mut file: File) -> Result<Collected, String> {
+    let file_length = file.metadata().map_err(|e|e.to_string())?.len();
 
     let mut ftyp = Vec::new();
     let mut parsed: Vec<ParsedTrack> = Vec::new();

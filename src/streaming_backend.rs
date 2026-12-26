@@ -1654,9 +1654,9 @@ fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Fra
 
 fn active_compute_topology() -> ComputeTopology {
     let policy = match crate::memory_budget::shared_config().mode {
-        disc_library::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        disc_library::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        disc_library::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
     };
     ComputeTopology::discover(policy, accelerators_enabled_by_policy())
 }

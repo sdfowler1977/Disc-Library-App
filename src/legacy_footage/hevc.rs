@@ -6,9 +6,13 @@
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
+#[path = "hevc/dec.rs"]
 pub mod dec;
+#[path = "hevc/dsp.rs"]
 mod dsp;
+#[path = "hevc/syntax.rs"]
 mod syntax;
+#[path = "hevc/tables.rs"]
 mod tables;
 
 use crate::hevc_av1::{
@@ -940,6 +944,113 @@ fn decode_nals(
         return Err("HEVC stream contains no decodable pictures".into());
     }
     Ok((sequence.width, sequence.height, frames))
+}
+
+/// Incremental picture reader for both supported HEVC syntaxes. Process one
+/// NAL at a time so an access unit cannot queue an arbitrary number of frames.
+pub(crate) struct HevcPictures {
+    main: dec::HevcMainDecoder,
+    pcm: Option<Sequence>,
+    picture: Option<Picture>,
+    video_id: Option<u8>,
+    length_size: usize,
+    allow_pcm: bool,
+}
+
+impl HevcPictures {
+    pub(crate) fn new() -> Self {
+        Self {
+            main: dec::HevcMainDecoder::new(),
+            pcm: None,
+            picture: None,
+            video_id: None,
+            length_size: 4,
+            allow_pcm: true,
+        }
+    }
+
+    pub(crate) fn configuration(&mut self, data: &[u8]) -> R<()> {
+        // Walk the borrowed arrays. A truncated record must not turn a
+        // declared unit count into an allocation before its length is known.
+        if data.len() < 23 || data[0] != 1 {
+            return Err("Invalid HEVC decoder configuration".into());
+        }
+        self.length_size = usize::from(data[21] & 3) + 1;
+        self.allow_pcm = data[1] & 31 == 1 && (data[21] >> 3) & 7 == 1;
+        let mut rest = &data[23..];
+        for _ in 0..data[22] {
+            let header = rest.get(..3).ok_or("Truncated HEVC parameter array")?;
+            let unit_type = header[0] & 63;
+            let count = u16::from_be_bytes([header[1],header[2]]);
+            rest = &rest[3..];
+            for _ in 0..count {
+                let size = rest.get(..2).ok_or("Truncated HEVC parameter length")?;
+                let n = usize::from(u16::from_be_bytes([size[0],size[1]]));
+                let nal = rest.get(2..2+n).ok_or("Truncated HEVC parameter set")?;
+                let kind = parse_nal_header(nal)?.unit_type;
+                if kind != unit_type || kind <= 31 {
+                    return Err("Invalid HEVC configuration NAL type".into());
+                }
+                self.parameter(nal, kind)?;
+                rest = &rest[2+n..];
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn length_size(&self) -> usize { self.length_size }
+
+    pub(crate) fn frame_rate(&self) -> Option<(u32, u32)> {
+        self.pcm.as_ref().and_then(|s| s.frame_rate).or(self.main.frame_rate)
+    }
+
+    pub(crate) fn picture_bytes(&self) -> u64 {
+        self.pcm.as_ref().map_or_else(|| self.main.picture_bytes(), |s| {
+            (s.width as u64).saturating_mul(s.height as u64).saturating_mul(5)
+        })
+    }
+
+    fn parameter(&mut self, nal: &[u8], kind: u8) -> R<()> {
+        if kind == VIDEO_PARAMETER_SET {
+            self.video_id = nal.get(2).map(|v| v >> 4);
+        }
+        if kind == SEQUENCE_PARAMETER_SET && self.allow_pcm {
+            self.pcm = parse_sequence(nal).ok();
+            if self.pcm.is_some() { return Ok(()); }
+        }
+        if kind == PICTURE_PARAMETER_SET && self.pcm.is_some() {
+            self.picture = Some(parse_picture(nal)?);
+            return Ok(());
+        }
+        self.main.feed_nal(nal)
+    }
+
+    pub(crate) fn nal(&mut self, nal: &[u8], mut emit: impl FnMut(usize, usize, &[u8]) -> R<()>) -> R<()> {
+        let kind = parse_nal_header(nal)?.unit_type;
+        if kind > 31 {
+            return self.parameter(nal, kind);
+        }
+        if let Some(s) = &self.pcm {
+            let pic = self.picture.as_ref().ok_or("Missing HEVC picture parameters")?;
+            if self.video_id != Some(s.video_parameter_set_id) || pic.sequence_id != s.id {
+                return Err("Inconsistent HEVC parameter sets".into());
+            }
+            return emit(s.width, s.height, &decode_pcm_idr(nal, s, pic)?);
+        }
+        self.main.feed_nal(nal)?;
+        Self::display(self.main.drain_ready(), emit)
+    }
+
+    pub(crate) fn finish(&mut self, emit: impl FnMut(usize, usize, &[u8]) -> R<()>) -> R<()> {
+        Self::display(self.main.flush()?, emit)
+    }
+
+    fn display(frames: Vec<dec::DecodedHevcFrame>, mut emit: impl FnMut(usize, usize, &[u8]) -> R<()>) -> R<()> {
+        for f in frames {
+            emit(f.width, f.height, &yuv420p_to_rgb24(&f.y, &f.u, &f.v, f.width, f.height)?)?;
+        }
+        Ok(())
+    }
 }
 
 /// Decode hvcC-framed samples containing one supported HEVC picture each.

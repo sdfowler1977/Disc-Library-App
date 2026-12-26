@@ -2491,7 +2491,12 @@ pub fn set_mp4_title(path: &Path, new_title: &str) -> R<()> {
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     let moov_data = top_level_box(path, b"moov")?;
-    let moov = moov_data.as_slice();
+    tracks_from_header(&moov_data)
+}
+
+/// Parse the exact header that a bounded reader has already admitted. Do
+/// not reopen a path whose contents could change after that admission.
+pub fn tracks_from_header(moov: &[u8]) -> R<Vec<Mp4Track>> {
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -2682,7 +2687,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     handler.copy_from_slice(hdlr.get(8..12)?);
     let name = decode_hdlr_track_name(trak, hdlr);
     let mdhd = find_box(mdia, b"mdhd")?;
-    let mdhd_version = mdhd[0];
+    let mdhd_version = *mdhd.first()?;
     let language_at = if mdhd_version == 1 { 32 } else { 20 };
     let packed = u16::from_be_bytes([*mdhd.get(language_at)?, *mdhd.get(language_at + 1)?]);
     let mut language = unpack_mdhd_language(packed);
@@ -2736,6 +2741,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let mut duration_ticks = 0u64;
     let mut sample_durations = Vec::new();
     if let Some(stts) = find_box(stbl, b"stts") {
+        stts.get(..8)?;
         let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]);
         for entry in 0..count as usize {
             let at = 8 + entry * 8;
@@ -2747,21 +2753,25 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             if entry == 0 {
                 sample_delta = delta;
             }
-            duration_ticks += u64::from(samples) * u64::from(delta);
+            duration_ticks = duration_ticks.checked_add(u64::from(samples) * u64::from(delta))?;
+            sample_durations.try_reserve(samples as usize).ok()?;
             sample_durations.extend(std::iter::repeat_n(delta, samples as usize));
         }
     }
     let mut sizes = Vec::new();
     if let Some(stsz) = find_box(stbl, b"stsz") {
+        stsz.get(..12)?;
         let uniform = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]);
         let count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+        if uniform == 0 && count > stsz.len().saturating_sub(12) / 4 { return None; }
+        sizes.try_reserve_exact(count).ok()?;
         if uniform > 0 {
             let actual_uniform = if uniform == 1 && pcm_frame_bytes > 1 {
                 pcm_frame_bytes
             } else {
                 uniform
             };
-            sizes = vec![actual_uniform; count];
+            sizes.resize(count, actual_uniform);
         } else {
             for i in 0..count {
                 let at = 12 + i * 4;
@@ -2779,7 +2789,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     }
     let mut chunk_offsets = Vec::new();
     if let Some(stco) = find_box(stbl, b"stco") {
+        stco.get(..8)?;
         let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+        if count > (stco.len() - 8) / 4 { return None; }
+        chunk_offsets.try_reserve_exact(count).ok()?;
         for i in 0..count {
             let at = 8 + i * 4;
             if at + 4 > stco.len() {
@@ -2793,7 +2806,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             ])));
         }
     } else if let Some(co64) = find_box(stbl, b"co64") {
+        co64.get(..8)?;
         let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+        if count > (co64.len() - 8) / 8 { return None; }
+        chunk_offsets.try_reserve_exact(count).ok()?;
         for i in 0..count {
             let at = 8 + i * 8;
             if at + 8 > co64.len() {
@@ -2814,7 +2830,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     // Sample-to-chunk mapping.
     let mut entries: Vec<(u32, u32)> = Vec::new();
     if let Some(stsc) = find_box(stbl, b"stsc") {
+        stsc.get(..8)?;
         let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
+        if count > (stsc.len() - 8) / 12 { return None; }
+        entries.try_reserve_exact(count).ok()?;
         for i in 0..count {
             let at = 8 + i * 12;
             if at + 12 > stsc.len() {
@@ -2833,10 +2852,13 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             ));
         }
     }
-    let offsets = sample_offsets(&entries, &chunk_offsets, &sizes);
+    let offsets = sample_offsets(&entries, &chunk_offsets, &sizes)?;
     let mut sync_samples = Vec::new();
     if let Some(stss) = find_box(stbl, b"stss") {
+        stss.get(..8)?;
         let count = u32::from_be_bytes([stss[4], stss[5], stss[6], stss[7]]) as usize;
+        if count > (stss.len() - 8) / 4 { return None; }
+        sync_samples.try_reserve_exact(count).ok()?;
         for i in 0..count {
             let at = 8 + i * 4;
             if at + 4 > stss.len() {
@@ -2852,6 +2874,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     }
     let mut composition_offsets = Vec::new();
     if let Some(ctts) = find_box(stbl, b"ctts") {
+        ctts.get(..8)?;
         let version = ctts[0];
         let count = u32::from_be_bytes([ctts[4], ctts[5], ctts[6], ctts[7]]) as usize;
         for i in 0..count {
@@ -2880,9 +2903,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
                     ctts[at + 7],
                 ]) as i32
             };
-            for _ in 0..samples {
-                composition_offsets.push(offset);
-            }
+            let total = composition_offsets.len().checked_add(samples as usize)?;
+            if total > sizes.len() { return None; }
+            composition_offsets.try_reserve(samples as usize).ok()?;
+            composition_offsets.resize(total, offset);
         }
     }
     Some(Mp4Track {
@@ -2920,10 +2944,11 @@ fn sample_offsets(
     entries: &[(u32, u32)],
     chunk_offsets: &[u64],
     sizes: &[u32],
-) -> Vec<u64> {
-    let mut offsets = Vec::with_capacity(sizes.len());
+) -> Option<Vec<u64>> {
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(sizes.len()).ok()?;
     if entries.is_empty() || chunk_offsets.is_empty() {
-        return offsets;
+        return Some(offsets);
     }
     let mut sample_index = 0usize;
     for (entry_index, (first_chunk, samples_per_chunk)) in entries.iter().enumerate() {
@@ -2939,13 +2964,13 @@ fn sample_offsets(
                     break;
                 }
                 offsets.push(offset);
-                offset += u64::from(sizes[sample_index]);
+                offset = offset.checked_add(u64::from(sizes[sample_index]))?;
                 sample_index += 1;
             }
             chunk += 1;
         }
     }
-    offsets
+    Some(offsets)
 }
 
 /// Read the sample description of a track.

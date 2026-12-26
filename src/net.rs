@@ -2059,6 +2059,31 @@ fn a2a_tasks_cancel(state: &ServerState, p: &V) -> Result<V, (i64, String)> {
     state.a2a_cancel_task(id)
 }
 
+thread_local! {
+    static OPERATION_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn operation_token() -> Option<Arc<AtomicBool>> {
+    OPERATION_STOP.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn operation_cancelled() -> bool {
+    OPERATION_STOP.with(|slot| slot.borrow().as_ref().is_some_and(|stop| stop.load(Relaxed)))
+}
+
+// The token follows only this synchronous dispatch. Never leak cancellation
+// to a later request on the same server thread, including after unwinding.
+pub(crate) fn with_operation_token<T>(token: &Arc<AtomicBool>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPERATION_STOP.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(OPERATION_STOP.with(|slot| slot.replace(Some(token.clone()))));
+    run()
+}
+
 /// Run one interop task on the product's engine.
 ///
 /// The text is either a structured operation command, which the product's
@@ -2070,7 +2095,7 @@ fn interop_run(
     text: &str,
     context: &str,
     image: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, (i64, String)> {
     if cancel.load(Relaxed) {
         return Err((-32603, "Cancelled".into()));
@@ -2110,7 +2135,7 @@ fn interop_run(
                         "The arguments of an operation command must be a JSON object".into(),
                     ));
                 }
-                return command_checked(a, operation, &arguments)
+                return with_operation_token(cancel, || command_checked(a, operation, &arguments))
                     .map(|result| result.to_string());
             }
             if goal.starts_with('{') {

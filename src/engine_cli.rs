@@ -1577,12 +1577,19 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "source",
                 "second",
                 "output",
+                "reference",
+                "alignment",
                 "mode",
                 "split_ratio",
                 "difference_gain",
                 "metrics",
             ];
             reject_unknown_fields(&Value::Object(fields.clone()), "ab_compare", allowed)?;
+            for (field, choices) in [("reference", ["first", "second"]), ("alignment", ["frame", "time"])] {
+                if fields.get(field).is_some_and(|v| !v.as_str().is_some_and(|s| choices.contains(&s))) {
+                    return Err(format!("Invalid comparison {field}"));
+                }
+            }
             for required in ["source", "second", "output"] {
                 let value = fields
                     .get(required)
@@ -5721,7 +5728,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "ab_compare"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -6368,7 +6375,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" => sound::operation(name, &x),
-        "ab_compare" => ab_compare::operation(&x),
+        "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

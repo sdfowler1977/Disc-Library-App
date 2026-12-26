@@ -59,7 +59,7 @@ fn sections(buffer: &mut Vec<u8>, data: &[u8], result: &mut Vec<Vec<u8>>) -> Res
     Ok(())
 }
 
-fn table_packet(
+pub fn table_packet(
     pid: u16,
     start: bool,
     payload: &[u8],

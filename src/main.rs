@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod ab_compare;
+mod comparison;
 mod output_audit;
 mod accelerator;
 mod frame_bench;
@@ -123,7 +123,7 @@ mod queue;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{streaming_outputs, dazzle_monitor_picker, dazzle_studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine};
 mod ui;
 #[cfg(test)]

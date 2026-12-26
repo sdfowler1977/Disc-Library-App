@@ -1843,7 +1843,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
 }
 
 #[test]
-fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_serve_and_gui() {
+fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");
@@ -1901,7 +1901,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST fail non-zero on CLI, --serve, and GUI startup.
+    // A corrupt optional disk declaration must never take down other entry points.
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         "{corrupt-widget-json",
@@ -1914,19 +1914,13 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         .output()
         .unwrap();
     assert!(
-        !bad_cli.status.success(),
-        "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        bad_cli.status.success(),
+        "CLI did not recover from an invalid disk widget"
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
-        .current_dir(&outside_cwd)
-        .env("DISC_LIBRARY_DATA", &data)
-        .args(["--serve", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
+    let (fallback_server, port, key) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+    let tools = rpc_call(port, &key, "tools/list", json!({}));
+    assert!(tools["tools"].as_array().is_some_and(|a| !a.is_empty()));
+    drop(fallback_server);
     let bad_gui = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
@@ -1938,8 +1932,8 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         .output()
         .unwrap();
     assert!(
-        !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        bad_gui.status.success(),
+        "GUI did not recover from an invalid disk widget"
     );
 
     let _ = std::fs::remove_dir_all(&root);

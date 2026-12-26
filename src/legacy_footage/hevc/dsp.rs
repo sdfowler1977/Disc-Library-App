@@ -1180,13 +1180,19 @@ pub(super) fn apply_sao_picture(
     v_plane: &mut [u8],
     sao_ctus: &[CtuSaoParams],
     bypass_4x4: &[bool],
-) {
+) -> Result<(), String> {
     if !sps.sao_enabled || sao_ctus.iter().all(|s| s.comp.iter().all(|c| c.type_idx == 0)) {
-        return;
+        return Ok(());
     }
-    let y_src = y_plane.to_vec();
-    let u_src = u_plane.to_vec();
-    let v_src = v_plane.to_vec();
+    let copy = |plane: &[u8]| -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(plane.len()).map_err(|_| "Cannot allocate HEVC filtering plane")?;
+        bytes.extend_from_slice(plane);
+        Ok(bytes)
+    };
+    let y_src = copy(y_plane)?;
+    let u_src = copy(u_plane)?;
+    let v_src = copy(v_plane)?;
     let ctb = 1usize << sps.log2_ctb_size;
     let ctb_c = ctb / 2;
     let cw = sps.width / 2;
@@ -1237,4 +1243,5 @@ pub(super) fn apply_sao_picture(
             );
         }
     }
+    Ok(())
 }

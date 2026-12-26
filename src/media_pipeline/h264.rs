@@ -1328,12 +1328,13 @@ fn rbsp_to_ebsp(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
+fn ebsp_to_rbsp(nal: &[u8]) -> Result<Vec<u8>, String> {
     if nal.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let body = &nal[1..];
-    let mut out = Vec::with_capacity(body.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(body.len()).map_err(|_| "Cannot allocate AVC payload")?;
     let mut zeros = 0u32;
     for &b in body {
         if zeros >= 2 && b == 0x03 {
@@ -1347,7 +1348,7 @@ fn ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
             zeros = 0;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compute CAVLC neighbor context nC (ITU-T H.264 Section 9.2.1).
@@ -8842,6 +8843,20 @@ struct PicWorkBuf {
     mbs: Vec<MbSlot>,
 }
 
+fn picture_array<T: Clone>(value: T, length: usize) -> Result<Vec<T>, String> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(length).map_err(|_| "Cannot allocate AVC picture workspace")?;
+    data.resize(length, value);
+    Ok(data)
+}
+
+fn copy_plane(src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut plane = Vec::new();
+    plane.try_reserve_exact(src.len()).map_err(|_| "Cannot copy AVC picture plane")?;
+    plane.extend_from_slice(src);
+    Ok(plane)
+}
+
 impl PicWorkBuf {
     fn new(
         mb_w: usize,
@@ -8851,9 +8866,9 @@ impl PicWorkBuf {
         mbaff: bool,
         field_pic: bool,
         bottom_field: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let total = mb_w * slice_mb_h;
-        Self {
+        Ok(Self {
             mb_w,
             mb_h: slice_mb_h,
             coded_w,
@@ -8861,11 +8876,11 @@ impl PicWorkBuf {
             mbaff,
             field_pic,
             bottom_field,
-            y: vec![128u8; coded_w * coded_h],
-            u: vec![128u8; (coded_w / 2) * (coded_h / 2)],
-            v: vec![128u8; (coded_w / 2) * (coded_h / 2)],
-            mbs: vec![MbSlot::fresh(); total],
-        }
+            y: picture_array(128u8, coded_w * coded_h)?,
+            u: picture_array(128u8, (coded_w / 2) * (coded_h / 2))?,
+            v: picture_array(128u8, (coded_w / 2) * (coded_h / 2))?,
+            mbs: picture_array(MbSlot::fresh(), total)?,
+        })
     }
 
     #[inline]
@@ -12074,7 +12089,7 @@ fn build_intra16_pred(
     pred
 }
 
-fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+fn split_annexb_nals(data: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 3 < data.len() {
@@ -12100,11 +12115,12 @@ fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
             end -= 1;
         }
         if end > start {
+            out.try_reserve(1).map_err(|_| "Cannot allocate AVC framing index")?;
             out.push(&data[start..end]);
         }
         i = end;
     }
-    out
+    Ok(out)
 }
 
 pub struct BaselineH264Decoder {
@@ -12124,6 +12140,72 @@ pub struct BaselineH264Decoder {
 }
 
 impl BaselineH264Decoder {
+    /// Parameter arrays and the maximum permitted picture-order cycle entries.
+    pub fn parameter_bytes() -> u64 {
+        (32 * (std::mem::size_of::<Option<SpsData>>() + 256 * std::mem::size_of::<i32>())
+            + 256 * std::mem::size_of::<Option<PpsData>>()) as u64
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        let mut bytes = Self::parameter_bytes() + (self.dpb.capacity() * std::mem::size_of::<RefPic>()) as u64;
+        for pic in &self.dpb {
+            bytes += (pic.y.capacity() + pic.u.capacity() + pic.v.capacity()
+                + pic.col_grid.capacity() * std::mem::size_of::<ColSubBlock>()) as u64;
+        }
+        if let Some((_, _, y, u, v, _)) = &self.pending_field_frame {
+            bytes += (y.capacity() + u.capacity() + v.capacity()) as u64;
+        }
+        bytes
+    }
+
+    /// Called before constructing the first picture workspace, including
+    /// replacement parameter sets carried in-band by avc3 and Annex B.
+    pub fn decode_admitted(
+        &mut self,
+        sample: &[u8],
+        annex_b: bool,
+        mut admit: impl FnMut(u64) -> Result<(), String>,
+    ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
+        let ls = self.nal_length_size;
+        let mut at = 0usize;
+        let mut count = 0usize;
+        if !annex_b {
+            while let Some(size) = sample.get(at..at + ls) {
+                let len = size.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+                if len == 0 || len > sample.len() - at - ls { break; }
+                count += 1;
+                at += ls + len;
+            }
+        }
+        if at != sample.len() {
+            count += sample.windows(3).filter(|b| *b == [0, 0, 1]).count();
+        }
+        // The framing list, slice and SEI views and unescaped slice data
+        // coexist with the decoded reference pictures.
+        let scratch = (count.max(4) as u64).saturating_mul(6 * std::mem::size_of::<&[u8]>() as u64)
+            .saturating_add((sample.len() as u64).saturating_mul(2))
+            .saturating_add(16 * 1024);
+        let base = self.resident_bytes().saturating_add(scratch);
+        admit(base)?;
+        let nals = if annex_b { split_annexb_nals(sample)? } else { self.sample_nals(sample)? };
+        for &nal in &nals {
+            if nal.first().is_some_and(|v| matches!(v & 31, 7 | 8)) {
+                self.ingest_param_nal(nal)?;
+            }
+        }
+        let blocks = self.sps_list.iter().flatten().map(|s| s.mb_w * s.frame_mb_h)
+            .max().ok_or("No AVC sequence parameters")?;
+        // Current/paired fields, cropped output, motion grid, deblocking
+        // metadata, temporary copies and the display conversion. Measure DPB
+        // separately so long movies do not reserve a frame for every sample.
+        let block_bytes = 2 * (std::mem::size_of::<MbSlot>() + std::mem::size_of::<DecodedMbDeblock>()
+            + 16 * std::mem::size_of::<ColSubBlock>()) + 12 * 256;
+        admit(base.saturating_add((blocks as u64).saturating_mul(block_bytes as u64)))?;
+        self.dpb.try_reserve_exact(2).map_err(|_| "Cannot allocate AVC reference index")?;
+        let (frame, poc, idr) = self.decode_nal_list(&nals)?;
+        Ok((frame, poc, idr, self.pending_field_frame.is_some()))
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -12144,13 +12226,13 @@ impl BaselineH264Decoder {
                 .any(|sps| !sps.frame_mbs_only)
     }
 
-    fn empty() -> Self {
-        Self {
+    fn empty() -> Result<Self, String> {
+        Ok(Self {
             width: 0,
             height: 0,
             nal_length_size: 4,
-            sps_list: vec![None; 32],
-            pps_list: vec![None; 256],
+            sps_list: picture_array(None, 32)?,
+            pps_list: picture_array(None, 256)?,
             active_sps_id: 0,
             dpb: Vec::new(),
             next_pic_id: 1,
@@ -12159,7 +12241,7 @@ impl BaselineH264Decoder {
             prev_frame_num: 0,
             prev_frame_num_offset: 0,
             pending_field_frame: None,
-        }
+        })
     }
 
     fn ingest_param_nal(&mut self, nal: &[u8]) -> Result<(), String> {
@@ -12168,7 +12250,7 @@ impl BaselineH264Decoder {
         }
         match nal[0] & 0x1F {
             7 => {
-                let rbsp = ebsp_to_rbsp(nal);
+                let rbsp = ebsp_to_rbsp(nal)?;
                 let sps = parse_sps_rbsp(&rbsp)?;
                 let sps_id = sps.sps_id;
                 self.width = sps.width;
@@ -12177,7 +12259,7 @@ impl BaselineH264Decoder {
                 self.sps_list[sps_id] = Some(sps);
             }
             8 => {
-                let rbsp = ebsp_to_rbsp(nal);
+                let rbsp = ebsp_to_rbsp(nal)?;
                 let pps = parse_pps_rbsp(&rbsp, &self.sps_list)?;
                 let pps_id = pps.pps_id;
                 self.pps_list[pps_id] = Some(pps);
@@ -12188,8 +12270,8 @@ impl BaselineH264Decoder {
     }
 
     pub fn from_annexb(data: &[u8]) -> Result<Self, String> {
-        let mut dec = Self::empty();
-        for nal in split_annexb_nals(data) {
+        let mut dec = Self::empty()?;
+        for nal in split_annexb_nals(data)? {
             if matches!(nal[0] & 0x1F, 7 | 8) {
                 dec.ingest_param_nal(nal)?;
             }
@@ -12207,7 +12289,7 @@ impl BaselineH264Decoder {
         if avcc.len() < 7 {
             return Err("avcc too short".into());
         }
-        let mut dec = Self::empty();
+        let mut dec = Self::empty()?;
         dec.nal_length_size = usize::from(avcc[4] & 0x03) + 1;
         let num_sps = usize::from(avcc[5] & 0x1F);
         let mut pos = 6usize;
@@ -12608,8 +12690,9 @@ impl BaselineH264Decoder {
         (l0, l1)
     }
 
-    fn deblock_picture(&self, buf: &mut PicWorkBuf) {
-        let mut infos = Vec::with_capacity(buf.mbs.len());
+    fn deblock_picture(&self, buf: &mut PicWorkBuf) -> Result<(), String> {
+        let mut infos = Vec::new();
+        infos.try_reserve_exact(buf.mbs.len()).map_err(|_| "Cannot allocate AVC deblocking index")?;
         for slot in &buf.mbs {
             let mut nz_mask = 0u16;
             for (i, &nz) in slot.nz_luma.iter().enumerate() {
@@ -12662,9 +12745,9 @@ impl BaselineH264Decoder {
             let cw = buf.coded_w / 2;
             let fch = fh / 2;
             let par = usize::from(buf.bottom_field);
-            let mut fy = vec![128u8; buf.coded_w * fh];
-            let mut fu = vec![128u8; cw * fch];
-            let mut fv = vec![128u8; cw * fch];
+            let mut fy = picture_array(128u8, buf.coded_w * fh)?;
+            let mut fu = picture_array(128u8, cw * fch)?;
+            let mut fv = picture_array(128u8, cw * fch)?;
             for r in 0..fh {
                 let src = (2 * r + par) * buf.coded_w;
                 fy[r * buf.coded_w..(r + 1) * buf.coded_w]
@@ -12698,12 +12781,13 @@ impl BaselineH264Decoder {
                 false,
             );
         }
+        Ok(())
     }
 
-    fn build_col_grid(&self, buf: &PicWorkBuf) -> Vec<ColSubBlock> {
+    fn build_col_grid(&self, buf: &PicWorkBuf) -> Result<Vec<ColSubBlock>, String> {
         let w4 = buf.mb_w * 4;
         let h4 = buf.coded_h / 4;
-        let mut grid = vec![ColSubBlock::default(); w4 * h4];
+        let mut grid = picture_array(ColSubBlock::default(), w4 * h4)?;
         for (mb_addr, slot) in buf.mbs.iter().enumerate() {
             for by4 in 0..4usize {
                 for bx4 in 0..4usize {
@@ -12753,7 +12837,7 @@ impl BaselineH264Decoder {
                 }
             }
         }
-        grid
+        Ok(grid)
     }
 
     fn store_in_dpb(
@@ -12913,18 +12997,18 @@ impl BaselineH264Decoder {
         });
     }
 
-    fn crop_frame(&self, sps: &SpsData, y: &[u8], u: &[u8], v: &[u8]) -> DecodedYuvFrame {
+    fn crop_frame(&self, sps: &SpsData, y: &[u8], u: &[u8], v: &[u8]) -> Result<DecodedYuvFrame, String> {
         let coded_w = sps.mb_w * 16;
         let coded_h = sps.frame_mb_h * 16;
         if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
-            return DecodedYuvFrame {
+            return Ok(DecodedYuvFrame {
                 width: sps.width,
                 height: sps.height,
-                y: y.to_vec(),
-                u: u.to_vec(),
-                v: v.to_vec(),
+                y: copy_plane(y)?,
+                u: copy_plane(u)?,
+                v: copy_plane(v)?,
                 field_order: H264FieldOrder::Unknown,
-            };
+            });
         }
         let w = sps.width;
         let h = sps.height;
@@ -12933,9 +13017,9 @@ impl BaselineH264Decoder {
         let coded_cw = coded_w / 2;
         let cx0 = sps.crop_x / 2;
         let cy0 = sps.crop_y / 2;
-        let mut out_y = vec![128u8; w * h];
-        let mut out_u = vec![128u8; cw * ch];
-        let mut out_v = vec![128u8; cw * ch];
+        let mut out_y = picture_array(128u8, w * h)?;
+        let mut out_u = picture_array(128u8, cw * ch)?;
+        let mut out_v = picture_array(128u8, cw * ch)?;
         for r in 0..h {
             let src = (sps.crop_y + r) * coded_w + sps.crop_x;
             out_y[r * w..(r + 1) * w].copy_from_slice(&y[src..src + w]);
@@ -12945,14 +13029,14 @@ impl BaselineH264Decoder {
             out_u[r * cw..(r + 1) * cw].copy_from_slice(&u[src..src + cw]);
             out_v[r * cw..(r + 1) * cw].copy_from_slice(&v[src..src + cw]);
         }
-        DecodedYuvFrame {
+        Ok(DecodedYuvFrame {
             width: w,
             height: h,
             y: out_y,
             u: out_u,
             v: out_v,
             field_order: H264FieldOrder::Unknown,
-        }
+        })
     }
 
     fn decode_nal_list_impl(
@@ -12969,8 +13053,14 @@ impl BaselineH264Decoder {
             let nt = nal[0] & 0x1F;
             match nt {
                 7 | 8 => self.ingest_param_nal(nal)?,
-                6 => sei_nals.push(nal),
-                1 | 5 => slice_nals.push(nal),
+                6 => {
+                    sei_nals.try_reserve(1).map_err(|_| "Cannot allocate AVC SEI index")?;
+                    sei_nals.push(nal);
+                }
+                1 | 5 => {
+                    slice_nals.try_reserve(1).map_err(|_| "Cannot allocate AVC slice index")?;
+                    slice_nals.push(nal);
+                }
                 _ => {}
             }
         }
@@ -12993,7 +13083,7 @@ impl BaselineH264Decoder {
         for nal in slice_nals {
             let is_idr = (nal[0] & 0x1F) == 5;
             let nal_ref_idc = nal[0] >> 5;
-            let rbsp = ebsp_to_rbsp(nal);
+            let rbsp = ebsp_to_rbsp(nal)?;
             let (sh, mut br) =
                 match parse_slice_header(&rbsp, is_idr, nal_ref_idc, &self.pps_list, &self.sps_list)
                 {
@@ -13023,11 +13113,11 @@ impl BaselineH264Decoder {
                     first_field_poc = curr_poc;
                     first_field_idr = sh0.is_idr;
                     first_field_bottom = b0.bottom_field;
-                    self.deblock_picture(&mut b0);
-                    let cg0 = self.build_col_grid(&b0);
-                    let y_copy = b0.y.clone();
-                    let u_copy = b0.u.clone();
-                    let v_copy = b0.v.clone();
+                    self.deblock_picture(&mut b0)?;
+                    let cg0 = self.build_col_grid(&b0)?;
+                    let y_copy = copy_plane(&b0.y)?;
+                    let u_copy = copy_plane(&b0.u)?;
+                    let v_copy = copy_plane(&b0.v)?;
                     self.store_in_dpb(
                         &sh0, &sps, curr_poc, top_poc, bottom_poc, b0.y, b0.u, b0.v, cg0,
                     );
@@ -13040,7 +13130,7 @@ impl BaselineH264Decoder {
                         false,
                         true,
                         sh.bottom_field,
-                    );
+                    )?;
                     b1.y = y_copy;
                     b1.u = u_copy;
                     b1.v = v_copy;
@@ -13067,7 +13157,7 @@ impl BaselineH264Decoder {
                     mbaff,
                     sh.field_pic,
                     sh.bottom_field,
-                );
+                )?;
                 if sh.field_pic {
                     if let Some((_, _, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame {
                         if prev_bot != sh.bottom_field && py.len() == b.y.len() {
@@ -13108,10 +13198,10 @@ impl BaselineH264Decoder {
             .as_ref()
             .ok_or("missing active SPS")?
             .clone();
-        self.deblock_picture(&mut buf);
+        self.deblock_picture(&mut buf)?;
         let mut sei_pic_struct = None;
         for sei_nal in sei_nals {
-            let sei_rbsp = ebsp_to_rbsp(sei_nal);
+            let sei_rbsp = ebsp_to_rbsp(sei_nal)?;
             if let Some(ps) = parse_sei_pic_struct(&sei_rbsp, &sps) {
                 sei_pic_struct = Some(ps);
             }
@@ -13134,9 +13224,9 @@ impl BaselineH264Decoder {
                     self.pending_field_frame = Some((
                         curr_poc,
                         sh.is_idr,
-                        buf.y.clone(),
-                        buf.u.clone(),
-                        buf.v.clone(),
+                        copy_plane(&buf.y)?,
+                        copy_plane(&buf.u)?,
+                        copy_plane(&buf.v)?,
                         buf.bottom_field,
                     ));
                 }
@@ -13144,9 +13234,9 @@ impl BaselineH264Decoder {
                 self.pending_field_frame = Some((
                     curr_poc,
                     sh.is_idr,
-                    buf.y.clone(),
-                    buf.u.clone(),
-                    buf.v.clone(),
+                    copy_plane(&buf.y)?,
+                    copy_plane(&buf.u)?,
+                    copy_plane(&buf.v)?,
                     buf.bottom_field,
                 ));
             }
@@ -13200,13 +13290,13 @@ impl BaselineH264Decoder {
             H264FieldOrder::Progressive
         };
         let cropped = if materialize {
-            let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
+            let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v)?;
             cropped.field_order = frame_field_order;
             Some(cropped)
         } else {
             None
         };
-        let col_grid = self.build_col_grid(&buf);
+        let col_grid = self.build_col_grid(&buf)?;
         self.store_in_dpb(
             &sh,
             &sps,
@@ -13245,11 +13335,12 @@ impl BaselineH264Decoder {
                 valid_len_framing = false;
                 break;
             }
+            nals.try_reserve(1).map_err(|_| "Cannot allocate AVC framing index")?;
             nals.push(&sample[pos + ls..pos + ls + nlen]);
             pos += ls + nlen;
         }
         if !valid_len_framing || nals.is_empty() {
-            nals = split_annexb_nals(sample);
+            nals = split_annexb_nals(sample)?;
             if nals.is_empty() {
                 return Err("avcc sample truncated".into());
             }
@@ -13273,7 +13364,7 @@ impl BaselineH264Decoder {
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
     pub fn decode_annexb_stream(&mut self, stream: &[u8]) -> Result<Vec<DecodedYuvFrame>, String> {
-        let all_nals = split_annexb_nals(stream);
+        let all_nals = split_annexb_nals(stream)?;
         let mut gop: Vec<(i32, usize, DecodedYuvFrame)> = Vec::new();
         let mut out = Vec::new();
         let mut cur_au: Vec<&[u8]> = Vec::new();
@@ -13298,7 +13389,7 @@ impl BaselineH264Decoder {
                     if !cur_has_vcl {
                         false
                     } else {
-                        let rbsp = ebsp_to_rbsp(&nal[..nal.len().min(16)]);
+                        let rbsp = ebsp_to_rbsp(&nal[..nal.len().min(16)])?;
                         let mut br = BitReader::new(&rbsp);
                         br.read_ue().unwrap_or(1) == 0
                     }

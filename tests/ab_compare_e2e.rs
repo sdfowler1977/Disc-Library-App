@@ -332,7 +332,7 @@ impl Serve {
         fs::create_dir_all(data).expect("the data directory is created");
         fs::write(
             data.join("settings"),
-            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n\nadv.serve_acp=true\nadv.serve_a2a=true\n",
         )
         .expect("the settings enable MCP");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is bound");
@@ -347,7 +347,7 @@ impl Serve {
             .spawn()
             .expect("the RPC server starts");
         let mut address = String::new();
-        BufReader::new(child.stdout.take().expect("the server prints its address"))
+        BufReader::new(child.stdout.as_mut().expect("the server prints its address"))
             .read_line(&mut address)
             .expect("the address line is read");
         assert!(
@@ -375,6 +375,10 @@ impl Serve {
     }
 
     fn rpc_raw(&self, body: &Value) -> Value {
+        self.endpoint("mcp",body)
+    }
+
+    fn endpoint(&self, endpoint: &str, body: &Value) -> Value {
         let payload = serde_json::to_vec(body).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
         stream
@@ -382,7 +386,7 @@ impl Serve {
             .expect("the read timeout is set");
         write!(
             stream,
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /{endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.port,
             self.key,
             payload.len()
@@ -844,6 +848,13 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(properties["difference_gain"]["type"], "number");
     assert_eq!(properties["difference_gain"]["exclusiveMinimum"], json!(0.0));
     assert_eq!(properties["metrics"]["type"], "boolean");
+    assert_eq!(properties["reference"]["enum"],json!(["first","second"]));
+    assert_eq!(properties["alignment"]["enum"],json!(["frame","time"]));
+    assert_eq!(schema["oneOf"][0]["required"],json!(["source","second","output"]));
+    assert_eq!(schema["oneOf"][1]["maxProperties"],1);
+    let wrapped=&schema["oneOf"][1]["properties"]["input"]["oneOf"][0];
+    assert_eq!(wrapped["additionalProperties"],false);
+    assert_eq!(wrapped["properties"]["alignment"],properties["alignment"]);
 
     // All 5 ab_compare settings keys must report category "nle_color" via settings_get.
     for key in [
@@ -1075,6 +1086,8 @@ fn operations_widget_declares_the_ab_compare_control() {
             "second:path",
             "output:path",
             "mode:choice:side_by_side|split_horizontal|split_vertical|difference|heatmap",
+            "alignment:choice:frame|time",
+            "reference:choice:first|second",
             "split_ratio:float",
             "difference_gain:float",
             "metrics:bool",
@@ -2180,4 +2193,302 @@ fn png_zlib_fdict_preset_dictionary_is_rejected_end_to_end() {
         "PNG with FDICT=1 must be rejected per ISO/IEC 15948: {err}"
     );
     assert!(!out.exists());
+}
+
+#[test]
+fn lanczos_filter_tables_and_empty_idat_chunks_obey_exact_live_limits() {
+    let temp = scratch_dir("admission");
+    let dir = temp.path();
+    let a = dir.join("single.png");
+    let b = dir.join("wide.png");
+    let out = dir.join("resampled.png");
+    let png = make_png(1, 1, &[20, 40, 60]);
+    fs::write(&a, &png).unwrap();
+    fs::write(&b, make_png(8192, 1, &[20, 40, 60].repeat(8192))).unwrap();
+    let request = json!({"source":a,"second":b,"output":out,"mode":"difference"}).to_string();
+    // Two inputs, horizontal f64 workspace, aligned output, 49152 X and
+    // five Y taps, plus the two ranges for each target axis.
+    let word = std::mem::size_of::<usize>();
+    let peak = 3 + 8192 * 3 + 24 + 3 + (49152 + 5) * (word + 8) + 4 * word;
+    let ceiling = |n: usize| {
+        run_json(
+            dir,
+            &[
+                "--settings-set",
+                &format!("memory_budget.ceiling_bytes={n}"),
+            ],
+        );
+    };
+    for policy in ["standard", "performance"] {
+        run_json(
+            dir,
+            &["--settings-set", &format!("memory_budget.mode={policy}")],
+        );
+        for cap in [100000, peak - 1] {
+            ceiling(cap);
+            let err = run_refused(dir, &["--ab-compare", &request]);
+            assert!(
+                err.contains(&format!(
+                    "Lanczos resampling with filter tables requires {peak} bytes"
+                )),
+                "{err}"
+            );
+            assert!(!out.exists());
+        }
+    }
+    ceiling(peak);
+    assert_eq!(
+        run_json(dir, &["--ab-compare", &request])["metrics"]["identical_frames"],
+        1
+    );
+    let mut many = png[..33].to_vec();
+    for _ in 0..10000 {
+        push_chunk(&mut many, b"IDAT", &[]);
+    }
+    many.extend_from_slice(&png[33..]);
+    fs::write(&a, &many).unwrap();
+    fs::write(&b, &png).unwrap();
+    let output = dir.join("many.png");
+    let request = json!({"source":a,"second":b,"output":output,"mode":"difference"}).to_string();
+    // Compressed payload, inflated scanline, unfiltered pass and RGB.
+    let peak = many.len() + 15 + 4 + 3 + 3;
+    ceiling(peak - 1);
+    let err = run_refused(dir, &["--ab-compare", &request]);
+    assert!(
+        err.contains(&format!("PNG decode requires {peak} bytes")),
+        "{err}"
+    );
+    ceiling(peak);
+    assert_eq!(
+        run_json(dir, &["--ab-compare", &request])["metrics"]["identical_frames"],
+        1
+    );
+}
+
+#[test]
+fn precise_source_metrics_ancillary_rules_and_private_sidecar() {
+    let temp = scratch_dir("private-input-directory");
+    let dir = temp.path();
+    let a = dir.join("private-source.png");
+    let b = dir.join("private-second.png");
+    let sample = |color, depth, pixel: &[u8], kind: &[u8; 4]| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        push_chunk(
+            &mut bytes,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, depth, color, 0, 0, 0],
+        );
+        push_chunk(&mut bytes, kind, &[]);
+        let mut raw = vec![0];
+        raw.extend_from_slice(pixel);
+        push_chunk(&mut bytes, b"IDAT", &zlib_stored(&raw));
+        push_chunk(&mut bytes, b"IEND", &[]);
+        bytes
+    };
+    fs::write(&a, sample(2, 16, &[128, 0, 0, 0, 0, 0], b"aBCD")).unwrap();
+    fs::write(&b, sample(2, 16, &[128, 1, 0, 0, 0, 0], b"ABCD")).unwrap();
+    let out = dir.join("depth.png");
+    let req =
+        json!({"source":a,"second":b,"output":out,"mode":"difference","metrics":true}).to_string();
+    assert!(run_refused(dir, &["--ab-compare", &req]).contains("critical PNG"));
+    assert!(!out.exists());
+    fs::write(&b, sample(2, 16, &[128, 1, 0, 0, 0, 0], b"aBCD")).unwrap();
+    let result = run_json(dir, &["--ab-compare", &req]);
+    assert_eq!(result["metrics"]["identical_frames"], 0);
+    assert_eq!(result["metrics"]["max_delta_u16"], 1);
+    assert_close(
+        number(&result["metrics"]["mean_mse"]),
+        1.0 / (3. * 257. * 257.),
+        1e-14,
+        "low-bit MSE",
+    );
+    let sidecar = fs::read_to_string(result["metrics_path"].as_str().unwrap()).unwrap();
+    assert!(!sidecar.contains("private-"));
+    let doc: Value = serde_json::from_str(&sidecar).unwrap();
+    assert_eq!(doc["first"]["role"], "first");
+    assert_eq!(doc["second"]["role"], "second");
+    assert!(doc["first"].get("path").is_none() && doc["second"].get("path").is_none());
+    fs::write(&a, sample(6, 8, &[255, 0, 0, 255], b"aBCD")).unwrap();
+    fs::write(&b, sample(6, 8, &[255, 0, 0, 0], b"aBCD")).unwrap();
+    let result = comparison(
+        &a,
+        &b,
+        &dir.join("opacity.png"),
+        json!({"mode":"difference"}),
+    );
+    assert_eq!(result["metrics"]["identical_frames"], 0);
+    assert_eq!(result["metrics"]["max_delta_u16"], 65535);
+    assert_eq!(result["metrics"]["alpha_included"], true);
+    assert_eq!(result["metrics"]["mean_mse"], 16256.25);
+}
+
+#[test]
+fn streaming_metrics_preserve_order_and_exported_containers_read_back() {
+    let temp = scratch_dir("stream");
+    let dir = temp.path();
+    let long = dir.join("long.m2v");
+    let mut spec = clip_spec(50);
+    spec.frame_count = 64;
+    fs::write(&long, generate_mpeg2_clip(&spec)).unwrap();
+    run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=400000"],
+    );
+    let res = comparison(
+        &long,
+        &long,
+        &dir.join("first.png"),
+        json!({"mode":"difference","metrics":true}),
+    );
+    let doc: Value =
+        serde_json::from_slice(&fs::read(res["metrics_path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(doc["frames"].as_array().unwrap().len(), 64);
+    for (i, frame) in doc["frames"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(frame["index"], i);
+        assert_eq!(frame["paired_index"], i);
+        assert_eq!(frame["identical"], true);
+    }
+    assert!(
+        res["execution"]["cpu_workers"].as_u64().unwrap() > 1 || res["execution"]["cpu_cores"] == 1
+    );
+    if std::env::var("CUDA_VISIBLE_DEVICES").as_deref() == Ok("") {
+        assert_eq!(res["execution"]["view"]["backend"], "cpu");
+        assert_eq!(res["execution"]["view"]["accelerator_executed"], false);
+        assert!(res["execution"]["view"]["fallback_reason"].is_string());
+    }
+    let too_small = dir.join("refuse.mp4");
+    let req =
+        json!({"source":long,"second":long,"output":too_small,"mode":"difference"}).to_string();
+    assert!(run_refused(dir, &["--ab-compare", &req]).contains("video encoder and container"));
+    assert!(!too_small.exists());
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=32000000"],
+    );
+    let short = write_video_fixture(dir, "short.m2v", 80);
+    for ext in ["mp4", "mkv", "mov", "ts", "flv", "fmp4", "hybrid_mp4"] {
+        let output = dir.join(format!("movie.{ext}"));
+        let written = comparison(
+            &long,
+            &short,
+            &output,
+            json!({"mode":"split_vertical","alignment":"time","reference":"second"}),
+        );
+        assert_eq!(written["frames"], 3, "{ext}");
+        assert_eq!(written["mismatch"], true);
+        assert_eq!(written["reference"], "second");
+        let decoded = comparison(
+            &output,
+            &output,
+            &dir.join(format!("readback-{ext}.png")),
+            json!({"mode":"difference","metrics":true}),
+        );
+        assert_eq!(decoded["metrics"]["identical_frames"], 3, "{ext}");
+        let doc: Value =
+            serde_json::from_slice(&fs::read(decoded["metrics_path"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert!(
+            doc["frames"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .all(|w| w[0]["reference_time_ns"].as_u64() < w[1]["reference_time_ns"].as_u64()),
+            "{ext} {doc}"
+        );
+    }
+    assert!(!fs::read_dir(dir).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".comparison-")));
+}
+
+#[test]
+fn duplicate_comparison_paths_are_refused_before_publication() {
+    let temp = scratch_dir("duplicate");
+    let dir = temp.path();
+    let first = dir.join("first.png");
+    fs::write(&first, make_png(1, 1, &[1, 2, 3])).unwrap();
+    let a = dir.join("output-one.png");
+    let b = dir.join("output-two.png");
+    let req = format!(
+        r#"{{"source":{0},"second":{0},"output":{1},"output":{2}}}"#,
+        json!(first),
+        json!(a),
+        json!(b)
+    );
+    let err = run_refused(dir, &["--ab-compare", &req]);
+    assert!(err.to_lowercase().contains("duplicate"), "{err}");
+    assert!(!a.exists() && !b.exists());
+}
+
+#[test]
+fn cancelling_a_live_comparison_discards_the_stage_and_keeps_the_server_usable() {
+    let temp = scratch_dir("cancellation");
+    let dir = temp.path();
+    let server = Serve::start(&dir.join("server"));
+    let send = |ep: &str, method: &str, params: Value| {
+        let reply = server.endpoint(
+            ep,
+            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        );
+        assert!(reply.get("error").is_none(), "{ep} {method}: {reply}");
+        reply["result"].clone()
+    };
+    let session = send("acp", "session/new", json!({}))["sessionId"].clone();
+    let source = dir.join("video.m2v");
+    let mut spec = clip_spec(42);
+    spec.frame_count = 256;
+    fs::write(&source, generate_mpeg2_clip(&spec)).unwrap();
+    let command = |src: &Path, output: &str| {
+        json!({"operation":"ab_compare","arguments":{
+            "source":src,"second":src,"output":dir.join(output),"metrics":true,"mode":"difference"
+        }})
+        .to_string()
+    };
+    let prompt = |text: String| {
+        send(
+            "acp",
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
+        )
+    };
+    let staged = || {
+        fs::read_dir(dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".comparison-")
+        })
+    };
+    thread::scope(|scope| {
+        let work = scope.spawn(|| prompt(command(&source, "cancelled.mp4")));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !staged() && !work.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(staged(), "no staging operation observed");
+        let status = send("acp", "session/cancel", json!({"sessionId":session}));
+        assert_eq!(status["stopReason"], "cancelled");
+        assert_eq!(work.join().unwrap()["stopReason"], "cancelled");
+    });
+    assert!(!staged());
+    assert!(!dir.join("cancelled.mp4").exists());
+    assert!(!dir.join("cancelled.metrics.json").exists());
+    let image = dir.join("fresh.png");
+    fs::write(&image, make_png(1, 1, &[17, 56, 30])).unwrap();
+    assert_eq!(
+        prompt(command(&image, "after.png"))["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(png_dimensions(&dir.join("after.png")), (1, 1));
+    let task = send(
+        "a2a",
+        "message/send",
+        json!({"message":{"kind":"message","role":"user","messageId":"next-comparison",
+        "parts":[{"kind":"text","text":command(&image,"another.png")}]}}),
+    );
+    assert_eq!(task["status"]["state"], "completed");
+    assert_eq!(png_dimensions(&dir.join("another.png")), (1, 1));
 }

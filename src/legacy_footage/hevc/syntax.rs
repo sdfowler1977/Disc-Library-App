@@ -575,8 +575,11 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     };
     let mut max_num_reorder_pics = 0usize;
     for _ in start_layer..=usize::from(max_sub_layers_minus1) {
-        let _max_dpb = r.ue()?;
+        let max_dpb_minus_one = r.ue()? as usize;
         max_num_reorder_pics = r.ue()? as usize;
+        if max_dpb_minus_one > 15 || max_num_reorder_pics > max_dpb_minus_one {
+            return Err("Invalid HEVC decoded picture buffer or reorder depth".into());
+        }
         let _max_latency = r.ue()?;
     }
     let log2_min_cb_size = (r.ue()? + 3) as u8;
@@ -631,6 +634,9 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     let mut used_by_curr_pic_lt_sps = Vec::new();
     if lt_ref_pics_present {
         let num_lt = r.ue()? as usize;
+        if num_lt > 32 {
+            return Err("Invalid HEVC long-term reference table".into());
+        }
         for _ in 0..num_lt {
             lt_ref_pic_poc_lsb_sps.push(r.bits(usize::from(log2_max_poc_lsb))?);
             used_by_curr_pic_lt_sps.push(r.bit()?);
@@ -725,6 +731,9 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
     let (tile_col_bd, tile_row_bd, loop_filter_across_tiles_enabled) = if tiles_enabled {
         let num_cols = r.ue()? as usize + 1;
         let num_rows = r.ue()? as usize + 1;
+        if num_cols > sps.ctb_width || num_rows > sps.ctb_height {
+            return Err("HEVC tile grid exceeds the coded picture".into());
+        }
         let uniform = r.bit()?;
         let mut col_w = vec![0usize; num_cols];
         let mut row_h = vec![0usize; num_rows];
@@ -742,14 +751,20 @@ pub(super) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
                 *item = w;
                 sum += w;
             }
-            col_w[num_cols - 1] = sps.ctb_width.saturating_sub(sum);
+            if sum >= sps.ctb_width {
+                return Err("HEVC tile columns exceed the coded picture".into());
+            }
+            col_w[num_cols - 1] = sps.ctb_width - sum;
             let mut sum_r = 0usize;
             for item in row_h.iter_mut().take(num_rows - 1) {
                 let h = r.ue()? as usize + 1;
                 *item = h;
                 sum_r += h;
             }
-            row_h[num_rows - 1] = sps.ctb_height.saturating_sub(sum_r);
+            if sum_r >= sps.ctb_height {
+                return Err("HEVC tile rows exceed the coded picture".into());
+            }
+            row_h[num_rows - 1] = sps.ctb_height - sum_r;
         }
         let mut cbd = Vec::with_capacity(num_cols + 1);
         cbd.push(0);
@@ -993,6 +1008,9 @@ pub(super) fn parse_slice_header(
                 };
                 let num_lt_pics = r.ue()? as usize;
                 let total_lt = num_lt_sps + num_lt_pics;
+                if num_lt_sps > sps.lt_ref_pic_poc_lsb_sps.len() || total_lt > 16 {
+                    return Err("Invalid HEVC slice reference count".into());
+                }
                 for i in 0..total_lt {
                     let (lsb, used) = if i < num_lt_sps {
                         let idx = if sps.lt_ref_pic_poc_lsb_sps.len() > 1 {
@@ -1155,12 +1173,16 @@ pub(super) fn parse_slice_header(
 
     if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
         let num_ep = r.ue()? as usize;
+        if num_ep >= sps.ctb_width * sps.ctb_height {
+            return Err("HEVC slice entry count exceeds the coded picture".into());
+        }
         if num_ep > 0 {
             let offset_len = r.ue()? as usize + 1;
             if offset_len > 32 {
                 return Err("HEVC entry_point_offset bit length exceeds 32".to_owned());
             }
-            hdr.entry_point_offsets.reserve(num_ep);
+            hdr.entry_point_offsets.try_reserve_exact(num_ep)
+                .map_err(|_| "Cannot allocate HEVC slice entry index")?;
             for _ in 0..num_ep {
                 hdr.entry_point_offsets.push(r.bits(offset_len)? as usize + 1);
             }

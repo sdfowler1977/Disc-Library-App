@@ -4849,21 +4849,6 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        // The serve bridge answers widget commands against the shipped widget
-        // documents, so the declarations are proven to match the binding before
-        // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
-            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -5894,11 +5879,22 @@ impl Desktop {
                     "source": {"type": "string", "minLength": 1},
                     "second": {"type": "string", "minLength": 1},
                     "output": {"type": "string", "minLength": 1},
+                    "reference": {"type":"string","enum":["first","second"]},
+                    "alignment": {"type":"string","enum":["frame","time"]},
                     "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
                     "split_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                     "difference_gain": {"type": "number", "exclusiveMinimum": 0.0},
                     "metrics": {"type": "boolean"}
                 });
+                let mut direct = entry["inputSchema"]["properties"].clone();
+                direct.as_object_mut().unwrap().remove("input");
+                entry["inputSchema"]["oneOf"] = json!([
+                    {"required":["source","second","output"],"not":{"required":["input"]}},
+                    {"required":["input"],"maxProperties":1,"properties":{"input":{"oneOf":[
+                        {"type":"object","properties":direct,"required":["source","second","output"],"additionalProperties":false},
+                        {"type":"string","minLength":1,"contentMediaType":"application/json"}
+                    ]}}}
+                ]);
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

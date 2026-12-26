@@ -1387,13 +1387,25 @@ fn open_exclusive_new_file(path: &Path) -> R<File> {
 
 impl ContainerMediaSink {
     pub fn create(path: &Path, options: ContainerEncodeOptions) -> R<Self> {
+        Self::create_inner(path, None, options)
+    }
+
+    /// Encode into a file already reserved by the caller. The caller retains
+    /// responsibility for publishing or removing the staged pathname.
+    pub fn create_with_file(path: &Path, file: File, options: ContainerEncodeOptions) -> R<Self> {
+        Self::create_inner(path, Some(file), options)
+    }
+
+    fn create_inner(path: &Path, staged_file: Option<File>, options: ContainerEncodeOptions) -> R<Self> {
         if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
             return Err("Video capture requires even dimensions of at least 16x16".into());
         }
         if options.fps.0 == 0 || options.fps.1 == 0 || options.video_bitrate_kbps == 0 {
             return Err("Invalid frame rate or video bitrate".into());
         }
-        validate_safe_new_output_path(path)?;
+        if staged_file.is_none() {
+            validate_safe_new_output_path(path)?;
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1682,16 +1694,12 @@ impl ContainerMediaSink {
             }
         }
 
-        let backend = Self::open_backend(
-            path,
-            &options,
-            rounded_fps,
-            &video_coder,
-            audio_coder.as_ref(),
-            &extra_audio,
-            output_rate,
-            audio_channels,
-        )?;
+        let backend = match staged_file {
+            Some(file) => Self::open_backend_with_file(path, file, &options, rounded_fps,
+                &video_coder, audio_coder.as_ref(), &extra_audio, output_rate, audio_channels)?,
+            None => Self::open_backend(path, &options, rounded_fps, &video_coder,
+                audio_coder.as_ref(), &extra_audio, output_rate, audio_channels)?,
+        };
 
         let shared_mem = crate::memory_budget::shared_policy();
         let mem_policy = match shared_mem.mode {

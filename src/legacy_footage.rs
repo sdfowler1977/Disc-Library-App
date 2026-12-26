@@ -3,10 +3,10 @@ use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
 use std::path::Path;
 
-mod asf;
-mod bink;
-mod dv;
-mod smacker;
+pub(crate) mod asf;
+pub(crate) mod bink;
+pub(crate) mod dv;
+pub(crate) mod smacker;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -81,7 +81,7 @@ fn stream(data: &[u8]) -> Result<Stream, String> {
     Ok(result)
 }
 
-fn frame_rgb(
+pub(crate) fn frame_rgb(
     data: &[u8],
     width: usize,
     height: usize,
@@ -99,7 +99,9 @@ fn frame_rgb(
         .checked_mul(height)
         .and_then(|n| n.checked_mul(3))
         .ok_or("AVI frame overflow")?;
-    let mut rgb = vec![0; len];
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(len).map_err(|_| "Cannot allocate AVI picture")?;
+    rgb.resize(len, 0);
     for y in 0..height {
         let source_y = if top_down { y } else { height - 1 - y };
         for x in 0..width {
@@ -599,7 +601,7 @@ fn ebml_uint(data: &[u8]) -> Result<u64, String> {
         .iter()
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
 }
-fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
+pub(crate) fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
     let (number, mut at) = ebml_number(p, 0, false)?;
     let header = p.get(at..at + 3).ok_or("Truncated Matroska block")?;
     let relative = i16::from_be_bytes([header[0], header[1]]);
@@ -682,24 +684,24 @@ fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
     Ok((number, relative, frames))
 }
 #[derive(Default)]
-struct MkvTrack {
-    number: u64,
-    kind: u64,
-    codec: String,
-    private: Vec<u8>,
+pub(crate) struct MkvTrack {
+    pub(crate) number: u64,
+    pub(crate) kind: u64,
+    pub(crate) codec: String,
+    pub(crate) private: Vec<u8>,
     width: usize,
     height: usize,
     channels: usize,
     rate: u32,
     output_rate: u32,
     depth: u64,
-    default_duration: u64,
+    pub(crate) default_duration: u64,
     codec_delay: u64,
     language: [u8; 3],
     name: String,
     default_track: bool,
 }
-fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
+pub(crate) fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut t = MkvTrack {
         language: *b"eng",
         default_track: true,
