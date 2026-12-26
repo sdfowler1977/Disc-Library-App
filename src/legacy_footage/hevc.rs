@@ -7,6 +7,7 @@
 //! syntax are rejected instead of being approximated.
 
 pub mod dec;
+pub mod enc;
 mod dsp;
 mod syntax;
 mod tables;
@@ -942,6 +943,28 @@ fn decode_nals(
     Ok((sequence.width, sequence.height, frames))
 }
 
+/// Probe coded/conformance display `(width, height)` from one HEVC SPS NAL unit
+/// without decoding any slice or picture payload.
+#[allow(dead_code)]
+pub(crate) fn probe_sps_dimensions(sps_nal: &[u8]) -> R<(usize, usize)> {
+    let header = parse_nal_header(sps_nal)?;
+    if header.unit_type != SEQUENCE_PARAMETER_SET {
+        return Err("Expected HEVC SPS NAL unit".into());
+    }
+    let rbsp = remove_emulation_prevention(&sps_nal[2..]);
+    let sps = syntax::parse_sps(&rbsp)?;
+    let w = sps
+        .width
+        .saturating_sub(sps.crop_left.saturating_add(sps.crop_right));
+    let h = sps
+        .height
+        .saturating_sub(sps.crop_top.saturating_add(sps.crop_bottom));
+    if w == 0 || h == 0 {
+        return Err("HEVC SPS conformance window leaves zero display dimensions".into());
+    }
+    Ok((w, h))
+}
+
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
 ///
 /// The returned picture bytes are packed RGB24 in display order. Supports both
@@ -982,7 +1005,17 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
+            .is_some_and(|sps| {
+                parse_sequence(sps).is_ok_and(|seq| {
+                    seq.pcm_enabled
+                        && seq.min_cb_log2 == 3
+                        && seq.max_cb_log2 == 3
+                        && seq.min_pcm_log2 == 3
+                        && seq.max_pcm_log2 == 3
+                        && !seq.sao_enabled
+                        && !seq.conformance_window
+                })
+            });
         if sps_is_legacy_pcm {
             return decode_nals(&parameter_sets, &access_units);
         }
@@ -1024,7 +1057,17 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
+        .is_some_and(|sps| {
+            parse_sequence(sps).is_ok_and(|seq| {
+                seq.pcm_enabled
+                    && seq.min_cb_log2 == 3
+                    && seq.max_cb_log2 == 3
+                    && seq.min_pcm_log2 == 3
+                    && seq.max_pcm_log2 == 3
+                    && !seq.sao_enabled
+                    && !seq.conformance_window
+            })
+        });
 
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();

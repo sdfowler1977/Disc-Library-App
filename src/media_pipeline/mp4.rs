@@ -2982,7 +2982,23 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(
+        &code,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+            | b"apcn"
+            | b"apch"
+            | b"apcs"
+            | b"apco"
+            | b"ap4h"
+            | b"ap4x"
+            | b"v210"
+    ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));

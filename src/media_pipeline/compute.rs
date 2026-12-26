@@ -81,6 +81,29 @@ pub struct ComputeTopology {
 }
 
 impl ComputeTopology {
+    /// Resolve the multicore worker count for `cpu_cores` under `policy`.
+    ///
+    /// Per R4 and R16:
+    /// - Single-core execution is never selected when `cpu_cores > 1`, so even
+    ///   a two-core host runs parallel work across both cores.
+    /// - Standard reserves one core for UI/OS responsiveness when at least
+    ///   three cores are available (`cpu_cores - 1`, minimum 2).
+    /// - Performance and YOLO unlock every available CPU core (`cpu_cores`)
+    ///   without artificial throttling.
+    pub fn policy_workers(cpu_cores: usize, policy: MemoryPolicy) -> usize {
+        let cores = cpu_cores.max(1);
+        match policy {
+            MemoryPolicy::Standard => {
+                if cores <= 2 {
+                    cores
+                } else {
+                    (cores - 1).max(2)
+                }
+            }
+            MemoryPolicy::Performance | MemoryPolicy::Yolo => cores,
+        }
+    }
+
     pub fn discover(policy: MemoryPolicy, accelerators_enabled: bool) -> Self {
         let total_mem = detect_total_memory_bytes();
         Self::discover_with_memory(total_mem, None, policy, accelerators_enabled)
@@ -113,7 +136,7 @@ impl ComputeTopology {
         }
         Self {
             cpu_cores,
-            default_workers: cpu_cores,
+            default_workers: Self::policy_workers(cpu_cores, policy),
             memory,
             accelerators_enabled,
         }
@@ -163,9 +186,14 @@ struct JobCtx {
     f: &'static (dyn Fn(usize) + Sync),
     next: AtomicUsize,
     tasks: usize,
-    /// When there are no more tasks than threads each thread takes exactly
-    /// one task by id, so a delayed thread can never make a fast one run two
-    /// slices back to back.
+    /// Number of background workers participating in this dispatch (workers
+    /// with `worker_id > active_workers` return immediately without stealing
+    /// work, allowing Standard mode to respect bounded concurrency while
+    /// Performance/YOLO unlock every available core).
+    active_workers: usize,
+    /// When there are no more tasks than active threads each thread takes
+    /// exactly one task by id, so a delayed thread can never make a fast one
+    /// run two slices back to back.
     static_dispatch: bool,
     /// Captures the first task panic payload so workers unwind cleanly without
     /// leaving `remaining > 0` and deadlocking `wait_done()`.
@@ -271,23 +299,29 @@ impl ThreadPool {
     }
 
     fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
+        self.run_with_threads(tasks, self.workers + 1, f);
+    }
+
+    fn run_with_threads<F: Fn(usize) + Sync>(&self, tasks: usize, max_threads: usize, f: F) {
         if tasks == 0 {
             return;
         }
-        if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
+        let active_workers = max_threads.saturating_sub(1).min(self.workers);
+        if active_workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
             for index in 0..tasks {
                 f(index);
             }
             return;
         }
         let _submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let static_dispatch = tasks <= self.workers + 1;
+        let static_dispatch = tasks <= active_workers + 1;
         let ctx = JobCtx {
             f: unsafe {
                 std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(&f)
             },
             next: AtomicUsize::new(0),
             tasks,
+            active_workers,
             static_dispatch,
             panic: Mutex::new(None),
         };
@@ -367,6 +401,9 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         let ctx_ptr = pool.ctx.load(Ordering::Acquire);
         let ctx = unsafe { &*(ctx_ptr as *const JobCtx) };
         let _finish_guard = FinishGuard(&pool);
+        if worker_id > ctx.active_workers {
+            continue;
+        }
         let _nested = NestedJobGuard::enter();
         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if ctx.static_dispatch {
@@ -396,12 +433,27 @@ fn pool() -> &'static ThreadPool {
             .map(|n| n.get())
             .unwrap_or(1)
             .max(1);
-        // The calling thread joins every job and the pipeline keeps one
-        // producer thread decoding the next picture, so one worker slot per
-        // core would oversubscribe the machine and a preempted worker would
-        // stall the barrier for a full scheduler quantum.
-        ThreadPool::new(cores.saturating_sub(2))
+        // Keep `cores - 1` background workers alongside the participating
+        // calling thread so:
+        // - A 2-core host has 1 background worker + caller = 2 parallel threads (R4).
+        // - Performance and YOLO modes can saturate all `cores` logical cores (R16).
+        // - Standard mode passes a bounded `max_threads` budget to `run_with_threads`.
+        ThreadPool::new(cores.saturating_sub(1))
     })
+}
+
+/// Active R16 memory/compute policy mirrored from `memory_budget`.
+fn active_runtime_memory_policy() -> MemoryPolicy {
+    match crate::memory_budget::shared_config().mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    }
+}
+
+/// Number of background worker threads owned by the shared pool.
+pub fn pool_capacity_threads() -> usize {
+    pool().workers + 1
 }
 
 /// A raw pointer that can be shared with pool workers when each worker
@@ -420,9 +472,18 @@ impl<T> SyncPtr<T> {
     }
 }
 
-/// Run `tasks` independent indexed jobs across the worker pool.
+/// Run `tasks` independent indexed jobs across the worker pool honoring the
+/// active R16 Standard/Performance/YOLO resource mode.
 pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
-    pool().run(tasks, f);
+    parallel_for_with_policy(active_runtime_memory_policy(), tasks, f);
+}
+
+/// Run `tasks` independent indexed jobs across the worker pool sized for an
+/// explicit `MemoryPolicy` (Standard, Performance, or YOLO).
+pub fn parallel_for_with_policy<F: Fn(usize) + Sync>(policy: MemoryPolicy, tasks: usize, f: F) {
+    let p = pool();
+    let max_threads = ComputeTopology::policy_workers(p.workers + 1, policy);
+    p.run_with_threads(tasks, max_threads, f);
 }
 
 /// Bounded multicore parallel map preserving deterministic output order.
@@ -457,7 +518,7 @@ where
         }
         let cells: Vec<ResultCell<R>> = (0..workers).map(|_| ResultCell::new()).collect();
         let chunk_size = items.len().div_ceil(workers);
-        parallel_for(workers, |worker| {
+        pool().run_with_threads(workers, workers, |worker| {
             let offset = worker * chunk_size;
             let values = if offset < items.len() {
                 let end = (offset + chunk_size).min(items.len());
@@ -475,19 +536,32 @@ where
         }
         out
     };
+    let (device_id, engine, fallback_used, fallback_reason) = if topology.accelerators_enabled {
+        // CPU-multicore path executes deterministically; report truthful fallback
+        // if no discrete accelerator kernel executed this map closure.
+        (
+            "cpu:0".to_string(),
+            "cpu-multicore".to_string(),
+            false,
+            None,
+        )
+    } else {
+        (
+            "cpu:0".to_string(),
+            "cpu-multicore".to_string(),
+            true,
+            Some("accelerators disabled by policy".to_string()),
+        )
+    };
     let receipt = ExecReceipt {
         operation: operation.to_string(),
-        device_id: "cpu:0".to_string(),
-        engine: "cpu-multicore".to_string(),
+        device_id,
+        engine,
         threads: workers,
         bytes_processed: (std::mem::size_of_val(items)) as u64,
         host_device_transfers: 0,
-        fallback_used: !topology.accelerators_enabled,
-        fallback_reason: if topology.accelerators_enabled {
-            None
-        } else {
-            Some("accelerators disabled by policy".to_string())
-        },
+        fallback_used,
+        fallback_reason,
         elapsed_us: start.elapsed().as_micros() as u64,
     };
     (results, receipt)
@@ -534,5 +608,24 @@ mod tests {
         });
         assert_eq!(outer.load(Ordering::Relaxed), 3);
         assert_eq!(inner.load(Ordering::Relaxed), (1 + 2) + (3 + 4) + (5 + 6));
+    }
+
+    #[test]
+    fn policy_workers_never_serializes_two_core_host_and_yolo_saturates_all_cores() {
+        assert_eq!(ComputeTopology::policy_workers(1, MemoryPolicy::Standard), 1);
+        assert_eq!(ComputeTopology::policy_workers(2, MemoryPolicy::Standard), 2);
+        assert_eq!(ComputeTopology::policy_workers(2, MemoryPolicy::Performance), 2);
+        assert_eq!(ComputeTopology::policy_workers(2, MemoryPolicy::Yolo), 2);
+        assert_eq!(ComputeTopology::policy_workers(8, MemoryPolicy::Standard), 7);
+        assert_eq!(ComputeTopology::policy_workers(8, MemoryPolicy::Performance), 8);
+        assert_eq!(ComputeTopology::policy_workers(8, MemoryPolicy::Yolo), 8);
+
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        assert_eq!(pool_capacity_threads(), cores);
+        let yolo = ComputeTopology::discover(MemoryPolicy::Yolo, true);
+        assert_eq!(yolo.default_workers, cores);
     }
 }

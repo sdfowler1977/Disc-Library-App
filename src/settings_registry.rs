@@ -1109,6 +1109,15 @@ fn canonical_key(key: &str) -> &str {
         .unwrap_or(key)
 }
 
+/// Look up the legacy persisted key alias for a canonical key (used only for
+/// bounded read-only migration compatibility and migration tests).
+pub fn legacy_migration_alias_for(canonical: &str) -> Option<&'static str> {
+    LEGACY_KEY_ALIASES
+        .iter()
+        .find(|(_, new)| *new == canonical)
+        .map(|(old, _)| *old)
+}
+
 // ---------------------------------------------------------------------------
 // The inventory
 // ---------------------------------------------------------------------------
@@ -2720,6 +2729,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("radio_podcast.") {
+            crate::radio_podcast::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -3036,6 +3053,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("radio_podcast.") {
+                if let Err(reason) =
+                    crate::radio_podcast::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3081,6 +3108,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("radio_podcast.") {
+                            if let Err(reason) = crate::radio_podcast::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -3820,6 +3858,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "radio_podcast",
+        "Live internet radio capture, parallel station recording, song wish list, and podcast subscriptions (status, parse_playlist, station_add, station_remove, station_list, record_station, record_parallel, wishlist_add, wishlist_remove, wishlist_list, podcast_subscribe, podcast_unsubscribe, podcast_list, podcast_refresh, podcast_download)",
+        r#"{"output_format":"source","max_parallel":4,"split_on_metadata":true,"write_tags":true,"wishlist_only":false,"min_track_bytes":1024,"max_bytes":8388608,"timeout_seconds":20}"#,
+    ),
+    (
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
@@ -3966,22 +4009,38 @@ pub fn validate_overlay_or_crop_defaults(
                     | "edit_mezzanine"
                     | "vbr_two_pass"
                     | "broadcast_cbr"
-                    | "archival_intra",
+                    | "archival_intra"
+                    | "prores_422"
+                    | "prores_422_hq"
+                    | "uncompressed_10bit",
                 ) => Ok(true),
                 _ => Err(format!(
-                    "{name}: export_profile must be default, edit_mezzanine, vbr_two_pass, broadcast_cbr, or archival_intra"
+                    "{name}: export_profile must be default, edit_mezzanine, vbr_two_pass, broadcast_cbr, archival_intra, prores_422, prores_422_hq, or uncompressed_10bit"
                 )),
             },
             "video_codec" => match value.as_str() {
-                Some("h264" | "h264_intra" | "hevc_intra") => Ok(true),
+                Some(
+                    "h264"
+                    | "h264_intra"
+                    | "hevc_intra"
+                    | "prores_422"
+                    | "prores_422_hq"
+                    | "v210",
+                ) => Ok(true),
                 _ => Err(format!(
-                    "{name}: video_codec must be h264, h264_intra, or hevc_intra"
+                    "{name}: video_codec must be h264, h264_intra, hevc_intra, prores_422, prores_422_hq, or v210"
+                )),
+            },
+            "pixel_format" => match value.as_str() {
+                Some("auto" | "yuv420p" | "yuv422p10le") => Ok(true),
+                _ => Err(format!(
+                    "{name}: pixel_format must be auto, yuv420p, or yuv422p10le"
                 )),
             },
             "rate_control" => match value.as_str() {
-                Some("vbr_1pass" | "vbr_2pass" | "cbr" | "cqp" | "crf") => Ok(true),
+                Some("vbr_1pass" | "vbr_2pass" | "cbr" | "cqp" | "crf" | "lossless") => Ok(true),
                 _ => Err(format!(
-                    "{name}: rate_control must be vbr_1pass, vbr_2pass, cbr, cqp, or crf"
+                    "{name}: rate_control must be vbr_1pass, vbr_2pass, cbr, cqp, crf, or lossless"
                 )),
             },
             "video_bitrate_kbps" | "video_max_bitrate_kbps" => {
@@ -4480,6 +4539,87 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // Live internet radio capture, song wish list, and podcast download defaults.
+    entries.push(descriptor(
+        "radio_podcast.output_format",
+        "Radio and podcast output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::radio_podcast::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.max_parallel",
+        "Parallel radio stations",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.split_on_metadata",
+        "Split radio tracks on metadata change",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.write_tags",
+        "Radio and podcast files carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.wishlist_only",
+        "Save only radio tracks matching song wish list",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.min_track_bytes",
+        "Minimum saved radio track size",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.max_bytes",
+        "Maximum bytes captured per radio station",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(8_388_608),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio_podcast.timeout_seconds",
+        "Radio and podcast network timeout",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(20),
+        Rule::Positive,
         BOTH_MODES,
         1,
     ));
@@ -5507,6 +5647,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             match (prefix, suffix) {
                 ("overlay", "export_profile") => "overlay.export_profile",
                 ("overlay", "video_codec") => "overlay.video_codec",
+                ("overlay", "pixel_format") => "overlay.pixel_format",
                 ("overlay", "rate_control") => "overlay.rate_control",
                 ("overlay", "video_bitrate_kbps") => "overlay.video_bitrate_kbps",
                 ("overlay", "video_max_bitrate_kbps") => "overlay.video_max_bitrate_kbps",
@@ -5519,6 +5660,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 ("overlay", "audio_sync_offset_ms") => "overlay.audio_sync_offset_ms",
                 ("crop", "export_profile") => "crop.export_profile",
                 ("crop", "video_codec") => "crop.video_codec",
+                ("crop", "pixel_format") => "crop.pixel_format",
                 ("crop", "rate_control") => "crop.rate_control",
                 ("crop", "video_bitrate_kbps") => "crop.video_bitrate_kbps",
                 ("crop", "video_max_bitrate_kbps") => "crop.video_max_bitrate_kbps",
@@ -5538,7 +5680,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("default".into()),
-            Rule::Choice(&["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]),
+            Rule::Choice(&[
+                "default",
+                "edit_mezzanine",
+                "vbr_two_pass",
+                "broadcast_cbr",
+                "archival_intra",
+                "prores_422",
+                "prores_422_hq",
+                "uncompressed_10bit",
+            ]),
             BOTH_MODES,
             1,
         ));
@@ -5548,7 +5699,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("h264".into()),
-            Rule::Choice(&["h264", "h264_intra", "hevc_intra"]),
+            Rule::Choice(&[
+                "h264",
+                "h264_intra",
+                "hevc_intra",
+                "prores_422",
+                "prores_422_hq",
+                "v210",
+            ]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("pixel_format"),
+            if prefix == "overlay" { "Overlay removal pixel format" } else { "Frame crop pixel format" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&["auto", "yuv420p", "yuv422p10le"]),
             BOTH_MODES,
             1,
         ));
@@ -5558,7 +5726,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr_1pass".into()),
-            Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]),
+            Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]),
             BOTH_MODES,
             1,
         ));
@@ -5759,6 +5927,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
+        || key.starts_with("radio_podcast.")
         || key == MODE_KEY
     {
         "broadcast_output"

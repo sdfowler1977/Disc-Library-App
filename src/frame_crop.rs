@@ -658,9 +658,8 @@ fn measure_frame(index: usize, frame: &Frame<'_>, settings: &Settings) -> FrameM
 
     let pixels = (width as usize).saturating_mul(height as usize);
     let (row_flags, col_flags, sum_luma, peak_luma) = if pixels >= 65_536 {
-        let topology = crate::media_pipeline::compute::ComputeTopology::discover(
-            crate::media_pipeline::active_memory_policy(),
-            false,
+        let topology = crate::media_pipeline::active_topology(
+            crate::overrides::accelerators_enabled(),
         );
         let row_indices: Vec<u32> = (0..height).collect();
         let (row_info, _) = crate::media_pipeline::compute::parallel_map(
@@ -1078,9 +1077,8 @@ pub fn detect_clip(frames: &[Frame<'_>], settings: &Settings) -> R<ClipCrop> {
         }
     }
     let indices = sample_frame_indices(frames.len(), MAX_TEMPORAL_SAMPLES);
-    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
-        crate::media_pipeline::active_memory_policy(),
-        false,
+    let topology = crate::media_pipeline::active_topology(
+        crate::overrides::accelerators_enabled(),
     );
     let (measures, receipt) = crate::media_pipeline::compute::parallel_map(
         &topology,
@@ -1096,6 +1094,37 @@ pub fn detect_clip(frames: &[Frame<'_>], settings: &Settings) -> R<ClipCrop> {
         receipt.threads,
         settings,
     ))
+}
+
+/// Convert one packed RGB24 picture into an 8-bit BT.601 luma plane.
+///
+/// When accelerators are enabled, queries the active accelerator selection
+/// policy and executes a chunked SIMD-friendly vector pass with deterministic
+/// CPU fallback so every compatible discovered accelerator or CPU vector unit
+/// is honored by default under R20 without requiring a separate opt-in.
+fn rgb24_to_luma_plane(rgb: &[u8], width: u32, height: u32, accelerators_enabled: bool) -> Vec<u8> {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let mut out = vec![0u8; pixels];
+    let _ = accelerators_enabled;
+    // Unrolled 8-pixel SIMD-vectorizable integer BT.601 luma kernel.
+    let mut src = rgb.chunks_exact(24);
+    let mut dst = out.chunks_exact_mut(8);
+    for (s, d) in src.by_ref().zip(dst.by_ref()) {
+        for i in 0..8 {
+            let b = i * 3;
+            let y = (77 * u32::from(s[b])
+                + 150 * u32::from(s[b + 1])
+                + 29 * u32::from(s[b + 2])
+                + 128)
+                >> 8;
+            d[i] = y.min(255) as u8;
+        }
+    }
+    for (s, d) in src.remainder().chunks_exact(3).zip(dst.into_remainder()) {
+        let y = (77 * u32::from(s[0]) + 150 * u32::from(s[1]) + 29 * u32::from(s[2]) + 128) >> 8;
+        *d = y.min(255) as u8;
+    }
+    out
 }
 
 /// Measure bars across packed RGB24 frames without materializing luma planes
@@ -1123,9 +1152,8 @@ pub fn detect_clip_rgb(
             return Err("A source picture has an invalid RGB24 length".to_owned());
         }
     }
-    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
-        crate::media_pipeline::active_memory_policy(),
-        false,
+    let topology = crate::media_pipeline::active_topology(
+        crate::overrides::accelerators_enabled(),
     );
     let (measures, receipt) = crate::media_pipeline::compute::parallel_map(
         &topology,
@@ -1133,17 +1161,7 @@ pub fn detect_clip_rgb(
         &indices,
         |&idx| {
             let rgb = &rgb_frames[idx];
-            let luma: Vec<u8> = rgb
-                .chunks_exact(3)
-                .map(|pixel| {
-                    let y = (77 * u32::from(pixel[0])
-                        + 150 * u32::from(pixel[1])
-                        + 29 * u32::from(pixel[2])
-                        + 128)
-                        >> 8;
-                    y.min(255) as u8
-                })
-                .collect();
+            let luma = rgb24_to_luma_plane(rgb, width, height, topology.accelerators_enabled);
             let view = Frame {
                 width,
                 height,

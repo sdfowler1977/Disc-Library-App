@@ -1365,6 +1365,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "radio_podcast" => {
+            crate::radio_podcast::validate_request_fields(fields)?;
+        }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -1865,6 +1868,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "audio_sync_offset_ms",
                     "export_profile",
                     "video_codec",
+                    "pixel_format",
                     "rate_control",
                     "video_bitrate_kbps",
                     "video_max_bitrate_kbps",
@@ -1934,6 +1938,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "audio_sync_offset_ms",
                     "export_profile",
                     "video_codec",
+                    "pixel_format",
                     "rate_control",
                     "video_bitrate_kbps",
                     "video_max_bitrate_kbps",
@@ -3720,6 +3725,7 @@ fn region_kind_name(kind: crate::overlay_removal::RegionKind) -> &'static str {
 const MEDIA_EXPORT_ONLY_FIELDS: &[&str] = &[
     "export_profile",
     "video_codec",
+    "pixel_format",
     "rate_control",
     "video_bitrate_kbps",
     "video_max_bitrate_kbps",
@@ -3788,17 +3794,32 @@ impl BudgetReservation {
     fn acquire(module: &'static str, bytes: u64) -> R<Self> {
         let bytes = bytes.max(1);
         crate::memory_budget::load_shared(module, bytes, 0).map_err(|failure| {
-            let binding = match failure.binding {
-                crate::memory_budget::BudgetBinding::System => "system",
-                crate::memory_budget::BudgetBinding::Accelerator => "accelerator",
-                crate::memory_budget::BudgetBinding::Unified => "unified",
-            };
-            format!(
-                "{module}: working set ({} bytes) exceeds active {binding} memory budget ceiling ({} bytes); raise ceiling or select Performance/YOLO resource mode",
-                failure.system_bytes, failure.ceiling
-            )
+            Self::format_failure(module, failure)
         })?;
         Ok(Self(module, bytes))
+    }
+
+    fn update(&mut self, bytes: u64) -> R<()> {
+        let bytes = bytes.max(1);
+        crate::memory_budget::resize_shared(self.0, bytes, 0)
+            .map_err(|failure| Self::format_failure(self.0, failure))?;
+        self.1 = bytes;
+        Ok(())
+    }
+
+    fn format_failure(
+        module: &'static str,
+        failure: crate::memory_budget::LoadFailure,
+    ) -> String {
+        let binding = match failure.binding {
+            crate::memory_budget::BudgetBinding::System => "system",
+            crate::memory_budget::BudgetBinding::Accelerator => "accelerator",
+            crate::memory_budget::BudgetBinding::Unified => "unified",
+        };
+        format!(
+            "{module}: working set ({} bytes) exceeds active {binding} memory budget ceiling ({} bytes); raise ceiling or select Performance/YOLO resource mode",
+            failure.system_bytes, failure.ceiling
+        )
     }
 
     fn reserved_bytes(&self) -> u64 {
@@ -3922,10 +3943,96 @@ fn engine_probe_ppm_dims(path: &Path) -> R<(u32, u32)> {
     Ok((width, height))
 }
 
-/// Estimate decoded source geometry `(width, height, frame_count)` before
-/// full frame materialization so R16 Standard/Performance budgets can refuse
-/// oversized clips before allocating unbounded buffers.
-fn estimate_source_footprint(x: &Value, allow_frames: bool) -> R<Option<(u32, u32, usize)>> {
+/// Pre-decode working-set geometry and audio footprint estimated from headers
+/// before full frame or PCM materialization.
+#[derive(Clone, Copy, Debug)]
+struct SourceFootprint {
+    width: u32,
+    height: u32,
+    frames: usize,
+    audio_bytes: u64,
+}
+
+fn estimate_mp4_audio_bytes(
+    tracks: &[crate::media_pipeline::mp4::Mp4Track],
+    video_duration_secs: Option<f64>,
+    force_decode_audio: bool,
+) -> u64 {
+    let mut total = 0u64;
+    for t in tracks.iter().filter(|t| &t.handler == b"soun") {
+        let compressed_bytes: u64 = t.sizes.iter().map(|&s| u64::from(s)).sum();
+        let can_passthrough = !force_decode_audio && t.codec == "mp4a" && t.media_start == 0;
+        if can_passthrough {
+            total = total.saturating_add(compressed_bytes);
+            continue;
+        }
+        let ch = u64::from(t.channels.max(1));
+        let rate = u64::from(t.sample_rate.max(8_000));
+        let track_dur = if t.timescale > 0 && t.duration_ticks > 0 {
+            Some(t.duration_ticks as f64 / f64::from(t.timescale))
+        } else {
+            video_duration_secs
+        };
+        let by_dur = track_dur
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| (d * (rate as f64)).ceil() as u64)
+            .unwrap_or(0)
+            .saturating_mul(ch)
+            .saturating_mul(4);
+        let by_samples = match t.codec.as_str() {
+            "mp4a" => (t.sizes.len() as u64)
+                .saturating_mul(1024)
+                .saturating_mul(ch)
+                .saturating_mul(4),
+            "ac-3" => (t.sizes.len() as u64)
+                .saturating_mul(1536)
+                .saturating_mul(ch)
+                .saturating_mul(4),
+            "sowt" | "twos" | "lpcm" => (compressed_bytes / 2).saturating_mul(4),
+            "in24" => (compressed_bytes / 3).saturating_mul(4),
+            "in32" | "fl32" => compressed_bytes,
+            "fl64" => compressed_bytes / 2,
+            _ => (t.sizes.len() as u64)
+                .saturating_mul(1152)
+                .saturating_mul(ch)
+                .saturating_mul(4),
+        };
+        total = total.saturating_add(by_dur.max(by_samples));
+    }
+    total
+}
+
+/// Measure actual resident audio memory held by an `EngineMedia` clip
+/// (decoded `f32` PCM samples plus any passthrough compressed audio packets).
+fn media_audio_resident_bytes(media: &EngineMedia) -> u64 {
+    let decoded_pcm: u64 = media
+        .audio
+        .iter()
+        .map(|t| (t.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64))
+        .fold(0u64, u64::saturating_add);
+    let passthrough_packets: u64 = media
+        .packets
+        .as_ref()
+        .map(|tracks| {
+            tracks
+                .iter()
+                .flat_map(|t| t.packets.iter())
+                .map(|p| p.data.len() as u64)
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0);
+    decoded_pcm.saturating_add(passthrough_packets)
+}
+
+/// Estimate decoded source geometry and audio memory footprint before
+/// full frame/PCM materialization so R16 Standard/Performance budgets can
+/// hold an active reservation before decode and refuse oversized clips before
+/// allocating unbounded buffers.
+fn estimate_source_footprint(
+    x: &Value,
+    allow_frames: bool,
+    force_decode_audio: bool,
+) -> R<Option<SourceFootprint>> {
     if allow_frames {
         if let Some(items) = x.get("frames").and_then(Value::as_array) {
             if let Some(first) = items.first() {
@@ -3938,7 +4045,12 @@ fn estimate_source_footprint(x: &Value, allow_frames: bool) -> R<Option<(u32, u3
                     _ => return Ok(None),
                 };
                 if let Ok((w, h)) = engine_probe_ppm_dims(Path::new(first_path)) {
-                    return Ok(Some((w, h, items.len())));
+                    return Ok(Some(SourceFootprint {
+                        width: w,
+                        height: h,
+                        frames: items.len(),
+                        audio_bytes: 0,
+                    }));
                 }
             }
             return Ok(None);
@@ -3953,19 +4065,66 @@ fn estimate_source_footprint(x: &Value, allow_frames: bool) -> R<Option<(u32, u3
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm"))
     {
         if let Ok((w, h)) = engine_probe_ppm_dims(path) {
-            return Ok(Some((w, h, 1)));
+            return Ok(Some(SourceFootprint {
+                width: w,
+                height: h,
+                frames: 1,
+                audio_bytes: 0,
+            }));
         }
         return Ok(None);
     }
     use crate::media_pipeline::source::{detect, SourceKind};
-    if matches!(detect(path), Ok(SourceKind::Mp4)) {
-        if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(path) {
-            if let Some(v) = tracks.iter().find(|t| t.is_video()) {
-                if v.width > 0 && v.height > 0 && !v.sizes.is_empty() {
-                    return Ok(Some((v.width, v.height, v.sizes.len())));
+    match detect(path) {
+        Ok(SourceKind::Mp4) => {
+            if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(path) {
+                if let Some(v) = tracks.iter().find(|t| t.is_video()) {
+                    if v.width > 0 && v.height > 0 && !v.sizes.is_empty() {
+                        let v_dur = if v.timescale > 0 && v.duration_ticks > 0 {
+                            Some(v.duration_ticks as f64 / f64::from(v.timescale))
+                        } else {
+                            None
+                        };
+                        let audio_bytes =
+                            estimate_mp4_audio_bytes(&tracks, v_dur, force_decode_audio);
+                        return Ok(Some(SourceFootprint {
+                            width: v.width,
+                            height: v.height,
+                            frames: v.sizes.len(),
+                            audio_bytes,
+                        }));
+                    }
                 }
             }
         }
+        Ok(SourceKind::Matroska) => {
+            if let Ok(fp) =
+                crate::legacy_footage::probe_matroska_footprint(path, force_decode_audio)
+            {
+                let audio_bytes = if force_decode_audio || !fp.passthrough_aac_eligible {
+                    fp.decoded_audio_pcm_bytes
+                } else {
+                    fp.compressed_audio_bytes
+                };
+                return Ok(Some(SourceFootprint {
+                    width: fp.width,
+                    height: fp.height,
+                    frames: fp.frames,
+                    audio_bytes,
+                }));
+            }
+        }
+        Ok(SourceKind::Avi) => {
+            if let Ok(fp) = crate::legacy_footage::probe_avi_footprint(path) {
+                return Ok(Some(SourceFootprint {
+                    width: fp.width,
+                    height: fp.height,
+                    frames: fp.frames,
+                    audio_bytes: fp.decoded_audio_pcm_bytes,
+                }));
+            }
+        }
+        _ => {}
     }
     Ok(None)
 }
@@ -4026,8 +4185,8 @@ fn parse_media_export_controls(
     format: EngineOutputFormat,
 ) -> R<(crate::container_recording::ExportVideoProfile, FpsSyncMode)> {
     use crate::container_recording::{
-        ExportAudioCodec, ExportRateControl, ExportVideoCodec, ExportVideoProfile,
-        RecordingContainer,
+        ExportAudioCodec, ExportPixelFormat, ExportRateControl, ExportVideoCodec,
+        ExportVideoProfile, RecordingContainer,
     };
 
     let export_preset = match x.get("export_profile") {
@@ -4035,7 +4194,7 @@ fn parse_media_export_controls(
         Some(Value::String(s)) => s.as_str(),
         Some(_) => {
             return Err(
-                "export_profile must be \"default\", \"edit_mezzanine\", \"vbr_two_pass\", \"broadcast_cbr\", or \"archival_intra\""
+                "export_profile must be \"default\", \"edit_mezzanine\", \"vbr_two_pass\", \"broadcast_cbr\", \"archival_intra\", \"prores_422\", \"prores_422_hq\", or \"uncompressed_10bit\""
                     .into(),
             )
         }
@@ -4046,6 +4205,7 @@ fn parse_media_export_controls(
         "default" => {}
         "edit_mezzanine" => {
             profile.codec = ExportVideoCodec::H264Intra;
+            profile.pixel_format = ExportPixelFormat::Yuv420p;
             profile.rate_control = ExportRateControl::Cqp;
             profile.qp_crf = 12;
             profile.keyframe_interval = Some(1);
@@ -4058,6 +4218,7 @@ fn parse_media_export_controls(
         }
         "vbr_two_pass" => {
             profile.codec = ExportVideoCodec::H264;
+            profile.pixel_format = ExportPixelFormat::Yuv420p;
             profile.rate_control = ExportRateControl::Vbr2Pass;
             profile.video_bitrate_kbps = 16_000;
             profile.video_max_bitrate_kbps = Some(24_000);
@@ -4066,6 +4227,7 @@ fn parse_media_export_controls(
         }
         "broadcast_cbr" => {
             profile.codec = ExportVideoCodec::H264;
+            profile.pixel_format = ExportPixelFormat::Yuv420p;
             profile.rate_control = ExportRateControl::Cbr;
             profile.video_bitrate_kbps = 15_000;
             profile.video_max_bitrate_kbps = Some(15_000);
@@ -4074,8 +4236,47 @@ fn parse_media_export_controls(
         }
         "archival_intra" => {
             profile.codec = ExportVideoCodec::HevcIntra;
-            profile.rate_control = ExportRateControl::Cqp;
-            profile.qp_crf = 12;
+            profile.pixel_format = ExportPixelFormat::Yuv420p;
+            profile.rate_control = ExportRateControl::Lossless;
+            profile.qp_crf = 0;
+            profile.keyframe_interval = Some(1);
+            profile.cfr = true;
+            profile.audio_codec = match format {
+                EngineOutputFormat::Mov | EngineOutputFormat::Mkv => ExportAudioCodec::PcmS24Le,
+                _ => ExportAudioCodec::Aac,
+            };
+        }
+        "prores_422" => {
+            profile.codec = ExportVideoCodec::ProRes422;
+            profile.pixel_format = ExportPixelFormat::Yuv422p10le;
+            profile.rate_control = ExportRateControl::Vbr1Pass;
+            profile.video_bitrate_kbps = 147_000;
+            profile.video_max_bitrate_kbps = Some(180_000);
+            profile.keyframe_interval = Some(1);
+            profile.cfr = true;
+            profile.audio_codec = match format {
+                EngineOutputFormat::Mov | EngineOutputFormat::Mkv => ExportAudioCodec::PcmS24Le,
+                _ => ExportAudioCodec::Aac,
+            };
+        }
+        "prores_422_hq" => {
+            profile.codec = ExportVideoCodec::ProRes422Hq;
+            profile.pixel_format = ExportPixelFormat::Yuv422p10le;
+            profile.rate_control = ExportRateControl::Vbr1Pass;
+            profile.video_bitrate_kbps = 220_000;
+            profile.video_max_bitrate_kbps = Some(260_000);
+            profile.keyframe_interval = Some(1);
+            profile.cfr = true;
+            profile.audio_codec = match format {
+                EngineOutputFormat::Mov | EngineOutputFormat::Mkv => ExportAudioCodec::PcmS24Le,
+                _ => ExportAudioCodec::Aac,
+            };
+        }
+        "uncompressed_10bit" => {
+            profile.codec = ExportVideoCodec::V210;
+            profile.pixel_format = ExportPixelFormat::Yuv422p10le;
+            profile.rate_control = ExportRateControl::Lossless;
+            profile.qp_crf = 0;
             profile.keyframe_interval = Some(1);
             profile.cfr = true;
             profile.audio_codec = match format {
@@ -4085,7 +4286,7 @@ fn parse_media_export_controls(
         }
         other => {
             return Err(format!(
-                "Unsupported export_profile {other:?} (expected default, edit_mezzanine, vbr_two_pass, broadcast_cbr, or archival_intra)"
+                "Unsupported export_profile {other:?} (expected default, edit_mezzanine, vbr_two_pass, broadcast_cbr, archival_intra, prores_422, prores_422_hq, or uncompressed_10bit)"
             ))
         }
     }
@@ -4093,6 +4294,16 @@ fn parse_media_export_controls(
     if let Some(v) = x.get("video_codec") {
         let text = v.as_str().ok_or("video_codec must be a string")?;
         profile.codec = ExportVideoCodec::parse(text)?;
+        if x.get("pixel_format").is_none() {
+            profile.pixel_format = ExportPixelFormat::Auto;
+        }
+        if x.get("rate_control").is_none() && profile.codec == ExportVideoCodec::V210 {
+            profile.rate_control = ExportRateControl::Lossless;
+        }
+    }
+    if let Some(v) = x.get("pixel_format") {
+        let text = v.as_str().ok_or("pixel_format must be a string")?;
+        profile.pixel_format = ExportPixelFormat::parse(text)?;
     }
     if let Some(v) = x.get("rate_control") {
         let text = v.as_str().ok_or("rate_control must be a string")?;
@@ -5024,27 +5235,31 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
 
     let (policy, topology) = active_compute_topology();
 
-    // Enforce active R16 Standard/Performance budget before full decode when
-    // geometry can be probed up front.
-    if let Some((pw, ph, pframes)) = estimate_source_footprint(x, true)? {
-        let px = (pw as u64).saturating_mul(ph as u64);
-        let source_bytes = px.saturating_mul(3).saturating_mul(pframes as u64);
-        let presence_bytes = px.saturating_mul(pframes as u64);
-        let working_fixed = px.saturating_mul(24);
-        let min_window = px.saturating_mul(3);
-        let min_required = source_bytes
-            .saturating_add(presence_bytes)
-            .saturating_add(working_fixed)
-            .saturating_add(min_window);
-        let preflight = BudgetReservation::acquire("overlay_removal", min_required)?;
-        drop(preflight);
-    }
-
     let force_decode_audio = remove_target.as_ref().is_some_and(|(_, _, prof, sync)| {
         *sync == FpsSyncMode::RetimeAudio
             || prof.audio_sync_offset_ms != 0
             || prof.audio_codec != crate::container_recording::ExportAudioCodec::Passthrough
     });
+
+    // Acquire and HOLD the R16 Standard/Performance reservation BEFORE full
+    // clip/audio decode so decode allocations stay continuously guarded.
+    let mut budget_guard = if let Some(fp) = estimate_source_footprint(x, true, force_decode_audio)?
+    {
+        let px = (fp.width as u64).saturating_mul(fp.height as u64);
+        let source_bytes = px.saturating_mul(3).saturating_mul(fp.frames as u64);
+        let presence_bytes = px.saturating_mul(fp.frames as u64);
+        let working_fixed = px.saturating_mul(24);
+        let min_window = px.saturating_mul(3);
+        let min_required = source_bytes
+            .saturating_add(fp.audio_bytes)
+            .saturating_add(presence_bytes)
+            .saturating_add(working_fixed)
+            .saturating_add(min_window);
+        Some(BudgetReservation::acquire("overlay_removal", min_required)?)
+    } else {
+        None
+    };
+
     let (media, source) = engine_load_media(x, true, force_decode_audio)?;
     let w = media.width as usize;
     let h = media.height as usize;
@@ -5052,8 +5267,10 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     let source_bytes = px
         .saturating_mul(3)
         .saturating_mul(media.frames.len() as u64);
+    let audio_bytes = media_audio_resident_bytes(&media);
     let presence_bytes = px.saturating_mul(media.frames.len() as u64);
     let fixed_bytes = source_bytes
+        .saturating_add(audio_bytes)
         .saturating_add(presence_bytes)
         .saturating_add(px.saturating_mul(24));
     let window_frames = compute_window_frames(
@@ -5064,7 +5281,13 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     );
     let reserved_bytes =
         fixed_bytes.saturating_add(px.saturating_mul(3).saturating_mul(window_frames as u64));
-    let _budget_guard = BudgetReservation::acquire("overlay_removal", reserved_bytes)?;
+    let _budget_guard = match budget_guard.as_mut() {
+        Some(guard) => {
+            guard.update(reserved_bytes)?;
+            budget_guard.take().unwrap()
+        }
+        None => BudgetReservation::acquire("overlay_removal", reserved_bytes)?,
+    };
 
     let exec = ComputeExec(&topology);
     let clip = crate::overlay_removal::detect_rgb_with_exec(&media.frames, w, h, &settings, &exec)?;
@@ -5114,6 +5337,7 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
             "resource_mode": policy.mode.key(),
             "memory_ceiling_bytes": ceiling_json,
             "reserved_bytes": _budget_guard.reserved_bytes(),
+            "decoded_audio_bytes": audio_bytes,
             "window_frames": window_frames,
             "accelerators_enabled": topology.accelerators_enabled,
         },
@@ -5203,6 +5427,9 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
     if let Some(s) = summary {
         report["export"] = json!({
             "video_codec": s.video_codec,
+            "pixel_format": s.pixel_format,
+            "bit_depth": s.bit_depth,
+            "chroma_subsampling": s.chroma_subsampling,
             "rate_control": s.rate_control,
             "passes": s.passes,
             "all_intra": s.all_intra,
@@ -5269,37 +5496,46 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
 
     let (policy, topology) = active_compute_topology();
 
-    // Enforce R16 Standard/Performance memory budget before full clip decode.
-    if let Some((pw, ph, pframes)) = estimate_source_footprint(x, false)? {
-        let px = (pw as u64).saturating_mul(ph as u64);
-        let source_bytes = px.saturating_mul(3).saturating_mul(pframes as u64);
-        let sample_luma_bytes =
-            px.saturating_mul(pframes.min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64);
-        let min_window = px.saturating_mul(3);
-        let min_required = source_bytes
-            .saturating_add(sample_luma_bytes)
-            .saturating_add(min_window);
-        let preflight = BudgetReservation::acquire("frame_crop", min_required)?;
-        drop(preflight);
-    }
-
     let force_decode_audio = apply_target.as_ref().is_some_and(|(_, _, prof, sync)| {
         *sync == FpsSyncMode::RetimeAudio
             || prof.audio_sync_offset_ms != 0
             || prof.audio_codec != crate::container_recording::ExportAudioCodec::Passthrough
     });
+
+    // Acquire and HOLD the R16 Standard/Performance reservation BEFORE full
+    // clip/audio decode (covering PPM, MP4/MOV, Matroska MKV, and AVI) so the
+    // largest decode allocations never run unguarded.
+    let mut budget_guard =
+        if let Some(fp) = estimate_source_footprint(x, false, force_decode_audio)? {
+            let px = (fp.width as u64).saturating_mul(fp.height as u64);
+            let source_bytes = px.saturating_mul(3).saturating_mul(fp.frames as u64);
+            let sample_luma_bytes =
+                px.saturating_mul(fp.frames.min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64);
+            let min_window = px.saturating_mul(3);
+            let min_required = source_bytes
+                .saturating_add(fp.audio_bytes)
+                .saturating_add(sample_luma_bytes)
+                .saturating_add(min_window);
+            Some(BudgetReservation::acquire("frame_crop", min_required)?)
+        } else {
+            None
+        };
+
     let (media, source) = engine_load_media(x, false, force_decode_audio)?;
     let px = (media.width as u64).saturating_mul(media.height as u64);
     let source_bytes = px
         .saturating_mul(3)
         .saturating_mul(media.frames.len() as u64);
+    let audio_bytes = media_audio_resident_bytes(&media);
     let sample_luma_bytes = px.saturating_mul(
         media
             .frames
             .len()
             .min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64,
     );
-    let fixed_bytes = source_bytes.saturating_add(sample_luma_bytes);
+    let fixed_bytes = source_bytes
+        .saturating_add(audio_bytes)
+        .saturating_add(sample_luma_bytes);
     let window_frames = compute_window_frames(
         &policy,
         media.frames.len(),
@@ -5308,7 +5544,13 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
     );
     let reserved_bytes =
         fixed_bytes.saturating_add(px.saturating_mul(3).saturating_mul(window_frames as u64));
-    let _budget_guard = BudgetReservation::acquire("frame_crop", reserved_bytes)?;
+    let _budget_guard = match budget_guard.as_mut() {
+        Some(guard) => {
+            guard.update(reserved_bytes)?;
+            budget_guard.take().unwrap()
+        }
+        None => BudgetReservation::acquire("frame_crop", reserved_bytes)?,
+    };
 
     let clip_crop = crate::frame_crop::detect_clip_rgb(
         &media.frames,
@@ -5363,6 +5605,7 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
             "resource_mode": policy.mode.key(),
             "memory_ceiling_bytes": ceiling_json,
             "reserved_bytes": _budget_guard.reserved_bytes(),
+            "decoded_audio_bytes": audio_bytes,
             "window_frames": window_frames,
             "accelerators_enabled": topology.accelerators_enabled,
         },
@@ -5498,6 +5741,9 @@ fn frame_crop_operation(x: &Value) -> R<Value> {
     if let Some(s) = summary {
         report["export"] = json!({
             "video_codec": s.video_codec,
+            "pixel_format": s.pixel_format,
+            "bit_depth": s.bit_depth,
+            "chroma_subsampling": s.chroma_subsampling,
             "rate_control": s.rate_control,
             "passes": s.passes,
             "all_intra": s.all_intra,
@@ -7395,6 +7641,12 @@ pub fn help() -> String {
 --frame-crop detect     '{"source":"letterbox.ppm"}'
 --frame-crop apply      '{"source":"letterbox.ppm","output":"cropped.mp4"}'
 --frame-crop layout     '{"layout":"desktop.json"}'
+--radio-podcast status
+--radio-podcast station_add '{"name":"Jazz FM","url":"http://127.0.0.1:8000/stream","genre":"Jazz"}'
+--radio-podcast record_parallel '{"output_dir":"recordings","max_parallel":4}'
+--radio-podcast wishlist_add '{"artist":"Miles Davis","title":"So What"}'
+--radio-podcast podcast_subscribe '{"feed_url":"https://example.com/feed.xml"}'
+--radio-podcast podcast_download '{"id":"my-show","output_dir":"podcasts"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -7445,6 +7697,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "frame_crop"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_podcast"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -7894,6 +8147,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "radio_podcast" {
+        crate::radio_podcast::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -7995,6 +8251,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("radio_podcast.") {
+        crate::radio_podcast::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -8163,6 +8422,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "frame_crop"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_podcast"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -8241,7 +8501,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "overlay_removal" | "frame_crop") {
+        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "radio_podcast" | "overlay_removal" | "frame_crop") {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -8271,6 +8531,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "radio_podcast"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -8288,6 +8549,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "radio_podcast" => crate::radio_podcast::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -8297,6 +8559,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "radio_podcast" {
+                crate::radio_podcast::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -8335,6 +8600,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "radio_podcast" => Some("radio_podcast."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "overlay_removal" => Some("overlay."),
@@ -8834,6 +9100,12 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "radio_podcast" => {
+            sync_memory_budget_settings()?;
+            let state_dir = crate::queue::home();
+            let default_out = state_dir.join("recordings");
+            crate::radio_podcast::operation(&x, &state_dir, &default_out)
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),

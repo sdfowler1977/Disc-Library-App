@@ -74,6 +74,8 @@ pub mod media_pipeline {
     pub use crate::hevc_root::hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "metadata.rs"]
     pub mod metadata;
     #[path = "mkv.rs"]
@@ -131,6 +133,7 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod radio_podcast;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

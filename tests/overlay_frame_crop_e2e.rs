@@ -946,7 +946,7 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     let crop_tool = tools
         .iter()
         .find(|t| t["name"] == "frame_crop")
-        .expect("smart_crop in tools/list");
+        .expect("frame_crop in tools/list");
 
     // Verify explicit `additionalProperties: false` and exact property types/ranges.
     let o_schema = &overlay_tool["inputSchema"];
@@ -962,8 +962,9 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     assert_eq!(op["ring_margin"], json!({"type": "integer", "minimum": 1, "maximum": 64}));
     assert_eq!(op["inpaint_radius"], json!({"type": "integer", "minimum": 1, "maximum": 32}));
     assert_eq!(op["inpaint_iterations"], json!({"type": "integer", "minimum": 1, "maximum": 256}));
-    assert_eq!(op["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]}));
-    assert_eq!(op["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]}));
+    assert_eq!(op["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra", "prores_422", "prores_422_hq", "v210"]}));
+    assert_eq!(op["pixel_format"], json!({"type": "string", "enum": ["auto", "yuv420p", "yuv422p10le"]}));
+    assert_eq!(op["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]}));
     assert_eq!(op["video_max_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     assert_eq!(op["qp_crf"], json!({"type": "integer", "minimum": 0, "maximum": 51}));
     assert_eq!(op["fps_sync"], json!({"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]}));
@@ -991,8 +992,9 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     assert_eq!(cp["accepted_crop"]["type"], "string");
     assert_eq!(cp["video_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     assert_eq!(cp["video_max_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
-    assert_eq!(cp["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]}));
-    assert_eq!(cp["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]}));
+    assert_eq!(cp["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra", "prores_422", "prores_422_hq", "v210"]}));
+    assert_eq!(cp["pixel_format"], json!({"type": "string", "enum": ["auto", "yuv420p", "yuv422p10le"]}));
+    assert_eq!(cp["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]}));
     assert_eq!(cp["fps_sync"], json!({"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]}));
     assert_eq!(cp["audio_codec"], json!({"type": "string", "enum": ["passthrough", "aac", "pcm_s16le", "pcm_s24le"]}));
 
@@ -1336,7 +1338,7 @@ fn strict_refusal_of_invalid_inputs_duplicate_cli_flags_and_corrupt_sources() {
         assert_all_refused("overlay_removal", "--overlay-removal", payload);
     }
 
-    // smart_crop invalid payloads: unknown fields, wrong types, null/blank action & optionals.
+    // frame_crop invalid payloads: unknown fields, wrong types, null/blank action & optionals.
     for payload in [
         // Unknown fields / wrong action fields
         json!({"action": "detect", "source": letterbox.display().to_string(), "bogus": 1}),
@@ -1480,14 +1482,14 @@ fn operations_widget_declares_both_operations_with_canonical_digest() {
     let crop = &controls["frame_crop"];
     let crop_actions: Vec<&str> = crop["actions"]
         .as_array()
-        .expect("smart_crop actions declared")
+        .expect("frame_crop actions declared")
         .iter()
         .map(|choice| choice.as_str().unwrap())
         .collect();
     assert_eq!(crop_actions, ["detect", "layout", "apply"]);
     let crop_fields: Vec<&str> = crop["fields"]
         .as_array()
-        .expect("smart_crop fields declared")
+        .expect("frame_crop fields declared")
         .iter()
         .map(|field| field.as_str().unwrap())
         .collect();
@@ -2167,7 +2169,7 @@ fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_frame_crop
     for (src_ext, src_path) in [("mp4", &src_mp4), ("mov", &src_mov), ("mkv", &src_mkv)] {
         verify_two_tracks(src_path, src_ext, &format!("seed->{src_ext}"));
         for out_ext in ["mp4", "mov", "mkv"] {
-            // CLI smart_crop apply
+            // CLI frame_crop apply
             let crop_out = dir.path().join(format!("e2e_crop_{src_ext}_{out_ext}.{out_ext}"));
             let crop_rep = cli_ok(
                 &data,
@@ -2840,14 +2842,16 @@ fn legacy_studio_json_migrates_to_frame_crop_and_scoped_failures_stay_isolated()
 
     // Persisted legacy studio.json with obsolete key migrates cleanly to frame_crop on read
     // and never writes the obsolete key back.
+    let legacy_alias = disc_library::settings_registry::legacy_migration_alias_for("frame_crop")
+        .expect("bounded legacy migration alias must exist for frame_crop");
     let legacy_path = data.join("studio.json");
+    let mut legacy_overrides = serde_json::Map::new();
+    legacy_overrides.insert(legacy_alias.to_owned(), json!(r#"{"min_bar":10}"#));
     fs::write(
         &legacy_path,
         json!({
             "capture_mode": "advanced",
-            "overrides": {
-                "smart_crop": r#"{"min_bar":10}"#
-            }
+            "overrides": legacy_overrides
         })
         .to_string(),
     )
@@ -2855,13 +2859,13 @@ fn legacy_studio_json_migrates_to_frame_crop_and_scoped_failures_stay_isolated()
     let migrated = disc_library::settings_registry::SettingsRegistry::load_file(&legacy_path)
         .expect("legacy studio.json must migrate cleanly");
     assert_eq!(migrated.get_text("frame_crop").unwrap(), r#"{"min_bar":10}"#);
-    assert!(!migrated.to_json_string().contains("smart_crop"));
+    assert!(!migrated.to_json_string().contains(legacy_alias));
 
     // Artifact-free ordinary execution followed by scoped failure leaves unrelated workflows healthy.
     let server = Harness::start(&data);
     let tools = server.tools();
     assert!(tools.iter().any(|t| t["name"] == "frame_crop"));
-    assert!(!tools.iter().any(|t| t["name"] == "smart_crop"));
+    assert!(!tools.iter().any(|t| t["name"] == legacy_alias));
 
     let ordinary = server.ok(
         "frame_crop",
@@ -2883,4 +2887,495 @@ fn legacy_studio_json_migrates_to_frame_crop_and_scoped_failures_stay_isolated()
         json!({"action": "detect", "source": letterbox.display().to_string(), "min_bar": 2}),
     );
     assert_eq!(after["kind"], "letterbox");
+}
+
+#[test]
+fn matroska_preflight_memory_guard_and_decoded_pcm_accounting() {
+    let dir = ScratchDir::new("mkv-preflight-pcm");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let frames = write_logo_clip(dir.path());
+    let list = frame_strings(&frames);
+
+    // Create a multi-frame Matroska clip carrying two real AAC audio tracks.
+    let v_only = dir.path().join("v_only.mkv");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": list,
+                "output": v_only.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 2500,
+            })
+            .to_string(),
+        ],
+    );
+    let mkv_with_audio = dir.path().join("seed_two_audio.mkv");
+    build_two_track_mkv_from_video_mkv(&v_only, &mkv_with_audio);
+
+    // Set a tight Standard ceiling (4 KiB): preflight MUST refuse the MKV BEFORE decode.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            "configure",
+            &json!({"mode": "standard", "ceiling_bytes": 4096}).to_string(),
+        ],
+    );
+    let refused_out = dir.path().join("refused_mkv.mkv");
+    let err = cli_fail(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": mkv_with_audio.display().to_string(),
+                "output": refused_out.display().to_string(),
+                "audio_codec": "pcm_s16le",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("budget")
+            || err.to_ascii_lowercase().contains("ceiling")
+            || err.to_ascii_lowercase().contains("memory"),
+        "expected preflight budget refusal, got: {err}"
+    );
+    assert!(!refused_out.exists(), "refused MKV run must not write partial output");
+
+    // In YOLO mode the exact same MKV + PCM decode runs to completion and reports
+    // decoded audio PCM residency in execution telemetry.
+    let yolo_out = dir.path().join("yolo_pcm.mkv");
+    let rep = cli_ok(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "yolo",
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": mkv_with_audio.display().to_string(),
+                "output": yolo_out.display().to_string(),
+                "audio_codec": "pcm_s16le",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(yolo_out.is_file());
+    assert_eq!(rep["execution"]["resource_mode"], "yolo");
+    let decoded_audio_bytes = rep["execution"]["decoded_audio_bytes"].as_u64().unwrap_or(0);
+    let reserved_bytes = rep["execution"]["reserved_bytes"].as_u64().unwrap_or(0);
+    assert!(
+        decoded_audio_bytes > 0,
+        "decoded PCM audio bytes must be accounted in execution report: {rep}"
+    );
+    assert!(
+        reserved_bytes >= decoded_audio_bytes,
+        "reserved_bytes ({reserved_bytes}) must cover decoded_audio_bytes ({decoded_audio_bytes})"
+    );
+}
+
+#[test]
+fn hevc_intra_real_rate_control_modes_and_quantization_e2e() {
+    let dir = ScratchDir::new("hevc-intra-rc");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let frames = write_logo_clip(dir.path());
+    let list = frame_strings(&frames);
+
+    let seed = dir.path().join("hevc_seed.mp4");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": list,
+                "output": seed.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 3000,
+            })
+            .to_string(),
+        ],
+    );
+
+    // Low QP vs high QP under CQP MUST produce strictly different bitstream sizes
+    // (proving genuine quantized CABAC transform coding, not constant-size I_PCM).
+    let hevc_q8 = dir.path().join("hevc_cqp8.mp4");
+    let r_q8 = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": hevc_q8.display().to_string(),
+                "video_codec": "hevc_intra",
+                "rate_control": "cqp",
+                "qp_crf": 8,
+            })
+            .to_string(),
+        ],
+    );
+    let hevc_q44 = dir.path().join("hevc_cqp44.mp4");
+    let r_q44 = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": hevc_q44.display().to_string(),
+                "video_codec": "hevc_intra",
+                "rate_control": "cqp",
+                "qp_crf": 44,
+            })
+            .to_string(),
+        ],
+    );
+    let size_q8 = fs::metadata(&hevc_q8).unwrap().len();
+    let size_q44 = fs::metadata(&hevc_q44).unwrap().len();
+    assert_eq!(r_q8["export"]["video_codec"], "hevc_intra");
+    assert_eq!(r_q8["export"]["rate_control"], "cqp");
+    assert_eq!(r_q44["export"]["rate_control"], "cqp");
+    assert!(
+        size_q44 < size_q8,
+        "HEVC CQP 44 ({size_q44} bytes) must be strictly smaller than CQP 8 ({size_q8} bytes)"
+    );
+
+    // Round-trip re-read of the quantized HEVC MP4 through frame_crop detect proves
+    // our pure-Rust HEVC decoder parses the quantized CABAC bitstream cleanly.
+    let probe = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({"source": hevc_q8.display().to_string()}).to_string(),
+        ],
+    );
+    assert!(probe["frames"].as_u64().unwrap_or(0) >= 1, "{probe}");
+
+    // Verify vbr_2pass (2 passes), cbr, crf, and lossless all succeed on hevc_intra.
+    for (rc, extra, expect_passes) in [
+        ("vbr_2pass", json!({"video_bitrate_kbps": 1500, "video_max_bitrate_kbps": 2500}), 2u64),
+        ("cbr", json!({"video_bitrate_kbps": 1800}), 1u64),
+        ("crf", json!({"qp_crf": 24, "video_max_bitrate_kbps": 3000}), 1u64),
+        ("lossless", json!({}), 1u64),
+    ] {
+        let out = dir.path().join(format!("hevc_{rc}.mp4"));
+        let mut req = json!({
+            "source": seed.display().to_string(),
+            "output": out.display().to_string(),
+            "video_codec": "hevc_intra",
+            "rate_control": rc,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let rep = cli_ok(&data, &["--frame-crop", "apply", &req.to_string()]);
+        assert_eq!(rep["export"]["video_codec"], "hevc_intra");
+        assert_eq!(rep["export"]["rate_control"], rc);
+        assert_eq!(rep["export"]["passes"], expect_passes);
+        let out_bytes = fs::read(&out).unwrap();
+        assert_eq!(&out_bytes[4..8], b"ftyp");
+        assert_eq!(&out_bytes[8..12], b"isom");
+        assert!(out_bytes.windows(4).any(|w| w == b"hvc1"), "HEVC MP4 must carry hvc1 entry");
+    }
+}
+
+#[test]
+fn ten_bit_422_prores_and_v210_mezzanine_e2e_and_strict_refusals() {
+    let dir = ScratchDir::new("mezzanine-10bit-422");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let letterbox = bar_picture(dir.path(), "lb10.ppm", 8, 8, 0, 0);
+
+    // ProRes 422 (apcn), ProRes 422 HQ (apch), and uncompressed 10-bit 4:2:2 (v210) in MOV & MKV.
+    for (profile, codec, mov_fourcc, mkv_codec_id) in [
+        ("prores_422", "prores_422", b"apcn", b"V_PRORES".as_slice()),
+        ("prores_422_hq", "prores_422_hq", b"apch", b"V_PRORES".as_slice()),
+        ("uncompressed_10bit", "v210", b"v210", b"V_UNCOMPRESSED".as_slice()),
+    ] {
+        let out_mov = dir.path().join(format!("{profile}.mov"));
+        let rep_mov = cli_ok(
+            &data,
+            &[
+                "--frame-crop",
+                "apply",
+                &json!({
+                    "source": letterbox.display().to_string(),
+                    "output": out_mov.display().to_string(),
+                    "export_profile": profile,
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(rep_mov["export"]["video_codec"], codec);
+        assert_eq!(rep_mov["export"]["pixel_format"], "yuv422p10le");
+        assert_eq!(rep_mov["export"]["bit_depth"], 10);
+        assert_eq!(rep_mov["export"]["chroma_subsampling"], "4:2:2");
+        assert_eq!(rep_mov["export"]["all_intra"], true);
+        let mov_bytes = fs::read(&out_mov).unwrap();
+        assert!(mov_bytes.len() > 64, "MOV container carries real payload");
+        assert_eq!(&mov_bytes[4..8], b"ftyp", "MOV starts with ftyp box");
+        assert_eq!(&mov_bytes[8..12], b"qt  ", "MOV carries QuickTime brand");
+        assert!(
+            mov_bytes.windows(4).any(|w| w == mov_fourcc),
+            "MOV for {profile} must carry {:?} FourCC",
+            std::str::from_utf8(mov_fourcc)
+        );
+
+        // Round-trip re-read of the generated 10-bit 4:2:2 MOV through frame_crop detect.
+        let reread = cli_ok(
+            &data,
+            &[
+                "--frame-crop",
+                "detect",
+                &json!({"source": out_mov.display().to_string()}).to_string(),
+            ],
+        );
+        assert_eq!(reread["frames"], 1);
+        assert!(reread["source_width"].as_u64().unwrap_or(0) >= 16);
+
+        let out_mkv = dir.path().join(format!("{profile}.mkv"));
+        let rep_mkv = cli_ok(
+            &data,
+            &[
+                "--frame-crop",
+                "apply",
+                &json!({
+                    "source": letterbox.display().to_string(),
+                    "output": out_mkv.display().to_string(),
+                    "export_profile": profile,
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(rep_mkv["export"]["video_codec"], codec);
+        assert_eq!(rep_mkv["export"]["pixel_format"], "yuv422p10le");
+        assert_eq!(rep_mkv["export"]["bit_depth"], 10);
+        let mkv_bytes = fs::read(&out_mkv).unwrap();
+        assert!(
+            mkv_bytes.windows(mkv_codec_id.len()).any(|w| w == mkv_codec_id),
+            "MKV for {profile} must carry {:?}",
+            std::str::from_utf8(mkv_codec_id)
+        );
+    }
+
+    // Strict refusals for incompatible (codec, container, pixel_format, rate_control) combinations.
+    for (tag, ext, extra) in [
+        ("v210_mp4", "mp4", json!({"video_codec": "v210", "rate_control": "lossless"})),
+        ("prores_mp4", "mp4", json!({"video_codec": "prores_422"})),
+        ("v210_vbr2", "mov", json!({"video_codec": "v210", "rate_control": "vbr_2pass"})),
+        ("prores_420", "mov", json!({"video_codec": "prores_422", "pixel_format": "yuv420p"})),
+        ("h264_10bit", "mov", json!({"video_codec": "h264", "pixel_format": "yuv422p10le"})),
+        ("h264_lossless", "mp4", json!({"video_codec": "h264", "rate_control": "lossless"})),
+    ] {
+        let bad_out = dir.path().join(format!("refuse_{tag}.{ext}"));
+        let mut req = json!({
+            "source": letterbox.display().to_string(),
+            "output": bad_out.display().to_string(),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        cli_fail(&data, &["--frame-crop", "apply", &req.to_string()]);
+        assert!(!bad_out.exists(), "refused {tag} must not leave partial file");
+    }
+}
+
+#[test]
+fn radio_podcast_cli_mcp_parallel_icy_wishlist_and_rss_e2e() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let dir = ScratchDir::new("radio-podcast-e2e");
+    let data = dir.path().join("data");
+    let out_dir = dir.path().join("recordings");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Local loopback ICY radio server emitting two tracks separated by inline StreamTitle.
+    let icy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let icy_addr = icy_listener.local_addr().unwrap();
+    let icy_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = icy_listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let metaint = 512usize;
+            let mut body = Vec::new();
+            let push_meta = |dst: &mut Vec<u8>, s: &str| {
+                let mut b = s.as_bytes().to_vec();
+                while b.len() % 16 != 0 {
+                    b.push(0);
+                }
+                dst.push((b.len() / 16) as u8);
+                dst.extend_from_slice(&b);
+            };
+            body.extend_from_slice(&vec![0xFFu8; metaint]);
+            push_meta(&mut body, "StreamTitle='Miles Davis - So What';");
+            body.extend_from_slice(&vec![0xAAu8; metaint]);
+            push_meta(&mut body, "StreamTitle='Other Artist - Skip Me';");
+            body.extend_from_slice(&vec![0xBBu8; metaint]);
+            push_meta(&mut body, "");
+            body.extend_from_slice(&vec![0xCCu8; metaint]);
+            let resp = format!(
+                "ICY 200 OK\r\nicy-name:Test Jazz FM\r\nicy-genre:Jazz\r\nicy-br:192\r\ncontent-type:audio/mpeg\r\nicy-metaint:{metaint}\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    // 2. Closed port to prove per-station error isolation in parallel capture.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    // 3. Local loopback RSS podcast + MP3 episode HTTP server.
+    let rss_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rss_addr = rss_listener.local_addr().unwrap();
+    let rss_server = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = rss_listener.accept() {
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                if head.contains("GET /ep1.mp3") {
+                    let payload = vec![0xFFu8, 0xFB, 0x90, 0x00].repeat(64);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload);
+                } else {
+                    let xml = format!(
+                        "<rss><channel><title>Studio Tech</title><author>Host</author><item><title>Episode One</title><guid>ep-001</guid><enclosure url=\"http://{rss_addr}/ep1.mp3\" type=\"audio/mpeg\" length=\"256\"/></item></channel></rss>"
+                    );
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(xml.as_bytes());
+                }
+            }
+        }
+    });
+
+    // CLI station + wishlist registration + parallel capture with error isolation.
+    cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "station_add",
+            &json!({
+                "id": "jazz-live",
+                "name": "Test Jazz FM",
+                "url": format!("http://{icy_addr}/stream"),
+                "genre": "Jazz",
+            })
+            .to_string(),
+        ],
+    );
+    cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "station_add",
+            &json!({
+                "id": "dead-station",
+                "name": "Offline Station",
+                "url": format!("http://127.0.0.1:{dead_port}/offline"),
+            })
+            .to_string(),
+        ],
+    );
+    cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "wishlist_add",
+            &json!({"artist": "Miles Davis", "title": "So What"}).to_string(),
+        ],
+    );
+    let par = cli_ok(
+        &data,
+        &[
+            "--radio-podcast",
+            "record_parallel",
+            &json!({
+                "output_dir": out_dir.display().to_string(),
+                "wishlist_only": true,
+                "min_track_bytes": 128,
+                "max_bytes": 16384,
+                "max_parallel": 2,
+                "timeout_seconds": 3,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(par["stations_attempted"], 2);
+    assert_eq!(par["stations_succeeded"], 1);
+    assert_eq!(par["stations_failed"], 1);
+    assert_eq!(par["total_tracks_saved"], 1);
+    let saved_track = &par["reports"][0]["tracks_saved"][0];
+    assert_eq!(saved_track["artist"], "Miles Davis");
+    assert_eq!(saved_track["title"], "So What");
+    let track_bytes = fs::read(saved_track["path"].as_str().unwrap()).unwrap();
+    assert!(track_bytes.starts_with(b"ID3"), "saved radio MP3 must carry playback-only ID3v2 tags");
+
+    // MCP Harness parity: radio_podcast tool registered, podcast subscribe + download + dedup,
+    // and strict unknown-field refusal.
+    let server = Harness::start(&data);
+    assert!(
+        server.tools().iter().any(|t| t["name"] == "radio_podcast"),
+        "radio_podcast must be published in MCP tools/list"
+    );
+    let sub = server.ok(
+        "radio_podcast",
+        json!({
+            "action": "podcast_subscribe",
+            "id": "studio-tech",
+            "feed_url": format!("http://{rss_addr}/feed.xml"),
+            "timeout_seconds": 5,
+        }),
+    );
+    assert_eq!(sub["podcast"]["episode_count"], 1);
+
+    let dl1 = server.ok(
+        "radio_podcast",
+        json!({
+            "action": "podcast_download",
+            "id": "studio-tech",
+            "output_dir": out_dir.display().to_string(),
+            "timeout_seconds": 5,
+        }),
+    );
+    assert_eq!(dl1["downloaded_count"], 1);
+    let ep_path = dl1["episodes"][0]["path"].as_str().unwrap();
+    assert!(Path::new(ep_path).is_file());
+
+    // Incremental dedup: second download without overwrite skips already-downloaded GUID.
+    let dl2 = server.ok(
+        "radio_podcast",
+        json!({
+            "action": "podcast_download",
+            "id": "studio-tech",
+            "output_dir": out_dir.display().to_string(),
+            "timeout_seconds": 5,
+        }),
+    );
+    assert_eq!(dl2["downloaded_count"], 0);
+
+    // Unknown field is strictly refused.
+    server.fails("radio_podcast", json!({"action": "status", "bogus": 1}));
+
+    let _ = icy_server.join();
+    let _ = rss_server.join();
 }

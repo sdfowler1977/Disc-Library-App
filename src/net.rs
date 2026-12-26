@@ -245,6 +245,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "radio_podcast"
                 | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"

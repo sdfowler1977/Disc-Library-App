@@ -1,3 +1,4 @@
+pub use disc_library::memory_budget;
 #[path = "../src/media_pipeline/types.rs"] mod types;
 #[path = "../src/overrides.rs"] pub mod overrides;
 #[path = "../src/media_pipeline/metadata.rs"] mod metadata;

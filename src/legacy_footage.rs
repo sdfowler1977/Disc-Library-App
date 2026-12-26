@@ -996,6 +996,520 @@ fn append_mkv_block(
     }
     Ok(())
 }
+/// Pre-decode media footprint probed directly from container headers and
+/// packet headers without allocating decoded video frames or decoded PCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MediaFootprint {
+    pub width: u32,
+    pub height: u32,
+    pub frames: usize,
+    pub decoded_audio_pcm_bytes: u64,
+    pub compressed_audio_bytes: u64,
+    pub passthrough_aac_eligible: bool,
+}
+
+fn read_stream_vint(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    end: u64,
+    keep_marker: bool,
+) -> Result<Option<(u64, u64, bool)>, String> {
+    let pos = reader.stream_position().map_err(|e| e.to_string())?;
+    if pos >= end {
+        return Ok(None);
+    }
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).map_err(|e| e.to_string())?;
+    let b0 = first[0];
+    if b0 == 0 {
+        return Err("Invalid EBML variable integer".into());
+    }
+    let width = usize::try_from(b0.leading_zeros()).unwrap_or(8) + 1;
+    let max_width = if keep_marker { 4 } else { 8 };
+    if width > max_width || pos + (width as u64) > end {
+        return Err("Truncated EBML variable integer".into());
+    }
+    let mut rest = [0u8; 8];
+    if width > 1 {
+        reader
+            .read_exact(&mut rest[..width - 1])
+            .map_err(|e| e.to_string())?;
+    }
+    let mut raw = u64::from(b0);
+    for &b in &rest[..width - 1] {
+        raw = (raw << 8) | u64::from(b);
+    }
+    let mask = if width == 8 {
+        u64::MAX >> 8
+    } else {
+        (1u64 << (7 * width)) - 1
+    };
+    let val = if keep_marker { raw } else { raw & mask };
+    let unknown = !keep_marker && val == mask;
+    Ok(Some((val, width as u64, unknown)))
+}
+
+fn probe_mkv_block_header(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    block_end: u64,
+) -> Result<(u64, usize, u64), String> {
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
+    let Some((track_num, _, _)) = read_stream_vint(reader, block_end, false)? else {
+        return Err("Truncated Matroska block track number".into());
+    };
+    let mut hdr = [0u8; 3];
+    if reader.stream_position().map_err(|e| e.to_string())? + 3 > block_end {
+        return Err("Truncated Matroska block header".into());
+    }
+    reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let lace_mode = hdr[2] & 6;
+    let frame_count = if lace_mode == 0 {
+        1usize
+    } else {
+        let mut cnt = [0u8; 1];
+        if reader.stream_position().map_err(|e| e.to_string())? + 1 > block_end {
+            return Err("Truncated Matroska lace header".into());
+        }
+        reader.read_exact(&mut cnt).map_err(|e| e.to_string())?;
+        usize::from(cnt[0]) + 1
+    };
+    let after_hdr = reader.stream_position().map_err(|e| e.to_string())?;
+    let payload_bytes = block_end.saturating_sub(after_hdr.max(start));
+    Ok((track_num, frame_count, payload_bytes))
+}
+
+fn estimate_mkv_audio_pcm_bytes(
+    track: &MkvTrack,
+    packet_count: u64,
+    raw_payload_bytes: u64,
+    duration_secs: Option<f64>,
+) -> u64 {
+    let ch = track.channels.max(1) as u64;
+    let rate = u64::from(track.rate.max(8_000));
+    let by_duration = duration_secs
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| (d * (rate as f64)).ceil() as u64)
+        .unwrap_or(0)
+        .saturating_mul(ch)
+        .saturating_mul(4);
+    let by_packets = match track.codec.as_str() {
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => {
+            let bps = ((track.depth.max(8) + 7) / 8).max(1);
+            (raw_payload_bytes / bps).saturating_mul(4)
+        }
+        "A_PCM/FLOAT/IEEE" => {
+            let bps = if track.depth == 64 { 8 } else { 4 };
+            (raw_payload_bytes / bps).saturating_mul(4)
+        }
+        "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => {
+            packet_count.saturating_mul(1024).saturating_mul(ch).saturating_mul(4)
+        }
+        "A_AC3" => packet_count.saturating_mul(1536).saturating_mul(ch).saturating_mul(4),
+        "A_OPUS" => {
+            // Opus packets carry up to 120ms, typically 20ms (960 samples @ 48 kHz).
+            packet_count.saturating_mul(960).saturating_mul(ch).saturating_mul(4)
+        }
+        "A_FLAC" | "A_ALAC" => {
+            packet_count.saturating_mul(4096).saturating_mul(ch).saturating_mul(4)
+        }
+        _ => packet_count.saturating_mul(1152).saturating_mul(ch).saturating_mul(4),
+    };
+    by_duration.max(by_packets)
+}
+
+/// Probe Matroska decoded video geometry, frame count, and audio PCM memory
+/// footprint by streaming EBML headers and block headers with `Seek`, never
+/// decoding video frames or loading full cluster payloads into memory.
+pub(crate) fn probe_matroska_footprint(
+    path: &Path,
+    decode_sound: bool,
+) -> Result<MediaFootprint, String> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+    let mut scale_ns = 1_000_000u64;
+    let mut duration_ticks: Option<f64> = None;
+    let mut tracks: Vec<MkvTrack> = Vec::new();
+    let mut video_number = u64::MAX;
+    let mut audio_numbers: Vec<u64> = Vec::new();
+    let mut video_frames = 0usize;
+    let mut audio_packets: Vec<u64> = Vec::new();
+    let mut audio_raw_bytes: Vec<u64> = Vec::new();
+    let mut tracks_indexed = false;
+
+    while let Some((top_id, _, _)) = read_stream_vint(&mut reader, file_len, true)? {
+        let Some((top_size, _, top_unknown)) = read_stream_vint(&mut reader, file_len, false)?
+        else {
+            break;
+        };
+        let top_start = reader.stream_position().map_err(|e| e.to_string())?;
+        let top_end = if top_unknown {
+            file_len
+        } else {
+            top_start.saturating_add(top_size).min(file_len)
+        };
+        if top_id != 0x1853_8067 {
+            reader.seek(SeekFrom::Start(top_end)).map_err(|e| e.to_string())?;
+            continue;
+        }
+        // Walk top-level Segment children without buffering Cluster payloads.
+        while let Some((child_id, _, _)) = read_stream_vint(&mut reader, top_end, true)? {
+            let Some((child_size, _, child_unknown)) =
+                read_stream_vint(&mut reader, top_end, false)?
+            else {
+                break;
+            };
+            let child_start = reader.stream_position().map_err(|e| e.to_string())?;
+            let child_end = if child_unknown {
+                top_end
+            } else {
+                child_start.saturating_add(child_size).min(top_end)
+            };
+            match child_id {
+                0x1549_A966 => {
+                    let len = usize::try_from(child_end.saturating_sub(child_start))
+                        .map_err(|_| "Matroska Info exceeds memory")?;
+                    if len <= 1024 * 1024 {
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                        elements(&buf, 0, buf.len(), |id, value| {
+                            match id {
+                                0x2AD7B1 => scale_ns = ebml_uint(value)?,
+                                0x4489 => {
+                                    duration_ticks = match value.len() {
+                                        4 => Some(f64::from(f32::from_be_bytes(
+                                            value.try_into().map_err(|_| "Invalid MKV duration")?,
+                                        ))),
+                                        8 => Some(f64::from_be_bytes(
+                                            value.try_into().map_err(|_| "Invalid MKV duration")?,
+                                        )),
+                                        _ => None,
+                                    };
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        reader.seek(SeekFrom::Start(child_end)).map_err(|e| e.to_string())?;
+                    }
+                }
+                0x1654_AE6B => {
+                    let len = usize::try_from(child_end.saturating_sub(child_start))
+                        .map_err(|_| "Matroska Tracks exceeds memory")?;
+                    if len <= 4 * 1024 * 1024 {
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                        elements(&buf, 0, buf.len(), |id, value| {
+                            if id == 0xAE {
+                                tracks.push(mkv_track(value)?);
+                            }
+                            Ok(())
+                        })?;
+                        if let Some(v) = tracks.iter().find(|t| t.kind == 1) {
+                            video_number = v.number;
+                        }
+                        audio_numbers = tracks
+                            .iter()
+                            .filter(|t| t.kind == 2)
+                            .map(|t| t.number)
+                            .collect();
+                        audio_packets.resize(audio_numbers.len(), 0);
+                        audio_raw_bytes.resize(audio_numbers.len(), 0);
+                        tracks_indexed = true;
+                    } else {
+                        reader.seek(SeekFrom::Start(child_end)).map_err(|e| e.to_string())?;
+                    }
+                }
+                0x1F43_B675 => {
+                    // Stream Cluster children, reading only block headers and seeking past payloads.
+                    while let Some((sub_id, _, _)) = read_stream_vint(&mut reader, child_end, true)? {
+                        // Unknown-size Cluster ends at the next top-level Segment child ID.
+                        if child_unknown
+                            && matches!(
+                                sub_id,
+                                0x1F43_B675
+                                    | 0x1C53_BB6B
+                                    | 0x1043_A770
+                                    | 0x1254_C367
+                                    | 0x1941_A469
+                                    | 0x114D_9B74
+                                    | 0x1549_A966
+                                    | 0x1654_AE6B
+                            )
+                        {
+                            // Step back before this top-level ID so the outer loop sees it.
+                            let id_len = if sub_id > 0xFF_FFFF {
+                                4
+                            } else if sub_id > 0xFFFF {
+                                3
+                            } else if sub_id > 0xFF {
+                                2
+                            } else {
+                                1
+                            };
+                            let cur = reader.stream_position().map_err(|e| e.to_string())?;
+                            reader
+                                .seek(SeekFrom::Start(cur.saturating_sub(id_len)))
+                                .map_err(|e| e.to_string())?;
+                            break;
+                        }
+                        let Some((sub_size, _, sub_unknown)) =
+                            read_stream_vint(&mut reader, child_end, false)?
+                        else {
+                            break;
+                        };
+                        let sub_start = reader.stream_position().map_err(|e| e.to_string())?;
+                        let sub_end = if sub_unknown {
+                            child_end
+                        } else {
+                            sub_start.saturating_add(sub_size).min(child_end)
+                        };
+                        if sub_id == 0xA3 {
+                            if let Ok((track_num, count, payload_bytes)) =
+                                probe_mkv_block_header(&mut reader, sub_end)
+                            {
+                                if track_num == video_number {
+                                    video_frames = video_frames.saturating_add(count);
+                                } else if let Some(aidx) =
+                                    audio_numbers.iter().position(|&n| n == track_num)
+                                {
+                                    audio_packets[aidx] =
+                                        audio_packets[aidx].saturating_add(count as u64);
+                                    audio_raw_bytes[aidx] =
+                                        audio_raw_bytes[aidx].saturating_add(payload_bytes);
+                                }
+                            }
+                            reader.seek(SeekFrom::Start(sub_end)).map_err(|e| e.to_string())?;
+                        } else if sub_id == 0xA0 {
+                            while let Some((bg_id, _, _)) =
+                                read_stream_vint(&mut reader, sub_end, true)?
+                            {
+                                let Some((bg_size, _, bg_unknown)) =
+                                    read_stream_vint(&mut reader, sub_end, false)?
+                                else {
+                                    break;
+                                };
+                                let bg_start =
+                                    reader.stream_position().map_err(|e| e.to_string())?;
+                                let bg_end = if bg_unknown {
+                                    sub_end
+                                } else {
+                                    bg_start.saturating_add(bg_size).min(sub_end)
+                                };
+                                if bg_id == 0xA1 {
+                                    if let Ok((track_num, count, payload_bytes)) =
+                                        probe_mkv_block_header(&mut reader, bg_end)
+                                    {
+                                        if track_num == video_number {
+                                            video_frames = video_frames.saturating_add(count);
+                                        } else if let Some(aidx) =
+                                            audio_numbers.iter().position(|&n| n == track_num)
+                                        {
+                                            audio_packets[aidx] =
+                                                audio_packets[aidx].saturating_add(count as u64);
+                                            audio_raw_bytes[aidx] =
+                                                audio_raw_bytes[aidx].saturating_add(payload_bytes);
+                                        }
+                                    }
+                                }
+                                reader.seek(SeekFrom::Start(bg_end)).map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            reader.seek(SeekFrom::Start(sub_end)).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                _ => {
+                    reader.seek(SeekFrom::Start(child_end)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        break;
+    }
+
+    if !tracks_indexed {
+        return Err("Matroska has no track header".into());
+    }
+    let video = tracks
+        .iter()
+        .find(|t| t.kind == 1)
+        .ok_or("Matroska has no video track")?;
+    let mut width = u32::try_from(video.width).unwrap_or(0);
+    let mut height = u32::try_from(video.height).unwrap_or(0);
+    if (width == 0 || height == 0) && video.codec == "V_MPEGH/ISO/HEVC" && !video.private.is_empty()
+    {
+        if let Ok(cfg) = crate::hevc_av1::parse_hvcc(&video.private) {
+            for arr in &cfg.arrays {
+                if arr.unit_type == crate::hevc_av1::SEQUENCE_PARAMETER_SET {
+                    if let Some(sps) = arr.units.first() {
+                        if let Ok((w, h)) = hevc::probe_sps_dimensions(sps) {
+                            width = w as u32;
+                            height = h as u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if width == 0 || height == 0 {
+        return Err("Matroska video track has no picture dimensions".into());
+    }
+    let duration_secs = duration_ticks
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d * (scale_ns as f64) / 1_000_000_000.0);
+    if video_frames == 0 {
+        if let Some(dur) = duration_secs {
+            if video.default_duration > 0 {
+                video_frames =
+                    ((dur * 1_000_000_000.0) / (video.default_duration as f64)).round().max(1.0)
+                        as usize;
+            }
+        }
+    }
+    if video_frames == 0 {
+        return Err("Matroska contains no video frames".into());
+    }
+
+    let audio_tracks: Vec<&MkvTrack> = tracks.iter().filter(|t| t.kind == 2).collect();
+    let passthrough_aac_eligible = !audio_tracks.is_empty()
+        && audio_tracks
+            .iter()
+            .all(|t| t.codec == "A_AAC" && t.codec_delay == 0 && t.private.len() >= 2);
+    let compressed_audio_bytes = audio_raw_bytes
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let decoded_audio_pcm_bytes = if decode_sound || !passthrough_aac_eligible {
+        audio_tracks
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (idx, track)| {
+                let pkts = audio_packets.get(idx).copied().unwrap_or(0);
+                let raw = audio_raw_bytes.get(idx).copied().unwrap_or(0);
+                acc.saturating_add(estimate_mkv_audio_pcm_bytes(
+                    track,
+                    pkts,
+                    raw,
+                    duration_secs,
+                ))
+            })
+    } else {
+        0
+    };
+
+    Ok(MediaFootprint {
+        width,
+        height,
+        frames: video_frames,
+        decoded_audio_pcm_bytes,
+        compressed_audio_bytes,
+        passthrough_aac_eligible,
+    })
+}
+
+/// Probe AVI decoded geometry, frame count, and audio PCM footprint from the
+/// RIFF `hdrl` header without reading `movi` frame payloads into memory.
+pub(crate) fn probe_avi_footprint(path: &Path) -> Result<MediaFootprint, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut riff = [0u8; 12];
+    file.read_exact(&mut riff).map_err(|e| e.to_string())?;
+    if &riff[..4] != b"RIFF" || &riff[8..12] != b"AVI " {
+        return Err("Not an AVI file".into());
+    }
+    let riff_end = 8u64
+        .saturating_add(u64::from(u32::from_le_bytes([
+            riff[4], riff[5], riff[6], riff[7],
+        ])))
+        .min(file_len);
+
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut frames = 0usize;
+    let mut video_duration_secs = 0.0f64;
+    let mut decoded_audio_pcm_bytes = 0u64;
+
+    let mut pos = 12u64;
+    while pos + 8 <= riff_end {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+        let tag = &hdr[..4];
+        let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(riff_end);
+        if tag == b"LIST" && size >= 4 {
+            let mut list_kind = [0u8; 4];
+            file.read_exact(&mut list_kind).map_err(|e| e.to_string())?;
+            if &list_kind == b"hdrl" && size <= 2 * 1024 * 1024 {
+                let mut buf = vec![0u8; (payload_end - payload_start - 4) as usize];
+                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                let mut audio_tracks: Vec<(u32, u16, u64)> = Vec::new();
+                chunks(&buf, 0, buf.len(), |child, body| {
+                    if child == b"avih" && body.len() >= 40 {
+                        let total = u32le(body, 16)? as usize;
+                        let w = u32le(body, 32)?;
+                        let h = u32le(body, 36)?;
+                        if frames == 0 {
+                            frames = total;
+                        }
+                        if width == 0 {
+                            width = w;
+                        }
+                        if height == 0 {
+                            height = h;
+                        }
+                    } else if child == b"LIST" && body.get(..4) == Some(b"strl") {
+                        let st = stream(&body[4..])?;
+                        if st.kind == *b"vids" {
+                            if st.format.len() >= 12 {
+                                width = u32le(&st.format, 4)?;
+                                height = (u32le(&st.format, 8)? as i32).unsigned_abs();
+                            }
+                            if st.scale > 0 && st.rate > 0 && frames > 0 {
+                                video_duration_secs =
+                                    (frames as f64) * (st.scale as f64) / (st.rate as f64);
+                            }
+                        } else if st.kind == *b"auds" && st.format.len() >= 16 {
+                            let ch = u16le(&st.format, 2)?.max(1);
+                            let rate = u32le(&st.format, 4)?.max(8_000);
+                            let scale = u64::from(st.scale.max(1));
+                            audio_tracks.push((rate, ch, scale));
+                        }
+                    }
+                    Ok(())
+                })?;
+                if video_duration_secs > 0.0 {
+                    for (rate, ch, _) in audio_tracks {
+                        decoded_audio_pcm_bytes = decoded_audio_pcm_bytes.saturating_add(
+                            ((video_duration_secs * f64::from(rate)).ceil() as u64)
+                                .saturating_mul(u64::from(ch))
+                                .saturating_mul(4),
+                        );
+                    }
+                }
+                break;
+            }
+        }
+        pos = payload_end.saturating_add(size & 1);
+    }
+
+    if width == 0 || height == 0 || frames == 0 {
+        return Err("AVI header carries no picture geometry or frame count".into());
+    }
+    Ok(MediaFootprint {
+        width,
+        height,
+        frames,
+        decoded_audio_pcm_bytes,
+        compressed_audio_bytes: 0,
+        passthrough_aac_eligible: false,
+    })
+}
+
 fn read_matroska(path: &Path) -> Result<Clip, String> {
     read_matroska_inner(path, true, true, true)
 }

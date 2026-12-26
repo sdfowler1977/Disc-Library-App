@@ -3578,7 +3578,9 @@ impl QuickTimeWriter {
         v_entry.extend_from_slice(&[0u8; 32]);
         v_entry.extend_from_slice(&0x0018u16.to_be_bytes());
         v_entry.extend_from_slice(&(-1i16).to_be_bytes());
-        v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        if !v_config.is_empty() {
+            v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        }
         if options.write_colr_nclx {
             v_entry.extend_from_slice(&build_colr_nclx_box(
                 options.color_primaries,
@@ -4267,19 +4269,35 @@ impl MatroskaWriter {
             b"V_VP8"
         } else if v_fourcc == *b"hvc1" {
             b"V_MPEGH/ISO/HEVC"
+        } else if v_fourcc == *b"apcn" || v_fourcc == *b"apch" {
+            b"V_PRORES"
+        } else if v_fourcc == *b"v210" {
+            b"V_UNCOMPRESSED"
         } else {
             b"V_MPEG4/ISO/AVC"
         };
         ebml_push_bytes(&mut v_track, 0x86, codec_id);
-        if !v_config.is_empty() {
+        if v_fourcc == *b"apcn" || v_fourcc == *b"apch" {
+            ebml_push_bytes(&mut v_track, 0x63A2, &v_fourcc);
+        } else if !v_config.is_empty() {
             ebml_push_bytes(&mut v_track, 0x63A2, v_config); // CodecPrivate
         }
         let mut v_settings = Vec::new();
         ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
         ebml_push_uint(&mut v_settings, 0xBA, options.height as u64); // PixelHeight
-        if options.write_colr_nclx {
+        if v_fourcc == *b"v210" {
+            ebml_push_bytes(&mut v_settings, 0x2EB524, &v_fourcc); // UncompressedFourCC
+        }
+        let is_10bit_422 =
+            v_fourcc == *b"apcn" || v_fourcc == *b"apch" || v_fourcc == *b"v210";
+        if options.write_colr_nclx || is_10bit_422 {
             let mut colour = Vec::new();
             ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
+            if is_10bit_422 {
+                ebml_push_uint(&mut colour, 0x55B2, 10); // BitsPerChannel = 10
+                ebml_push_uint(&mut colour, 0x55B3, 1); // ChromaSubsamplingHorz = 1 (4:2:2)
+                ebml_push_uint(&mut colour, 0x55B4, 0); // ChromaSubsamplingVert = 0 (4:2:2)
+            }
             ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
             ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
             ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
@@ -4617,12 +4635,18 @@ pub(crate) enum ExportAudio<'a> {
 /// Selectable video codec for file-to-file media operation exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportVideoCodec {
-    /// Standard H.264/AVC inter+intra stream (`avc1`).
+    /// Standard H.264/AVC inter+intra stream (`avc1`, 8-bit 4:2:0).
     H264,
-    /// Edit-ready all-intra H.264/AVC mezzanine (`avc1`, every frame IDR).
+    /// Edit-ready all-intra H.264/AVC mezzanine (`avc1`, 8-bit 4:2:0, every frame IDR).
     H264Intra,
-    /// Edit-ready all-intra H.265/HEVC lossless PCM-CU mezzanine (`hvc1`).
+    /// Edit-ready all-intra H.265/HEVC (`hvc1`, 8-bit 4:2:0, real rate control + lossless I_PCM).
     HevcIntra,
+    /// Edit-ready 10-bit 4:2:2 ProRes 422 mezzanine (`apcn`, QuickTime MOV / Matroska MKV).
+    ProRes422,
+    /// Edit-ready 10-bit 4:2:2 ProRes 422 HQ mezzanine (`apch`, QuickTime MOV / Matroska MKV).
+    ProRes422Hq,
+    /// Uncompressed 10-bit 4:2:2 YCbCr (`v210`, QuickTime MOV / Matroska MKV).
+    V210,
 }
 
 impl ExportVideoCodec {
@@ -4631,8 +4655,11 @@ impl ExportVideoCodec {
             "h264" => Ok(Self::H264),
             "h264_intra" => Ok(Self::H264Intra),
             "hevc_intra" => Ok(Self::HevcIntra),
+            "prores_422" => Ok(Self::ProRes422),
+            "prores_422_hq" => Ok(Self::ProRes422Hq),
+            "v210" => Ok(Self::V210),
             other => Err(format!(
-                "Unsupported video_codec {other:?} (expected h264, h264_intra, or hevc_intra)"
+                "Unsupported video_codec {other:?} (expected h264, h264_intra, hevc_intra, prores_422, prores_422_hq, or v210)"
             )),
         }
     }
@@ -4642,11 +4669,59 @@ impl ExportVideoCodec {
             Self::H264 => "h264",
             Self::H264Intra => "h264_intra",
             Self::HevcIntra => "hevc_intra",
+            Self::ProRes422 => "prores_422",
+            Self::ProRes422Hq => "prores_422_hq",
+            Self::V210 => "v210",
         }
     }
 
     pub(crate) fn is_intra(self) -> bool {
-        matches!(self, Self::H264Intra | Self::HevcIntra)
+        matches!(
+            self,
+            Self::H264Intra | Self::HevcIntra | Self::ProRes422 | Self::ProRes422Hq | Self::V210
+        )
+    }
+
+    pub(crate) fn is_10bit_422(self) -> bool {
+        matches!(self, Self::ProRes422 | Self::ProRes422Hq | Self::V210)
+    }
+}
+
+/// Selectable output pixel format for file-to-file media exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportPixelFormat {
+    /// Automatically match the chosen codec (`yuv422p10le` for 10-bit 4:2:2 codecs, `yuv420p` for 8-bit 4:2:0 codecs).
+    Auto,
+    /// 8-bit 4:2:0 planar YCbCr.
+    Yuv420p,
+    /// 10-bit 4:2:2 planar/packed YCbCr (`prores_422`, `prores_422_hq`, `v210`).
+    Yuv422p10le,
+}
+
+impl ExportPixelFormat {
+    pub(crate) fn parse(raw: &str) -> R<Self> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "yuv420p" => Ok(Self::Yuv420p),
+            "yuv422p10le" => Ok(Self::Yuv422p10le),
+            other => Err(format!(
+                "Unsupported pixel_format {other:?} (expected auto, yuv420p, or yuv422p10le)"
+            )),
+        }
+    }
+
+    pub(crate) fn resolve(self, codec: ExportVideoCodec) -> (&'static str, u8, &'static str) {
+        match self {
+            Self::Auto => {
+                if codec.is_10bit_422() {
+                    ("yuv422p10le", 10, "4:2:2")
+                } else {
+                    ("yuv420p", 8, "4:2:0")
+                }
+            }
+            Self::Yuv420p => ("yuv420p", 8, "4:2:0"),
+            Self::Yuv422p10le => ("yuv422p10le", 10, "4:2:2"),
+        }
     }
 }
 
@@ -4663,6 +4738,8 @@ pub(crate) enum ExportRateControl {
     Cqp,
     /// Constant rate factor (`qp_crf` 0..=51) with perceptual complexity adaptation and optional max bitrate cap.
     Crf,
+    /// Lossless bit-exact coding (`hevc_intra` I_PCM or uncompressed 10-bit 4:2:2 `v210`).
+    Lossless,
 }
 
 impl ExportRateControl {
@@ -4673,8 +4750,9 @@ impl ExportRateControl {
             "cbr" => Ok(Self::Cbr),
             "cqp" => Ok(Self::Cqp),
             "crf" => Ok(Self::Crf),
+            "lossless" => Ok(Self::Lossless),
             other => Err(format!(
-                "Unsupported rate_control {other:?} (expected vbr_1pass, vbr_2pass, cbr, cqp, or crf)"
+                "Unsupported rate_control {other:?} (expected vbr_1pass, vbr_2pass, cbr, cqp, crf, or lossless)"
             )),
         }
     }
@@ -4686,6 +4764,7 @@ impl ExportRateControl {
             Self::Cbr => "cbr",
             Self::Cqp => "cqp",
             Self::Crf => "crf",
+            Self::Lossless => "lossless",
         }
     }
 }
@@ -4730,6 +4809,7 @@ impl ExportAudioCodec {
 #[derive(Clone, Debug)]
 pub(crate) struct ExportVideoProfile {
     pub codec: ExportVideoCodec,
+    pub pixel_format: ExportPixelFormat,
     pub rate_control: ExportRateControl,
     pub video_bitrate_kbps: u32,
     pub video_max_bitrate_kbps: Option<u32>,
@@ -4745,6 +4825,7 @@ impl ExportVideoProfile {
     pub(crate) fn default_with_bitrate(video_bitrate_kbps: u32) -> Self {
         Self {
             codec: ExportVideoCodec::H264,
+            pixel_format: ExportPixelFormat::Auto,
             rate_control: ExportRateControl::Vbr1Pass,
             video_bitrate_kbps: video_bitrate_kbps.max(1),
             video_max_bitrate_kbps: None,
@@ -4796,6 +4877,56 @@ impl ExportVideoProfile {
         if self.audio_sync_offset_ms.abs() > 10_000 {
             return Err("audio_sync_offset_ms must be between -10000 and 10000".into());
         }
+        if self.codec.is_10bit_422() && container == RecordingContainer::Mp4 {
+            return Err(format!(
+                "Codec {} requires a QuickTime (.mov) or Matroska (.mkv) container; .mp4 does not carry 10-bit 4:2:2 mezzanine/uncompressed video",
+                self.codec.key()
+            ));
+        }
+        match (self.codec, self.pixel_format) {
+            (
+                ExportVideoCodec::H264 | ExportVideoCodec::H264Intra | ExportVideoCodec::HevcIntra,
+                ExportPixelFormat::Yuv422p10le,
+            ) => {
+                return Err(format!(
+                    "Codec {} outputs 8-bit 4:2:0 (yuv420p); use prores_422, prores_422_hq, or v210 for 10-bit 4:2:2 (yuv422p10le)",
+                    self.codec.key()
+                ));
+            }
+            (
+                ExportVideoCodec::ProRes422 | ExportVideoCodec::ProRes422Hq | ExportVideoCodec::V210,
+                ExportPixelFormat::Yuv420p,
+            ) => {
+                return Err(format!(
+                    "Codec {} outputs 10-bit 4:2:2 (yuv422p10le) and cannot emit yuv420p",
+                    self.codec.key()
+                ));
+            }
+            _ => {}
+        }
+        match (self.codec, self.rate_control) {
+            (ExportVideoCodec::V210, ExportRateControl::Lossless) => {}
+            (ExportVideoCodec::V210, ExportRateControl::Cqp) if self.qp_crf == 0 => {}
+            (ExportVideoCodec::V210, other) => {
+                return Err(format!(
+                    "Uncompressed v210 only supports lossless rate control (refusing incompatible rate_control {:?})",
+                    other.key()
+                ));
+            }
+            (
+                ExportVideoCodec::H264
+                | ExportVideoCodec::H264Intra
+                | ExportVideoCodec::ProRes422
+                | ExportVideoCodec::ProRes422Hq,
+                ExportRateControl::Lossless,
+            ) => {
+                return Err(format!(
+                    "Codec {} does not support lossless rate_control; use hevc_intra or v210 for lossless output",
+                    self.codec.key()
+                ));
+            }
+            _ => {}
+        }
         if matches!(
             self.audio_codec,
             ExportAudioCodec::PcmS16Le | ExportAudioCodec::PcmS24Le
@@ -4815,6 +4946,9 @@ impl ExportVideoProfile {
 pub(crate) struct ExportSummary {
     pub bytes: u64,
     pub video_codec: &'static str,
+    pub pixel_format: &'static str,
+    pub bit_depth: u8,
+    pub chroma_subsampling: &'static str,
     pub rate_control: &'static str,
     pub passes: u8,
     pub all_intra: bool,
@@ -5078,7 +5212,11 @@ where
     options.cfr = export_profile.cfr;
     options.video_codec = match export_profile.codec {
         ExportVideoCodec::HevcIntra => RecordingVideoCodec::Hevc,
-        ExportVideoCodec::H264 | ExportVideoCodec::H264Intra => RecordingVideoCodec::H264,
+        ExportVideoCodec::H264
+        | ExportVideoCodec::H264Intra
+        | ExportVideoCodec::ProRes422
+        | ExportVideoCodec::ProRes422Hq
+        | ExportVideoCodec::V210 => RecordingVideoCodec::H264,
     };
     options.rate_control = export_profile.rate_control.key().to_owned();
     options.max_bitrate_kbps = export_profile.video_max_bitrate_kbps;
@@ -5108,48 +5246,110 @@ where
         crate::overrides::accelerators_enabled(),
     );
 
-    // True Pass-1 complexity analysis for VBR 2-pass (bounded O(1 frame) RAM).
-    let two_pass_plan: Option<Vec<u64>> = if export_profile.rate_control == ExportRateControl::Vbr2Pass
-        && export_profile.codec != ExportVideoCodec::HevcIntra
-    {
-        let mut complexities = Vec::with_capacity(total_frames);
-        let mut prev_y: Option<Vec<u8>> = None;
-        for idx in 0..total_frames {
-            let rgb = produce_frame(idx)?;
-            if rgb.len() != expected_rgb {
-                return Err("A processed picture has an invalid RGB24 length".into());
+    // True Pass-1 complexity analysis for VBR 2-pass across H.264, HEVC, and ProRes.
+    let two_pass_plan: Option<Vec<u64>> =
+        if export_profile.rate_control == ExportRateControl::Vbr2Pass
+            && export_profile.codec != ExportVideoCodec::V210
+        {
+            let mut complexities = Vec::with_capacity(total_frames);
+            let mut prev_y: Option<Vec<u8>> = None;
+            for idx in 0..total_frames {
+                let rgb = produce_frame(idx)?;
+                if rgb.len() != expected_rgb {
+                    return Err("A processed picture has an invalid RGB24 length".into());
+                }
+                let (y, _u, _v) = rgb24_to_yuv420p(&rgb, width, height)?;
+                let c = crate::media_pipeline::h264::measure_frame_complexity(
+                    &y,
+                    prev_y.as_deref(),
+                    width,
+                    height,
+                );
+                complexities.push(c);
+                prev_y = Some(y);
             }
-            let (y, _u, _v) = rgb24_to_yuv420p(&rgb, width, height)?;
-            let c = crate::media_pipeline::h264::measure_frame_complexity(
-                &y,
-                prev_y.as_deref(),
-                width,
-                height,
-            );
-            complexities.push(c);
-            prev_y = Some(y);
-        }
-        Some(crate::media_pipeline::h264::allocate_two_pass_bits(
-            &complexities,
-            export_profile.video_bitrate_kbps,
-            export_profile.video_max_bitrate_kbps,
-            fps,
-        ))
-    } else {
-        None
-    };
+            Some(crate::media_pipeline::h264::allocate_two_pass_bits(
+                &complexities,
+                export_profile.video_bitrate_kbps,
+                export_profile.video_max_bitrate_kbps,
+                fps,
+            ))
+        } else {
+            None
+        };
 
     enum StreamVideoEncoder {
         H264(RealH264Encoder),
-        HevcIntra(HevcIntraEncoder),
+        HevcIntra(disc_library::media_pipeline::hevc::enc::HevcRateControlledEncoder),
+        ProRes(disc_library::media_pipeline::mezzanine::ProResEncoder),
+        V210,
     }
 
     let (mut video_enc, v_fourcc, v_cfg_fourcc, v_config) = match export_profile.codec {
         ExportVideoCodec::HevcIntra => {
-            let enc = HevcIntraEncoder::new(width, height, fps);
+            use disc_library::media_pipeline::hevc::enc::{HevcRateControl, HevcRateControlledEncoder};
+            let rc = match export_profile.rate_control {
+                ExportRateControl::Vbr1Pass => HevcRateControl::Vbr1Pass {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Vbr2Pass => HevcRateControl::Vbr2Pass {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Cbr => HevcRateControl::Cbr {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                },
+                ExportRateControl::Cqp => HevcRateControl::Cqp {
+                    qp: export_profile.qp_crf.clamp(0, 51),
+                },
+                ExportRateControl::Crf => HevcRateControl::Crf {
+                    crf: export_profile.qp_crf.clamp(1, 51),
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Lossless => HevcRateControl::Lossless,
+            };
+            let enc = HevcRateControlledEncoder::new(width, height, fps, rc);
             let hvcc = enc.hvcc.clone();
             (StreamVideoEncoder::HevcIntra(enc), *b"hvc1", *b"hvcC", hvcc)
         }
+        ExportVideoCodec::ProRes422 | ExportVideoCodec::ProRes422Hq => {
+            use disc_library::media_pipeline::mezzanine::{
+                ProResEncoder, ProResProfile, ProResRateControl,
+            };
+            let tier = if export_profile.codec == ExportVideoCodec::ProRes422Hq {
+                ProResProfile::Hq422
+            } else {
+                ProResProfile::Standard422
+            };
+            let rc = match export_profile.rate_control {
+                ExportRateControl::Vbr1Pass => ProResRateControl::Vbr1Pass {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Vbr2Pass => ProResRateControl::Vbr2Pass {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Cbr => ProResRateControl::Cbr {
+                    target_kbps: export_profile.video_bitrate_kbps,
+                },
+                ExportRateControl::Cqp => ProResRateControl::Cqp {
+                    qp: export_profile.qp_crf.clamp(0, 51),
+                },
+                ExportRateControl::Crf => ProResRateControl::Crf {
+                    crf: export_profile.qp_crf.clamp(0, 51),
+                    max_kbps: export_profile.video_max_bitrate_kbps,
+                },
+                ExportRateControl::Lossless => {
+                    return Err("ProRes does not support lossless rate_control".into())
+                }
+            };
+            let enc = ProResEncoder::new(width, height, fps, tier, rc);
+            let fourcc = enc.fourcc();
+            (StreamVideoEncoder::ProRes(enc), fourcc, *b"    ", Vec::new())
+        }
+        ExportVideoCodec::V210 => (StreamVideoEncoder::V210, *b"v210", *b"    ", Vec::new()),
         ExportVideoCodec::H264 | ExportVideoCodec::H264Intra => {
             let mut hcfg = H264EncoderConfig::new(
                 width,
@@ -5172,6 +5372,9 @@ where
                 ExportRateControl::Crf => RateControlMode::Crf {
                     crf: export_profile.qp_crf.clamp(0, 51),
                 },
+                ExportRateControl::Lossless => {
+                    return Err("H.264 does not support lossless rate_control".into())
+                }
             };
             hcfg.texture_cleanup = TextureCleanup::Balanced;
             hcfg.encoder_preference = H264Pref::PreferHardware;
@@ -5304,7 +5507,7 @@ where
 
     let mut keyframe_count = 0usize;
     let mut total_video_bits = 0u64;
-    let mut hevc_peak_kbps = 0u32;
+    let mut raw_peak_kbps = 0u32;
 
     let mut encode_one = |idx: usize,
                           rgb: &[u8],
@@ -5314,9 +5517,9 @@ where
         if rgb.len() != expected_rgb {
             return Err("A processed picture has an invalid RGB24 length".into());
         }
-        let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
         match enc {
             StreamVideoEncoder::H264(h264) => {
+                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
                 if let Some(plan) = two_pass_plan.as_ref() {
                     h264.set_planned_frame_bits(plan.get(idx).copied());
                 }
@@ -5329,11 +5532,36 @@ where
                 Ok((sample.avcc_sample, sample.keyframe))
             }
             StreamVideoEncoder::HevcIntra(hevc) => {
+                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                if let Some(plan) = two_pass_plan.as_ref() {
+                    hevc.set_planned_frame_bits(plan.get(idx).copied());
+                }
                 let sample = hevc.encode_idr_hvcc(&y, &u, &v);
+                total_video_bits = total_video_bits.saturating_add((sample.len() as u64) * 8);
+                keyframe_count += 1;
+                Ok((sample, true))
+            }
+            StreamVideoEncoder::ProRes(prores) => {
+                let yuv10 =
+                    disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(rgb, width, height)?;
+                if let Some(plan) = two_pass_plan.as_ref() {
+                    prores.set_planned_frame_bits(plan.get(idx).copied());
+                }
+                let sample = prores.encode_frame(&yuv10);
+                total_video_bits = total_video_bits.saturating_add((sample.len() as u64) * 8);
+                keyframe_count += 1;
+                Ok((sample, true))
+            }
+            StreamVideoEncoder::V210 => {
+                let yuv10 =
+                    disc_library::media_pipeline::mezzanine::rgb24_to_yuv422p10(rgb, width, height)?;
+                let sample = disc_library::media_pipeline::mezzanine::encode_v210_frame(&yuv10)?;
                 let bits = (sample.len() as u64) * 8;
                 total_video_bits = total_video_bits.saturating_add(bits);
-                let inst_kbps = ((bits as u128 * u128::from(fps.0)) / u128::from(fps.1.max(1)) / 1000) as u32;
-                hevc_peak_kbps = hevc_peak_kbps.max(inst_kbps);
+                let inst_kbps = ((bits as u128 * u128::from(fps.0))
+                    / u128::from(fps.1.max(1))
+                    / 1000) as u32;
+                raw_peak_kbps = raw_peak_kbps.max(inst_kbps);
                 keyframe_count += 1;
                 Ok((sample, true))
             }
@@ -5508,7 +5736,15 @@ where
             h264.average_bitrate_kbps(),
             h264.peak_window_bitrate_kbps(),
         ),
-        StreamVideoEncoder::HevcIntra(_) => {
+        StreamVideoEncoder::HevcIntra(hevc) => (
+            hevc.average_bitrate_kbps(),
+            hevc.peak_window_bitrate_kbps(),
+        ),
+        StreamVideoEncoder::ProRes(prores) => (
+            prores.average_bitrate_kbps(),
+            prores.peak_window_bitrate_kbps(),
+        ),
+        StreamVideoEncoder::V210 => {
             let avg = if total_frames > 0 {
                 ((total_video_bits as u128 * u128::from(fps.0))
                     / (total_frames as u128 * u128::from(fps.1.max(1)))
@@ -5516,13 +5752,18 @@ where
             } else {
                 0
             };
-            (avg, hevc_peak_kbps.max(avg))
+            (avg, raw_peak_kbps.max(avg))
         }
     };
+    let (pixel_format, bit_depth, chroma_subsampling) =
+        export_profile.pixel_format.resolve(export_profile.codec);
 
     Ok(ExportSummary {
         bytes,
         video_codec: export_profile.codec.key(),
+        pixel_format,
+        bit_depth,
+        chroma_subsampling,
         rate_control: export_profile.rate_control.key(),
         passes: if two_pass_plan.is_some() { 2 } else { 1 },
         all_intra: export_profile.codec.is_intra() || keyframe_count == total_frames,

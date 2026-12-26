@@ -1977,6 +1977,239 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Stations: {}  ·  Wish list: {} ({} active)  ·  Podcasts: {} ({} downloaded)",
+                    response["station_count"].as_u64().unwrap_or(0),
+                    response["wishlist_count"].as_u64().unwrap_or(0),
+                    response["active_wishlist_count"].as_u64().unwrap_or(0),
+                    response["podcast_count"].as_u64().unwrap_or(0),
+                    response["downloaded_episode_count"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Resource mode: {}  ·  Default parallel stations: {}",
+                    response["resource_mode"].as_str().unwrap_or("standard"),
+                    response["default_parallel_stations"].as_u64().unwrap_or(1),
+                ),
+            );
+        }
+        "parse_playlist" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Parsed {} station(s) from playlist",
+                    response["station_count"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(stations) = response["stations"].as_array() {
+                for st in stations {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{}  ·  {}",
+                            st["name"].as_str().unwrap_or("Station"),
+                            st["url"].as_str().unwrap_or(""),
+                        ),
+                    );
+                }
+            }
+        }
+        "station_add" => {
+            let st = &response["station"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Saved station {} ({})  ·  total {}",
+                    st["name"].as_str().unwrap_or(""),
+                    st["id"].as_str().unwrap_or(""),
+                    response["station_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "station_remove" | "wishlist_remove" | "podcast_unsubscribe" => {
+            push_wrapped(
+                &mut lines,
+                format!("Removed: {}", response["removed"].as_str().unwrap_or("")),
+            );
+        }
+        "station_list" => {
+            push_wrapped(
+                &mut lines,
+                format!("{} station(s)", response["station_count"].as_u64().unwrap_or(0)),
+            );
+            if let Some(stations) = response["stations"].as_array() {
+                for st in stations {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "[{}] {}  ·  {}",
+                            st["id"].as_str().unwrap_or(""),
+                            st["name"].as_str().unwrap_or(""),
+                            st["url"].as_str().unwrap_or(""),
+                        ),
+                    );
+                }
+            }
+        }
+        "wishlist_add" => {
+            let w = &response["wish"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Saved wish [{}]: {} - {} ({})",
+                    w["id"].as_str().unwrap_or(""),
+                    w["artist"].as_str().unwrap_or("*"),
+                    w["title"].as_str().unwrap_or("*"),
+                    w["genre"].as_str().unwrap_or("any genre"),
+                ),
+            );
+        }
+        "wishlist_list" => {
+            push_wrapped(
+                &mut lines,
+                format!("{} wish-list entry(s)", response["wishlist_count"].as_u64().unwrap_or(0)),
+            );
+            if let Some(list) = response["wishlist"].as_array() {
+                for w in list {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "[{}] {} - {}  ·  fulfilled {}",
+                            w["id"].as_str().unwrap_or(""),
+                            w["artist"].as_str().unwrap_or("*"),
+                            w["title"].as_str().unwrap_or("*"),
+                            w["fulfilled_count"].as_u64().unwrap_or(0),
+                        ),
+                    );
+                }
+            }
+        }
+        "record_station" => {
+            let r = &response["report"];
+            let saved = r["tracks_saved"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recorded {}: {} track(s) saved  ·  {} received",
+                    r["station_name"].as_str().unwrap_or("Station"),
+                    saved,
+                    format_bytes_human(r["bytes_received"].as_u64().unwrap_or(0)),
+                ),
+            );
+            if let Some(tracks) = r["tracks_saved"].as_array() {
+                for t in tracks {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{} - {} ({})",
+                            t["artist"].as_str().unwrap_or(""),
+                            t["title"].as_str().unwrap_or(""),
+                            t["path"].as_str().unwrap_or(""),
+                        ),
+                    );
+                }
+            }
+        }
+        "record_parallel" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Parallel radio capture ({} worker(s)): {}/{} succeeded, {} failed, {} track(s) saved",
+                    response["workers_used"].as_u64().unwrap_or(0),
+                    response["stations_succeeded"].as_u64().unwrap_or(0),
+                    response["stations_attempted"].as_u64().unwrap_or(0),
+                    response["stations_failed"].as_u64().unwrap_or(0),
+                    response["total_tracks_saved"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(errs) = response["errors"].as_array() {
+                for e in errs {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Station {} error: {}",
+                            e["station_id"].as_str().unwrap_or(""),
+                            e["error"].as_str().unwrap_or(""),
+                        ),
+                    );
+                }
+            }
+        }
+        "podcast_subscribe" => {
+            let p = &response["podcast"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Subscribed [{}] {}  ·  {} episode(s)",
+                    p["id"].as_str().unwrap_or(""),
+                    p["title"].as_str().unwrap_or(""),
+                    p["episode_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "podcast_list" => {
+            push_wrapped(
+                &mut lines,
+                format!("{} podcast subscription(s)", response["podcast_count"].as_u64().unwrap_or(0)),
+            );
+            if let Some(pods) = response["podcasts"].as_array() {
+                for p in pods {
+                    let eps = p["episodes"].as_array().map_or(0, Vec::len);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "[{}] {}  ·  {} episode(s)",
+                            p["id"].as_str().unwrap_or(""),
+                            p["title"].as_str().unwrap_or(""),
+                            eps,
+                        ),
+                    );
+                }
+            }
+        }
+        "podcast_refresh" => {
+            let n = response["refreshed"].as_array().map_or(0, Vec::len);
+            let errs = response["errors"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Refreshed {n} podcast feed(s) ({errs} error(s))"),
+            );
+        }
+        "podcast_download" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Downloaded {} episode(s) for [{}]",
+                    response["downloaded_count"].as_u64().unwrap_or(0),
+                    response["podcast_id"].as_str().unwrap_or(""),
+                ),
+            );
+            if let Some(eps) = response["episodes"].as_array() {
+                for ep in eps {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{} -> {}",
+                            ep["title"].as_str().unwrap_or(""),
+                            ep["path"].as_str().unwrap_or(""),
+                        ),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -4191,6 +4424,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" {
+            let lines = format_radio_podcast_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -4298,6 +4537,7 @@ fn operation_result_lines(
                 | "frame_crop"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_podcast"
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
@@ -4387,7 +4627,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::viewport_bridge::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -4520,6 +4760,7 @@ impl OperationPanel {
                         "output"
                             | "export_profile"
                             | "video_codec"
+                            | "pixel_format"
                             | "rate_control"
                             | "video_bitrate_kbps"
                             | "video_max_bitrate_kbps"
@@ -4545,6 +4786,7 @@ impl OperationPanel {
                             | "accepted_crop"
                             | "export_profile"
                             | "video_codec"
+                            | "pixel_format"
                             | "rate_control"
                             | "video_bitrate_kbps"
                             | "video_max_bitrate_kbps"
@@ -4655,6 +4897,13 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "radio_podcast" {
+            if let Some(allowed) = crate::radio_podcast::allowed_fields_for_action(self.action) {
+                fields.retain(|field| {
+                    let key = field.split(':').next().unwrap_or("");
+                    key != "action" && allowed.contains(&key)
+                });
+            }
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -4886,6 +5135,7 @@ impl OperationPanel {
                 | "frame_crop"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_podcast"
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
@@ -5610,6 +5860,7 @@ impl App {
                 || value == "library_catalog"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "radio_podcast"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
             {
@@ -5722,6 +5973,36 @@ impl App {
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "radio_podcast" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, fallback) in [
+                    ("split_on_metadata", true),
+                    ("write_tags", true),
+                    ("wishlist_only", false),
+                    ("enabled", true),
+                    ("overwrite", false),
+                ] {
+                    let mut effective = configured[key].as_bool().unwrap_or(fallback);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("radio_podcast.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
@@ -6546,7 +6827,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::viewport_bridge::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,
@@ -6676,6 +6957,20 @@ impl App {
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
+                ("radio_podcast", "parse_playlist") => "Playlist",
+                ("radio_podcast", "station_add") => "Add station",
+                ("radio_podcast", "station_remove") => "Del station",
+                ("radio_podcast", "station_list") => "Stations",
+                ("radio_podcast", "record_station") => "Record",
+                ("radio_podcast", "record_parallel") => "Rec parallel",
+                ("radio_podcast", "wishlist_add") => "Add wish",
+                ("radio_podcast", "wishlist_remove") => "Del wish",
+                ("radio_podcast", "wishlist_list") => "Wish list",
+                ("radio_podcast", "podcast_subscribe") => "Subscribe",
+                ("radio_podcast", "podcast_unsubscribe") => "Unsub",
+                ("radio_podcast", "podcast_list") => "Podcasts",
+                ("radio_podcast", "podcast_refresh") => "Refresh",
+                ("radio_podcast", "podcast_download") => "Download",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
                 ("disc_mastering", "author_bdmv") => "Blu-ray",
@@ -7208,6 +7503,7 @@ impl App {
                                     | "library_catalog"
                                     | "overlay_removal"
                                     | "frame_crop"
+                                    | "radio_podcast"
                                     | "output_projector"
                                     | "layout_scaling"
                                     | "vhs_calibration"

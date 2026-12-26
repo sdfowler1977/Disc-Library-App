@@ -176,7 +176,10 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (width, height, fps, frames) = if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+        if !matches!(
+            video.codec.as_str(),
+            "avc1" | "avc3" | "hvc1" | "hev1" | "apcn" | "apch" | "v210"
+        ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
         if video.timescale == 0
@@ -195,6 +198,29 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool, playback_order: bool) ->
             let (width, height, pictures) = crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
             if width != video.width as usize || height != video.height as usize {
                 return Err("HEVC picture dimensions differ from the track".into());
+            }
+            pictures
+        } else if matches!(video.codec.as_str(), "apcn" | "apch") {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let yuv = disc_library::media_pipeline::mezzanine::decode_prores_frame(&sample)?;
+                if yuv.width != video.width as usize || yuv.height != video.height as usize {
+                    return Err("ProRes picture dimensions differ from the track".into());
+                }
+                pictures.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
+            }
+            pictures
+        } else if video.codec == "v210" {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let yuv = disc_library::media_pipeline::mezzanine::decode_v210_frame(
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                )?;
+                pictures.push(disc_library::media_pipeline::mezzanine::yuv422p10_to_rgb24(&yuv)?);
             }
             pictures
         } else {

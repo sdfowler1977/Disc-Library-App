@@ -34,6 +34,7 @@ use std::path::Path;
 // The encoder module reads the compute-thread resolution from the settings
 // resolver module, so the real resolver is pulled in by path as well; it
 // carries no crate:: references of its own.
+pub use disc_library::memory_budget;
 #[path = "../src/overrides.rs"]
 pub mod overrides;
 #[path = "../src/media_pipeline/types.rs"]

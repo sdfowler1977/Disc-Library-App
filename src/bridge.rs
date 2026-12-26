@@ -5524,9 +5524,10 @@ impl Desktop {
                     "fps": {"type": ["number", "string"]},
                     "fps_sync": {"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]},
                     "audio_sync_offset_ms": {"type": "integer", "minimum": -10000, "maximum": 10000},
-                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]},
-                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]},
-                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]},
+                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra", "prores_422", "prores_422_hq", "uncompressed_10bit"]},
+                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra", "prores_422", "prores_422_hq", "v210"]},
+                    "pixel_format": {"type": "string", "enum": ["auto", "yuv420p", "yuv422p10le"]},
+                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]},
                     "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "video_max_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
@@ -5566,9 +5567,10 @@ impl Desktop {
                     "fps": {"type": ["number", "string"]},
                     "fps_sync": {"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]},
                     "audio_sync_offset_ms": {"type": "integer", "minimum": -10000, "maximum": 10000},
-                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]},
-                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]},
-                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]},
+                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra", "prores_422", "prores_422_hq", "uncompressed_10bit"]},
+                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra", "prores_422", "prores_422_hq", "v210"]},
+                    "pixel_format": {"type": "string", "enum": ["auto", "yuv420p", "yuv422p10le"]},
+                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]},
                     "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "video_max_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
@@ -6044,6 +6046,63 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "radio_podcast" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": crate::radio_podcast::RADIO_PODCAST_ACTIONS
+                    },
+                    "id": {"type": "string", "minLength": 1},
+                    "name": {"type": "string", "minLength": 1},
+                    "url": {"type": "string", "minLength": 1},
+                    "feed_url": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "playlist_text": {"type": "string", "minLength": 1},
+                    "genre": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0, "maximum": 10000},
+                    "format": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "stations": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                {"type": "string", "minLength": 1},
+                                {
+                                    "type": "object",
+                                    "required": ["url"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "id": {"type": "string", "minLength": 1},
+                                        "name": {"type": "string", "minLength": 1},
+                                        "url": {"type": "string", "minLength": 1},
+                                        "genre": {"type": "string"}
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "max_parallel": {"type": "integer", "minimum": 1, "maximum": 256},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::radio_podcast::OUTPUT_FORMAT_CHOICES
+                    },
+                    "split_on_metadata": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "min_track_bytes": {"type": "integer", "minimum": 1, "maximum": 67108864},
+                    "max_bytes": {"type": "integer", "minimum": 64, "maximum": 536870912},
+                    "max_tracks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "overwrite": {"type": "boolean"},
+                    "max_episodes": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "episode_guid": {"type": "string", "minLength": 1},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
@@ -6501,6 +6560,7 @@ impl App for Desktop {
                         k,
                         "overlay_removal"
                             | "frame_crop"
+                            | "radio_podcast"
                             | "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"

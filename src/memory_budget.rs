@@ -715,6 +715,20 @@ pub fn load_shared(
     ledger.load(name, system_bytes, accelerator_bytes)
 }
 
+/// Atomically resize an already-resident module reservation (or acquire it if
+/// absent) against the running program's budget without dropping protection
+/// between preflight and execution.
+pub fn resize_shared(
+    name: &str,
+    system_bytes: u64,
+    accelerator_bytes: u64,
+) -> Result<LoadReport, LoadFailure> {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.resize(name, system_bytes, accelerator_bytes)
+}
+
 /// Release a module from the running program's budget. The answer says
 /// whether the module was resident.
 pub fn unload_shared(name: &str) -> bool {
@@ -1001,6 +1015,55 @@ impl ResidencyLedger {
         let before = self.entries.len();
         self.entries.retain(|e| e.name != name);
         self.entries.len() != before
+    }
+
+    /// Atomically resize an already-resident module's reservation (or load it
+    /// if absent), evicting other LRU modules if needed to accommodate growth
+    /// and leaving the ledger unchanged if the resized reservation cannot fit.
+    pub fn resize(
+        &mut self,
+        name: &str,
+        system_bytes: u64,
+        accelerator_bytes: u64,
+    ) -> Result<LoadReport, LoadFailure> {
+        self.tick += 1;
+        let existing_pos = self.entries.iter().position(|e| e.name == name);
+        let Some(pos) = existing_pos else {
+            return self.load(name, system_bytes, accelerator_bytes);
+        };
+        let snapshot = self.entries.clone();
+        let existing = self.entries.remove(pos);
+        let mut evicted = Vec::new();
+        while !self.fits(system_bytes, accelerator_bytes) {
+            match self.evict_lru() {
+                Some(evicted_name) => evicted.push(evicted_name),
+                None => break,
+            }
+        }
+        if self.fits(system_bytes, accelerator_bytes) {
+            self.entries.push(Entry {
+                name: existing.name,
+                system_bytes,
+                accelerator_bytes,
+                last_used: self.tick,
+                order: existing.order,
+            });
+            let report = self.report(name, evicted);
+            self.last_load = Some(report.clone());
+            Ok(report)
+        } else {
+            self.entries = snapshot;
+            let (binding, ceiling, resident) = self.binding_state(system_bytes);
+            Err(LoadFailure {
+                name: name.to_owned(),
+                system_bytes,
+                accelerator_bytes,
+                binding,
+                ceiling,
+                resident,
+                evicted,
+            })
+        }
     }
 
     /// Mark a module as recently used so eviction passes it over. Returns
@@ -1742,5 +1805,34 @@ mod tests {
         assert_eq!(back.ceiling_accelerator, 4 * GIB);
         assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
         assert_eq!(ledger.resident_total(), 0);
+    }
+
+    #[test]
+    fn resize_updates_held_reservation_atomically_and_rolls_back_on_overflow() {
+        let host = capacity(20 * GIB);
+        // Standard ceiling = 10 GiB.
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, host));
+        ledger.load("other-job", 4 * GIB, 0).unwrap();
+        ledger.load("preflight-op", 3 * GIB, 0).unwrap();
+        assert_eq!(ledger.resident_system(), 7 * GIB);
+
+        // Growing preflight-op to 5 GiB fits within 10 GiB (total 9 GiB) without evicting other-job.
+        let grew = ledger.resize("preflight-op", 5 * GIB, 0).unwrap();
+        assert!(grew.evicted.is_empty());
+        assert_eq!(ledger.resident_system(), 9 * GIB);
+
+        // Growing preflight-op to 8 GiB evicts other-job (4 GiB) to fit atomically.
+        let evicted_grow = ledger.resize("preflight-op", 8 * GIB, 0).unwrap();
+        assert_eq!(evicted_grow.evicted, vec!["other-job".to_owned()]);
+        assert_eq!(ledger.resident_system(), 8 * GIB);
+
+        // Attempting to grow past the 10 GiB ceiling fails AND preserves the held 8 GiB reservation.
+        let err = ledger.resize("preflight-op", 12 * GIB, 0).unwrap_err();
+        assert_eq!(err.ceiling, 10 * GIB);
+        assert_eq!(ledger.resident_system(), 8 * GIB);
+        assert_eq!(
+            ledger.status().modules.iter().map(|m| (m.name.as_str(), m.system_bytes)).collect::<Vec<_>>(),
+            vec![("preflight-op", 8 * GIB)]
+        );
     }
 }

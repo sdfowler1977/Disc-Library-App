@@ -186,14 +186,14 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Return the current RBSP byte index right after `decode_terminate() == 1` + alignment
-    /// (used for PCM coding unit payloads).
+    /// (used for PCM coding unit payloads and unindexed tile/WPP substreams).
     fn pcm_aligned_byte_pos(&self) -> usize {
-        // Because CABAC prefetches 9 bits into `offset`, rewind the unconsumed buffered bits.
+        // Per ITU-T H.265 Clause 9.3.4.3.5, EncodeTerminate(1) + EncodeFlush emits
+        // `k + 9` bits (7 renorm bits + 2 low bits + 1 alignment stop bit, minus 1
+        // initial first_bit_flag) followed by zero padding to the byte boundary,
+        // which matches the decoder's `9 + k` prefetched bits rounded up to bytes.
         let total_bits_read = self.byte_pos * 8 - usize::from(self.bits_left);
-        // After terminate == 1 (which consumed the trailing bit), the PCM alignment ends at the
-        // byte boundary following `(total_bits_read - 7)` bits.
-        let consumed_bits = total_bits_read.saturating_sub(7);
-        consumed_bits.div_ceil(8)
+        total_bits_read.div_ceil(8)
     }
 
     fn decode_tu_bypass(&mut self, max_val: usize) -> usize {

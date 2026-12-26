@@ -8,6 +8,7 @@
 use disc_library::dazzle_capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+pub use disc_library::memory_budget;
 #[path = "../src/media_pipeline/types.rs"]
 pub mod types;
 #[path = "../src/overrides.rs"]

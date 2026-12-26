@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::radio_podcast;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
