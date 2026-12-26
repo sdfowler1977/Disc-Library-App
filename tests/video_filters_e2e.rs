@@ -134,7 +134,7 @@ impl RpcServer {
         // instead of assuming the banner line is the last word on startup.
         let mut token = String::new();
         for _ in 0..200 {
-            match fs::read_to_string(work.path("harness-v2.key")) {
+            match fs::read_to_string(work.path("server.key")) {
                 Ok(text) if !text.trim().is_empty() => {
                     token = text.trim().to_owned();
                     break;
