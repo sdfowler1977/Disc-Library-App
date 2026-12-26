@@ -9,12 +9,21 @@
 //! that drive the prompt hold their shape. The product decodes the result.
 
 use disc_library::dazzle_capture_studio_widgets::canonical_digest;
+use disc_library::media_pipeline::{
+    aac::AacEncoder,
+    aac_lc,
+    compute::ComputeTopology,
+    h264::RealH264Encoder,
+    mp4::{self, AudioTrackSpec, Mp4Writer},
+    types::{MediaTags, MemoryPolicy},
+};
 use serde_json::{json, Value};
 
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -239,22 +248,235 @@ fn video_track_samples(data: &[u8]) -> u64 {
         .expect("the file carries a video track")
 }
 
-/// Record a real delivery with a soundtrack and kill the process mid-run,
-/// while it is still delivering pictures. The recording is interrupted with a
-/// durable fragment or more already on disk and the journal naming it.
-fn record_interrupted(dir: &Path, source: &Path, wav: &Path, output: &Path) {
+/// Extract every intact `(duration, sample_bytes)` carried by the fragments
+/// of an interrupted hybrid MP4, keyed by 1-based `track_id`.
+fn extract_fragment_samples(data: &[u8]) -> BTreeMap<u32, Vec<(u32, Vec<u8>)>> {
+    let mut by_track: BTreeMap<u32, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
+    let boxes = box_walk(data, false);
+    for (idx, (kind, body_off, body_len)) in boxes.iter().enumerate() {
+        if *kind != *b"moof" {
+            continue;
+        }
+        let moof_start = body_off - 8;
+        let moof_end = *body_off + *body_len;
+        if moof_end > data.len() {
+            break;
+        }
+        // Only fragments whose paired mdat begins right after moof carry media.
+        let mdat_end = match boxes.get(idx + 1) {
+            Some((next_kind, next_off, next_len)) if *next_kind == *b"mdat" => {
+                (*next_off + *next_len).min(data.len())
+            }
+            _ => continue,
+        };
+        let moof = &data[*body_off..moof_end];
+        for (child_kind, traf_off, traf_len) in box_walk(moof, false) {
+            if child_kind != *b"traf" {
+                continue;
+            }
+            let traf = &moof[traf_off..traf_off + traf_len];
+            let mut track_id = 0u32;
+            let mut default_dur = 0u32;
+            let mut default_size = 0u32;
+            let mut truns: Vec<&[u8]> = Vec::new();
+            for (inner_kind, inner_off, inner_len) in box_walk(traf, false) {
+                let body = &traf[inner_off..inner_off + inner_len];
+                match &inner_kind {
+                    b"tfhd" if body.len() >= 8 => {
+                        let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+                        track_id = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                        let mut p = 8usize;
+                        if flags & 0x0001 != 0 {
+                            p += 8;
+                        }
+                        if flags & 0x0002 != 0 {
+                            p += 4;
+                        }
+                        if flags & 0x0008 != 0 && p + 4 <= body.len() {
+                            default_dur = u32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                            p += 4;
+                        }
+                        if flags & 0x0010 != 0 && p + 4 <= body.len() {
+                            default_size = u32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                        }
+                    }
+                    b"trun" if body.len() >= 8 => truns.push(body),
+                    _ => {}
+                }
+            }
+            if track_id == 0 {
+                continue;
+            }
+            let entry = by_track.entry(track_id).or_default();
+            for body in truns {
+                let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+                let count = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+                let mut p = 8usize;
+                let data_offset = if flags & 0x0001 != 0 {
+                    if p + 4 > body.len() {
+                        break;
+                    }
+                    let off = i32::from_be_bytes(body[p..p + 4].try_into().unwrap()) as isize;
+                    p += 4;
+                    off
+                } else {
+                    0
+                };
+                if flags & 0x0004 != 0 {
+                    p += 4;
+                }
+                let mut cursor = match moof_start.checked_add_signed(data_offset) {
+                    Some(pos) => pos,
+                    None => break,
+                };
+                for _ in 0..count {
+                    let dur = if flags & 0x0100 != 0 {
+                        if p + 4 > body.len() {
+                            break;
+                        }
+                        let v = u32::from_be_bytes(body[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        v
+                    } else {
+                        default_dur
+                    };
+                    let size = if flags & 0x0200 != 0 {
+                        if p + 4 > body.len() {
+                            break;
+                        }
+                        let v = u32::from_be_bytes(body[p..p + 4].try_into().unwrap()) as usize;
+                        p += 4;
+                        v
+                    } else {
+                        default_size as usize
+                    };
+                    if flags & 0x0400 != 0 {
+                        p += 4;
+                    }
+                    if flags & 0x0800 != 0 {
+                        p += 4;
+                    }
+                    if cursor + size > mdat_end {
+                        break;
+                    }
+                    entry.push((dur, data[cursor..cursor + size].to_vec()));
+                    cursor += size;
+                }
+            }
+        }
+    }
+    by_track
+}
+
+/// Generate a stereo 48 kHz sine tone as interleaved `i16` PCM.
+fn stereo_tone_pcm(freq_hz: f32, sample_rate: u32, seconds: u32) -> Vec<i16> {
+    let frames = (sample_rate * seconds) as usize;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = ((i as f32 * freq_hz * std::f32::consts::TAU / sample_rate as f32).sin() * 12000.0)
+            as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    pcm
+}
+
+/// Estimate the dominant frequency of an interleaved stereo `f32` PCM buffer
+/// via positive-going zero crossings on channel 0 (skipping leading encoder priming).
+fn estimate_tone_hz(pcm: &[f32], channels: usize, sample_rate: u32) -> f64 {
+    let ch = channels.max(1);
+    let total_frames = pcm.len() / ch;
+    let start = (total_frames / 4).min(total_frames);
+    let end = ((total_frames * 3) / 4).min(total_frames);
+    if end <= start + 16 {
+        return 0.0;
+    }
+    let mut crossings = 0usize;
+    let mut prev = pcm[start * ch];
+    for frame in (start + 1)..end {
+        let cur = pcm[frame * ch];
+        if prev <= 0.0 && cur > 0.0 {
+            crossings += 1;
+        }
+        prev = cur;
+    }
+    let elapsed_secs = (end - start) as f64 / f64::from(sample_rate);
+    crossings as f64 / elapsed_secs
+}
+
+/// Build a real multi-audio-track MP4 source: 300 H.264 frames at 25 fps with
+/// two distinct populated AAC-LC soundtracks (English 440 Hz and French 880 Hz).
+fn generate_multi_audio_source(dir: &Path, name: &str, frames: u32) -> PathBuf {
+    let source = dir.join(name);
+    let width = 160u32;
+    let height = 120u32;
+    let fps = 25u32;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 600);
+    let mut writer =
+        Mp4Writer::create(&source, width, height, fps, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+
+    let aac_eng = AacEncoder::new(48_000, 2, 128);
+    let aac_fra = AacEncoder::new(48_000, 2, 128);
+    let eng_track = writer.add_audio(AudioTrackSpec::aac(
+        "English",
+        *b"eng",
+        48_000,
+        2,
+        aac_eng.audio_specific_config(),
+    ));
+    let fra_track = writer.add_audio(AudioTrackSpec::aac(
+        "French",
+        *b"fra",
+        48_000,
+        2,
+        aac_fra.audio_specific_config(),
+    ));
+
+    let y_len = (width * height) as usize;
+    let uv_len = y_len / 4;
+    let u = vec![128u8; uv_len];
+    let v = vec![128u8; uv_len];
+    for idx in 0..frames {
+        let luma = (48u8).wrapping_add(((idx * 3) % 160) as u8);
+        let y = vec![luma; y_len];
+        let pts_us = u64::from(idx) * 1_000_000 / u64::from(fps);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx % 25 == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+
+    let seconds = (frames / fps).max(4);
+    for frame in aac_eng.encode_pcm(&stereo_tone_pcm(440.0, 48_000, seconds), 0) {
+        writer.write_audio_sample(eng_track, &frame.data).unwrap();
+    }
+    for frame in aac_fra.encode_pcm(&stereo_tone_pcm(880.0, 48_000, seconds), 0) {
+        writer.write_audio_sample(fra_track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+    source
+}
+
+/// Record a real delivery and kill the process mid-run while it is still
+/// delivering pictures. Optional external soundtrack is passed when `wav` is `Some`.
+fn record_interrupted_pipeline(dir: &Path, source: &Path, wav: Option<&Path>, output: &Path) {
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).unwrap();
     }
+    let mut args = vec![
+        "--pipeline".to_string(),
+        source.to_str().unwrap().to_string(),
+        output.to_str().unwrap().to_string(),
+        "portable".to_string(),
+    ];
+    if let Some(wav_path) = wav {
+        args.push("--soundtrack".to_string());
+        args.push(wav_path.to_str().unwrap().to_string());
+    }
     let mut child = process(dir)
-        .args([
-            "--pipeline",
-            source.to_str().unwrap(),
-            output.to_str().unwrap(),
-            "portable",
-            "--soundtrack",
-            wav.to_str().unwrap(),
-        ])
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -286,6 +508,13 @@ fn record_interrupted(dir: &Path, source: &Path, wav: &Path, output: &Path) {
         "the process was expected to die mid-run, not finish on its own"
     );
     assert!(output.is_file(), "the interrupted recording left no file");
+}
+
+/// Record a real delivery with a soundtrack and kill the process mid-run,
+/// while it is still delivering pictures. The recording is interrupted with a
+/// durable fragment or more already on disk and the journal naming it.
+fn record_interrupted(dir: &Path, source: &Path, wav: &Path, output: &Path) {
+    record_interrupted_pipeline(dir, source, Some(wav), output);
 }
 
 struct Serve {
@@ -385,7 +614,7 @@ fn an_interrupted_recording_is_listed_and_recovered() {
     let dir = scratch("recording-recovery-interrupted");
     let source = generate_source(&dir, "long.m2v", 600);
     let wav = dir.join("tone.wav");
-    write_test_wav(&wav, 2);
+    write_test_wav(&wav, 10);
     let rec = dir.join("rec").join("rec.mp4");
 
     record_interrupted(&dir, &source, &wav, &rec);
@@ -467,16 +696,29 @@ fn an_interrupted_recording_is_listed_and_recovered() {
     assert_eq!(video["codec"].as_str(), Some("avc1"), "{listed}");
     assert!(video["samples"].as_u64().unwrap_or(0) > 0, "{listed}");
     assert_eq!(audio["codec"].as_str(), Some("mp4a"), "{listed}");
-    assert_eq!(
-        audio["samples"].as_u64(),
-        Some(0),
-        "the interrupted run reached no audio samples: {listed}"
-    );
     let held_video_samples = video["samples"].as_u64().unwrap();
+    let held_audio_samples = audio["samples"].as_u64().unwrap_or(0);
+    assert!(
+        held_audio_samples > 0,
+        "the interrupted run must flush nonempty audio samples alongside video: {listed}"
+    );
+    assert!(
+        audio["duration_ms"].as_u64().unwrap_or(0) > 0,
+        "the interrupted run must report positive audio duration: {listed}"
+    );
 
     // The interrupted file is a hybrid file: its type box leads, its movie
     // header is at the front, and the flushed groups sit behind it as fragments.
     let interrupted = fs::read(&rec).unwrap();
+    let fragment_samples = extract_fragment_samples(&interrupted);
+    let fragment_audio = fragment_samples
+        .get(&2)
+        .expect("the interrupted fragments carry populated audio samples on track 2");
+    assert_eq!(
+        fragment_audio.len() as u64,
+        held_audio_samples,
+        "fragment parser and recovery inspector must agree on surviving audio sample count"
+    );
     let kinds = top_kinds(&interrupted, false);
     assert_eq!(
         kinds[0], *b"ftyp",
@@ -542,16 +784,24 @@ fn an_interrupted_recording_is_listed_and_recovered() {
     let recovered_audio = recovered_tracks
         .iter()
         .find(|track| track["kind"].as_str() == Some("audio"))
-        .expect("recovery preserves the declared audio track");
+        .expect("recovery preserves the populated audio track");
     assert_eq!(
         recovered_audio["codec"].as_str(),
         Some("mp4a"),
         "{recovered}"
     );
-    assert_eq!(recovered_audio["samples"].as_u64(), Some(0), "{recovered}");
+    assert_eq!(
+        recovered_audio["samples"].as_u64(),
+        Some(held_audio_samples),
+        "recovery lost audio samples: {recovered}"
+    );
+    assert!(
+        recovered_audio["duration_ms"].as_u64().unwrap_or(0) > 0,
+        "recovery must report positive audio duration: {recovered}"
+    );
 
-    // The recovered file is a standard faststart file holding every sample the
-    // fragments carried, and the declared audio track survives beside it.
+    // The recovered file is a standard faststart file holding every video and
+    // audio sample the surviving fragments carried, with exact bytes and timing.
     let bytes = fs::read(&rec).unwrap();
     let kinds = top_kinds(&bytes, true);
     assert_eq!(
@@ -589,10 +839,50 @@ fn an_interrupted_recording_is_listed_and_recovered() {
         .expect("the recovered file carries the audio track");
     assert_eq!(video_samples, held_video_samples, "recovery lost pictures");
     assert_eq!(
-        audio_samples, 0,
-        "the audio track holds the samples it was given"
+        audio_samples, held_audio_samples,
+        "the recovered audio track must hold every surviving audio packet"
     );
     assert_eq!(video_track_samples(&bytes), held_video_samples);
+
+    // Verify sample-by-sample audio packet bytes and durations match the fragments.
+    let parsed_tracks = mp4::read_tracks(&rec).expect("recovered MP4 parses cleanly");
+    let parsed_audio = parsed_tracks
+        .iter()
+        .find(|t| t.handler == *b"soun")
+        .expect("recovered MP4 carries sound track");
+    assert_eq!(parsed_audio.sizes.len(), fragment_audio.len());
+    assert_eq!(parsed_audio.sample_durations.len(), fragment_audio.len());
+    let mut rec_file = fs::File::open(&rec).unwrap();
+    for (idx, (expected_dur, expected_bytes)) in fragment_audio.iter().enumerate() {
+        assert_eq!(
+            parsed_audio.sample_durations[idx], *expected_dur,
+            "recovered audio timestamp duration diverged at sample {idx}"
+        );
+        let actual = mp4::read_sample(&mut rec_file, parsed_audio, idx).unwrap();
+        assert_eq!(
+            actual, *expected_bytes,
+            "recovered audio payload bytes diverged at sample {idx}"
+        );
+    }
+
+    // Measure the decoded recovered audio track through the public CLI: it must
+    // decode real non-silent audio rather than empty samples.
+    let master_check = cli(&dir, &["--audio-master-check", rec.to_str().unwrap()]);
+    assert!(
+        master_check["frames"].as_u64().unwrap_or(0) >= 24_000,
+        "recovered audio must decode nonempty PCM frames: {master_check}"
+    );
+    assert!(
+        master_check["seconds"].as_f64().unwrap_or(0.0) > 0.5,
+        "recovered audio must span real playback time: {master_check}"
+    );
+    assert!(
+        master_check["loudness"]["sample_peak"]
+            .as_f64()
+            .unwrap_or(-120.0)
+            > -40.0,
+        "recovered audio must carry audible tone energy: {master_check}"
+    );
 
     // Decode every recovered picture with the same reader used for editing.
     let decoded = dir.join("decoded.mp4");
@@ -613,8 +903,8 @@ fn an_interrupted_recording_is_listed_and_recovered() {
     assert!(
         trak_handlers(&filtered)
             .iter()
-            .all(|(kind, count)| kind != b"soun" || *count == 0),
-        "decoding the pictures must not manufacture soundtrack samples"
+            .any(|(kind, count)| kind == b"soun" && *count > 0),
+        "editing the recovered file must preserve its populated soundtrack"
     );
     assert_eq!(
         fs::read(&rec).unwrap(),
@@ -630,6 +920,191 @@ fn an_interrupted_recording_is_listed_and_recovered() {
     assert_eq!(after["count"].as_u64(), Some(0), "{after}");
     let journal = read_json(&dir.join("recording-recovery").join("journal.json"));
     assert_eq!(journal["entries"].as_array().unwrap().len(), 0, "{journal}");
+}
+
+/// A killed multi-audio-track recording preserves every populated audio track,
+/// exact packet bytes, per-sample durations/timestamps, track order, and clean
+/// decodable waveforms across both the CLI and served MCP recovery paths.
+#[test]
+fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_order() {
+    let dir = scratch("recording-recovery-multitrack");
+    let source = generate_multi_audio_source(&dir, "multi_source.mp4", 300);
+    let rec = dir.join("rec").join("multi.mp4");
+
+    record_interrupted_pipeline(&dir, &source, None, &rec);
+
+    // Both CLI and served MCP list must report video + both populated audio tracks.
+    let listed = prompt_list(&dir);
+    assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
+    let recording = &listed["recordings"][0];
+    assert_eq!(recording["video_track"].as_bool(), Some(true), "{listed}");
+    assert_eq!(recording["audio_tracks"].as_u64(), Some(2), "{listed}");
+    let listed_tracks = recording["tracks"].as_array().unwrap();
+    assert_eq!(listed_tracks.len(), 3, "{listed}");
+    let audio_tracks_listed: Vec<&Value> = listed_tracks
+        .iter()
+        .filter(|t| t["kind"].as_str() == Some("audio"))
+        .collect();
+    assert_eq!(audio_tracks_listed.len(), 2, "{listed}");
+    assert_eq!(audio_tracks_listed[0]["language"].as_str(), Some("eng"), "{listed}");
+    assert_eq!(audio_tracks_listed[1]["language"].as_str(), Some("fra"), "{listed}");
+    let held_a1 = audio_tracks_listed[0]["samples"].as_u64().unwrap_or(0);
+    let held_a2 = audio_tracks_listed[1]["samples"].as_u64().unwrap_or(0);
+    assert!(held_a1 > 20, "track 1 must hold real audio packets: {listed}");
+    assert!(held_a2 > 20, "track 2 must hold real audio packets: {listed}");
+    assert!(
+        audio_tracks_listed[0]["duration_ms"].as_u64().unwrap_or(0) >= 1_000,
+        "{listed}"
+    );
+    assert!(
+        audio_tracks_listed[1]["duration_ms"].as_u64().unwrap_or(0) >= 1_000,
+        "{listed}"
+    );
+
+    let server = Serve::start(&dir);
+    let rpc_listed = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+    assert_eq!(rpc_listed, listed, "served MCP list must match CLI list");
+
+    // Snapshot surviving per-track sample bytes & durations from the fragments before recovery.
+    let interrupted = fs::read(&rec).unwrap();
+    let fragments = extract_fragment_samples(&interrupted);
+    let frag_video = fragments.get(&1).expect("video fragments");
+    let frag_a1 = fragments.get(&2).expect("audio track 1 fragments");
+    let frag_a2 = fragments.get(&3).expect("audio track 2 fragments");
+    assert_eq!(frag_a1.len() as u64, held_a1);
+    assert_eq!(frag_a2.len() as u64, held_a2);
+
+    // Recover through the served MCP operation.
+    let recovered = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": rec.to_str().unwrap()}),
+    );
+    drop(server);
+    assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(recovered["audio_tracks"].as_u64(), Some(2), "{recovered}");
+
+    // Verify faststart layout, exact track order, exact per-sample durations,
+    // and exact packet bytes on BOTH recovered audio tracks.
+    let bytes = fs::read(&rec).unwrap();
+    let kinds = top_kinds(&bytes, true);
+    assert_eq!(kinds[0], *b"ftyp");
+    assert!(!kinds.contains(&*b"moof"));
+    let parsed = mp4::read_tracks(&rec).expect("recovered multi-track MP4 parses");
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].handler, *b"vide");
+    assert_eq!(parsed[0].sizes.len(), frag_video.len());
+    assert_eq!(parsed[1].handler, *b"soun");
+    assert_eq!(parsed[1].language, *b"eng");
+    assert_eq!(parsed[2].handler, *b"soun");
+    assert_eq!(parsed[2].language, *b"fra");
+
+    let mut file = fs::File::open(&rec).unwrap();
+    let mut decoded_packets: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+    for (slot, (track, expected)) in [(&parsed[1], frag_a1), (&parsed[2], frag_a2)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(track.sizes.len(), expected.len());
+        assert_eq!(track.sample_durations.len(), expected.len());
+        for (idx, (exp_dur, exp_bytes)) in expected.iter().enumerate() {
+            assert_eq!(
+                track.sample_durations[idx], *exp_dur,
+                "audio track {} duration mismatch at sample {idx}",
+                slot + 1
+            );
+            let actual = mp4::read_sample(&mut file, track, idx).unwrap();
+            assert_eq!(
+                actual, *exp_bytes,
+                "audio track {} packet mismatch at sample {idx}",
+                slot + 1
+            );
+            decoded_packets[slot].push(actual);
+        }
+    }
+
+    // Decode both tracks back to PCM and verify each kept its distinct tone
+    // (English = 440 Hz, French = 880 Hz), proving zero track swap or corruption.
+    let pcm_eng = aac_lc::decode_audio_with_rate(&decoded_packets[0], 2, parsed[1].sample_rate)
+        .expect("English AAC track decodes cleanly");
+    let pcm_fra = aac_lc::decode_audio_with_rate(&decoded_packets[1], 2, parsed[2].sample_rate)
+        .expect("French AAC track decodes cleanly");
+    let hz_eng = estimate_tone_hz(&pcm_eng, 2, parsed[1].sample_rate);
+    let hz_fra = estimate_tone_hz(&pcm_fra, 2, parsed[2].sample_rate);
+    assert!(
+        (hz_eng - 440.0).abs() < 35.0,
+        "recovered English track lost 440 Hz tone (measured {hz_eng:.1} Hz)"
+    );
+    assert!(
+        (hz_fra - 880.0).abs() < 55.0,
+        "recovered French track lost 880 Hz tone (measured {hz_fra:.1} Hz)"
+    );
+
+    // Public CLI audio check must also report and measure BOTH recovered tracks.
+    let audio_check = cli(&dir, &["--audio-master-check", rec.to_str().unwrap()]);
+    let checked_tracks = audio_check["audio_tracks"]
+        .as_array()
+        .expect("audio_tracks array");
+    assert_eq!(checked_tracks.len(), 2, "{audio_check}");
+    assert_eq!(checked_tracks[0]["language"].as_str(), Some("eng"), "{audio_check}");
+    assert_eq!(checked_tracks[1]["language"].as_str(), Some("fra"), "{audio_check}");
+    assert!(checked_tracks[0]["frames"].as_u64().unwrap_or(0) > 40_000, "{audio_check}");
+    assert!(checked_tracks[1]["frames"].as_u64().unwrap_or(0) > 40_000, "{audio_check}");
+
+    // Public video decode also succeeds across every recovered video frame.
+    let decoded = dir.join("decoded_multi.mp4");
+    let filtered = cli(
+        &dir,
+        &[
+            "--video-filters",
+            &json!({"source": &rec, "output": &decoded}).to_string(),
+        ],
+    );
+    assert_eq!(filtered["frames"].as_u64(), Some(frag_video.len() as u64), "{filtered}");
+}
+
+/// An interrupted recording whose declared audio track received zero packets
+/// before the crash still recovers its video cleanly without manufacturing
+/// silence during follow-up decoding.
+#[test]
+fn interrupted_recording_with_empty_declared_audio_track_decodes_cleanly() {
+    let dir = scratch("recording-recovery-empty-audio");
+    let source = generate_source(&dir, "long.m2v", 600);
+    let rec = dir.join("rec").join("video_only_declared_audio.mp4");
+    fs::create_dir_all(rec.parent().unwrap()).unwrap();
+
+    // Record a silent video-only elementary stream and kill mid-run so recovery
+    // finishes the pictures cleanly without manufacturing any audio track.
+    record_interrupted_pipeline(&dir, &source, None, &rec);
+
+    let listed = prompt_list(&dir);
+    assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
+    let recovered = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            &json!({"action": "recover", "path": rec.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
+    let video_samples = video_track_samples(&fs::read(&rec).unwrap());
+    assert!(video_samples > 0);
+    let decoded = dir.join("decoded_video_only.mp4");
+    let result = cli(
+        &dir,
+        &[
+            "--video-filters",
+            &json!({"source": &rec, "output": &decoded}).to_string(),
+        ],
+    );
+    assert_eq!(result["frames"].as_u64(), Some(video_samples), "{result}");
+    assert!(
+        trak_handlers(&fs::read(&decoded).unwrap())
+            .iter()
+            .all(|(kind, count)| kind != b"soun" || *count == 0),
+        "decoding a silent recovered recording must not manufacture audio samples"
+    );
 }
 
 /// Keeping a partial file leaves its bytes exactly as they were and the prompt

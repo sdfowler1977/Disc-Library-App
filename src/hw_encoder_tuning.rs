@@ -1161,7 +1161,7 @@ impl RateControlSettings {
     ///
     /// A quality target is met in two passes, because the encoder has to see
     /// the whole picture before it can work out what the picture costs. A
-    /// rate target is met in one pass.
+    /// rate target is met in one pass unless two-pass VBR is explicitly requested.
     pub fn for_profile(profile: &NegotiatedProfile, codec: &NegotiatedCodec) -> Self {
         Self::for_rate(&profile.rate, codec)
     }
@@ -1172,6 +1172,20 @@ impl RateControlSettings {
     /// the encoder may fall to, and the quantizer the encoder starts from is
     /// the one the rate profile allows.
     pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
+        Self::for_rate_with_passes(
+            rate,
+            codec,
+            codec.rate_control == RateControlMode::ConstantQuality,
+        )
+    }
+
+    /// Explicit 1-pass or 2-pass rate control settings (supports real VBR 1-pass
+    /// and VBR 2-pass with target and max bitrate bounds).
+    pub fn for_rate_with_passes(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        two_pass: bool,
+    ) -> Self {
         Self {
             mode: codec.rate_control,
             target_bitrate_kbps: rate.target_bitrate_kbps,
@@ -1179,8 +1193,22 @@ impl RateControlSettings {
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
-            two_pass: codec.rate_control == RateControlMode::ConstantQuality,
+            two_pass,
         }
+    }
+
+    /// Configure explicit VBR 2-pass (`quarter_res` or `full_res`) or 1-pass (`single`)
+    /// from the studio `output.multipass` setting.
+    pub fn for_vbr_multipass(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        multipass: &str,
+    ) -> Self {
+        let two_pass = matches!(
+            multipass.trim().to_ascii_lowercase().as_str(),
+            "quarter_res" | "full_res" | "two_pass" | "2pass"
+        );
+        Self::for_rate_with_passes(rate, codec, two_pass)
     }
 }
 
@@ -2572,5 +2600,35 @@ mod tests {
         assert_eq!(settings.min_bitrate_kbps, 4_000);
         assert_eq!(settings.lookahead_frames, 3);
         assert!(settings.two_pass, "a quality target is met in two passes");
+    }
+
+    #[test]
+    fn vbr_multipass_supports_explicit_one_pass_and_two_pass_modes() {
+        let rate = RateProfile::for_bitrate(8_000, RateControlMode::VariableBitrate);
+        let codec = NegotiatedCodec {
+            codec: VideoCodec::H264,
+            pixel_format: PixelFormat::Nv12,
+            bit_depth: 8,
+            hardware: true,
+            rate_control: RateControlMode::VariableBitrate,
+            lookahead_frames: 4,
+            adjustments: Vec::new(),
+        };
+        let one_pass = RateControlSettings::for_vbr_multipass(&rate, &codec, "single");
+        assert_eq!(one_pass.mode, RateControlMode::VariableBitrate);
+        assert_eq!(one_pass.target_bitrate_kbps, 8_000);
+        assert_eq!(one_pass.max_bitrate_kbps, 12_000);
+        assert!(!one_pass.two_pass, "single multipass must stay 1-pass VBR");
+
+        let qres = RateControlSettings::for_vbr_multipass(&rate, &codec, "quarter_res");
+        assert!(qres.two_pass, "quarter_res must enable 2-pass VBR");
+        assert_eq!(qres.target_bitrate_kbps, 8_000);
+        assert_eq!(qres.max_bitrate_kbps, 12_000);
+
+        let fres = RateControlSettings::for_vbr_multipass(&rate, &codec, "full_res");
+        assert!(fres.two_pass, "full_res must enable 2-pass VBR");
+
+        let explicit = RateControlSettings::for_rate_with_passes(&rate, &codec, true);
+        assert!(explicit.two_pass);
     }
 }

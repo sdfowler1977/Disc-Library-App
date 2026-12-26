@@ -4514,7 +4514,17 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &[
+                "auto",
+                "h264",
+                "hevc",
+                "av1",
+                "prores",
+                "prores_hq",
+                "prores_lt",
+                "prores_proxy",
+                "ffv1",
+            ],
         ),
         (
             "output.rate_control",

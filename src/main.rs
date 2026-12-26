@@ -38,6 +38,7 @@ mod dazzle_queue_widgets;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
 mod drive_watcher;
+pub use disc_library::mezzanine_codecs;
 pub use disc_library::overrides;
 mod css;
 #[allow(dead_code)] mod aacs;

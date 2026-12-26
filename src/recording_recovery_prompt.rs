@@ -1040,6 +1040,8 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
                 )
             } else if bytes[0] & 0x80 != 0 && &bytes[1..] == b"hvc1" {
                 ("video", "hevc")
+            } else if bytes[0] & 0x80 != 0 && &bytes[1..] == b"av01" {
+                ("video", "av01")
             } else {
                 (
                     "video",

@@ -485,6 +485,53 @@ pub enum RateControlMode {
     Cbr,
     /// Constant quantizer (fixed QP 0..=51; IDR uses qp.saturating_sub(2)).
     Cqp { qp: u8 },
+    /// Mathematically lossless ITU-T H.264 `I_PCM` coding (bit-exact pixel recovery).
+    Lossless,
+}
+
+/// Multipass VBR analysis mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultipassMode {
+    /// Single-pass encoding.
+    #[default]
+    Single,
+    /// Two-pass VBR: Pass 1 runs on 2x2 downsampled quarter-resolution planes
+    /// to collect spatial complexity, motion, and scene-cut statistics; Pass 2
+    /// allocates bits and QPs across the GOP/window within target and max bitrate.
+    QuarterRes,
+    /// Two-pass VBR: Pass 1 runs on full-resolution planes for exact complexity
+    /// and motion statistics; Pass 2 allocates bits and QPs across the GOP/window
+    /// within target and max bitrate.
+    FullRes,
+}
+
+/// Pass-1 measured statistics and Pass-2 bit/QP plan for one video frame.
+#[derive(Debug, Clone, Default)]
+pub struct Pass1FrameStats {
+    pub frame_index: usize,
+    pub pts_us: u64,
+    pub keyframe: bool,
+    pub scene_cut: bool,
+    pub intra_complexity: f64,
+    pub inter_complexity: f64,
+    pub complexity: f64,
+    pub target_bits: u64,
+    pub planned_qp: u8,
+}
+
+/// Measured telemetry recorded across real Pass-1 analysis and Pass-2 encoding.
+#[derive(Debug, Clone, Default)]
+pub struct MultipassStats {
+    pub mode: MultipassMode,
+    pub pass1_frames: u64,
+    pub pass2_frames: u64,
+    pub pass1_width: usize,
+    pub pass1_height: usize,
+    pub total_pass1_complexity: f64,
+    pub pass2_target_bits: u64,
+    pub pass2_actual_bits: u64,
+    pub max_bitrate_clamps: u64,
+    pub frame_qps: Vec<u8>,
 }
 
 /// Full encoder configuration driven by 0.4.41 settings (no hardcoded quality/bitrate).
@@ -519,6 +566,8 @@ pub struct H264EncoderConfig {
     /// the picture after it, which is what a B picture does. Zero codes every
     /// picture straight away.
     pub b_frames: u8,
+    /// Single-pass or two-pass (quarter-resolution / full-resolution) VBR analysis.
+    pub multipass: MultipassMode,
 }
 
 impl H264EncoderConfig {
@@ -549,6 +598,7 @@ impl H264EncoderConfig {
             matrix_coefficients: None,
             full_range: false,
             b_frames: 0,
+            multipass: MultipassMode::Single,
         }
     }
 
@@ -1268,6 +1318,12 @@ impl BitWriter {
         }
     }
 
+    fn write_byte_align_zero_bits(&mut self) {
+        while self.bits != 0 {
+            self.write_bit(false);
+        }
+    }
+
     fn write_ue(&mut self, val: u32) {
         let code_num = u64::from(val) + 1;
         let bits = 64 - code_num.leading_zeros();
@@ -1563,6 +1619,7 @@ impl RateController {
             _ => i64::from(kbps) * 4000,                    // 4.0-second VBR VBV window (absorbs scene cuts without QP spikes)
         };
         let initial_qp = match mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => qp.min(51),
             _ => {
                 let raw = if kbps >= 20_000 {
@@ -1597,6 +1654,7 @@ impl RateController {
 
     pub fn select_qp(&self, is_idr: bool) -> u8 {
         match self.mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => {
                 if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
@@ -1617,7 +1675,7 @@ impl RateController {
     pub fn update_after_frame(&mut self, frame_bits: u64) {
         self.total_bits += frame_bits;
         self.total_frames += 1;
-        if matches!(self.mode, RateControlMode::Cqp { .. }) {
+        if matches!(self.mode, RateControlMode::Cqp { .. } | RateControlMode::Lossless) {
             return;
         }
         let target_frame_bits = (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps);
@@ -1832,6 +1890,8 @@ pub struct RealH264Encoder {
     next_recon_y: Vec<u8>,
     next_recon_u: Vec<u8>,
     next_recon_v: Vec<u8>,
+    /// Cumulative two-pass analysis & encode statistics for multipass modes.
+    multipass_stats: MultipassStats,
 }
 
 /// A source picture that waits for a later picture before it can be coded.
@@ -1860,6 +1920,13 @@ impl RealH264Encoder {
         let mb_h = h.div_ceil(16);
         let max_refs = config.max_ref_frames.clamp(1, 2);
         config.max_ref_frames = max_refs;
+        if config.rate_control == RateControlMode::Lossless {
+            // Mathematically lossless I_PCM uses CAVLC Baseline/Main/High syntax
+            // with deblocking disabled so every decoded sample is bit-exact.
+            config.use_cabac = false;
+            config.qp_min = 0;
+            config.b_frames = 0;
+        }
         // A picture that waits for a later picture is predicted from the
         // picture before it and from the picture after it, so the buffer the
         // sequence declares has to hold both of them.
@@ -1887,6 +1954,7 @@ impl RealH264Encoder {
             config.qp_max,
         );
         let keyframe_interval = config.keyframe_interval.max(1);
+        let multipass_mode = config.multipass;
         // compute.threads: the configured thread count, or the measured core
         // count, with no ceiling. The picture geometry bounds it where it is
         // used.
@@ -1927,6 +1995,10 @@ impl RealH264Encoder {
             next_recon_y: Vec::new(),
             next_recon_u: Vec::new(),
             next_recon_v: Vec::new(),
+            multipass_stats: MultipassStats {
+                mode: multipass_mode,
+                ..MultipassStats::default()
+            },
         }
     }
 
@@ -1980,6 +2052,149 @@ impl RealH264Encoder {
         (sum as f64) / (cnt.max(1) as f64)
     }
 
+    pub fn multipass_stats(&self) -> &MultipassStats {
+        &self.multipass_stats
+    }
+
+    /// Execute a real two-pass VBR encode over a buffered window/GOP of frames.
+    ///
+    /// Pass 1 analyzes spatial complexity, temporal motion, and scene cuts at
+    /// either quarter resolution (`MultipassMode::QuarterRes`, 2x2 downsampled)
+    /// or full resolution (`MultipassMode::FullRes`), then solves a power-law
+    /// bit-allocation curve bounded by `bitrate_kbps` and `max_bitrate_kbps`.
+    /// Pass 2 encodes every frame using its Pass-1-planned QP and enforces the
+    /// configured peak bitrate ceiling.
+    pub fn encode_two_pass_window(
+        &mut self,
+        topo: &ComputeTopology,
+        frames: &[(&[u8], &[u8], &[u8], u64, bool)],
+    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+        if frames.is_empty() {
+            return Vec::new();
+        }
+        let mode = match self.config.multipass {
+            MultipassMode::Single => MultipassMode::FullRes,
+            other => other,
+        };
+        let (pw, ph) = match mode {
+            MultipassMode::QuarterRes => ((self.width / 2).max(2), (self.height / 2).max(2)),
+            _ => (self.width, self.height),
+        };
+        self.multipass_stats.mode = mode;
+        self.multipass_stats.pass1_width = pw;
+        self.multipass_stats.pass1_height = ph;
+
+        // Pass 1: complexity, motion, and scene-cut analysis across the window.
+        let mut p1_stats = Vec::with_capacity(frames.len());
+        let mut prev_luma: Option<Vec<u8>> = None;
+        for (idx, &(y, _u, _v, pts_us, force_kf)) in frames.iter().enumerate() {
+            let scaled = if mode == MultipassMode::QuarterRes {
+                downsample_luma_2x2(y, self.width, self.height)
+            } else {
+                y[..self.width * self.height].to_vec()
+            };
+            let intra_c = measure_plane_spatial_complexity(&scaled, pw, ph);
+            let (inter_c, scene_cut) = match prev_luma.as_deref() {
+                Some(prev) => {
+                    let mad = measure_plane_mad(&scaled, prev);
+                    (mad.max(1.0), mad > 34.0)
+                }
+                None => (intra_c, false),
+            };
+            let keyframe = force_kf || idx == 0 || scene_cut;
+            let complexity = if keyframe {
+                (intra_c * 1.6).max(4.0)
+            } else {
+                (0.35 * intra_c + 0.65 * inter_c).max(2.0)
+            };
+            p1_stats.push(Pass1FrameStats {
+                frame_index: idx,
+                pts_us,
+                keyframe,
+                scene_cut,
+                intra_complexity: intra_c,
+                inter_complexity: inter_c,
+                complexity,
+                target_bits: 0,
+                planned_qp: self.rate_ctrl.current_qp,
+            });
+            self.multipass_stats.pass1_frames += 1;
+            self.multipass_stats.total_pass1_complexity += complexity;
+            prev_luma = Some(scaled);
+        }
+
+        // Solve Pass-2 per-frame bit allocation & QPs under target + max bitrate.
+        let clamps = plan_pass2_allocation(
+            &mut p1_stats,
+            self.config.bitrate_kbps,
+            self.config.max_bitrate_kbps,
+            self.fps.max(1),
+            self.rate_ctrl.qp_min,
+            self.rate_ctrl.qp_max,
+            self.rate_ctrl.current_qp,
+        );
+        self.multipass_stats.max_bitrate_clamps += clamps;
+
+        // Pass 2: encode every frame guided by Pass-1 complexity & bit budget.
+        let mut out = Vec::with_capacity(frames.len());
+        let saved_rc_mode = self.rate_ctrl.mode;
+        let max_frame_bits = self
+            .config
+            .max_bitrate_kbps
+            .map(|kbps| (u64::from(kbps) * 1000 * 2) / u64::from(self.fps.max(1)));
+        for (stat, &(y, u, v, pts_us, force_kf)) in p1_stats.iter().zip(frames.iter()) {
+            let mut qp = stat.planned_qp.clamp(self.rate_ctrl.qp_min, self.rate_ctrl.qp_max);
+            self.rate_ctrl.current_qp = qp;
+            self.multipass_stats.pass2_target_bits += stat.target_bits;
+
+            let is_idr = self.picture_is_idr(y, force_kf || stat.keyframe);
+            if saved_rc_mode == RateControlMode::Lossless {
+                let res = self.encode_lossless_ipcm_frame(y, u, v, pts_us);
+                let bits = (res.0.avcc_sample.len() as u64) * 8;
+                self.multipass_stats.pass2_frames += 1;
+                self.multipass_stats.pass2_actual_bits += bits;
+                self.multipass_stats.frame_qps.push(0);
+                out.push(res);
+                continue;
+            }
+
+            // Apply Pass-2 planned QP for this frame, then update VBV.
+            self.rate_ctrl.mode = RateControlMode::Cqp { qp };
+            let (mut compressed, mut receipt) =
+                self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
+            let mut actual_bits = (compressed.avcc_sample.len() as u64) * 8;
+
+            // If peak max bitrate is exceeded on a keyframe and QP headroom remains,
+            // clamp once in Pass 2 so max_bitrate_kbps is respected truthfully.
+            if let Some(cap) = max_frame_bits {
+                if actual_bits > cap && qp + 4 <= self.rate_ctrl.qp_max && is_idr {
+                    qp = (qp + 4).min(self.rate_ctrl.qp_max);
+                    self.rate_ctrl.mode = RateControlMode::Cqp { qp };
+                    let re = self.encode_picture_slice(
+                        topo,
+                        y,
+                        u,
+                        v,
+                        pts_us,
+                        PictureKind::Anchor,
+                        true,
+                    );
+                    compressed = re.0;
+                    receipt = re.1;
+                    actual_bits = (compressed.avcc_sample.len() as u64) * 8;
+                    self.multipass_stats.max_bitrate_clamps += 1;
+                }
+            }
+            self.rate_ctrl.mode = saved_rc_mode;
+            self.rate_ctrl.update_after_frame(actual_bits);
+            self.multipass_stats.pass2_frames += 1;
+            self.multipass_stats.pass2_actual_bits += actual_bits;
+            self.multipass_stats.frame_qps.push(compressed.qp_used);
+            out.push((compressed, receipt));
+        }
+        out
+    }
+
     pub fn encode_yuv420p(
         &mut self,
         topo: &ComputeTopology,
@@ -1989,8 +2204,138 @@ impl RealH264Encoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> (CompressedFrame, ExecReceipt) {
+        if self.config.rate_control == RateControlMode::Lossless {
+            return self.encode_lossless_ipcm_frame(y, u, v, pts_us);
+        }
         let is_idr = self.picture_is_idr(y, force_keyframe);
         self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+    }
+
+    /// Encode one mathematically lossless H.264 IDR frame using ITU-T H.264 §7.3.5
+    /// `I_PCM` macroblocks (raw 256 Y + 64 Cb + 64 Cr bytes per 16x16 MB, CAVLC,
+    /// deblocking disabled) so decoding recovers every pixel bit-for-bit (`MSE = 0`).
+    fn encode_lossless_ipcm_frame(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let raw_yuv_bytes = w * h + cw * ch * 2;
+        let mut bw = BitWriter::new();
+        self.frame_num = 0;
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(7); // slice_type = I (all I)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(0, 4); // frame_num
+        bw.write_ue(self.idr_pic_id % 65535); // idr_pic_id
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // no_output_of_prior_pics_flag
+        bw.write_bit(false); // long_term_reference_flag
+        bw.write_se(-26); // slice_qp_delta -> slice_qp = 0
+        bw.write_ue(1); // disable_deblocking_filter_idc = 1 (disabled for bit-exact I_PCM)
+
+        let mut next_recon_y = vec![0u8; w * h];
+        let mut next_recon_u = vec![0u8; cw * ch];
+        let mut next_recon_v = vec![0u8; cw * ch];
+        let total_mbs = self.mb_w * self.mb_h;
+
+        for mby in 0..self.mb_h {
+            for mbx in 0..self.mb_w {
+                bw.write_ue(25); // mb_type = 25 (I_PCM in I-slice)
+                bw.write_byte_align_zero_bits();
+                for dy in 0..16 {
+                    let py = mby * 16 + dy;
+                    let sy = py.min(h - 1);
+                    for dx in 0..16 {
+                        let px = mbx * 16 + dx;
+                        let sx = px.min(w - 1);
+                        let sample = y[sy * w + sx];
+                        bw.write_bits(u32::from(sample), 8);
+                        if py < h && px < w {
+                            next_recon_y[py * w + px] = sample;
+                        }
+                    }
+                }
+                for dy in 0..8 {
+                    let py = mby * 8 + dy;
+                    let sy = py.min(ch - 1);
+                    for dx in 0..8 {
+                        let px = mbx * 8 + dx;
+                        let sx = px.min(cw - 1);
+                        let sample = u[sy * cw + sx];
+                        bw.write_bits(u32::from(sample), 8);
+                        if py < ch && px < cw {
+                            next_recon_u[py * cw + px] = sample;
+                        }
+                    }
+                }
+                for dy in 0..8 {
+                    let py = mby * 8 + dy;
+                    let sy = py.min(ch - 1);
+                    for dx in 0..8 {
+                        let px = mbx * 8 + dx;
+                        let sx = px.min(cw - 1);
+                        let sample = v[sy * cw + sx];
+                        bw.write_bits(u32::from(sample), 8);
+                        if py < ch && px < cw {
+                            next_recon_v[py * cw + px] = sample;
+                        }
+                    }
+                }
+            }
+        }
+        bw.write_rbsp_trailing_bits();
+        self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+
+        let nal = rbsp_to_ebsp(0x65, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + nal.len());
+        avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&nal);
+
+        self.recon_y = next_recon_y;
+        self.recon_u = next_recon_u;
+        self.recon_v = next_recon_v;
+        self.has_ref = true;
+        self.has_prev_ref = false;
+        self.frame_num = 1;
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr = 1;
+        self.poc_base = self.display_index;
+        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
+        let receipt = ExecReceipt {
+            operation: "h264_lossless_ipcm_frame".to_string(),
+            device_id: "cpu:0".to_string(),
+            engine: "owned-h264-ipcm-lossless".to_string(),
+            threads: 1,
+            bytes_processed: raw_yuv_bytes as u64,
+            host_device_transfers: 0,
+            fallback_used: false,
+            fallback_reason: None,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        };
+        (
+            CompressedFrame {
+                avcc_sample,
+                keyframe: true,
+                qp_used: 0,
+                pts_us,
+                skipped_macroblocks: 0,
+                intra_macroblocks: total_mbs,
+                inter_macroblocks: 0,
+                raw_yuv_bytes,
+                composition_offset_frames,
+            },
+            receipt,
+        )
     }
 
     /// Code a non-reference all-`P_Skip` duplicate of the latest reference
@@ -2085,6 +2430,9 @@ impl RealH264Encoder {
         kind: PictureKind,
         is_idr: bool,
     ) -> (CompressedFrame, ExecReceipt) {
+        if self.config.rate_control == RateControlMode::Lossless {
+            return self.encode_lossless_ipcm_frame(y, u, v, pts_us);
+        }
         let multi_ref = !is_idr
             && self.config.use_cabac
             && self.config.max_ref_frames >= 2
@@ -13386,6 +13734,111 @@ pub fn compute_psnr_db(orig: &[u8], recon: &[u8]) -> f64 {
     }
 }
 
+/// 2x2 box-filter luma downsampler for true quarter-resolution Pass-1 analysis
+/// (`MultipassMode::QuarterRes` — 1/4 pixel area).
+fn downsample_luma_2x2(y: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let pw = (w / 2).max(2);
+    let ph = (h / 2).max(2);
+    let mut out = vec![0u8; pw * ph];
+    for py in 0..ph {
+        let y0 = (py * 2).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        for px in 0..pw {
+            let x0 = (px * 2).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let sum = u32::from(y[y0 * w + x0])
+                + u32::from(y[y0 * w + x1])
+                + u32::from(y[y1 * w + x0])
+                + u32::from(y[y1 * w + x1]);
+            out[py * pw + px] = ((sum + 2) >> 2) as u8;
+        }
+    }
+    out
+}
+
+/// Measure spatial texture complexity of a luma plane via mean horizontal +
+/// vertical first-order gradient magnitude.
+fn measure_plane_spatial_complexity(plane: &[u8], w: usize, h: usize) -> f64 {
+    if w < 2 || h < 2 || plane.len() < w * h {
+        return 1.0;
+    }
+    let mut grad_sum = 0u64;
+    let mut count = 0u64;
+    for r in 0..h - 1 {
+        let row = &plane[r * w..(r + 1) * w];
+        let next = &plane[(r + 1) * w..(r + 2) * w];
+        for c in 0..w - 1 {
+            let cur = row[c];
+            grad_sum += u64::from(cur.abs_diff(row[c + 1])) + u64::from(cur.abs_diff(next[c]));
+            count += 2;
+        }
+    }
+    (grad_sum as f64 / count.max(1) as f64).max(1.0)
+}
+
+/// Mean absolute difference between two equal-sized luma planes.
+fn measure_plane_mad(a: &[u8], b: &[u8]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: u64 = a[..n]
+        .iter()
+        .zip(&b[..n])
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    sum as f64 / n as f64
+}
+
+/// Power-law two-pass VBR bit-allocation planner bounded by target and max bitrate.
+fn plan_pass2_allocation(
+    stats: &mut [Pass1FrameStats],
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    qp_min: u8,
+    qp_max: u8,
+    base_qp: u8,
+) -> u64 {
+    if stats.is_empty() {
+        return 0;
+    }
+    let n = stats.len() as f64;
+    let total_budget_bits =
+        (f64::from(target_bitrate_kbps.max(64)) * 1000.0 * n) / f64::from(fps.max(1));
+    let max_frame_bits = max_bitrate_kbps
+        .map(|kbps| (f64::from(kbps.max(target_bitrate_kbps)) * 1000.0 * 2.0) / f64::from(fps.max(1)));
+
+    let weights: Vec<f64> = stats
+        .iter()
+        .map(|s| s.complexity.max(1.0).powf(0.6))
+        .collect();
+    let weight_sum: f64 = weights.iter().sum::<f64>().max(1e-6);
+    let mean_complexity = stats.iter().map(|s| s.complexity).sum::<f64>() / n;
+    let mut clamps = 0u64;
+
+    for (stat, &w) in stats.iter_mut().zip(weights.iter()) {
+        let mut alloc = total_budget_bits * (w / weight_sum);
+        if let Some(cap) = max_frame_bits {
+            if alloc > cap {
+                alloc = cap;
+                clamps += 1;
+            }
+        }
+        stat.target_bits = alloc.round().max(1024.0) as u64;
+        // Adjust QP smoothly around `base_qp` based on relative complexity ratio:
+        // high-complexity / scene-cut frames receive finer quantization (lower QP)
+        // while static low-complexity frames save bits with a slightly higher QP.
+        let rel = (stat.complexity / mean_complexity.max(1.0)).clamp(0.25, 4.0);
+        let complexity_delta = -(rel.log2() * 3.0).round() as i32;
+        let kf_bonus = if stat.keyframe { -2 } else { 0 };
+        let qp = (i32::from(base_qp) + complexity_delta + kf_bonus)
+            .clamp(i32::from(qp_min), i32::from(qp_max)) as u8;
+        stat.planned_qp = qp;
+    }
+    clamps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13828,5 +14281,75 @@ mod tests {
             "parallel CABAC P-frame with motion + Intra-in-P PSNR too low: {psnr:.2} dB (intra={})",
             f1.intra_macroblocks
         );
+    }
+
+    #[test]
+    fn lossless_ipcm_h264_roundtrips_bit_exact_with_zero_error() {
+        let (w, h) = (96usize, 64usize);
+        let mut cfg = H264EncoderConfig::new(w, h, 30, 8000);
+        cfg.rate_control = RateControlMode::Lossless;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+
+        // Rich non-trivial pattern containing 0x00 and 0xFF values (tests EPB escaping too).
+        let y: Vec<u8> = (0..w * h).map(|i| ((i * 37 + (i / w) * 13) & 0xFF) as u8).collect();
+        let u: Vec<u8> = (0..(w / 2) * (h / 2)).map(|i| ((i * 17) & 0xFF) as u8).collect();
+        let v: Vec<u8> = (0..(w / 2) * (h / 2)).map(|i| (255 - ((i * 23) & 0xFF)) as u8).collect();
+
+        let (frame, receipt) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        assert_eq!(frame.qp_used, 0);
+        assert_eq!(receipt.operation, "h264_lossless_ipcm_frame");
+        let decoded = dec.decode_avcc_sample(&frame.avcc_sample).unwrap();
+        assert_eq!(decoded.y, y, "lossless H.264 luma must be 100% bit-exact");
+        assert_eq!(decoded.u, u, "lossless H.264 Cb must be 100% bit-exact");
+        assert_eq!(decoded.v, v, "lossless H.264 Cr must be 100% bit-exact");
+    }
+
+    #[test]
+    fn multipass_vbr_quarter_res_and_full_res_run_pass1_and_pass2() {
+        let (w, h) = (128usize, 96usize);
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        // Mix of calm flat frames and a high-detail scene-cut burst.
+        let calm = vec![80u8; w * h];
+        let busy: Vec<u8> = (0..w * h)
+            .map(|i| if ((i % w) / 4 + (i / w) / 4) % 2 == 0 { 220 } else { 30 })
+            .collect();
+        let raw_frames = [
+            (&calm[..], &uv[..], &uv[..], 0u64, true),
+            (&calm[..], &uv[..], &uv[..], 33_333, false),
+            (&busy[..], &uv[..], &uv[..], 66_666, false),
+            (&busy[..], &uv[..], &uv[..], 100_000, false),
+        ];
+
+        for (mode, exp_pw, exp_ph) in [
+            (MultipassMode::QuarterRes, w / 2, h / 2),
+            (MultipassMode::FullRes, w, h),
+        ] {
+            let mut cfg = H264EncoderConfig::new(w, h, 30, 1200);
+            cfg.max_bitrate_kbps = Some(1800);
+            cfg.rate_control = RateControlMode::Vbr;
+            cfg.multipass = mode;
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let coded = enc.encode_two_pass_window(&topo, &raw_frames);
+            assert_eq!(coded.len(), raw_frames.len());
+            let stats = enc.multipass_stats();
+            assert_eq!(stats.mode, mode);
+            assert_eq!(stats.pass1_frames, 4);
+            assert_eq!(stats.pass2_frames, 4);
+            assert_eq!((stats.pass1_width, stats.pass1_height), (exp_pw, exp_ph));
+            assert!(stats.total_pass1_complexity > 0.0);
+            assert!(stats.pass2_actual_bits > 0);
+            assert!(stats.pass2_target_bits > 0);
+            // Scene cut at frame 2 must be detected in Pass 1 and emitted as a keyframe in Pass 2.
+            assert!(coded[2].0.keyframe, "{mode:?} pass-1 must detect scene cut");
+            // Every encoded frame must decode cleanly.
+            let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+            for (f, _) in &coded {
+                let d = dec.decode_avcc_sample(&f.avcc_sample).unwrap();
+                assert_eq!((d.width, d.height), (w, h));
+            }
+        }
     }
 }

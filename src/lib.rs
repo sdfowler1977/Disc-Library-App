@@ -37,6 +37,7 @@ pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
+pub mod mezzanine_codecs;
 pub mod overrides;
 pub mod pgs_subtitles;
 #[path = "legacy_footage"]

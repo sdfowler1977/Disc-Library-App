@@ -223,7 +223,9 @@ pub fn apply_studio(
     // Broadcast / Output / Video / Audio / Stream / NLE settings from `studio.json`
     if let Some(SettingValue::Text(v)) = is_explicit("output.video_encoder") {
         let mapped = if v.eq_ignore_ascii_case("auto") { "h264".to_owned() } else { v };
-        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some() {
+        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some()
+            || crate::container_recording::RecordingVideoCodec::parse(&mapped).is_ok()
+        {
             engine.basic.video_codec = mapped.clone();
             engine.studio.video_codec = mapped;
         }
