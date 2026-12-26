@@ -4852,6 +4852,31 @@ pub fn operation(input: &Value) -> R<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn interchange_style_survives_collection_round_trip() {
+        let raw = json!({
+            "name": "Studio", "current_scene": "Main",
+            "sources": [
+                {"id": "scene", "name": "Main", "settings": {"items": [
+                    {"name": "Card", "rot": 45.5, "opacity": 0.25,
+                     "blend_mode": "add", "visible": true}
+                ]}},
+                {"id": "color_source", "name": "Card", "settings": {"color": 4294901760u64},
+                 "filters": [{"name": "Grade", "id": "color_filter", "enabled": true,
+                              "settings": {"brightness": 0.2}}]}
+            ]
+        });
+        let collection = from_interchange_scene(&raw).unwrap();
+        let item = &collection.scene("Main").unwrap().items[0];
+        assert_eq!(item.rotation, 45.5);
+        assert_eq!(item.opacity, 0.25);
+        assert_eq!(item.item_preserved["blend_mode"], "add");
+        assert_eq!(item.filters.len(), 1);
+        let exported = to_interchange_json(&collection);
+        let restored = from_interchange_scene(&exported).unwrap();
+        assert_eq!(restored.scene("Main").unwrap().items[0], *item);
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sc-unit-{tag}-{}-{}",

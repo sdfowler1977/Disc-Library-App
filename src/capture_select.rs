@@ -1143,6 +1143,226 @@ impl CaptureOutputFormat {
     }
 }
 
+/// Validate exact output geometry before opening or publishing an export.
+pub fn validate_still(
+    format: CaptureOutputFormat,
+    width: u32,
+    height: u32,
+    depth: u8,
+    transparent: bool,
+) -> R<()> {
+    if width == 0 || height == 0 {
+        return Err("Output dimensions must be positive".into());
+    }
+    if !matches!(depth, 8 | 16)
+        || (depth == 16 && !matches!(format, CaptureOutputFormat::Png | CaptureOutputFormat::Ppm))
+    {
+        return Err("The requested format does not support this channel depth".into());
+    }
+    if transparent && format != CaptureOutputFormat::Png {
+        return Err("Transparency requires PNG output".into());
+    }
+    match format {
+        CaptureOutputFormat::Jpeg if width > u16::MAX as u32 || height > u16::MAX as u32 => {
+            Err("JPEG dimensions exceed the format limit".into())
+        }
+        CaptureOutputFormat::Mp4
+            if width < 16
+                || height < 16
+                || width % 2 != 0
+                || height % 2 != 0
+                || width > u16::MAX as u32
+                || height > u16::MAX as u32 =>
+        {
+            Err("MP4 requires even dimensions between 16 and 65534".into())
+        }
+        CaptureOutputFormat::Bmp => {
+            let stride = u64::from(width)
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(3))
+                .map(|n| n & !3)
+                .ok_or("BMP row size overflow")?;
+            let bytes = stride
+                .checked_mul(u64::from(height))
+                .and_then(|n| n.checked_add(54))
+                .ok_or("BMP size overflow")?;
+            if width > i32::MAX as u32 || height > i32::MAX as u32 || bytes > u32::MAX as u64 {
+                Err("BMP dimensions exceed the format limit".into())
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn still_byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Encode straight, normalized RGBA pixels into a caller-owned exclusive staging file.
+pub fn encode_still(
+    path: &Path,
+    mut file: std::fs::File,
+    format: CaptureOutputFormat,
+    width: u32,
+    height: u32,
+    depth: u8,
+    transparent: bool,
+    pixels: &[[f32; 4]],
+    check: &dyn Fn() -> R<()>,
+) -> R<()> {
+    use std::io::Write;
+    validate_still(format, width, height, depth, transparent)?;
+    if CaptureOutputFormat::from_path(path)? != format {
+        return Err("Output extension and format disagree".into());
+    }
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("Output dimensions overflow")?;
+    if pixels.len() != count {
+        return Err("Output pixel count does not match dimensions".into());
+    }
+    check()?;
+    match format {
+        CaptureOutputFormat::Png => crate::snapshot_png::write_rgba(
+            &mut file,
+            width,
+            height,
+            depth,
+            transparent,
+            pixels,
+            check,
+        )?,
+        CaptureOutputFormat::Ppm | CaptureOutputFormat::Bmp => {
+            let mut file = std::io::BufWriter::new(&mut file);
+            if format == CaptureOutputFormat::Ppm {
+                write!(
+                    file,
+                    "P6\n{width} {height}\n{}\n",
+                    if depth == 16 { 65535 } else { 255 }
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                let stride = ((width as u64 * 3 + 3) & !3) as u32;
+                let image_size = stride as u64 * height as u64;
+                file.write_all(b"BM").map_err(|e| e.to_string())?;
+                file.write_all(&((54 + image_size) as u32).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&[0; 4]).map_err(|e| e.to_string())?;
+                file.write_all(&54u32.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&40u32.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&(width as i32).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&(height as i32).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&1u16.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&24u16.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&0u32.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&(image_size as u32).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.write_all(&[0; 16]).map_err(|e| e.to_string())?;
+            }
+            let pad = if format == CaptureOutputFormat::Bmp {
+                (4 - width as usize * 3 % 4) % 4
+            } else {
+                0
+            };
+            for row in 0..height as usize {
+                check()?;
+                let y = if format == CaptureOutputFormat::Bmp {
+                    height as usize - 1 - row
+                } else {
+                    row
+                };
+                for p in &pixels[y * width as usize..(y + 1) * width as usize] {
+                    if format == CaptureOutputFormat::Bmp {
+                        file.write_all(&[still_byte(p[2]), still_byte(p[1]), still_byte(p[0])])
+                            .map_err(|e| e.to_string())?;
+                    } else if depth == 8 {
+                        file.write_all(&[still_byte(p[0]), still_byte(p[1]), still_byte(p[2])])
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        for &v in &p[..3] {
+                            file.write_all(
+                                &((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                if pad != 0 {
+                    file.write_all(&[0; 3][..pad]).map_err(|e| e.to_string())?;
+                }
+            }
+            file.flush().map_err(|e| e.to_string())?;
+        }
+        CaptureOutputFormat::Jpeg | CaptureOutputFormat::Mp4 => {
+            let bytes = count.checked_mul(4).ok_or("Frame allocation overflow")?;
+            let mut bgra = Vec::new();
+            bgra.try_reserve_exact(bytes)
+                .map_err(|e| format!("Frame allocation failed: {e}"))?;
+            for row in pixels.chunks(width as usize) {
+                check()?;
+                for p in row {
+                    bgra.extend_from_slice(&[
+                        still_byte(p[2]),
+                        still_byte(p[1]),
+                        still_byte(p[0]),
+                        255,
+                    ]);
+                }
+            }
+            let frame = GrabbedFrame {
+                width,
+                height,
+                bgra,
+            };
+            if format == CaptureOutputFormat::Jpeg {
+                let encoded = encode_jpeg(&frame, check)?;
+                check()?;
+                file.write_all(&encoded).map_err(|e| e.to_string())?;
+            } else {
+                use crate::media_pipeline::{
+                    color::rgb24_to_yuv420p, h264::RealH264Encoder, mp4::Mp4Writer,
+                };
+                let mut rgb = Vec::new();
+                rgb.try_reserve_exact(count.checked_mul(3).ok_or("RGB allocation overflow")?)
+                    .map_err(|e| format!("RGB allocation failed: {e}"))?;
+                for px in frame.bgra.chunks_exact(4) {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+                check()?;
+                let (y, u, v) = rgb24_to_yuv420p(&rgb, width as usize, height as usize)?;
+                let topology = crate::media_pipeline::active_topology(false);
+                let mut encoder = RealH264Encoder::new(width as usize, height as usize, 30, 8_000);
+                let (compressed, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, 0, true);
+                check()?;
+                let mut writer = Mp4Writer::create_with_file(
+                    path,
+                    file,
+                    width,
+                    height,
+                    30,
+                    &Default::default(),
+                    &[],
+                )?;
+                writer.set_video_config(encoder.avcc_record());
+                writer.write_video_sample(&compressed.avcc_sample, true)?;
+                writer.finish()?;
+                return Ok(());
+            }
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Write one grabbed picture as a PNG, enforcing a `.png` file extension.
 pub fn write_png(path: &Path, frame: &GrabbedFrame, screen: &str) -> R<()> {
     if CaptureOutputFormat::from_path(path)? != CaptureOutputFormat::Png {
@@ -1178,6 +1398,7 @@ pub fn write_png(path: &Path, frame: &GrabbedFrame, screen: &str) -> R<()> {
 /// extension, leaving no file behind if validation or encoding fails.
 pub fn write_capture_output(path: &Path, frame: &GrabbedFrame, screen: &str) -> R<&'static str> {
     let format = CaptureOutputFormat::from_path(path)?;
+    validate_still(format, frame.width, frame.height, 8, false)?;
     let write_bytes = |bytes: Vec<u8>| -> R<()> {
         if let Err(e) = std::fs::write(path, &bytes) {
             let _ = std::fs::remove_file(path);
@@ -1192,7 +1413,7 @@ pub fn write_capture_output(path: &Path, frame: &GrabbedFrame, screen: &str) -> 
         CaptureOutputFormat::Png => write_png(path, frame, screen)?,
         CaptureOutputFormat::Bmp => write_bytes(encode_bmp(frame))?,
         CaptureOutputFormat::Ppm => write_bytes(encode_ppm(frame))?,
-        CaptureOutputFormat::Jpeg => write_bytes(encode_jpeg(frame))?,
+        CaptureOutputFormat::Jpeg => write_bytes(encode_jpeg(frame, &|| Ok(()))?)?,
         CaptureOutputFormat::Mp4 => write_single_frame_mp4(path, frame)?,
     }
     Ok(format.name())
@@ -1379,12 +1600,16 @@ struct JpegBitWriter {
 }
 
 impl JpegBitWriter {
-    fn new(capacity: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(capacity),
+    fn new(capacity: usize) -> R<Self> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|e| format!("JPEG allocation failed: {e}"))?;
+        Ok(Self {
+            bytes,
             bit_buf: 0,
             bit_len: 0,
-        }
+        })
     }
 
     fn write_bits(&mut self, code: u16, len: u8) {
@@ -1488,7 +1713,7 @@ fn encode_jpeg_block(
 }
 
 /// Encode top-down BGRA as a genuine baseline YCbCr 4:4:4 JFIF JPEG.
-fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
+fn encode_jpeg(frame: &GrabbedFrame, check: &dyn Fn() -> R<()>) -> R<Vec<u8>> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let q_lum = scaled_quant_zigzag(&JPEG_STD_LUM_QUANT, 90);
@@ -1500,17 +1725,16 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
 
     let mut cos = [[0.0f64; 8]; 8];
     for u in 0..8 {
-        let alpha = if u == 0 {
-            (1.0f64 / 8.0).sqrt()
-        } else {
-            0.5
-        };
+        let alpha = if u == 0 { (1.0f64 / 8.0).sqrt() } else { 0.5 };
         for x in 0..8 {
-            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
+            cos[u][x] =
+                alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
         }
     }
 
-    let mut out = Vec::with_capacity((w * h).max(1024));
+    let mut out = Vec::new();
+    out.try_reserve_exact(1024)
+        .map_err(|e| format!("JPEG allocation failed: {e}"))?;
     // SOI
     out.extend_from_slice(&[0xFF, 0xD8]);
     // APP0 (JFIF)
@@ -1547,7 +1771,7 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
         0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00,
     ]);
 
-    let mut writer = JpegBitWriter::new(w * h);
+    let mut writer = JpegBitWriter::new(w.checked_mul(h).ok_or("JPEG dimensions overflow")?)?;
     let mut prev_y = 0i32;
     let mut prev_cb = 0i32;
     let mut prev_cr = 0i32;
@@ -1556,7 +1780,14 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
     let mut bcr = [0.0f64; 64];
 
     for mcu_y in (0..h).step_by(8) {
+        check()?;
         for mcu_x in (0..w).step_by(8) {
+            // Three 8x8 blocks emit fewer than 4 KiB even with maximum entropy
+            // category lengths and byte stuffing. Reserve before any bit pushes.
+            writer
+                .bytes
+                .try_reserve(4096)
+                .map_err(|e| format!("JPEG allocation failed: {e}"))?;
             for dy in 0..8 {
                 let sy = (mcu_y + dy).min(h - 1);
                 for dx in 0..8 {
@@ -1571,7 +1802,15 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
                     bcr[idx] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
                 }
             }
-            encode_jpeg_block(&by, &cos, &q_lum, &dc_lum, &ac_lum, &mut prev_y, &mut writer);
+            encode_jpeg_block(
+                &by,
+                &cos,
+                &q_lum,
+                &dc_lum,
+                &ac_lum,
+                &mut prev_y,
+                &mut writer,
+            );
             encode_jpeg_block(
                 &bcb,
                 &cos,
@@ -1593,10 +1832,18 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
         }
     }
     writer.flush_ones();
+    out.try_reserve(
+        writer
+            .bytes
+            .len()
+            .checked_add(2)
+            .ok_or("JPEG output size overflow")?,
+    )
+    .map_err(|e| format!("JPEG allocation failed: {e}"))?;
     out.extend_from_slice(&writer.bytes);
     // EOI
     out.extend_from_slice(&[0xFF, 0xD9]);
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2456,6 +2703,29 @@ fn truncate(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn still_geometry_refuses_silent_truncation() {
+        assert!(validate_still(CaptureOutputFormat::Jpeg, 65536, 1, 8, false).is_err());
+        assert!(validate_still(CaptureOutputFormat::Mp4, 65, 66, 8, false).is_err());
+        assert!(validate_still(CaptureOutputFormat::Mp4, 14, 66, 8, false).is_err());
+        assert!(validate_still(CaptureOutputFormat::Mp4, 16, 66, 8, false).is_ok());
+        assert!(validate_still(CaptureOutputFormat::Bmp, u32::MAX, 2, 8, false).is_err());
+        assert!(validate_still(CaptureOutputFormat::Jpeg, 2, 2, 16, false).is_err());
+        assert!(validate_still(CaptureOutputFormat::Ppm, 2, 2, 8, true).is_err());
+        assert!(validate_still(CaptureOutputFormat::Png, 2, 2, 16, true).is_ok());
+    }
+
+    #[test]
+    fn jpeg_encoder_honors_cancellation_before_work() {
+        let frame = GrabbedFrame {
+            width: 8,
+            height: 8,
+            bgra: vec![0; 8 * 8 * 4],
+        };
+        let result = encode_jpeg(&frame, &|| Err("cancelled".into()));
+        assert_eq!(result.unwrap_err(), "cancelled");
+    }
 
     fn dual_negative_mixed_dpi_displays() -> Vec<DisplayRecord> {
         vec![

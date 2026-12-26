@@ -755,6 +755,22 @@ impl LiveMarkerSession {
         self.segments.push(Segment { path, base_ms });
     }
 
+    /// Update the live session after its private media file has been published.
+    #[cfg(windows)]
+    pub fn retarget_recording(&mut self, output: &Path) -> R<()> {
+        if let Some(journal) = self.journal.as_mut() {
+            let destination = MarkerJournal::path_for(output);
+            disc_os_ffi::capture_win::publish_recording(&journal.path, &destination)
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            journal.path = destination;
+        }
+        self.output = Some(output.to_path_buf());
+        if let Some(segment) = self.segments.last_mut() {
+            segment.path = output.to_path_buf();
+        }
+        Ok(())
+    }
+
     /// Whether the active recording backend can rotate segments on demand.
     pub fn split_supported(&self) -> bool {
         self.split_supported
@@ -1276,6 +1292,15 @@ impl LiveSessionGuard {
         Self {
             session: Some(session),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn retarget_recording(&self, output: &Path) -> R<()> {
+        if let Some(session) = &self.session {
+            session.lock().map_err(|_| "The marker session is busy".to_owned())?
+                .retarget_recording(output)?;
+        }
+        Ok(())
     }
 
     /// Embed chapters, finalize the journal, clear `CURRENT`, and disarm the guard.

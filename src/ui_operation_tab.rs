@@ -3891,6 +3891,29 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "studio_compositor" {
+            let mut lines = Vec::new();
+            if resp["action"] == "render" {
+                push_wrapped(&mut lines, format!("Rendered: {}", resp["output"].as_str().unwrap_or("—")));
+                push_wrapped(&mut lines, format!("Scene: {}  ·  {} × {}  ·  {} layer(s)",
+                    resp["scene"].as_str().unwrap_or("—"),
+                    resp["width"].as_u64().unwrap_or(0), resp["height"].as_u64().unwrap_or(0),
+                    resp["layers"].as_u64().unwrap_or(0)));
+                if let Some(missing) = resp["sources_without_frames"].as_array() {
+                    push_wrapped(&mut lines, format!("Missing source frames: {}", missing.len()));
+                    for source in missing.iter().take(3) {
+                        push_wrapped(&mut lines, format!("Missing: {}", source.as_str().unwrap_or("unknown source")));
+                    }
+                }
+            } else {
+                push_wrapped(&mut lines, format!("Scene store: {}", resp["scene_store"].as_str().unwrap_or("—")));
+                push_wrapped(&mut lines, format!("Canvas: {} × {}  ·  {} output format(s)",
+                    resp["canvas"]["width"].as_u64().unwrap_or(0),
+                    resp["canvas"]["height"].as_u64().unwrap_or(0),
+                    resp["outputs"].as_array().map_or(0, Vec::len)));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4293,6 +4316,10 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "studio_compositor" {
+            if self.action == "status" {
+                fields.clear();
+            }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -7863,6 +7890,27 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn compositor_status_hides_sticky_render_fields_and_formats_missing_sources() {
+        let mut panel = OperationPanel::default();
+        panel.kind = "studio_compositor";
+        panel.action = "render";
+        panel.fields.insert("show_file".into(), "show.json".into());
+        panel.output = "still.png".into();
+        panel.height = "64".into();
+        assert!(panel.visible_fields().iter().any(|field| field.starts_with("height:")));
+        panel.action = "status";
+        assert!(panel.visible_fields().is_empty());
+        assert_eq!(serde_json::from_str::<OperationValue>(&panel.payload().unwrap()).unwrap(), serde_json::json!({"action":"status"}));
+        assert_eq!(panel.field("height"), "64");
+        let (lines, _) = operation_result_lines("studio_compositor", Some(&serde_json::json!({
+            "action":"render", "output":"still.png", "scene":"Main", "width":32,
+            "height":64, "layers":2, "sources_without_frames":["Missing Camera"]
+        })), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("Missing source frames: 1")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Missing Camera")), "{lines:?}");
+    }
+
     #[test]
     fn dvd_menu_controls_render_the_chosen_button_and_recover_from_invalid_input() {
         let _lock = crate::overrides::test_env_lock();

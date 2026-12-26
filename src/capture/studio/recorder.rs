@@ -225,6 +225,8 @@ pub struct LiveProgramAudioFrame {
 #[derive(Default)]
 pub struct LiveCaptureControl {
     pub scene: Option<String>,
+    /// Coalesced edits for the next picture. A style change is not a scene cut.
+    pub pending_styles: Option<super::scene::Scene>,
     pub pending_transition: Option<(String, u64)>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
     pub solo_tracks: std::collections::BTreeSet<u64>,
@@ -240,6 +242,27 @@ pub struct LiveCaptureControl {
     pub window_process: String,
     pub virtual_camera_frames: u64,
     pub virtual_camera_status: String,
+}
+
+impl LiveCaptureControl {
+    pub fn apply_layer_styles(&mut self, scenes: &mut super::scene::SceneSet) {
+        let Some(snapshot) = self.pending_styles.take() else { return };
+        // A pending scene switch reloads the complete saved set below.
+        if self.scene.is_some() {
+            return;
+        }
+        let Some(active) = scenes.active_scene_mut().filter(|s| s.name == snapshot.name) else {
+            return;
+        };
+        for (layer, edited) in active.layers.iter_mut().zip(snapshot.layers) {
+            if layer.name == edited.name && layer.source == edited.source {
+                layer.blend_mode = edited.blend_mode;
+                layer.rotation = edited.rotation;
+                layer.opacity = edited.opacity;
+                layer.filters = edited.filters;
+            }
+        }
+    }
 }
 
 /// Track one is the program bus. Additional inputs follow the visible
@@ -585,6 +608,8 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
+    #[cfg(windows)]
+    published: Option<Arc<Mutex<Option<PathBuf>>>>,
     /// RAII guard for the live chapter marker session of a recording whose
     /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
     markers: Option<live_chapter_markers::LiveSessionGuard>,
@@ -648,6 +673,8 @@ fn run(
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
     let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
+    #[cfg(windows)]
+    let published = recording.published;
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
     let trailing_markers = recording.markers;
@@ -894,6 +921,7 @@ fn run(
         }
         let (scene, pending_tr, tracks, solo_tracks) = if let Some(control) = &control {
             let mut control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
+            control.apply_layer_styles(session.scenes_mut());
             (
                 control.scene.take(),
                 control.pending_transition.take(),
@@ -1217,6 +1245,21 @@ fn run(
     // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
     // drops automatically, marking the session stopped and clearing `CURRENT`.
     session.finish()?;
+    #[cfg(windows)]
+    let output = if let Some(published) = published {
+        let output = published.lock()
+            .map_err(|_| "The recording publication lock failed".to_owned())?
+            .clone()
+            .ok_or_else(|| "The recording was not published".to_owned())?;
+        if let Some(markers) = trailing_markers.as_ref() {
+            markers.retarget_recording(&output)?;
+        }
+        if let Some(directory) = recording.output.parent() {
+            // Only an empty, privately created staging directory can go.
+            let _ = std::fs::remove_dir(directory);
+        }
+        output
+    } else { output };
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
@@ -1235,7 +1278,14 @@ fn run(
             "chapters": entries,
         });
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
-            let _ = std::fs::write(sidecar, text);
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(sidecar)
+            {
+                let _ = file.write_all(text.as_bytes());
+            }
         }
     }
     if let Some(guard) = trailing_markers {
@@ -1846,6 +1896,12 @@ fn mix_scene_audio(
 
 pub fn parse_color_source_bgra(id: &str) -> [u8; 4] {
     let trimmed = id.trim().trim_start_matches('#');
+    if trimmed.len() == 8 && trimmed.is_ascii() {
+        if let Ok(value) = u32::from_str_radix(trimmed, 16) {
+            let [r, g, b, a] = value.to_be_bytes();
+            return [b, g, r, a];
+        }
+    }
     if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&trimmed[0..2], 16),
@@ -3324,7 +3380,10 @@ impl AudioSource {
 /// platform's own encoder, which writes a real media file.
 #[cfg(windows)]
 struct Mp4Sink {
-    writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+    writer: Option<disc_os_ffi::capture_win::Mp4SinkWriter>,
+    staging: PathBuf,
+    destination: PathBuf,
+    published: Arc<Mutex<Option<PathBuf>>>,
     profile: super::encoder::EncoderProfile,
     width: usize,
     height: usize,
@@ -3349,6 +3408,9 @@ struct Mp4Sink {
 impl Mp4Sink {
     fn new(
         writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+        staging: PathBuf,
+        destination: PathBuf,
+        published: Arc<Mutex<Option<PathBuf>>>,
         profile: super::encoder::EncoderProfile,
         width: usize,
         height: usize,
@@ -3356,7 +3418,10 @@ impl Mp4Sink {
         cfr: bool,
     ) -> Self {
         Self {
-            writer,
+            writer: Some(writer),
+            staging,
+            destination,
+            published,
             profile,
             width,
             height,
@@ -3375,6 +3440,7 @@ impl Mp4Sink {
 #[cfg(windows)]
 impl PacketSink for Mp4Sink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        let writer = self.writer.as_mut().ok_or("Recording is already finalized")?;
         match packet.kind {
             // The config packet announces the codec; it carries no picture.
             PacketKind::Config => Ok(()),
@@ -3414,7 +3480,7 @@ impl PacketSink for Mp4Sink {
                     )
                 };
                 self.frame_index += 1;
-                self.writer.write_video(&self.picture, v_ts, v_dur)
+                writer.write_video(&self.picture, v_ts, v_dur)
             }
             PacketKind::Audio => {
                 // 16-bit stereo: four bytes per sample frame.
@@ -3423,7 +3489,7 @@ impl PacketSink for Mp4Sink {
                     return Ok(());
                 }
                 let (ts, dur) = audio_timing(self.audio_samples, sample_frames);
-                self.writer.write_audio(&packet.bytes, ts, dur)?;
+                writer.write_audio(&packet.bytes, ts, dur)?;
                 self.audio_samples += sample_frames;
                 Ok(())
             }
@@ -3431,16 +3497,56 @@ impl PacketSink for Mp4Sink {
     }
 
     fn finish(&mut self) -> R<()> {
-        self.writer.finalize()
+        // Release the platform file handle before attempting to move its URL.
+        if let Some(writer) = self.writer.take() {
+            writer.finalize()?;
+        } else {
+            return Err("Recording is already finalized".into());
+        }
+        let candidate = publish_recording_take(&self.staging, &self.destination)?;
+        *self.published.lock().map_err(|_| "The recording publication lock failed".to_owned())? =
+            Some(candidate);
+        Ok(())
     }
 
     fn request_keyframe(&mut self) {
-        let _ = self.writer.request_keyframe();
+        if let Some(writer) = &mut self.writer {
+            let _ = writer.request_keyframe();
+        }
     }
 
     fn set_paused_offset_ms(&mut self, offset_ms: u64) {
         self.paused_offset_ms = offset_ms;
     }
+}
+
+#[cfg(any(windows, test))]
+fn publish_recording_take(staging: &Path, destination: &Path) -> R<PathBuf> {
+    let directory = destination.parent().ok_or("The recording destination has no directory")?;
+    let name = destination.file_stem().and_then(|s| s.to_str());
+    let mut candidate = destination.to_path_buf();
+    let mut fallback = None;
+    for suffix in 0..1024 {
+        let journal = live_chapter_markers::MarkerJournal::path_for(&candidate);
+        if journal.symlink_metadata().is_err() {
+            match super::compositor::publish_media(staging, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || candidate.symlink_metadata().is_ok() => {}
+                Err(error) => return Err(format!("The recording could not be published: {error}")),
+            }
+        }
+        let stamped = fallback.get_or_insert_with(|| super::super::basic::plan_output_path(
+            directory, name, std::time::SystemTime::now(), "mp4",
+        ));
+        candidate = if suffix == 0 {
+            stamped.clone()
+        } else {
+            let stem = stamped.file_stem().unwrap_or_default().to_string_lossy();
+            directory.join(format!("{stem}-{}.mp4", suffix + 1))
+        };
+    }
+    Err("The recording could not reserve an available name".into())
 }
 
 /// Open the recording: the platform's own encoder writes the composited
@@ -3454,6 +3560,31 @@ impl PacketSink for Mp4Sink {
 /// A writer that will not take that combination falls back to the baseline
 /// codec at eight bits, and the change is recorded so the receipt keeps
 /// naming what was really used.
+#[cfg(any(windows, test))]
+fn private_recording_path(out_dir: &Path, name: &str) -> R<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || matches!(name, "." | "..") {
+        return Err("The recording name must be a single file name".into());
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
+    for _ in 0..1024 {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let dir = out_dir.join(format!(
+            ".recording-{}-{nonce}-{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir.join(format!("{name}.mp4"))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("The recording could not allocate a private directory".into())
+}
+
 #[cfg(windows)]
 fn open_recording(
     session: &mut StudioSession,
@@ -3517,6 +3648,7 @@ fn open_recording(
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
             output,
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+            published: None,
             markers: None,
         });
     }
@@ -3529,8 +3661,9 @@ fn open_recording(
     );
     let audio = settings::audio_tracks(settings, EngineMode::Studio);
     let cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
-    let (writer, profile, change) = match open_writer(&output, config.preference, &video, &audio) {
-        Ok(writer) => (writer, config.profile, None),
+    let staged = private_recording_path(out_dir, name)?;
+    let (writer, staging, profile, change) = match open_writer(&staged, config.preference, &video, &audio) {
+        Ok(writer) => (writer, staged, config.profile, None),
         Err(first) => {
             // The writer that refused already holds a stream it cannot use,
             // so a fresh one takes the baseline codec at eight bits.
@@ -3545,10 +3678,12 @@ fn open_recording(
             };
             video.codec = EncodeVideoCodec::H264;
             video.pixel_format = EncodePixelFormat::Nv12;
+            let fallback = private_recording_path(out_dir, name)?;
             let writer =
-                open_writer(&output, config.preference, &video, &audio).map_err(|_| first)?;
+                open_writer(&fallback, config.preference, &video, &audio).map_err(|_| first)?;
             (
                 writer,
+                fallback,
                 fallback_profile,
                 Some(CodecAdjustment::CarryPath {
                     asked: config.profile.codec,
@@ -3570,7 +3705,7 @@ fn open_recording(
         profile.pixel_format.label(),
     );
     let markers = live_chapter_markers::LiveMarkerSession::start(
-        output.clone(),
+        staging.clone(),
         live_settings,
     )?;
     live_chapter_markers::attach_pause_controller(&markers, pause);
@@ -3582,20 +3717,25 @@ fn open_recording(
             .lock()
             .map_err(|_| "The marker session is busy".to_owned())?;
         held.set_split_supported(false);
-        held.begin_segment(output.clone(), 0);
+        held.begin_segment(staging.clone(), 0);
     }
     live_chapter_markers::register(markers.clone());
+    let published = Arc::new(Mutex::new(None));
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
+            staging.clone(),
+            output,
+            published.clone(),
             profile,
             config.width as usize,
             config.height as usize,
             video.fps,
             cfr,
         )),
-        output,
+        output: staging,
         backend,
+        published: Some(published),
         markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
@@ -3777,6 +3917,54 @@ impl PacketSink for OwnedContainerSink {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_publication_preserves_each_take_and_interrupted_stage() {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join(format!(
+            "recording-publication-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let destination = dir.join("take.mp4");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut workers = Vec::new();
+        for index in 0..8u8 {
+            let stage = super::private_recording_path(&dir, "take").unwrap();
+            std::fs::write(&stage, [index; 32]).unwrap();
+            let destination = destination.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let final_path = super::publish_recording_take(&stage, &destination).unwrap();
+                (final_path, index)
+            }));
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for worker in workers {
+            let (path, index) = worker.join().unwrap();
+            assert!(paths.insert(path.clone()));
+            assert_eq!(std::fs::read(path).unwrap(), vec![index; 32]);
+        }
+        assert!(paths.contains(&destination));
+        let interrupted = super::private_recording_path(&dir, "take").unwrap();
+        std::fs::write(&interrupted, b"unfinished").unwrap();
+        assert_eq!(paths.len(), 8);
+        assert!(!paths.contains(&interrupted));
+        let fallback = super::private_recording_path(&dir, "take").unwrap();
+        assert_ne!(interrupted, fallback);
+        std::fs::write(&fallback, b"fallback").unwrap();
+        let published = super::publish_recording_take(&fallback, &destination).unwrap();
+        assert_eq!(std::fs::read(published).unwrap(), b"fallback");
+        assert_eq!(std::fs::read(interrupted).unwrap(), b"unfinished");
+        let orphan = dir.join("recovery.mp4");
+        let journal = live_chapter_markers::MarkerJournal::path_for(&orphan);
+        std::fs::write(&journal, b"recovery").unwrap();
+        let stage = super::private_recording_path(&dir, "recovery").unwrap();
+        std::fs::write(&stage, b"another take").unwrap();
+        assert_ne!(super::publish_recording_take(&stage, &orphan).unwrap(), orphan);
+        assert_eq!(std::fs::read(journal).unwrap(), b"recovery");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use super::*;
     use super::super::encoder::PacketKind;
 

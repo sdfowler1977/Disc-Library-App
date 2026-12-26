@@ -743,9 +743,13 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         .any(|(name, _, _)| *name == k);
     let wrapped_strict_op = is_operation && args.contains_key("input");
     if !wrapped_strict_op {
-        for r in schema["required"].as_array().unwrap() {
-            if x[r.as_str().unwrap()].is_null() {
-                return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
+        if let Some(required) = schema.get("required") {
+            let fields = required.as_array().ok_or((-32603, "Invalid required fields".into()))?;
+            for field in fields {
+                let name = field.as_str().ok_or((-32603, "Invalid required field".into()))?;
+                if x[name].is_null() {
+                    return Err((-32602, format!("Missing {name}")));
+                }
             }
         }
     }

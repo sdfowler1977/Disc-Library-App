@@ -1,13 +1,114 @@
-
 //! PNG output for --snapshot captures, with screen and capture-time metadata.
 use std::io::Write;
+
+fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+fn write_chunk<W: Write>(out: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    out.write_all(
+        &(u32::try_from(data.len()).map_err(|_| std::io::Error::other("PNG chunk too large"))?)
+            .to_be_bytes(),
+    )?;
+    out.write_all(kind)?;
+    out.write_all(data)?;
+    let crc = !crc_update(crc_update(!0, kind), data);
+    out.write_all(&crc.to_be_bytes())
+}
+
+/// Metadata-free PNG with bounded row and deflate-block storage.
+pub fn write_rgba<W: Write>(
+    out: &mut W,
+    width: u32,
+    height: u32,
+    depth: u8,
+    alpha: bool,
+    pixels: &[[f32; 4]],
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    if width == 0 || height == 0 || !matches!(depth, 8 | 16) {
+        return Err("Invalid PNG dimensions or depth".into());
+    }
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("PNG dimensions overflow")?;
+    if pixels.len() != count {
+        return Err("PNG pixel count does not match dimensions".into());
+    }
+    let channels = if alpha { 4usize } else { 3usize };
+    let row_len = (width as usize)
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul((depth / 8) as usize))
+        .and_then(|n| n.checked_add(1))
+        .ok_or("PNG row size overflow")?;
+    let mut row = Vec::new();
+    row.try_reserve_exact(row_len)
+        .map_err(|e| format!("PNG row allocation failed: {e}"))?;
+    out.write_all(b"\x89PNG\r\n\x1a\n")
+        .map_err(|e| e.to_string())?;
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = depth;
+    ihdr[9] = if alpha { 6 } else { 2 };
+    write_chunk(out, b"IHDR", &ihdr).map_err(|e| e.to_string())?;
+    write_chunk(out, b"IDAT", &[0x78, 0x01]).map_err(|e| e.to_string())?;
+    let (mut a, mut b) = (1u32, 0u32);
+    for y in 0..height as usize {
+        check()?;
+        row.clear();
+        row.push(0);
+        for pixel in &pixels[y * width as usize..(y + 1) * width as usize] {
+            for &component in &pixel[..channels] {
+                if depth == 8 {
+                    row.push((component.clamp(0.0, 1.0) * 255.0).round() as u8);
+                } else {
+                    row.extend_from_slice(
+                        &((component.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes(),
+                    );
+                }
+            }
+        }
+        for &byte in &row {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        for (i, part) in row.chunks(65535).enumerate() {
+            let final_block = y + 1 == height as usize && (i + 1) * 65535 >= row.len();
+            let len = part.len() as u16;
+            let mut block = [0u8; 65540];
+            block[0] = u8::from(final_block);
+            block[1..3].copy_from_slice(&len.to_le_bytes());
+            block[3..5].copy_from_slice(&(!len).to_le_bytes());
+            block[5..5 + part.len()].copy_from_slice(part);
+            write_chunk(out, b"IDAT", &block[..5 + part.len()]).map_err(|e| e.to_string())?;
+        }
+    }
+    write_chunk(out, b"IDAT", &((b << 16) | a).to_be_bytes()).map_err(|e| e.to_string())?;
+    write_chunk(out, b"IEND", &[]).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xffff_ffffu32;
     for &b in data {
         c ^= b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
     }
     !c
@@ -121,6 +222,18 @@ pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_png_is_deterministic_and_has_no_text_chunks() {
+        let pixels = [[1.0, 0.25, 0.0, 0.5]];
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        write_rgba(&mut first, 1, 1, 16, true, &pixels, &|| Ok(())).unwrap();
+        write_rgba(&mut second, 1, 1, 16, true, &pixels, &|| Ok(())).unwrap();
+        assert_eq!(first, second);
+        assert!(!first.windows(4).any(|part| part == b"tEXt"));
+        assert_eq!(&first[24..26], &[16, 6]);
+    }
 
     #[test]
     fn capture_metadata_has_screen_and_time_only() {

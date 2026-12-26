@@ -2218,3 +2218,71 @@ fn neutral_format_identifiers_and_legacy_alias_compatibility_across_cli_settings
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn compositor_live_activation_and_bridge_survive_unrelated_widget_drift() {
+    use disc_library::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_DOCUMENT_PATH, CAPTURE_STUDIO_SOURCE};
+    let dir = scratch("compositor-live");
+    let widgets = dir.join(CAPTURE_STUDIO_DOCUMENT_PATH);
+    fs::create_dir_all(widgets.parent().unwrap()).unwrap();
+    let mut declaration: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).unwrap();
+    declaration.as_object_mut().unwrap().remove("content_digest");
+    write_json(&widgets, &declaration);
+    let data = dir.join("collection.json");
+    write_json(&data, &json!({
+        "name": "Cards", "current_scene": "Program",
+        "sources":[
+            {"name":"Program","id":"scene","settings":{"width":64,"height":64,
+                "items":[{"name":"Card","rot":45.5,"opacity":0.25,"blend_mode":"add"}]}},
+            {"name":"Card","id":"color_source","settings":{"color":4278190335u64},
+             "filters":[{"id":"luma_key","name":"Key","settings":{"low":0.0,"high":0.1}}]}
+        ]
+    }));
+    scene_op(&dir, json!({"action":"import","path":data,"name":"Cards"}));
+    scene_op(&dir, json!({"action":"switch","collection":"Cards"}));
+    let store = dir.join("capture-scenes");
+    let persisted: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    let layer = &persisted["scenes"][0]["layers"][0];
+    assert_eq!(layer["rotation"], 45.5);
+    assert_eq!(layer["opacity"], 0.25);
+    assert_eq!(layer["blend_mode"], "add");
+    assert_eq!(layer["filters"][0]["kind"], "luma_key");
+    for flag in ["--studio-compositor", "--output-projector"] {
+        let result = process(&dir).current_dir(&dir).args([flag, r#"{"action":"status"}"#]).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let (_server, rpc) = Rpc::start_with_cwd(&dir, Some(&dir));
+    let tools = rpc.rpc("tools/list", json!({}));
+    let schema = |name: &str| tools["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == name).unwrap()["inputSchema"].clone();
+    assert_eq!(schema("studio_compositor")["oneOf"][0]["properties"]["height"]["minimum"], 1);
+    assert_eq!(schema("layer_style")["properties"]["filters"]["type"], "array");
+    let malformed = rpc.call("layer_style", json!({"layer":"Card","filters":"invalid","opacity":0.9}));
+    assert_eq!(malformed["isError"], true);
+    let status = rpc.call("studio_status", json!({}));
+    let current = &status["structuredContent"]["scene"]["scenes"][0]["layers"][0];
+    assert_eq!(current["opacity"], 0.25, "{status}");
+    assert_eq!(current["filters"][0]["kind"], "luma_key");
+    let path = dir.join("card.ppm");
+    let render = json!({"action":"render","show_file":store,"output":path});
+    let reply = rpc.call("studio_compositor", render.clone());
+    assert_eq!(reply["isError"], false, "{reply}");
+    let pixels = fs::read(&path).unwrap();
+    assert_eq!(&pixels[13..16], &[0, 0, 0]);
+    let mid = 13 + (32 * 64 + 32) * 3;
+    assert_eq!(&pixels[mid..mid + 3], &[64, 0, 0]);
+    let refusal = rpc.call("studio_compositor", json!({"input":render}));
+    assert_eq!(refusal["isError"], true);
+    assert_eq!(pixels, fs::read(&path).unwrap());
+    let style = rpc.call("layer_style", json!({"layer":"Card","opacity":0.5,"rotation":0,
+        "blend_mode":"normal","filters":[]}));
+    assert_eq!(style["isError"], false, "{style}");
+    let changed = dir.join("changed.ppm");
+    let reply = rpc.call("studio_compositor", json!({"input":{"action":"render","show_file":store,"output":changed}}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert!(fs::read(changed).unwrap().ends_with(&[128, 0, 0]));
+    assert_eq!(rpc.call("output_projector", json!({"action":"status"}))["isError"], false);
+    assert_eq!(rpc.call("studio_compositor", json!({"action":"status"}))["isError"], false);
+    drop(_server);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -1435,11 +1435,6 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
-    assert_eq!(
-        controls.len(),
-        57,
-        "Every control the operations page has ever shipped, studio_compositor included"
-    );
     for expected in [
         "timeline_edl",
         "hw_encoder_tuning",

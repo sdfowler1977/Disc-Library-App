@@ -3803,7 +3803,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "studio_compositor",
-        "Render a studio show to a still picture, or report the compositor's capabilities (action status or render, show_file, scene, output, sources_file, width, height)",
+        "Report compositor status or render a show or live scene set to a new output (show or show_file, scene, sources or sources_file, width, height, bit_depth, transparent, cancel_file)",
         "{}",
     ),
 ];

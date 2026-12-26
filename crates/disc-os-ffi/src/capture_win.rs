@@ -256,6 +256,7 @@ struct SizeI32 {
 extern "system" {
     fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
     fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    fn MoveFileW(from: *const u16, to: *const u16) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -1677,9 +1678,24 @@ pub struct Mp4SinkWriter {
 }
 
 fn wide_path(out: &std::path::Path) -> Vec<u16> {
-    let mut wide: Vec<u16> = out.to_string_lossy().encode_utf16().collect();
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = out.as_os_str().encode_wide().collect();
     wide.push(0);
-    return wide;
+    wide
+}
+
+/// Publish a completed private recording without replacing an existing take.
+/// MoveFileW has no replace flag; a competing destination creation makes this
+/// operation fail and the caller must select another name.
+pub fn publish_recording(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let from = wide_path(from);
+    let to = wide_path(to);
+    // SAFETY: both paths are terminated UTF-16 strings valid for this call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 impl Mp4SinkWriter {

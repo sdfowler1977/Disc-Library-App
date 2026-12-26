@@ -3505,6 +3505,11 @@ mod overrides;
 #[path = "../src/snapshot_png.rs"]
 mod snapshot_png;
 #[cfg(windows)]
+use disc_library::studio_compositor;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
+#[cfg(windows)]
 #[path = "../src/media.rs"]
 mod media;
 #[cfg(target_os = "linux")]
@@ -3619,9 +3624,8 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
+// The legacy footage decoder uses a shim for its other children and the
+// library's production HEVC tree for nested decoder modules.
 #[cfg(windows)]
 #[path = "support/legacy_footage_shim.rs"]
 mod legacy_footage;

@@ -271,20 +271,23 @@ impl Scene {
         let width = value
             .get("width")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no width"))? as u32;
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid width"))?;
         let height = value
             .get("height")
             .and_then(Value::as_u64)
-            .ok_or(format!("The scene '{name}' holds no height"))? as u32;
-        let layers = match value.get("layers").and_then(Value::as_array) {
-            Some(array) => {
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(format!("The scene '{name}' holds no valid height"))?;
+        let layers = match value.get("layers") {
+            Some(Value::Array(array)) => {
                 let mut out = Vec::with_capacity(array.len());
                 for layer_value in array {
                     out.push(Layer::from_json(layer_value, width, height)?);
                 }
                 out
             }
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => return Err(format!("The scene '{name}' layers must be an array")),
         };
         let scene = Self {
             name,
@@ -462,15 +465,16 @@ impl Layer {
                 .as_f64()
                 .ok_or(format!("The layer '{name}' rotation is not a number"))? as f32,
         };
-        let filters = match value.get("filters").and_then(Value::as_array) {
-            Some(array) => {
+        let filters = match value.get("filters") {
+            Some(Value::Array(array)) => {
                 let mut out = Vec::with_capacity(array.len());
                 for filter_value in array {
                     out.push(crate::studio_compositor::filter_from_json(filter_value)?);
                 }
                 out
             }
-            None => Vec::new(),
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => return Err(format!("The layer '{name}' filters must be an array")),
         };
         let layer = Self {
             name,
@@ -610,6 +614,25 @@ mod tests {
         assert!(!restored.scenes[0].layers[1].visible);
         assert_eq!(restored.scenes[0].layers[1].transform.y, -40);
         assert_eq!(restored.active, 1);
+    }
+
+    #[test]
+    fn layer_style_round_trips_and_rejects_malformed_filter_chain() {
+        let mut layer = Layer::full_canvas(
+            "Card",
+            SourceSpec { kind: SourceKind::Color, id: "card".into() },
+            64,
+            64,
+        );
+        layer.blend_mode = "add".into();
+        layer.opacity = 0.25;
+        layer.rotation = 45.5;
+        let stored = layer.to_json();
+        assert_eq!(Layer::from_json(&stored, 64, 64).unwrap(), layer);
+        let mut malformed = stored;
+        malformed["filters"] = json!("not an array");
+        assert!(Layer::from_json(&malformed, 64, 64)
+            .unwrap_err().contains("filters must be an array"));
     }
 
     #[test]

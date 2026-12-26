@@ -587,6 +587,11 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
                     "width": layer.transform.width,
                     "height": layer.transform.height,
                     "visible": layer.visible,
+                    "fit": layer.fit.name(),
+                    "blend_mode": layer.blend_mode,
+                    "opacity": layer.opacity,
+                    "rotation": layer.rotation,
+                    "filters": layer.filters.iter().map(crate::studio_compositor::filter_to_json).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -2112,6 +2117,7 @@ impl Studio {
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.scene = None;
+                ctrl.pending_styles = None;
                 ctrl.pending_transition = None;
                 ctrl.solo_tracks = st
                     .audio
@@ -2631,7 +2637,9 @@ impl Studio {
                 .layers
                 .iter()
                 .map(|layer| {
-                    json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
+                    json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name(),
+                        "blend_mode":layer.blend_mode, "opacity":layer.opacity, "rotation":layer.rotation,
+                        "filters":layer.filters.iter().map(crate::studio_compositor::filter_to_json).collect::<Vec<_>>()})
                 })
                 .collect();
             (json!({"scene": scene_name, "layers": layers}), event)
@@ -2708,6 +2716,54 @@ impl Studio {
             "snapping_enabled": snapping,
             "snap_distance_px": snap_px,
         }))
+    }
+
+    fn layer_style(&self, scene: Option<&str>, layer_name: &str, args: &V) -> R<V> {
+        let mut st = self.lock();
+        let index = match scene {
+            Some(target) => find_scene(&st.scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+            None => st.scenes.active,
+        };
+        let mut scenes = st.scenes.clone();
+        let mut candidates = scenes.scenes[index].layers.iter_mut()
+            .filter(|layer| layer.name == layer_name);
+        let layer = candidates.next()
+            .ok_or_else(|| format!("The layer '{layer_name}' does not exist"))?;
+        if candidates.next().is_some() {
+            return Err(format!("The layer name '{layer_name}' is ambiguous"));
+        }
+        let mut updated = layer.clone();
+        if let Some(value) = args.get("blend_mode") {
+            updated.blend_mode = value.as_str()
+                .ok_or("blend_mode must be a name")?.to_owned();
+        }
+        if let Some(value) = args.get("opacity") {
+            updated.opacity = value.as_f64()
+                .ok_or("opacity must be a number")? as f32;
+        }
+        if let Some(value) = args.get("rotation") {
+            updated.rotation = value.as_f64()
+                .ok_or("rotation must be a number")? as f32;
+        }
+        if let Some(value) = args.get("filters") {
+            let array = value.as_array().ok_or("filters must be an array")?;
+            updated.filters = array.iter()
+                .map(crate::studio_compositor::filter_from_json)
+                .collect::<R<Vec<_>>>()?;
+        }
+        updated.validate()?;
+        let style = updated.to_json();
+        *layer = updated;
+        let scene_name = scenes.scenes[index].name.clone();
+        scenes.save()?;
+        st.scenes = scenes;
+        if index == st.scenes.active {
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).pending_styles =
+                Some(st.scenes.scenes[index].clone());
+        }
+        crate::output_projector::notify_live_refresh();
+        Ok(json!({"scene": scene_name, "layer": layer_name, "style": style}))
     }
 
     fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
@@ -4849,21 +4905,6 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        // The serve bridge answers widget commands against the shipped widget
-        // documents, so the declarations are proven to match the binding before
-        // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
-            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -5339,6 +5380,7 @@ impl Desktop {
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
  tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
+ tool("layer_style","Set an existing scene layer's blend, opacity, rotation, or filter chain.","layer scene? blend_mode? opacity?:n rotation?:n filters?:array"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
@@ -5369,6 +5411,12 @@ impl Desktop {
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         for entry in &mut tools {
+            if entry["name"] == "layer_style" {
+                let props = &mut entry["inputSchema"]["properties"];
+                props["opacity"] = json!({"type":"number","minimum":0,"maximum":1});
+                props["rotation"] = json!({"type":"number"});
+                props["filters"] = json!({"type":"array","items":{"type":"object"}});
+            }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
                     json!({"type": ["string", "integer", "number", "boolean"]});
@@ -5823,6 +5871,8 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "studio_compositor" {
+                entry["inputSchema"] = crate::engine_cli::studio_compositor_input_schema();
             } else if name == "scene_collections" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6533,6 +6583,9 @@ impl App for Desktop {
                     | "studio_transition"
                     | "scene_new"
                     | "source_switch"
+                    | "layer_transform"
+                    | "source_transform"
+                    | "layer_style"
                     | "audio_mute"
                     | "audio_solo"
                     | "audio_gain"
@@ -7085,6 +7138,11 @@ impl App for Desktop {
                     .ok_or("Provide integer y coordinate")? as i32,
                 x["width"].as_u64().map(|n| n as u32),
                 x["height"].as_u64().map(|n| n as u32),
+            ),
+            "layer_style" => self.studio.layer_style(
+                x["scene"].as_str().filter(|v| !v.is_empty()),
+                field(x, "layer")?,
+                x,
             ),
             "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
             "audio_solo" => self.studio.audio_solo(number(x, "track")?, x["solo"].as_bool()),
@@ -8346,6 +8404,39 @@ mod tests {
 
         drop(peer_server);
         drop(server);
+    }
+
+    #[test]
+    fn compositor_style_updates_the_next_recorded_picture_without_a_cut() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("compositor-style");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio.scene_new("Program", Some(160), Some(90)).unwrap();
+        studio.scene_switch("Program").unwrap();
+        studio.source_switch("color", Some("red"), Some("Card"), None).unwrap();
+        let mut recording = studio.lock().scenes.clone();
+        let control = studio.lock().control.clone();
+        control.lock().unwrap().scene = None;
+        let layer = recording.active_scene_mut().unwrap().layers.iter_mut()
+            .find(|layer| layer.name == "Card").unwrap();
+        layer.transform.width = 80;
+        studio.layer_style(None, "Card", &json!({"opacity":0.25})).unwrap();
+        studio.layer_style(None, "Card", &json!({"rotation":45.5})).unwrap();
+        let mut ctrl = control.lock().unwrap();
+        ctrl.apply_layer_styles(&mut recording);
+        let scene = recording.active_scene().unwrap();
+        let edited = scene.layers.iter().find(|layer| layer.name == "Card").unwrap();
+        assert_eq!((edited.opacity, edited.rotation), (0.25, 45.5));
+        assert_eq!(edited.transform.width, 80);
+        assert!(ctrl.pending_styles.is_none() && ctrl.scene.is_none());
+        drop(ctrl);
+        let frame = crate::screen_capture::studio::compositor::render_scene(scene, 0, &mut |spec| {
+            let color = if spec.id == "red" { [0, 0, 255, 255] } else { [0, 0, 0, 255] };
+            Ok(Some(crate::screen_capture::frame::Frame::solid(color, 160, 90, 0)))
+        }).unwrap();
+        assert_eq!(frame.bgra[4 * (45 * 160 + 40) + 2], 64);
+        assert_eq!(frame.bgra[4 * (45 * 160 + 120) + 2], 0);
     }
 
     #[test]

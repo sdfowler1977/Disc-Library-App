@@ -17,7 +17,7 @@ use crate::projector_window::{projector_worker_count, run_row_bands, ProjectorPi
 use crate::screen_capture::basic::capture_dimensions;
 use crate::screen_capture::frame::Frame as StudioFrame;
 use crate::screen_capture::studio::compositor::render_scene;
-use crate::screen_capture::studio::recorder::DisplaySource;
+use crate::screen_capture::studio::recorder::{parse_color_source_bgra, DisplaySource};
 use crate::screen_capture::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use crate::screen_capture::studio::sources::{
     FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource,
@@ -36,41 +36,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// Parse a studio color source id (`#rrggbb`, `#rrggbbaa`, or named color)
-/// into BGRA bytes matching `capture/studio/recorder.rs`.
-fn parse_color_source_bgra(id: &str) -> [u8; 4] {
-    let trimmed = id.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return [b, g, r, 255];
-            }
-        } else if hex.len() == 8 {
-            if let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-                u8::from_str_radix(&hex[6..8], 16),
-            ) {
-                return [b, g, r, a];
-            }
-        }
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "red" => [32, 32, 220, 255],
-        "green" => [48, 196, 48, 255],
-        "blue" => [220, 96, 32, 255],
-        "cyan" => [220, 200, 32, 255],
-        "amber" | "yellow" => [32, 190, 240, 255],
-        "white" => [235, 235, 235, 255],
-        "black" => [12, 12, 12, 255],
-        _ => [32, 40, 56, 255],
-    }
-}
 
 /// Swap R and B channels (BGRA <-> RGBA) across bounded multicore CPU workers.
 fn swap_rb_with_workers(src: &[u8], workers: usize) -> Vec<u8> {
@@ -979,6 +944,13 @@ impl ProjectorFeed {
 mod feed_unit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn compositor_color_ids_keep_alpha_and_never_split_text_codepoints() {
+        assert_eq!(parse_color_source_bgra("#ff402080"), [32, 64, 255, 128]);
+        assert_eq!(parse_color_source_bgra("ff4020"), [32, 64, 255, 255]);
+        assert_eq!(parse_color_source_bgra("#f界00"), parse_color_source_bgra("unknown"));
+    }
 
     struct CountingSource {
         reads: Arc<AtomicUsize>,

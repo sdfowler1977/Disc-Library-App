@@ -722,6 +722,38 @@ pub fn unload_shared(name: &str) -> bool {
     ledger.unload(name)
 }
 
+/// Working buffers are pinned while their owner is using them. Treating
+/// them as LRU modules would let a concurrent load evict a live allocation.
+#[derive(Debug)]
+pub struct WorkingSet(u64);
+
+impl WorkingSet {
+    pub fn reserve(bytes: usize) -> Result<Self, String> {
+        let bytes = u64::try_from(bytes).map_err(|_| "Working set size overflow")?;
+        let fresh = measure();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        if bytes > ledger.headroom_system() {
+            return Err(format!("Memory budget has {} bytes available, requested {bytes}", ledger.headroom_system()));
+        }
+        // A physical allocation cannot be backed even in uncapped mode
+        // when it exceeds all remaining usable memory.
+        if fresh.system_available != 0 && bytes > fresh.system_available {
+            return Err(format!("Insufficient available memory for {bytes} bytes"));
+        }
+        ledger.working_bytes = ledger.working_bytes.checked_add(bytes)
+            .ok_or("Working set size overflow")?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for WorkingSet {
+    fn drop(&mut self) {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.working_bytes -= self.0;
+    }
+}
+
 /// Which budget bound a load that did not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetBinding {
@@ -860,6 +892,7 @@ pub struct BudgetStatus {
 /// ceilings in either mode.
 #[derive(Clone, Debug)]
 pub struct ResidencyLedger {
+    working_bytes: u64,
     policy: BudgetPolicy,
     entries: Vec<Entry>,
     tick: u64,
@@ -881,6 +914,7 @@ impl ResidencyLedger {
     /// Build an empty ledger under a policy.
     pub fn new(policy: BudgetPolicy) -> Self {
         Self {
+            working_bytes: 0,
             policy,
             entries: Vec::new(),
             tick: 0,
@@ -1018,7 +1052,7 @@ impl ResidencyLedger {
 
     /// Resident system memory.
     pub fn resident_system(&self) -> u64 {
-        self.entries.iter().map(|e| e.system_bytes).sum()
+        self.entries.iter().fold(self.working_bytes, |sum, entry| sum.saturating_add(entry.system_bytes))
     }
 
     /// Resident accelerator memory.

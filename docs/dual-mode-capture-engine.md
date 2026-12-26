@@ -14,7 +14,8 @@ One unified pure-Rust capture and broadcast engine with two operating modes—**
 | `src/capture/studio.rs` | `StudioSession`: scenes, sources, 16-bit `video_filters` grades, cached 16-bit `motion_graphics` lower-thirds, unified `LiveVsrUpscaler`, camera/mic effects, packet scheduler |
 | `src/capture/studio/scene.rs` | Scene ordering, transitions, activation, persistence |
 | `src/capture/studio/sources.rs` | Display, window, camera, media file, SRT listener, SDI, `SourceKind::NetworkStream` (live HLS/DASH/RTSP/MPEG-TS), and color sources |
-| `src/capture/studio/compositor.rs` | Layer fit, opacity, chroma key, opaque canvas compositing |
+| `src/capture/studio/compositor.rs` | Live layer adapters, show and scene selection, still export and no-replace publication |
+| `src/studio_compositor/surface.rs` | Shared floating-point surfaces, filter chains, transforms, alpha compositing and nested scenes |
 | `src/capture/studio/filters.rs` | Color and geometry filters over composed frames |
 | `src/capture/studio/effects.rs` | Deterministic hardware-agnostic camera and microphone effects |
 | `src/capture/studio/encoder.rs` | Encoder profile negotiation (`H.264`/`HEVC`/`AV1`, `NV12`/`P010`), encode receipts, packet scheduling |
@@ -25,6 +26,38 @@ One unified pure-Rust capture and broadcast engine with two operating modes—**
 | `src/stream_ingest.rs` | Pure-Rust Direct Stream Capture Engine (`--stream-ingest`, `[Stream URL]` GUI, Studio `NetworkStream`): HLS (RFC 8216 + AES-128-CBC + discontinuity episode auto-split + DRM refusal), MPEG-DASH (`<MPD>` + `<ContentProtection>` DRM refusal), RTSP/RTP (RFC 2326 + RFC 6184 H.264 FU-A/STAP-A + MPEG-TS), HTTP/UDP MPEG-TS (`TSC != 0` check + `DrmBlackFrameGuard`), and shared Movies/TV `media_organizer` filing |
 | `src/capture/upscale.rs` | Shared stateful `LiveVsrUpscaler` wired into Basic, Studio, and Direct Capture (`src/capture.rs`) |
 | `src/capture/engine.rs` | Unified handle driving Basic or Professional Studio sessions |
+
+## Studio compositor
+
+In **Operations → Studio compositor**, choose **Status** to find the live scene store. Choose **Render** to select a show, a scene and a new output path. The last render fields stay in the form when switching actions. Status ignores them. The same operations are available through the command line and the `studio_compositor` tool.
+
+```sh
+disc-library --studio-compositor status
+disc-library --studio-compositor render '{"show_file":"show.json","output":"card.png","transparent":true,"bit_depth":16}'
+```
+
+To try the command, save the following live scene set as `show.json`. A saved `capture-scenes` file uses the same structure. The active scene supplies its canvas unless you request a different final width or height.
+
+```json
+{
+  "active": 0,
+  "scenes": [{
+    "name": "Program", "width": 640, "height": 360,
+    "layers": [{
+      "name": "Card", "source": {"kind": "color", "id": "#e07028"},
+      "opacity": 0.75, "rotation": 15, "blend_mode": "normal", "filters": []
+    }]
+  }]
+}
+```
+
+The other supported show format, `scene-collection`, stores `format`, `name`, `profiles` and `scenes`. Its scenes have unique IDs and ordered `sources`, including references to nested scenes. It defaults to the first scene and a 1920 × 1080 canvas. Use `scene` to select an unambiguous name or show scene ID. The tool `layer_style` edits a named live layer's opacity, rotation, blend mode or ordered filters. An empty filter array clears the chain.
+
+Provide one of `show_file` and `show` (an inline object or JSON text). Optional `sources_file` or inline `sources` maps source IDs to objects such as `{"image":"plate.ppm"}` or `{"color":"#e07028ff"}`. Images are binary P6 with a declared maximum up to 65535. Hex RGB and RGBA accept two or four digits per channel. Explicit inputs override saved render preferences, including a saved file when an inline object is supplied. Tool calls accept direct fields or an `input` envelope.
+
+The result identifies missing visible sources, including nested sources, in `sources_without_frames`. When that list is nonempty, `partial` is true. Check it before using an export as a finished picture. Hidden and fully transparent layers do not require frames.
+
+PNG accepts transparency. PNG and PPM accept 8 or 16 bits per channel. BMP, JPEG and single-frame MP4 use 8 bits. JPEG dimensions must fit 16 bits and MP4 requires even extents from 16 through 65534 pixels. The compositor refuses existing destinations, including aliases of input media. Choose a fresh path for each take. To cancel an operation, name a currently absent `cancel_file` and create it to request cancellation. A cancellation or memory refusal leaves the destination unpublished. Standard and Performance enforce the active memory policy. YOLO lifts software limits while retaining allocation checks and format constraints.
 
 ## OS Boundary (`crates/disc-os-ffi`)
 

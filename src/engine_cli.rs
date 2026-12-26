@@ -1153,6 +1153,33 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "studio_compositor" => {
+            let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "render" => &["action", "show", "show_file", "scene", "output", "sources", "sources_file", "width", "height", "transparent", "bit_depth", "cancel_file"],
+                other => return Err(format!("Unknown studio_compositor action {other}")),
+            };
+            for (key, value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown studio_compositor field {key:?} for {action}"));
+                }
+                match key.as_str() {
+                    "width" | "height" if !value.as_u64().is_some_and(|n| n > 0 && n <= u32::MAX as u64) =>
+                        return Err(format!("studio_compositor.{key} must be a positive 32-bit integer")),
+                    "bit_depth" if !matches!(value.as_u64(), Some(8 | 16)) =>
+                        return Err("studio_compositor.bit_depth must be 8 or 16".into()),
+                    "transparent" if !value.is_boolean() =>
+                        return Err("studio_compositor.transparent must be a boolean".into()),
+                    "show_file" | "sources_file" | "output" | "cancel_file" if !value.as_str().is_some_and(|s| !s.trim().is_empty()) =>
+                        return Err(format!("studio_compositor.{key} must be a nonblank path")),
+                    "scene" if !value.is_string() => return Err("studio_compositor.scene must be text".into()),
+                    "show" if !value.is_object() && !value.is_string() => return Err("studio_compositor.show must be an object or JSON text".into()),
+                    "sources" if !value.is_object() => return Err("studio_compositor.sources must be an object".into()),
+                    _ => {}
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -3720,6 +3747,41 @@ fn warm_basis_name(basis: crate::recipe_history::WarmBasis) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositor_action_and_defaults_have_scoped_contracts() {
+        let status = operation_arguments("studio_compositor", &["status".into()]).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&status).unwrap(), json!({"action":"status"}));
+        assert!(operation_arguments("studio_compositor", &["render".into(), r#"{"output":"still.png"}"#.into()]).is_ok());
+        assert!(validate_strict_operation_fields("studio_compositor", &serde_json::from_value(json!({"action":"status", "width": 32})).unwrap()).is_err());
+        assert!(validate_strict_operation_fields("studio_compositor", &serde_json::from_value(json!({"action":"render", "width": 0})).unwrap()).is_err());
+        assert!(operation_defaults("studio_compositor", r#"{"width":"32"}"#).is_err());
+        assert!(operation_defaults("studio_compositor", r#"{"width":32}"#).is_ok());
+        let schema = studio_compositor_input_schema();
+        assert_eq!(schema["oneOf"][0]["properties"]["width"]["minimum"], 1);
+        assert_eq!(schema["oneOf"][0]["additionalProperties"], false);
+        assert_eq!(schema["oneOf"][0]["allOf"][0]["then"]["oneOf"].as_array().unwrap().len(), 2);
+        assert_eq!(schema["oneOf"][0]["allOf"][0]["then"]["not"]["required"], json!(["sources", "sources_file"]));
+        assert_eq!(schema["oneOf"][1]["properties"]["input"]["type"], json!(["object", "string"]));
+    }
+
+    #[test]
+    fn compositor_explicit_inline_sources_outrank_saved_files() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("compositor-saved-precedence");
+        settings_command(&["--settings-set".into(),
+            r#"studio_compositor={"show_file":"missing-show.json","sources_file":"missing-sources.json","width":32}"#.into()]).unwrap();
+        let status = operation_input("studio_compositor", r#"{"action":"status"}"#, false).unwrap();
+        assert_eq!(status, json!({"action":"status"}));
+        let input = json!({"action":"render", "show": {}, "sources": {}, "output":"still.png"}).to_string();
+        let render = operation_input("studio_compositor", &input, false).unwrap();
+        assert!(render.get("show_file").is_none(), "{render}");
+        assert!(render.get("sources_file").is_none(), "{render}");
+        assert_eq!(render["width"], 32);
+        let gui = operation_input("studio_compositor", &input, true).unwrap();
+        assert!(gui.get("show_file").is_none(), "{gui}");
+        assert!(gui.get("sources_file").is_none(), "{gui}");
+    }
     use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
     use crate::batch_queue::{BatchQueue, Origin};
     use crate::bdmv_reader::tests::{
@@ -4945,6 +5007,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
+            | "studio_compositor"
             | "disc_mastering"
             | "whep_studio"
     ) {
@@ -4968,6 +5031,53 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         }
     }
     Ok(Value::Object(values).to_string())
+}
+
+pub(crate) fn studio_compositor_input_schema() -> Value {
+    let direct = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "action": {"type": "string", "enum": ["status", "render"]},
+            "show": {"type": ["object", "string"]},
+            "show_file": {"type": "string", "minLength": 1},
+            "scene": {"type": "string"},
+            "output": {"type": "string", "minLength": 1},
+            "sources": {"type": "object"},
+            "sources_file": {"type": "string", "minLength": 1},
+            "width": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+            "height": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+            "transparent": {"type": "boolean"},
+            "bit_depth": {"type": "integer", "enum": [8, 16]},
+            "cancel_file": {"type": "string", "minLength": 1}
+        },
+        "allOf": [{
+            "if": {"properties": {"action": {"const": "render"}}, "required": ["action"]},
+            "then": {"required": ["output"], "oneOf": [
+                {"required": ["show"], "not": {"required": ["show_file"]}},
+                {"required": ["show_file"], "not": {"required": ["show"]}}
+            ], "not": {"required": ["sources", "sources_file"]}},
+            "else": {"properties": {"action": {"const": "status"}},
+                "not": {"anyOf": [
+                    {"required": ["show"]}, {"required": ["show_file"]}, {"required": ["scene"]},
+                    {"required": ["output"]}, {"required": ["sources"]}, {"required": ["sources_file"]},
+                    {"required": ["width"]}, {"required": ["height"]}, {"required": ["transparent"]},
+                    {"required": ["bit_depth"]}, {"required": ["cancel_file"]}
+                ]}}
+        }]
+    });
+    // Expose the same field definitions to flat tool consumers and to clients
+    // which negotiate the full JSON Schema, including the legacy envelope.
+    let mut fields = direct["properties"].clone();
+    fields["input"] = json!({"type": ["object", "string"], "oneOf": [direct, {"type": "string", "minLength": 1}]});
+    json!({
+        "type":"object", "required": [], "additionalProperties": false,
+        "properties": fields,
+        "oneOf": [direct, {
+            "type": "object", "additionalProperties": false, "required": ["input"],
+            "properties": {"input": fields["input"]}
+        }]
+    })
 }
 
 pub fn operation_name(flag: &str) -> Option<&'static str> {
@@ -5389,13 +5499,27 @@ fn operation_defaults_inner(
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
     if name == "studio_compositor" {
-        // A saved default may hold the show, the source frames and the canvas
-        // size; the action, the scene and the output belong to the request.
+        // Saved preferences are a render profile. Validate at write time so
+        // malformed values cannot poison a later unrelated status request.
         reject_unknown_fields(
             &Value::Object(values.clone()),
             "studio_compositor",
             &["show_file", "sources_file", "width", "height"],
         )?;
+        for key in ["show_file", "sources_file"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_str().is_some_and(|path| !path.trim().is_empty()) {
+                    return Err(format!("studio_compositor.{key} must be a nonblank path"));
+                }
+            }
+        }
+        for key in ["width", "height"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_u64().is_some_and(|size| size > 0 && size <= u32::MAX as u64) {
+                    return Err(format!("studio_compositor.{key} must be a positive 32-bit integer"));
+                }
+            }
+        }
     }
     if name == "network_delivery" {
         for key in values.keys() {
@@ -5656,6 +5780,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
+            | "studio_compositor"
             | "whep_studio"
             | "audio_loudness"
             | "audio_mastering"
@@ -5690,7 +5815,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "studio_compositor") {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
@@ -5738,7 +5863,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     // The streaming_outputs setting stores the operation's own state document
     // rather than request fields, so the state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
-    if origin != Origin::BuiltInDefault && name != "streaming_outputs" {
+    if origin != Origin::BuiltInDefault && name != "streaming_outputs"
+        && !(name == "studio_compositor"
+            && fields.get("action").or_else(|| explicit.get("action"))
+                .and_then(Value::as_str).unwrap_or("status") == "status") {
         let saved = defaults.to_json();
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
@@ -5787,6 +5915,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if name == "studio_compositor" {
+            if explicit.get("action").and_then(Value::as_str).unwrap_or("status") == "render" ||
+                (gui && fields.get("action").and_then(Value::as_str) == Some("render")) {
+                for (key, value) in saved_map {
+                    if (key == "show_file" && (fields.contains_key("show") || explicit.contains_key("show"))) ||
+                       (key == "sources_file" && (fields.contains_key("sources") || explicit.contains_key("sources"))) {
+                        continue;
+                    }
+                    if !fields.contains_key(&key) && !named_request_keys.contains(&key) && !explicit.contains_key(&key) {
+                        fields.insert(key, value);
+                    }
+                }
+            }
         } else if gui && name == "restore_presets" {
             for (k, v) in saved_map {
                 if !named_request_keys.iter().any(|named| named == &k) {
@@ -7020,7 +7161,22 @@ fn push_collection_item_layers(
                 .map(str::to_owned)
         })
     };
-    let source_id = if kind == "network_stream" {
+    let source_id = if kind == "color" && item.settings.get("color").is_some() {
+        // The interchange integer packs red in the least significant byte.
+        let value = &item.settings["color"];
+        if let Some(text) = value.as_str() {
+            text.to_owned()
+        } else {
+            let packed = value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("Invalid colour for {:?}", item.name))?;
+            let [r, g, b, a] = packed.to_le_bytes();
+            if a == 255 {
+                format!("#{r:02x}{g:02x}{b:02x}")
+            } else {
+                format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+            }
+        }
+    } else if kind == "network_stream" {
         setting_str(&["url", "stream_url", "input", "path"])
             .or_else(|| {
                 item.source_id
@@ -7066,7 +7222,7 @@ fn push_collection_item_layers(
                     .as_deref()
                     .unwrap_or(&filter.name)
                     .to_ascii_lowercase();
-                if !id.contains("chroma") {
+                if !id.contains("chroma") || (id == "chroma_key" && filter.settings.contains_key("key")) {
                     return None;
                 }
                 let color = filter
@@ -7127,7 +7283,8 @@ fn push_collection_item_layers(
                     .as_deref()
                     .unwrap_or(&filter.name)
                     .to_ascii_lowercase();
-                if !id.contains("color_correction") && !id.contains("color_filter") {
+                if (!id.contains("color_correction") && !id.contains("color_filter"))
+                    || (id == "color_correction" && filter.settings.contains_key("hue_degrees")) {
                     return None;
                 }
                 let brightness = filter
@@ -7163,6 +7320,27 @@ fn push_collection_item_layers(
             })
         })
         .unwrap_or(Value::Null);
+    let blend_mode = item.item_preserved.get("blend_mode")
+        .or_else(|| item.preserved.get("blend_mode"))
+        .or_else(|| item.settings.get("blend_mode"))
+        .and_then(Value::as_str).unwrap_or("normal");
+    let mut filters = Vec::new();
+    for filter in item.filters.iter().filter(|filter| filter.enabled) {
+        let kind = filter.filter_id.as_deref().unwrap_or(&filter.name);
+        // Legacy keys and grades already use the live fields above. Retain
+        // foreign filter records in the editable collection for round trip.
+        match kind {
+            "chroma_key" if filter.settings.contains_key("key") => {}
+            "color_correction" if filter.settings.contains_key("hue_degrees") => {}
+            "luma_key" | "lut3d" | "crop_pad" | "sharpen" | "scale" => {}
+            _ => continue,
+        }
+        let mut value = filter.settings.clone();
+        value.insert("kind".into(), json!(kind));
+        let parsed = crate::studio_compositor::filter_from_json(&Value::Object(value))
+            .map_err(|error| format!("Collection item {:?} filter {:?}: {error}", item.name, filter.name))?;
+        filters.push(crate::studio_compositor::filter_to_json(&parsed));
+    }
     layers.push(serde_json::json!({
         "name": item.name,
         "source": {"kind": kind, "id": source_id},
@@ -7174,6 +7352,10 @@ fn push_collection_item_layers(
         "fit": fit,
         "chroma_key": chroma_key,
         "color": color,
+        "rotation": item.rotation,
+        "opacity": item.opacity,
+        "blend_mode": blend_mode,
+        "filters": filters,
     }));
     Ok(())
 }

@@ -8,13 +8,10 @@
 //! process; a caller supplies the frames of its live sources through
 //! [`FrameProvider`] and supplies the audio through [`MixInput`] values.
 //!
-//! The picture side works in RGBA8. A frame may also be carried as BGRA8, as
-//! BT.709 full-range 4:4:4 or as BT.709 full-range 4:2:0; the compositor
-//! converts a frame to RGBA on entry, and a YUV frame has no alpha channel, so
-//! a source that carries one is opaque.
-//!
-//! The module is self-contained: it names no module of the crate and uses only
-//! the standard library and the crate's own JSON dependency.
+//! The surface renderer retains float samples until the output boundary.
+//! The frame API continues to carry RGBA, BGRA and both YUV layouts.
+
+pub mod surface;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -637,7 +634,7 @@ impl Lut3d {
         if size < 2 {
             return Err(format!("a cube of size {size} holds no room for an entry"));
         }
-        let wanted = (size as usize) * (size as usize) * (size as usize);
+        let wanted = (size as usize).checked_pow(3).ok_or("Cube dimensions overflow")?;
         if entries.len() != wanted {
             return Err(format!(
                 "the cube file holds {} entries, its size needs {wanted}",
@@ -1620,6 +1617,10 @@ pub trait FrameProvider {
     /// The frame the source shows now, or nothing when the source has none to
     /// show.
     fn frame_for(&mut self, source: &Source) -> Option<Frame>;
+
+    fn surface_for(&mut self, work: &surface::Render, source: &Source) -> R<Option<surface::Surface>> {
+        self.frame_for(source).map(|frame| surface::Surface::from_frame(work, &frame)).transpose()
+    }
 }
 
 /// A provider that holds the frames it is given, keyed by the name of the
@@ -1652,6 +1653,10 @@ impl StaticFrames {
 impl FrameProvider for StaticFrames {
     fn frame_for(&mut self, source: &Source) -> Option<Frame> {
         self.frames.get(&source.id).cloned()
+    }
+
+    fn surface_for(&mut self, work: &surface::Render, source: &Source) -> R<Option<surface::Surface>> {
+        self.get(&source.id).map(|frame| surface::Surface::from_frame(work, frame)).transpose()
     }
 }
 
@@ -1735,8 +1740,14 @@ impl Compositor {
 
     /// The picture of the named scene.
     pub fn render_scene(&self, id: &str, provider: &mut dyn FrameProvider) -> R<Frame> {
-        let mut stack = Vec::new();
-        self.render_scene_inner(id, provider, &mut stack)
+        let index = self.scenes.iter().position(|scene| scene.id == id)
+            .ok_or_else(|| format!("the show holds no scene named {id}"))?;
+        let work = surface::Render::new(None);
+        let (canvas, _) = surface::compose(
+            &work, &self.scenes, index, self.width, self.height, false,
+            |source| provider.surface_for(&work, source),
+        )?;
+        Frame::from_rgba(self.width, self.height, canvas.bytes(&work, false)?)
     }
 
     /// The picture shown in the preview.
@@ -1755,58 +1766,6 @@ impl Compositor {
             .as_deref()
             .ok_or("no scene is shown in the program")?;
         self.render_scene(id, provider)
-    }
-
-    /// The picture of a scene, with the scenes it holds watched for a scene
-    /// that holds itself.
-    fn render_scene_inner(
-        &self,
-        id: &str,
-        provider: &mut dyn FrameProvider,
-        stack: &mut Vec<String>,
-    ) -> R<Frame> {
-        let scene = self
-            .scene(id)
-            .ok_or_else(|| format!("the show holds no scene named {id}"))?;
-        if stack.iter().any(|held| held == id) {
-            return Err(format!("the scene {id} holds itself"));
-        }
-        stack.push(id.to_string());
-        let mut canvas = Frame::solid(self.width, self.height, PixelFormat::Rgba8, Rgb::BLACK);
-        for source in &scene.sources {
-            if !source.visible {
-                continue;
-            }
-            let Some(layer) = self.layer_frame(source, provider, stack)? else {
-                continue;
-            };
-            composite(&mut canvas, &layer, source);
-        }
-        stack.pop();
-        Ok(canvas)
-    }
-
-    /// The picture of one source, after its filters and its transform.
-    fn layer_frame(
-        &self,
-        source: &Source,
-        provider: &mut dyn FrameProvider,
-        stack: &mut Vec<String>,
-    ) -> R<Option<Frame>> {
-        let frame = match &source.content {
-            SourceContent::Color(colour) => {
-                Frame::solid(self.width, self.height, PixelFormat::Rgba8, *colour)
-            }
-            SourceContent::Scene(scene_id) => self.render_scene_inner(scene_id, provider, stack)?,
-            SourceContent::External => match provider.frame_for(source) {
-                Some(frame) => frame,
-                None => return Ok(None),
-            },
-        };
-        let mut frame = frame;
-        apply_filters(&mut frame, &source.filters)?;
-        let placed = apply_transform(&frame, &source.transform)?;
-        Ok(Some(placed))
     }
 }
 
@@ -1872,44 +1831,6 @@ fn rotate_pixels(pixels: &[u8], width: u32, height: u32, degrees: f32) -> R<Vec<
     Ok(out)
 }
 
-/// Draws a source over the canvas, at the place its transform puts it.
-fn composite(canvas: &mut Frame, layer: &Frame, source: &Source) {
-    let (offset_x, offset_y) = source.transform.bounds.offset(
-        (canvas.width, canvas.height),
-        (layer.width, layer.height),
-    );
-    let offset_x = offset_x + source.transform.position.x.round() as i32;
-    let offset_y = offset_y + source.transform.position.y.round() as i32;
-    let pixels = layer.to_rgba();
-    for y in 0..layer.height as i32 {
-        let canvas_y = offset_y + y;
-        if canvas_y < 0 || canvas_y >= canvas.height as i32 {
-            continue;
-        }
-        for x in 0..layer.width as i32 {
-            let canvas_x = offset_x + x;
-            if canvas_x < 0 || canvas_x >= canvas.width as i32 {
-                continue;
-            }
-            let source_at = (y as usize * layer.width as usize + x as usize) * 4;
-            let above = [
-                pixels[source_at],
-                pixels[source_at + 1],
-                pixels[source_at + 2],
-                pixels[source_at + 3],
-            ];
-            let canvas_at = (canvas_y as usize * canvas.width as usize + canvas_x as usize) * 4;
-            let below = [
-                canvas.data[canvas_at],
-                canvas.data[canvas_at + 1],
-                canvas.data[canvas_at + 2],
-                canvas.data[canvas_at + 3],
-            ];
-            let out = blend_pixel(below, above, source.blend_mode, source.opacity);
-            canvas.data[canvas_at..canvas_at + 4].copy_from_slice(&out);
-        }
-    }
-}
 
 /// The kind of change of scene.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3639,7 +3560,11 @@ impl SceneCollection {
     pub fn from_json(text: &str) -> R<SceneCollection> {
         let value: serde_json::Value = serde_json::from_str(text)
             .map_err(|error| format!("the show is not a JSON document: {error}"))?;
-        let format = json_string(&value, "format")?;
+        Self::from_value(&value)
+    }
+
+    pub fn from_value(value: &serde_json::Value) -> R<SceneCollection> {
+        let format = json_string(value, "format")?;
         if format != COLLECTION_FORMAT {
             return Err(format!(
                 "the document holds the format {format}, and this store reads {COLLECTION_FORMAT}"
@@ -4186,6 +4111,7 @@ fn json_f32(value: &serde_json::Value, key: &str) -> R<f32> {
     field
         .as_f64()
         .map(|number| number as f32)
+        .filter(|number| number.is_finite())
         .ok_or_else(|| format!("the field {key} is not a number"))
 }
 
@@ -4223,6 +4149,7 @@ fn json_f32_at(value: &serde_json::Value, index: usize, what: &str) -> R<f32> {
     list.get(index)
         .and_then(|entry| entry.as_f64())
         .map(|number| number as f32)
+        .filter(|number| number.is_finite())
         .ok_or_else(|| format!("{what} holds no number at the place {index}"))
 }
 
@@ -4259,15 +4186,14 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> R<()> {
         .unwrap_or(0);
     let temp = parent.join(format!(".{name}.{sequence}.{stamp}.part"));
     {
-        let mut file = File::create(&temp).map_err(|error| {
+        let mut file = File::create_new(&temp).map_err(|error| {
             format!("the file {} could not be created: {error}", temp.display())
         })?;
-        file.write_all(bytes).map_err(|error| {
-            format!("the file {} could not be written: {error}", temp.display())
-        })?;
-        file.sync_all().map_err(|error| {
-            format!("the file {} could not be flushed: {error}", temp.display())
-        })?;
+        if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(format!("the file {} could not be saved: {error}", temp.display()));
+        }
     }
     fs::rename(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);

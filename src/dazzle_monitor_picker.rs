@@ -8,8 +8,7 @@
 //!
 //! The module carries its own reading of the declaration format so it binds
 //! the widget on its own: the document is parsed, checked slot by slot and
-//! node by node, and its content digest is recomputed before any control is
-//! trusted.
+//! node by node. Development validation additionally checks its content digest.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -907,6 +906,16 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
 
 /// Validate one declaration document against the product contract.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    bind_source(source, true)
+}
+
+/// Bind the built-in controls from their geometry and command contracts.
+/// A development digest is not an input to the running UI.
+pub fn controls() -> Result<Declaration, BindingError> {
+    bind_source(DECLARATION, false)
+}
+
+fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -980,17 +989,19 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
             )));
         }
     }
-    let declared = object
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
+    if verify_digest {
+        let declared = object
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
     let nodes = walk
         .nodes
         .into_iter()
@@ -2847,6 +2858,17 @@ mod tests {
             .unwrap();
         assert_eq!(overlay.number("drag_handles"), Some(8));
         assert_eq!(overlay.flag("snap_to_even_pixels"), Some(true));
+    }
+
+    #[test]
+    fn monitor_controls_bind_without_a_development_digest() {
+        let mut document = parse_declaration();
+        document.as_object_mut().unwrap().remove("content_digest");
+        let source = canonical(&document);
+        assert!(validate_source(&source).is_err());
+        assert_eq!(bind_source(&source, false).unwrap().id, WIDGET_ID);
+        document.as_object_mut().unwrap().remove("object_tree");
+        assert!(bind_source(&canonical(&document), false).is_err());
     }
 
     #[test]

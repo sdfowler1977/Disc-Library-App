@@ -1,146 +1,123 @@
-//! Scene rendering: every visible layer, bottom-to-top, through its filters,
-//! its transform box and a blend onto the canvas.
-//!
-//! The renderer takes a resolver closure instead of owning sources, so the
-//! whole compositor runs against mock frames in tests and against live
-//! hardware in the engine. A layer whose source has no frame ready is
-//! skipped, never fatal; a resolver error propagates so the engine can
-//! decide whether the session survives it.
-//!
-//! The picture work a layer asks for beyond the engine's own key and colour
-//! filters - luma keys, 3D LUTs, crop and pad, sharpen, scale, turns about
-//! the centre, blend modes and opacity - is the compositor module's work:
-//! the layer's filter chain and turn run through it, and a layer that is not
-//! laid over normally is blended through its pixels. A layer that holds none
-//! of it takes the engine's own path, unchanged.
-
-use serde_json::{json, Value};
-
-use super::super::frame::{blend_over, Frame, R};
-use super::filters::{apply_chroma_key, apply_color_correction, fit_frame};
-use super::scene::{Layer, Scene};
-use super::sources::SourceSpec;
-use crate::capture_select::{write_capture_output, GrabbedFrame};
+//! Live, projector and still output share one floating-point layer pipeline.
+//! Resolution is lazy: invisible and unused media never need a frame.
+use super::super::frame::{Frame, R};
+use super::filters::FitMode;
+use super::scene::{Layer, Scene, SceneSet};
+use super::sources::{SourceKind, SourceSpec};
+use crate::capture_select::{encode_still, validate_still, CaptureOutputFormat as Format};
 use crate::studio_compositor::{
-    apply_filters, apply_transform, blend_pixel, BlendMode, COLLECTION_FORMAT, Compositor,
-    Frame as ShowFrame, PixelFormat, Rgb, Scene as ShowScene, SceneCollection, SourceContent,
-    StaticFrames, Transform as ShowTransform, Vec2,
+    surface::{self, Pixel, Render, Surface},
+    BlendMode, Rgb, SceneCollection, COLLECTION_FORMAT,
 };
+use disc_library::memory_budget::WorkingSet;
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 
-/// Resolve one layer's source frame. `Ok(None)` means "no frame right now"
-/// and skips the layer; `Err` propagates out of the render.
 pub type Resolver<'a> = &'a mut dyn FnMut(&SourceSpec) -> R<Option<Frame>>;
 
-/// Render the active scene at `pts_ms`. Layers are drawn in order - the first
-/// is the backdrop, the last is on top - each one keyed, colour-corrected,
-/// fitted into its transform box and blended over what is already there.
 pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
-    // The canvas is opaque black: it is the finished picture, and a gap
-    // between layers is a black gap, never a transparent hole.
-    let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
-    for layer in &scene.layers {
-        render_layer(&mut canvas, layer, resolve)?;
-    }
-    Ok(canvas)
-}
-
-/// Draw one layer onto the canvas. Returns whether the layer contributed.
-fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool> {
-    if !layer.visible {
-        return Ok(false);
-    }
-    let Some(mut frame) = resolve(&layer.source)? else {
-        return Ok(false);
-    };
-    if frame.width == 0 || frame.height == 0 {
-        return Ok(false);
-    }
-    if let Some(key) = &layer.chroma_key {
-        apply_chroma_key(&mut frame, key);
-    }
-    if let Some(color) = &layer.color {
-        apply_color_correction(&mut frame, color);
-    }
-    // The compositor module's filter chain runs on the picture before it is
-    // placed: luma keys, 3D LUTs, crop and pad, sharpen, scale.
-    if !layer.filters.is_empty() {
-        let mut picture = to_show_frame(&frame)?;
-        apply_filters(&mut picture, &layer.filters)?;
-        frame = from_show_frame(&picture, frame.pts_ms)?;
-    }
-    frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
-    // A turn about the centre happens after the fit, on the fitted picture.
-    if layer.rotation != 0.0 {
-        let picture = to_show_frame(&frame)?;
-        let turn = ShowTransform {
-            scale: Vec2::new(1.0, 1.0),
-            rotation_degrees: layer.rotation,
-            ..ShowTransform::default()
+    let work = Render::new(None);
+    let (canvas, _) = live_surface(&work, scene, false, |spec| {
+        let Some(frame) = resolve(spec)? else {
+            return Ok(None);
         };
-        let turned = apply_transform(&picture, &turn)?;
-        frame = from_show_frame(&turned, frame.pts_ms)?;
-    }
-    let blend = BlendMode::parse(&layer.blend_mode).ok_or_else(|| {
-        format!(
-            "The layer '{}' names an unknown blend: {}",
-            layer.name, layer.blend_mode
-        )
+        if frame.width == 0 || frame.height == 0 {
+            return Ok(None);
+        }
+        let mut image = Surface::new(&work, frame.width, frame.height, [0.; 4])?;
+        if frame.bgra.len() != image.pixels.len() * 4 {
+            return Err("Live source pixel count mismatch".into());
+        }
+        work.tiles(&mut image.pixels, |i, p| {
+            let px = &frame.bgra[i * 4..][..4];
+            *p = [px[2], px[1], px[0], px[3]].map(|v| v as f32 / 255.);
+        })?;
+        Ok(Some(image))
     })?;
-    if blend == BlendMode::Normal && layer.opacity == 1.0 {
-        blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
-    } else {
-        blend_on(canvas, &frame, layer.transform.x, layer.transform.y, blend, layer.opacity);
-    }
-    Ok(true)
+    Frame::from_bgra(
+        scene.width,
+        scene.height,
+        pts_ms,
+        canvas.bytes(&work, true)?,
+    )
 }
 
-/// Lay a picture over the canvas through a blend mode and an opacity, one
-/// pixel at a time, clipping at the canvas edge exactly as blend_over does.
-fn blend_on(canvas: &mut Frame, frame: &Frame, x: i32, y: i32, blend: BlendMode, opacity: f32) {
-    for py in 0..frame.height as i32 {
-        let canvas_y = y + py;
-        if canvas_y < 0 || canvas_y >= canvas.height as i32 {
+fn live_surface(
+    work: &Render,
+    scene: &Scene,
+    transparent: bool,
+    mut resolve: impl FnMut(&SourceSpec) -> R<Option<Surface>>,
+) -> R<(Surface, Vec<String>)> {
+    let clear = if transparent {
+        [0.; 4]
+    } else {
+        surface::rgba(Rgb::BLACK)
+    };
+    let mut canvas = Surface::new(work, scene.width, scene.height, clear)?;
+    let mut missing = Vec::new();
+    for layer in &scene.layers {
+        if !layer.visible || layer.opacity == 0. {
             continue;
         }
-        for px in 0..frame.width as i32 {
-            let canvas_x = x + px;
-            if canvas_x < 0 || canvas_x >= canvas.width as i32 {
-                continue;
+        layer.validate()?;
+        let Some(mut frame) = resolve(&layer.source)? else {
+            if layer.source.kind != SourceKind::Microphone && !missing.contains(&layer.source.id) {
+                missing.push(layer.source.id.clone());
             }
-            let below = canvas.pixel(canvas_x as u32, canvas_y as u32);
-            let above = frame.pixel(px as u32, py as u32);
-            let out = blend_pixel(
-                [below[2], below[1], below[0], below[3]],
-                [above[2], above[1], above[0], above[3]],
-                blend,
-                opacity,
-            );
-            canvas.set_pixel(
-                canvas_x as u32,
-                canvas_y as u32,
-                [out[2], out[1], out[0], out[3]],
-            );
+            continue;
+        };
+        live_filters(work, &mut frame, layer)?;
+        frame.filters(work, &layer.filters)?;
+        let rect = layer.transform;
+        frame.fit(work, rect.width, rect.height, layer.fit == FitMode::Fill)?;
+        frame.rotate(work, layer.rotation)?;
+        let mode = BlendMode::parse(&layer.blend_mode).ok_or("Invalid layer blend mode")?;
+        canvas.blend(
+            work,
+            &frame,
+            rect.x.into(),
+            rect.y.into(),
+            mode,
+            layer.opacity,
+        )?;
+    }
+    Ok((canvas, missing))
+}
+
+// Preserve the live store's key distance, mid-grey and luma conventions.
+// No intermediate conversion to bytes is needed before a subsequent filter.
+fn live_filters(work: &Render, frame: &mut Surface, layer: &Layer) -> R<()> {
+    if layer.chroma_key.is_none() && layer.color.is_none() {
+        return Ok(());
+    }
+    work.tiles(&mut frame.pixels, |_, p| {
+        if let Some(key) = layer.chroma_key {
+            let mut distance = 0f32;
+            for c in 0..3 {
+                distance = distance.max((p[c] - key.color[2 - c] as f32 / 255.).abs());
+            }
+            p[3] *= if distance <= key.similarity {
+                0.
+            } else if key.smoothing == 0. {
+                1.
+            } else {
+                ((distance - key.similarity) / key.smoothing).min(1.)
+            };
         }
-    }
-}
-
-/// The picture as the compositor module holds it: the same pixels, red
-/// first instead of blue first.
-fn to_show_frame(frame: &Frame) -> R<ShowFrame> {
-    let mut data = frame.bgra.clone();
-    for pixel in data.chunks_mut(4) {
-        pixel.swap(0, 2);
-    }
-    ShowFrame::from_rgba(frame.width, frame.height, data)
-}
-
-/// The picture back in the engine's own layout: blue first, with its clock.
-fn from_show_frame(frame: &ShowFrame, pts_ms: u64) -> R<Frame> {
-    let mut data = frame.to_rgba();
-    for pixel in data.chunks_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Frame::from_bgra(frame.width, frame.height, pts_ms, data)
+        if let Some(cc) = layer.color {
+            let mid = 128. / 255.;
+            for c in &mut p[..3] {
+                *c = (((*c + cc.brightness * mid - mid) * cc.contrast + mid).max(0.))
+                    .powf(1. / cc.gamma);
+            }
+            let y = 0.299 * p[2] + 0.587 * p[1] + 0.114 * p[0];
+            for c in &mut p[..3] {
+                *c = (y + (*c - y) * cc.saturation).clamp(0., 1.);
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -173,18 +150,6 @@ pub fn operation(input: &Value) -> R<Value> {
         )),
     }
 }
-
-/// The show document an inline request value holds: a string is taken as the
-/// document itself, and any other value is read back as the document it
-/// already is.
-fn show_text(value: &Value) -> R<String> {
-    match value {
-        Value::String(text) => Ok(text.clone()),
-        other => serde_json::to_string(other)
-            .map_err(|error| format!("The render show cannot be read: {error}")),
-    }
-}
-
 /// Refuse fields a request names that the action does not read.
 fn reject_unknown_fields(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> R<()> {
     for key in object.keys() {
@@ -220,13 +185,62 @@ fn status_report() -> Value {
         "source_contents": ["color", "scene", "external"],
         "transitions": ["cut", "fade", "swipe", "slide", "luma_wipe", "stinger"],
         "outputs": ["png", "bmp", "ppm", "jpeg", "mp4"],
+        "bit_depths": {"png": [8,16], "ppm": [8,16]}, "transparent_outputs": ["png"],
+        "show_formats": [COLLECTION_FORMAT, "capture-scenes"], "source_images": ["P6"],
         "scene_store": super::scene::SceneSet::path().to_string_lossy(),
     })
 }
 
-/// Draw one scene of a show to a still picture, in the format the output
-/// path's extension names.
-fn render(object: &serde_json::Map<String, Value>) -> R<Value> {
+type Object = serde_json::Map<String, Value>;
+
+fn number(object: &Object, key: &str, default: u32) -> R<u32> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+            .ok_or_else(|| format!("The render {key} must be a positive 32-bit integer")),
+    }
+}
+
+fn path_field<'a>(object: &'a Object, key: &str) -> R<Option<&'a Path>> {
+    object
+        .get(key)
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new)
+                .ok_or_else(|| format!("The render {key} must be a nonblank path"))
+        })
+        .transpose()
+}
+
+fn document<'a>(
+    object: &'a Object,
+    key: &str,
+    file_key: &str,
+) -> R<Option<std::borrow::Cow<'a, Value>>> {
+    use std::borrow::Cow;
+    match (object.get(key), path_field(object, file_key)?) {
+        (Some(_), Some(_)) => Err(format!("The render names {key} both inline and by file")),
+        (Some(Value::String(text)), None) if key == "show" => serde_json::from_str(text)
+            .map(Cow::Owned)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        (Some(v), None) => Ok(Some(Cow::Borrowed(v))),
+        (None, Some(path)) => {
+            let file = File::open(path).map_err(|e| format!("Cannot read {key} file: {e}"))?;
+            serde_json::from_reader(BufReader::new(file))
+                .map(Cow::Owned)
+                .map(Some)
+                .map_err(|e| format!("Invalid {key} file: {e}"))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn render(object: &Object) -> R<Value> {
     reject_unknown_fields(
         object,
         &[
@@ -239,206 +253,334 @@ fn render(object: &serde_json::Map<String, Value>) -> R<Value> {
             "sources_file",
             "width",
             "height",
+            "bit_depth",
+            "transparent",
+            "cancel_file",
         ],
     )?;
-    let show = match (object.get("show"), object.get("show_file")) {
-        (Some(_), Some(_)) => {
-            return Err("The render names a show inline and by file; give one".into())
-        }
-        (Some(show_value), None) => SceneCollection::from_json(&show_text(show_value)?)?,
-        (None, Some(Value::Null)) | (None, None) => {
-            return Err("The render names no show".into())
-        }
-        (None, Some(path_value)) => {
-            let path = path_value
-                .as_str()
-                .ok_or("The render names a show file that is not a path")?;
-            if path.trim().is_empty() {
-                return Err("The render names no show".into());
+    let output = path_field(object, "output")?.ok_or("The render names no output picture")?;
+    let format = Format::from_path(output)?;
+    match output.symlink_metadata() {
+        Ok(_) => return Err(format!("Refusing to replace {}", output.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect output: {e}")),
+    }
+    let depth =
+        u8::try_from(number(object, "bit_depth", 8)?).map_err(|_| "Invalid channel depth")?;
+    let transparent = object
+        .get("transparent")
+        .map(|v| v.as_bool().ok_or("transparent must be boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    let work = Render::new(path_field(object, "cancel_file")?);
+    work.check()?;
+    let selection = object
+        .get("scene")
+        .map(|v| v.as_str().ok_or("The render scene is not a name"))
+        .transpose()?
+        .filter(|s| !s.trim().is_empty());
+    let raw = document(object, "show", "show_file")?.ok_or("The render names no show")?;
+    let live = if raw.get("format").is_none() {
+        let set = SceneSet::from_json(&raw)?;
+        set.validate()?;
+        Some(set)
+    } else {
+        None
+    };
+    let live_scene = live
+        .as_ref()
+        .map(|set| match selection {
+            Some(name) => set
+                .scenes
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("No live scene named {name}")),
+            None => set
+                .active_scene()
+                .ok_or_else(|| "No active scene".to_string()),
+        })
+        .transpose()?;
+    let width = number(object, "width", live_scene.map_or(1920, |s| s.width))?;
+    let height = number(object, "height", live_scene.map_or(1080, |s| s.height))?;
+    validate_still(format, width, height, depth, transparent)?;
+    let supplied = document(object, "sources", "sources_file")?;
+    let empty = Object::new();
+    let sources = match &supplied {
+        Some(v) => v
+            .as_object()
+            .ok_or("The render sources must be an object")?,
+        None => &empty,
+    };
+    let (title, name, layers, mut image, missing) = if let Some(scene) = live_scene {
+        let (image, missing) = live_surface(&work, scene, transparent, |spec| {
+            if let Some(v) = sources.get(&spec.id) {
+                return source_frame(&work, v, scene.width, scene.height, &spec.id).map(Some);
             }
-            SceneCollection::load(std::path::Path::new(path))?
-        }
+            if spec.kind == SourceKind::Color {
+                let color = if spec.id.starts_with('#') {
+                    hex(&spec.id)?
+                } else {
+                    let [b, g, r, a] = super::recorder::parse_color_source_bgra(&spec.id);
+                    [r, g, b, a].map(|v| v as f32 / 255.)
+                };
+                return Surface::new(&work, scene.width, scene.height, color).map(Some);
+            }
+            Ok(None)
+        })?;
+        (
+            "capture-scenes".to_owned(),
+            scene.name.clone(),
+            scene.layers.len(),
+            image,
+            missing,
+        )
+    } else {
+        let show = SceneCollection::from_value(&raw)?;
+        let index = match selection {
+            None => 0,
+            Some(name) => {
+                let mut matches = show
+                    .scenes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.id == name || s.name == name);
+                let (i, _) = matches
+                    .next()
+                    .ok_or_else(|| format!("No scene named {name}"))?;
+                if matches.next().is_some() {
+                    return Err(format!("Ambiguous scene name {name}"));
+                }
+                i
+            }
+        };
+        let scene = show.scenes.get(index).ok_or("The show holds no scenes")?;
+        let (image, missing) = surface::compose(
+            &work,
+            &show.scenes,
+            index,
+            width,
+            height,
+            transparent,
+            |s| {
+                sources
+                    .get(&s.id)
+                    .map(|entry| source_frame(&work, entry, width, height, &s.id))
+                    .transpose()
+            },
+        )?;
+        (
+            show.name,
+            scene.name.clone(),
+            scene.sources.len(),
+            image,
+            missing,
+        )
     };
-    let width = optional_u32(object, "width", 1_920)?;
-    let height = optional_u32(object, "height", 1_080)?;
-    if width == 0 || height == 0 {
-        return Err("The studio compositor canvas has no extent".into());
-    }
-    let scene = select_scene(&show, object.get("scene"))?;
-    let mut provider = StaticFrames::new();
-    let mut supplied = 0usize;
-    if let Some(map) = sources_map(object)? {
-        for (id, entry) in map {
-            provider.insert(id.as_str(), source_frame(&entry, width, height, id.as_str())?);
-            supplied += 1;
-        }
-    }
-    let mut compositor = Compositor::new(width, height);
-    for scene in &show.scenes {
-        compositor.add_scene(scene.clone());
-    }
-    let picture = compositor.render_scene(&scene.id, &mut provider)?;
-    // An external source the request supplied no frame for is left out of
-    // the picture, and the result says so.
-    let mut skipped = Vec::new();
-    for source in &scene.sources {
-        if source.content == SourceContent::External && provider.get(&source.id).is_none() {
-            skipped.push(source.id.clone());
-        }
-    }
-    let output = object
-        .get("output")
-        .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
-        .ok_or("The render names no output picture")?;
-    let mut bgra = picture.to_rgba();
-    for pixel in bgra.chunks_mut(4) {
-        pixel.swap(0, 2);
-    }
-    let grabbed = GrabbedFrame {
-        width: picture.width,
-        height: picture.height,
-        bgra,
-    };
-    let format = write_capture_output(std::path::Path::new(output), &grabbed, &show.name)?;
+    image.resize(&work, width, height)?;
+    publish(&work, output, format, depth, transparent, &image)?;
     Ok(json!({
-        "action": "render",
-        "show": show.name,
-        "scene": scene.name,
-        "output": output,
-        "format": format,
-        "width": picture.width,
-        "height": picture.height,
-        "layers": scene.sources.len(),
-        "sources_supplied": supplied,
-        "sources_without_frames": skipped,
+        "action":"render","show":title,"scene":name,"output":output,
+        "format":format.name(),"width":image.width,"height":image.height,"bit_depth":depth,
+        "transparent":transparent,"layers":layers,"sources_supplied":sources.len(),
+        "partial":!missing.is_empty(),"sources_without_frames":missing,
+        "compute":{"engine":"cpu","workers":work.workers(),"precision":"f32",
+            "canvas_bytes":std::mem::size_of_val(image.pixels.as_slice()),"device_transfer_bytes":0}
     }))
 }
 
-/// Read an optional whole number from a request, falling back to a default.
-fn optional_u32(object: &serde_json::Map<String, Value>, key: &str, default: u32) -> R<u32> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(value) => {
-            let number = value
-                .as_u64()
-                .ok_or(format!("The render {key} is not a whole number"))?;
-            u32::try_from(number).map_err(|_| format!("The render {key} is too large"))
-        }
+struct Staging(PathBuf);
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
-/// The scene a request names: by id or by name, or the first scene of the
-/// show when it names none.
-fn select_scene<'a>(
-    show: &'a SceneCollection,
-    wanted: Option<&Value>,
-) -> R<&'a ShowScene> {
-    match wanted {
-        None | Some(Value::Null) => show
-            .scenes
-            .first()
-            .ok_or_else(|| "The show holds no scenes".to_string()),
-        Some(Value::String(name)) if name.trim().is_empty() => show
-            .scenes
-            .first()
-            .ok_or_else(|| "The show holds no scenes".to_string()),
-        Some(Value::String(name)) => show
-            .scenes
-            .iter()
-            .find(|scene| scene.id == *name || scene.name == *name)
-            .ok_or_else(|| format!("The show holds no scene named '{name}'")),
-        Some(_) => Err("The render scene is not a name".into()),
+fn publish(
+    work: &Render,
+    output: &Path,
+    format: Format,
+    depth: u8,
+    transparent: bool,
+    image: &Surface,
+) -> R<()> {
+    work.check()?;
+    let scratch = match format {
+        Format::Png => (image.width as usize)
+            .checked_mul(if transparent { 4 } else { 3 })
+            .and_then(|n| n.checked_mul(depth as usize / 8))
+            .and_then(|n| n.checked_add(65541)),
+        Format::Ppm | Format::Bmp => Some(8192),
+        Format::Jpeg => image
+            .pixels
+            .len()
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(8192)),
+        Format::Mp4 => image
+            .pixels
+            .len()
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(1 << 20)),
+    }
+    .ok_or("Encoder workspace overflow")?;
+    let _memory = WorkingSet::reserve(scratch)?;
+    if format == Format::Mp4 {
+        // The video encoder allocates separate reconstruction planes. Probe
+        // address-space headroom as well as physical memory before entering it.
+        // Release the probe before allocating the actual planes.
+        let mut headroom = Vec::<u8>::new();
+        headroom.try_reserve_exact(scratch)
+            .map_err(|e| format!("Cannot allocate video workspace: {e}"))?;
+    }
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let path = output.with_file_name(format!(
+        ".render-{:032x}.{}",
+        u128::from_ne_bytes(nonce),
+        format.name()
+    ));
+    let file = File::create_new(&path).map_err(|e| format!("Cannot stage render: {e}"))?;
+    let stage = Staging(path);
+    let sync = file.try_clone().map_err(|e| e.to_string())?;
+    encode_still(
+        &stage.0,
+        file,
+        format,
+        image.width,
+        image.height,
+        depth,
+        transparent,
+        &image.pixels,
+        &|| work.check(),
+    )?;
+    sync.sync_all()
+        .map_err(|e| format!("Cannot flush render: {e}"))?;
+    drop(sync);
+    work.check()?;
+    // Both publication primitives reject a competing writer or alias that
+    // appeared after preflight. Moving also works on removable Windows media.
+    publish_media(&stage.0, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without replacement: {e}",
+            output.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Acquire a previously absent destination atomically. The caller owns the
+/// private staging directory entry and removes it if it still exists.
+pub(super) fn publish_media(stage: &Path, output: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return disc_os_ffi::capture_win::publish_recording(stage, output);
+    #[cfg(not(windows))]
+    fs::hard_link(stage, output)
+}
+
+fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str) -> R<Surface> {
+    let obj = entry
+        .as_object()
+        .ok_or_else(|| format!("Invalid source {id}"))?;
+    match (obj.get("color"), path_field(obj, "image")?) {
+        (Some(Value::String(text)), None) => Surface::new(work, width, height, hex(text)?),
+        (None, Some(path)) => ppm(work, path),
+        _ => Err(format!("Source {id} needs exactly one colour or image")),
     }
 }
 
-/// The source frames a request supplies, inline or by file.
-fn sources_map(
-    object: &serde_json::Map<String, Value>,
-) -> R<Option<serde_json::Map<String, Value>>> {
-    let owned;
-    let value = match (object.get("sources"), object.get("sources_file")) {
-        (Some(_), Some(_)) => {
-            return Err("The render names sources inline and by file; give one".into())
-        }
-        (Some(sources_value), None) => Some(sources_value.clone()),
-        (None, Some(Value::Null)) | (None, None) => return Ok(None),
-        (None, Some(path_value)) => {
-            let path = path_value
-                .as_str()
-                .ok_or("The render names a sources file that is not a path")?;
-            if path.trim().is_empty() {
-                return Ok(None);
+fn hex(text: &str) -> R<Pixel> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let n = match digits.len() {
+        6 | 8 => 2,
+        12 | 16 => 4,
+        _ => return Err("Expected an RGB or RGBA hex colour".into()),
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid hex colour".into());
+    }
+    let mut p = [1.; 4];
+    for (i, ch) in p.iter_mut().take(digits.len() / n).enumerate() {
+        let code = u16::from_str_radix(&digits[i * n..][..n], 16).map_err(|e| e.to_string())?;
+        *ch = code as f32 / if n == 2 { 255. } else { 65535. };
+    }
+    Ok(p)
+}
+
+// Read P6 at its declared precision, including big-endian 16-bit samples.
+// Header parsing consumes exactly one raster separator, even if the first
+// pixel happens to contain whitespace or '#'.
+fn ppm(work: &Render, path: &Path) -> R<Surface> {
+    let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut token = || -> R<String> {
+        let mut s = String::new();
+        let mut comment = false;
+        loop {
+            let mut b = [0];
+            reader
+                .read_exact(&mut b)
+                .map_err(|_| "Truncated P6 header")?;
+            let c = b[0];
+            if comment {
+                comment = c != b'\n';
+                continue;
             }
-            let text = std::fs::read_to_string(std::path::Path::new(path))
-                .map_err(|e| format!("Could not read the sources file: {e}"))?;
-            owned = serde_json::from_str::<Value>(&text)
-                .map_err(|e| format!("The sources file holds unreadable JSON: {e}"))?;
-            Some(owned)
+            if c == b'#' && s.is_empty() {
+                comment = true;
+                continue;
+            }
+            if c.is_ascii_whitespace() {
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+            } else if s.len() >= 10 || !c.is_ascii() {
+                return Err("Invalid P6 header".into());
+            } else {
+                s.push(c as char);
+            }
         }
     };
-    match value {
-        Some(map) => map
-            .as_object()
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| "The render sources hold no object".to_string()),
-        None => Ok(None),
+    if token()? != "P6" {
+        return Err("Expected a P6 image".into());
     }
-}
-
-/// The frame one source entry supplies: a flat colour filling the canvas, or
-/// a picture read from a PPM file.
-fn source_frame(entry: &Value, width: u32, height: u32, id: &str) -> R<ShowFrame> {
-    let entry = entry
-        .as_object()
-        .ok_or(format!("The source '{id}' holds no object"))?;
-    match (entry.get("color"), entry.get("image")) {
-        (Some(_), Some(_)) => {
-            Err(format!("The source '{id}' names a colour and an image"))
-        }
-        (Some(color_value), None) => {
-            let text = color_value
-                .as_str()
-                .ok_or(format!("The source '{id}' colour is not a name"))?;
-            let colour = parse_hex_colour(text)?;
-            Ok(ShowFrame::solid(width, height, PixelFormat::Rgba8, colour))
-        }
-        (None, Some(image_value)) => {
-            let path = image_value
-                .as_str()
-                .ok_or(format!("The source '{id}' image is not a path"))?;
-            let (image_width, image_height, rgb) =
-                crate::picture::read_ppm(std::path::Path::new(path))?;
-            let rgba: Vec<u8> = rgb
-                .chunks_exact(3)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-                .collect();
-            ShowFrame::from_rgba(image_width, image_height, rgba)
-                .map_err(|e| format!("The source '{id}' image cannot be read: {e}"))
-        }
-        (None, None) => Err(format!(
-            "The source '{id}' names neither a colour nor an image"
-        )),
+    let w = token()?.parse::<u32>().map_err(|_| "Invalid P6 width")?;
+    let h = token()?.parse::<u32>().map_err(|_| "Invalid P6 height")?;
+    let max = token()?.parse::<u16>().map_err(|_| "Invalid P6 maximum")?;
+    if max == 0 {
+        return Err("Invalid P6 maximum".into());
     }
-}
-
-/// A colour written as a six-digit hex colour, with or without a leading
-/// hash mark.
-fn parse_hex_colour(text: &str) -> R<Rgb> {
-    let digits = text.strip_prefix('#').unwrap_or(text);
-    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("The colour '{text}' is not a six-digit hex colour"));
+    let size = if max > 255 { 6 } else { 3 };
+    use std::io::Seek;
+    let remaining = reader
+        .get_ref()
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len()
+        .checked_sub(reader.stream_position().map_err(|e| e.to_string())?);
+    if remaining.is_none() || remaining != (u64::from(w) * u64::from(h)).checked_mul(size as u64) {
+        return Err("P6 pixel count mismatch".into());
     }
-    let value = u32::from_str_radix(digits, 16)
-        .map_err(|e| format!("The colour '{text}' is not a hex colour: {e}"))?;
-    Ok(Rgb::from_rgb8([
-        (value >> 16) as u8,
-        (value >> 8) as u8,
-        value as u8,
-    ]))
+    let mut surface = Surface::new(work, w, h, [1.; 4])?;
+    let mut buf = [0u8; 6 * 1024];
+    for chunk in surface.pixels.chunks_mut(1024) {
+        work.check()?;
+        reader
+            .read_exact(&mut buf[..size * chunk.len()])
+            .map_err(|e| e.to_string())?;
+        for (p, data) in chunk.iter_mut().zip(buf.chunks_exact(size)) {
+            for c in 0..3 {
+                let sample = if size == 3 {
+                    u16::from(data[c])
+                } else {
+                    u16::from_be_bytes([data[c * 2], data[c * 2 + 1]])
+                };
+                if sample > max {
+                    return Err("P6 sample exceeds declared maximum".into());
+                }
+                p[c] = sample as f32 / max as f32;
+            }
+        }
+    }
+    Ok(surface)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
