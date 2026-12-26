@@ -7550,8 +7550,15 @@ pub fn headless(port: Option<u64>) -> R<()> {
     };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
-    for url in s.addresses() {
-        println!("{url}");
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        for url in s.addresses() {
+            if writeln!(out, "{url}").is_err() {
+                break;
+            }
+        }
+        let _ = out.flush();
     }
     let mut sync=Instant::now();
     while !disc_os_ffi::fs::shutdown_requested() {
